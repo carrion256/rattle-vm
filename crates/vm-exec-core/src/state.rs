@@ -1,0 +1,288 @@
+//! VM execution state, explicit call-frame stack and error type.
+//!
+//! Design: `docs/design/interpreter.md` §State; stack/frame layout:
+//! `docs/design/bytecode-v1.md` §4; Q9 in `docs/open-questions.md` (guest
+//! calls never use wasm recursion). The current frame's `pc`, `locals` and
+//! operand `stack` live directly on `VmState`; suspended caller frames live in
+//! the explicit `frames: Vec<Frame>` stack. `Frame`s hold no wasm call state,
+//! so guest call depth is bounded by `ResourceLimits::max_frames` and the
+//! `Stack` region, never by the 8 KiB wasm operand stack
+//! (`docs/research/near-constraints.md`).
+
+use alloc::vec::Vec;
+
+use vm_spec::ErrorCode;
+use vm_types::{GuestAddr, Word};
+
+use crate::program::{FunctionInfo, Program};
+
+/// Errors from decoding/execution. Always carries a `vm_spec::ErrorCode`.
+///
+/// `code()` returns the numeric `ErrorCode`; `Display` prints a short
+/// label plus the stable code name and number (allocation-free).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmError {
+    /// Trap or abort (`2xx`), e.g. `UserAbort` 204, `StackOverflow` 200,
+    /// `Overflow` 207.
+    Trap(ErrorCode),
+    /// Guest memory fault (`3xx`), e.g. `OutOfRegion` 300.
+    Memory(ErrorCode),
+    /// Gas fault (`4xx`), e.g. `OutOfGas` 400.
+    Gas(ErrorCode),
+    /// Syscall/host fault (`5xx`/`6xx`), e.g. `IllegalSyscall` 500.
+    Syscall(ErrorCode),
+    /// Decode/validation-level fault (`1xx`), e.g. `BadOpcode` 107,
+    /// `BadCode` 116.
+    Decode(ErrorCode),
+}
+
+impl VmError {
+    /// Classify an `ErrorCode` into the matching `VmError` variant by its
+    /// hundred-range (`docs/design/CONVENTIONS.md` §8).
+    pub const fn from_code(code: ErrorCode) -> Self {
+        let n = code.as_u32();
+        if n >= 100 && n < 200 {
+            VmError::Decode(code)
+        } else if n >= 200 && n < 300 {
+            VmError::Trap(code)
+        } else if n >= 300 && n < 400 {
+            VmError::Memory(code)
+        } else if n >= 400 && n < 500 {
+            VmError::Gas(code)
+        } else if n >= 500 && n < 700 {
+            VmError::Syscall(code)
+        } else {
+            // `Ok` (0) is never an error; callers that pass it get a
+            // deterministic trap classification rather than a panic.
+            VmError::Trap(code)
+        }
+    }
+
+    /// The underlying numeric status code.
+    pub const fn code(&self) -> ErrorCode {
+        match self {
+            VmError::Trap(c) => *c,
+            VmError::Memory(c) => *c,
+            VmError::Gas(c) => *c,
+            VmError::Syscall(c) => *c,
+            VmError::Decode(c) => *c,
+        }
+    }
+
+    /// True for trap/abort codes (`2xx`).
+    pub const fn is_trap(&self) -> bool {
+        matches!(self, VmError::Trap(_))
+    }
+}
+
+impl From<ErrorCode> for VmError {
+    fn from(code: ErrorCode) -> Self {
+        VmError::from_code(code)
+    }
+}
+
+impl core::fmt::Display for VmError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let label = match self {
+            VmError::Trap(_) => "trap",
+            VmError::Memory(_) => "memory fault",
+            VmError::Gas(_) => "gas fault",
+            VmError::Syscall(_) => "syscall fault",
+            VmError::Decode(_) => "decode error",
+        };
+        let code = self.code();
+        write!(f, "vm {}: {} ({})", label, code.name(), code.as_u32())
+    }
+}
+
+/// Guest address bounds of the fixed linear-memory regions
+/// (`docs/design/CONVENTIONS.md` §4: regions in order `Executable`, `ReadOnly`,
+/// `Heap`, `Stack`, page-aligned). Values are byte addresses; `heap_limit` and
+/// `stack_limit` are exclusive ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryLayout {
+    /// Base of the `ReadOnly` region (statics live at `readonly_base + STATICS[i].offset`).
+    pub readonly_base: GuestAddr,
+    /// Base of the `Heap` arena (bump-allocated `WithStorage` blocks).
+    pub heap_base: GuestAddr,
+    /// Exclusive end of the `Heap` region (= `ResourceLimits::max_heap_bytes` cap).
+    pub heap_limit: GuestAddr,
+    /// Base of the `Stack` region (frames allocated upward from here).
+    pub stack_base: GuestAddr,
+    /// Exclusive end of the `Stack` region (= `ResourceLimits::max_stack_bytes` cap).
+    pub stack_limit: GuestAddr,
+}
+
+/// A suspended caller frame: everything needed to resume the caller after
+/// its `CALL` returns. No `pc` of the callee is stored — the callee's state is
+/// the live fields on `VmState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// Function index of the suspended caller.
+    pub fn_index: u32,
+    /// Resume offset (byte offset into the caller's `CODE` slice) — the
+    /// instruction after the `CALL`.
+    pub pc: u32,
+    /// Caller's local slots (one `Word` per local; scalar/Unit slots, zero
+    /// for aggregate locals — their storage lives in the Stack region).
+    pub locals: Vec<Word>,
+    /// Caller's operand stack (slots; depth <= caller's `max_stack`).
+    pub stack: Vec<Word>,
+    /// Caller's frame base in the Stack region (aggregate local/temp storage).
+    pub frame_base: GuestAddr,
+    /// Heap arena bump pointer at caller entry; restored when the caller
+    /// itself returns (frees every `WithStorage` block of that frame).
+    pub heap_mark: GuestAddr,
+    /// `WithStorage` arena marks pushed by `ALLOC_STORAGE` in the caller.
+    pub storage_marks: Vec<GuestAddr>,
+}
+
+/// Why a run halted cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitReason {
+    /// The entry function executed `RETURN` with this slot value. Aggregate
+    /// results are returned as a guest address (`u32` zero-extended); the
+    /// host adapter reads the bytes from guest memory (it owns the `Heap`/
+    /// `Stack` region lifetime).
+    Return(Word),
+}
+
+impl ExitReason {
+    /// The returned slot value.
+    pub const fn value(self) -> Word {
+        match self {
+            ExitReason::Return(v) => v,
+        }
+    }
+}
+
+/// Result of a single `step`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// One instruction executed; the VM is not halted.
+    Continue,
+    /// The VM halted cleanly (entry `RETURN`); further `step` calls return
+    /// the same outcome without charging gas.
+    Halted(ExitReason),
+}
+
+/// Mutable execution state for one VM run.
+///
+/// Fields `pc`, `locals`, `stack` describe the **current** frame; `frames`
+/// is the explicit stack of suspended caller frames (bottom = outermost).
+/// `halted` is set once the entry function returns; a halted state is
+/// idempotent under `step`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmState {
+    /// Loaded program metadata (functions, types, consts, statics, code).
+    pub program: Program,
+    /// Current function index (`FUNCTIONS` table).
+    pub fn_index: u32,
+    /// Current byte offset into the current function's `CODE` slice.
+    pub pc: u32,
+    /// Current frame's local slots, one `Word` per local (`local_count`).
+    /// Scalar/Unit locals hold their canonical slot; aggregate locals hold
+    /// `0` and are addressed via `frame_base + local.offset`.
+    pub locals: Vec<Word>,
+    /// Current frame's operand stack of `Word` slots (`docs/design/CONVENTIONS.md` §6).
+    pub stack: Vec<Word>,
+    /// Explicit call-frame stack of suspended callers (no wasm recursion, Q9).
+    pub frames: Vec<Frame>,
+    /// Set when the entry function returns; `None` while running.
+    pub halted: Option<ExitReason>,
+    /// Current frame's base address in the `Stack` region (local/temp storage).
+    pub frame_base: GuestAddr,
+    /// Heap arena bump pointer at current frame entry.
+    pub heap_mark: GuestAddr,
+    /// `WithStorage` marks for the current frame (`ALLOC_STORAGE` pushes,
+    /// `FREE_STORAGE` pops).
+    pub storage_marks: Vec<GuestAddr>,
+    /// Next free byte of the `Stack` region (grows upward per frame).
+    pub stack_top: GuestAddr,
+    /// Bounds of the fixed guest regions.
+    pub layout: MemoryLayout,
+    /// Maximum simultaneously active call frames (`ResourceLimits::max_frames`, default 1024).
+    pub max_frames: u32,
+}
+
+impl VmState {
+    /// Build initial state for entry function `entry_fn`, allocating its frame
+    /// storage at the bottom of the `Stack` region.
+    ///
+    /// Initial locals are zeroed (`docs/design/bytecode-v1.md` §4.2: "All
+    /// locals are initialized to zero on frame entry (deterministic)").
+    /// Traps `StackOverflow` (200) if the entry frame does not fit the Stack
+    /// region; `BadFunctionTable` (110) for an out-of-range entry index;
+    /// `BadLayout` (109) for a local type index out of range.
+    pub fn new(
+        program: Program,
+        entry_fn: u32,
+        layout: MemoryLayout,
+    ) -> Result<Self, VmError> {
+        let function = program
+            .function(entry_fn)
+            .ok_or(ErrorCode::BadFunctionTable)?;
+        let frame_bytes = frame_bytes_for(function);
+        let frame_base = layout.stack_base;
+        let stack_top = frame_base
+            .checked_add(frame_bytes)
+            .ok_or(ErrorCode::BadAddress)?;
+        if stack_top > layout.stack_limit {
+            return Err(ErrorCode::StackOverflow.into());
+        }
+        // Validate that every local's type index exists (cheap structural check).
+        for local in &function.locals {
+            if program.type_info(local.ty).is_none() {
+                return Err(ErrorCode::BadLayout.into());
+            }
+        }
+        let local_count = function.local_count as usize;
+        let mut locals = Vec::with_capacity(local_count);
+        let mut i = 0usize;
+        while i < local_count {
+            locals.push(0);
+            i += 1;
+        }
+        Ok(Self {
+            program,
+            fn_index: entry_fn,
+            pc: 0,
+            locals,
+            stack: Vec::new(),
+            frames: Vec::new(),
+            halted: None,
+            frame_base,
+            heap_mark: layout.heap_base,
+            storage_marks: Vec::new(),
+            stack_top,
+            layout,
+            max_frames: vm_spec::limits::ResourceLimits::default().max_frames,
+        })
+    }
+
+    /// True once the entry function has returned.
+    pub fn is_halted(&self) -> bool {
+        self.halted.is_some()
+    }
+
+    /// Metadata of the current function, if the index is in range.
+    pub fn current_function(&self) -> Option<&FunctionInfo> {
+        self.program.function(self.fn_index)
+    }
+}
+
+/// Bytes a frame occupies in the `Stack` region (multiple of 8):
+/// `align_up(local_bytes + temp_bytes, 8)`. Aggregate local storage and the
+/// frame temp block live here; operand slots live on `VmState`/`Frame`
+/// vectors (`docs/design/interpreter.md` §Value stack and locals).
+pub fn frame_bytes_for(function: &FunctionInfo) -> u32 {
+    let total = (function.local_bytes as u64)
+        .saturating_add(function.temp_bytes as u64)
+        .saturating_add(7);
+    let aligned = total & !7u64;
+    if aligned > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        aligned as u32
+    }
+}

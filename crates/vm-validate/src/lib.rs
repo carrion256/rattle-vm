@@ -1,0 +1,302 @@
+#![no_std]
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+
+//! Deploy-time structural validation for **rattle-vm v1**: `.rvm` containers
+//! and the `ContractDeployManifestV1` manifest.
+//!
+//! What this crate does: re-checks the `.rvm` container laid out in
+//! `docs/design/bytecode-v1.md` (header identity fields, canonical section
+//! directory, mandatory sections, `SUBSET` flags, `TYPES` layouts, `CONSTS`
+//! canonical values, `STATICS` packing, `FUNCTIONS` frame invariants, full
+//! `CODE` decoding with operand/branch/stack checks, optional embedded
+//! manifest) and validates manifest fields + the bytecode hash commitment.
+//! It is defense in depth for the MIR subset gate in `rattle-mir-lower`
+//! (`docs/design/CONVENTIONS.md` §5): reject at deploy, never trust at runtime.
+//!
+//! What this crate does **not** do (see
+//! `docs/design/validation-and-manifest.md`):
+//! - it cannot prove the bytecode came from MIR (the lowerer is trusted; the
+//!   Phase 2 simulation theorem is the check);
+//! - it cannot verify proofs or attest `proof_status` — the manifest is a
+//!   claim, `Unproven` is the honest v1 default;
+//! - it cannot prove the interpreter implements the bytecode semantics
+//!   (that is `IsRunByVm`, `docs/design/trust-model.md` §4);
+//! - it does not hash bytes: the deploy tooling computes the blake3 digest of
+//!   [`canonical_hash_bytes`] and passes it to [`validate_manifest`].
+//!
+//! This crate is `no_std` + `alloc` (it can run in host tooling or inside a
+//! wasm contract for a cheap on-chain structural re-check) and is not compiled
+//! into the interpreter by default.
+//!
+//! Authority: `crates/vm-spec/src/{bytecode,opcodes,limits,manifest,error}.rs`,
+//! `docs/design/bytecode-v1.md`. Style parity: `ashen: crates/vm-elf-validate`.
+
+extern crate alloc;
+
+#[cfg(test)]
+extern crate std;
+
+use alloc::vec::Vec;
+
+use vm_spec::bytecode::{
+    find_section, parse_directory, parse_header, read_u16_le, read_u32_le, section_slice,
+    SectionEntry, SectionTag, SubsetInfoV1, DIRECTORY_ENTRY_LEN, DIRECTORY_ENTRIES_OFFSET,
+    HEADER_LEN, MAX_SECTIONS_V1,
+};
+use vm_spec::error::ErrorCode;
+use vm_spec::limits::ResourceLimits;
+use vm_spec::manifest::ContractDeployManifestV1;
+
+mod code;
+mod manifest_check;
+mod reader;
+mod tables;
+mod types;
+pub mod view;
+
+#[cfg(test)]
+mod tests;
+
+pub use crate::manifest_check::{
+    validate_manifest, validate_manifest_fields, validate_manifest_for_program,
+};
+pub use crate::view::{
+    ConstMeta, FieldMeta, FunctionMeta, LocalMeta, StaticMeta, TypeLayout, TypeMeta, ValidatedProgram,
+    VariantMeta,
+};
+
+/// Mandatory v1 sections in canonical directory order.
+const MANDATORY_TAGS: [SectionTag; 6] = [
+    SectionTag::Functions,
+    SectionTag::Types,
+    SectionTag::Consts,
+    SectionTag::Statics,
+    SectionTag::Code,
+    SectionTag::Subset,
+];
+
+/// Validate a `.rvm` container against the v1 defaults in
+/// [`ResourceLimits::default_limits`].
+///
+/// Returns the parsed [`ValidatedProgram`] view on success, or the first
+/// `1xx` [`ErrorCode`] encountered (see `docs/design/validation-and-manifest.md`
+/// for the error-code table and check order).
+pub fn validate(bytes: &[u8]) -> Result<ValidatedProgram<'_>, ErrorCode> {
+    validate_with_limits(bytes, &ResourceLimits::default_limits())
+}
+
+/// Validate a `.rvm` container against caller-supplied resource limits.
+pub fn validate_with_limits<'a>(
+    bytes: &'a [u8],
+    limits: &ResourceLimits,
+) -> Result<ValidatedProgram<'a>, ErrorCode> {
+    if bytes.len() as u64 > limits.max_bytecode_bytes {
+        return Err(ErrorCode::MalformedContainer);
+    }
+
+    let header = parse_header(bytes)?;
+    let section_entries = parse_directory_checked(bytes)?;
+
+    // Every mandatory section must be present; parse_directory already rejects
+    // unknown tags, out-of-order tags, and any duplicate tag (pre-scanned to
+    // return DuplicateSection).
+    for tag in MANDATORY_TAGS.iter() {
+        if find_section(&section_entries, *tag).is_none() {
+            return Err(ErrorCode::MissingSection);
+        }
+    }
+
+    let subset_bytes = section_slice(bytes, &section_entries, SectionTag::Subset)
+        .ok_or(ErrorCode::MissingSection)?;
+    let subset = SubsetInfoV1::parse_valid(subset_bytes)?;
+
+    let functions_bytes = section_slice(bytes, &section_entries, SectionTag::Functions)
+        .ok_or(ErrorCode::MissingSection)?;
+    let types_bytes = section_slice(bytes, &section_entries, SectionTag::Types)
+        .ok_or(ErrorCode::MissingSection)?;
+    let consts_bytes = section_slice(bytes, &section_entries, SectionTag::Consts)
+        .ok_or(ErrorCode::MissingSection)?;
+    let statics_bytes = section_slice(bytes, &section_entries, SectionTag::Statics)
+        .ok_or(ErrorCode::MissingSection)?;
+    let code_bytes = section_slice(bytes, &section_entries, SectionTag::Code)
+        .ok_or(ErrorCode::MissingSection)?;
+
+    let type_table = types::parse_types(types_bytes, limits)?;
+    let constants = tables::parse_consts(consts_bytes, &type_table, limits)?;
+    let statics = tables::parse_statics(statics_bytes, limits)?;
+    let functions = tables::parse_functions(
+        functions_bytes,
+        &type_table,
+        code_bytes.len() as u32,
+        limits,
+    )?;
+
+    for func in functions.iter() {
+        let start = func.code_offset as usize;
+        let end = start
+            .checked_add(func.code_len as usize)
+            .ok_or(ErrorCode::BadFunctionTable)?;
+        let slice = code_bytes
+            .get(start..end)
+            .ok_or(ErrorCode::BadFunctionTable)?;
+        code::validate_function(
+            slice,
+            func,
+            &type_table,
+            &constants,
+            &functions,
+            statics.len() as u32,
+        )?;
+    }
+
+    let manifest_bytes = section_slice(bytes, &section_entries, SectionTag::Manifest);
+    let manifest = match manifest_bytes {
+        Some(raw) => {
+            let decoded = ContractDeployManifestV1::decode_valid(raw)?;
+            manifest_check::validate_manifest_fields(&decoded)?;
+            for &entry in decoded.entry_points.iter() {
+                if entry >= functions.len() as u32 {
+                    return Err(ErrorCode::BadManifest);
+                }
+            }
+            Some(decoded)
+        }
+        None => None,
+    };
+
+    Ok(ValidatedProgram {
+        header,
+        section_entries,
+        functions_bytes,
+        types_bytes,
+        consts_bytes,
+        statics_bytes,
+        code_bytes,
+        subset,
+        manifest_bytes,
+        manifest,
+        type_count: type_table.len() as u32,
+        const_count: constants.len() as u32,
+        static_count: statics.len() as u32,
+        function_count: functions.len() as u32,
+        types: type_table,
+        functions,
+        constants,
+        statics,
+    })
+}
+
+/// Parse the directory, reporting duplicate section tags as
+/// [`ErrorCode::DuplicateSection`] before `vm-spec`'s canonical-order check
+/// collapses them into `BadSectionDirectory`.
+fn parse_directory_checked(data: &[u8]) -> Result<Vec<SectionEntry>, ErrorCode> {
+    if data.len() < HEADER_LEN + 4 {
+        return Err(ErrorCode::MalformedContainer);
+    }
+    let count = read_u32_le(data, HEADER_LEN).ok_or(ErrorCode::MalformedContainer)?;
+    if count as usize > MAX_SECTIONS_V1 {
+        return Err(ErrorCode::BadSectionDirectory);
+    }
+    let count_usize = count as usize;
+    let entries_bytes = count_usize
+        .checked_mul(DIRECTORY_ENTRY_LEN)
+        .ok_or(ErrorCode::BadSectionDirectory)?;
+    let dir_end = DIRECTORY_ENTRIES_OFFSET
+        .checked_add(entries_bytes)
+        .ok_or(ErrorCode::BadSectionDirectory)?;
+    if data.len() < dir_end {
+        return Err(ErrorCode::BadSectionDirectory);
+    }
+    let mut seen_tags: u64 = 0;
+    for index in 0..count_usize {
+        let entry_offset = DIRECTORY_ENTRIES_OFFSET + index * DIRECTORY_ENTRY_LEN;
+        let tag_raw = read_u16_le(data, entry_offset).ok_or(ErrorCode::BadSectionDirectory)?;
+        if (1..=7).contains(&tag_raw) {
+            let bit = 1u64 << tag_raw;
+            if seen_tags & bit != 0 {
+                return Err(ErrorCode::DuplicateSection);
+            }
+            seen_tags |= bit;
+        }
+    }
+    parse_directory(data)
+}
+
+fn align_up_4(value: usize) -> Result<usize, ErrorCode> {
+    let rounded = value.checked_add(3).ok_or(ErrorCode::BadSectionDirectory)? & !3usize;
+    Ok(rounded)
+}
+
+/// The canonical bytes a manifest's `bytecode_hash` commits to:
+/// header + directory for the six mandatory sections + their payloads,
+/// canonically packed (4-byte aligned, zero padding, no trailing bytes).
+///
+/// A container with an embedded `MANIFEST` section has a 7-entry directory
+/// and therefore different section offsets, so the hashable form is
+/// *reconstructed* without that section (this is the "canonical `.rvm`
+/// container without its optional `MANIFEST` section" of
+/// `vm_spec::manifest` docs). Deploy tooling hashes the returned bytes with
+/// blake3 and compares the digest with `manifest.bytecode_hash` via
+/// [`validate_manifest`].
+pub fn canonical_hash_bytes(bytes: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+    let _header = parse_header(bytes)?;
+    let entries = parse_directory(bytes)?;
+
+    let section_count = MANDATORY_TAGS.len();
+    let dir_end = HEADER_LEN
+        .checked_add(4)
+        .and_then(|v| v.checked_add(section_count * DIRECTORY_ENTRY_LEN))
+        .ok_or(ErrorCode::BadSectionDirectory)?;
+
+    // First pass: resolve slices and compute canonical offsets.
+    let mut placements: Vec<(SectionTag, u32, u32)> = Vec::with_capacity(section_count);
+    let mut cursor = align_up_4(dir_end)?;
+    for tag in MANDATORY_TAGS.iter() {
+        let slice = section_slice(bytes, &entries, *tag).ok_or(ErrorCode::MissingSection)?;
+        if cursor > u32::MAX as usize {
+            return Err(ErrorCode::BadSectionDirectory);
+        }
+        if cursor.checked_add(slice.len()).is_none() {
+            return Err(ErrorCode::BadSectionDirectory);
+        }
+        placements.push((*tag, cursor as u32, slice.len() as u32));
+        cursor = align_up_4(cursor + slice.len())?;
+    }
+
+    // Second pass: emit header, directory, padding, section payloads.
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&bytes[..HEADER_LEN]);
+    out.extend_from_slice(&(section_count as u32).to_le_bytes());
+    for (tag, offset, len) in placements.iter() {
+        out.extend_from_slice(&tag.as_u16().to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+    let first_section_offset = placements
+        .first()
+        .map(|entry| entry.1 as usize)
+        .ok_or(ErrorCode::BadSectionDirectory)?;
+    while out.len() < first_section_offset {
+        out.push(0);
+    }
+    for (index, (tag, offset, _len)) in placements.iter().enumerate() {
+        let slice = section_slice(bytes, &entries, *tag).ok_or(ErrorCode::MissingSection)?;
+        let target = *offset as usize;
+        if out.len() > target {
+            return Err(ErrorCode::BadSectionDirectory);
+        }
+        while out.len() < target {
+            out.push(0);
+        }
+        out.extend_from_slice(slice);
+        if index + 1 < section_count {
+            let next = align_up_4(out.len())?;
+            while out.len() < next {
+                out.push(0);
+            }
+        }
+    }
+    Ok(out)
+}

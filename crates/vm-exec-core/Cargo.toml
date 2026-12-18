@@ -1,0 +1,16 @@
+[package]
+name = "vm-exec-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "rattle-vm v1 execution core: bytecode decoder, VM state, one-instruction step with gas-v1 charging."
+
+[dependencies]
+vm-types = { path = "../vm-types" }
+vm-spec = { path = "../vm-spec" }
+vm-memory = { path = "../vm-memory" }
+vm-gas = { path = "../vm-gas" }
+vm-syscalls = { path = "../vm-syscalls" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

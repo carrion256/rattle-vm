@@ -1,0 +1,247 @@
+//! Syscall ABI v1 constants (`docs/design/CONVENTIONS.md` §7).
+//!
+//! The host boundary is continuation-style (`SyscallHandler::ecall(id, regs,
+//! memory, gas, schedule)`, mirroring `ashen: crates/vm-syscalls/src/lib.rs`),
+//! but the **stable numeric IDs** and their names live here so the lowerer,
+//! bytecode validator, interpreter and host adapters agree.
+//!
+//! | ID | Name | Cost name (`gas-v1`) | VM stack arity | Notes |
+//! |---|---|---|---|---|
+//! | 1 | `GAS_LEFT` | `gas_left` | 0 | result: remaining gas (`u64`) |
+//! | 2 | `READ_CONTEXT` | `read_context` | 2 | `(out_ptr, out_len)` -> bytes written; Borsh `ReadContextV1` |
+//! | 3 | `STORAGE_READ` | `storage_read_warm` / `storage_read_cold` | 4 | `(key_ptr, key_len, out_ptr, out_len)` -> bytes read (0 if absent) |
+//! | 4 | `STORAGE_WRITE` | `storage_write` | 4 | `(key_ptr, key_len, val_ptr, val_len)` -> 0 |
+//! | 5 | `STORAGE_SCAN_RANGE` | `storage_scan_range` | 4 | `(prefix_ptr, prefix_len, out_ptr, out_len)` -> bytes written |
+//! | 6 | `EMIT_LOG` | `emit_log` | 4 | `(topics_ptr, topics_len, data_ptr, data_len)` -> 0 |
+//!
+//! IDs `0` and `>= 64` are reserved (CONVENTIONS §7). IDs 7..=63 are
+//! unassigned in v1 and rejected by the validator/interpreter. There are no
+//! `call`/`static_call`/`return`/`promise` syscalls and no precompiles in v1.
+//!
+//! ## Bytecode stack convention (`SYSCALL` opcode 0x0800)
+//!
+//! The guest pushes the argument slots in order (argument 0 deepest, argument
+//! `arity - 1` on top of the value stack), then executes `SYSCALL id`. The
+//! interpreter pops `arity(id)` slots and passes them as syscall registers
+//! `a0..a{arity-1}` to `SyscallHandler::ecall`. On success (`STATUS_OK == 0`)
+//! the interpreter pushes **one** result slot (the syscall's `a0` return value),
+//! zero-extended to 64 bits. A non-zero host status must be a `5xx`/`6xx`
+//! [`crate::error::ErrorCode`]; the interpreter traps with it (the call fails
+//! and the host reverts atomically). Exact byte encodings of syscall
+//! arguments/outputs beyond pointers and lengths are owned by
+//! `docs/design/syscalls-v1.md` (vm-syscalls).
+
+/// Syscall IDs, names and arities for ABI version 1.
+pub mod v1 {
+    use vm_types::SyscallId;
+
+    /// Returns remaining gas. Arity 0. Result: remaining gas (`u64`).
+    pub const GAS_LEFT: SyscallId = 1;
+    /// Reads host call context as Borsh `ReadContextV1` bytes. Arity 2.
+    pub const READ_CONTEXT: SyscallId = 2;
+    /// Reads a storage key into guest memory. Arity 4.
+    pub const STORAGE_READ: SyscallId = 3;
+    /// Writes a storage key from guest memory. Arity 4.
+    pub const STORAGE_WRITE: SyscallId = 4;
+    /// Prefix-scans storage into guest memory. Arity 4.
+    pub const STORAGE_SCAN_RANGE: SyscallId = 5;
+    /// Emits a log entry (topics + data). Arity 4.
+    pub const EMIT_LOG: SyscallId = 6;
+
+    /// Lowest assigned v1 syscall ID.
+    pub const MIN_SYSCALL_ID_V1: SyscallId = 1;
+    /// Highest assigned v1 syscall ID.
+    pub const MAX_SYSCALL_ID_V1: SyscallId = 6;
+    /// Reserved low ID (never a valid syscall).
+    pub const RESERVED_ID_ZERO: SyscallId = 0;
+    /// IDs `>= 64` are reserved for future ABI extensions.
+    pub const RESERVED_ID_MIN: SyscallId = 64;
+    /// Highest ID in the v1 ABI window (`RESERVED_ID_MIN - 1`).
+    pub const ABI_WINDOW_MAX: SyscallId = 63;
+
+    /// Enumerated v1 syscalls (ordering matches the stable IDs 1..=6).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u32)]
+    pub enum Syscall {
+        GasLeft = GAS_LEFT,
+        ReadContext = READ_CONTEXT,
+        StorageRead = STORAGE_READ,
+        StorageWrite = STORAGE_WRITE,
+        StorageScanRange = STORAGE_SCAN_RANGE,
+        EmitLog = EMIT_LOG,
+    }
+
+    impl Syscall {
+        /// Numeric syscall ID.
+        pub const fn id(self) -> SyscallId {
+            self as SyscallId
+        }
+
+        /// Decode an ID into a v1 syscall; `None` if unassigned/reserved.
+        pub const fn from_id(id: SyscallId) -> Option<Self> {
+            match id {
+                GAS_LEFT => Some(Syscall::GasLeft),
+                READ_CONTEXT => Some(Syscall::ReadContext),
+                STORAGE_READ => Some(Syscall::StorageRead),
+                STORAGE_WRITE => Some(Syscall::StorageWrite),
+                STORAGE_SCAN_RANGE => Some(Syscall::StorageScanRange),
+                EMIT_LOG => Some(Syscall::EmitLog),
+                _ => None,
+            }
+        }
+
+        /// Canonical uppercase name (`GAS_LEFT`, ...).
+        pub const fn name(self) -> &'static str {
+            match self {
+                Syscall::GasLeft => "GAS_LEFT",
+                Syscall::ReadContext => "READ_CONTEXT",
+                Syscall::StorageRead => "STORAGE_READ",
+                Syscall::StorageWrite => "STORAGE_WRITE",
+                Syscall::StorageScanRange => "STORAGE_SCAN_RANGE",
+                Syscall::EmitLog => "EMIT_LOG",
+            }
+        }
+
+        /// Stable `gas-v1` cost-table key (snake_case).
+        pub const fn cost_name(self) -> &'static str {
+            match self {
+                Syscall::GasLeft => "gas_left",
+                Syscall::ReadContext => "read_context",
+                Syscall::StorageRead => "storage_read",
+                Syscall::StorageWrite => "storage_write",
+                Syscall::StorageScanRange => "storage_scan_range",
+                Syscall::EmitLog => "emit_log",
+            }
+        }
+
+        /// Number of argument slots popped from the VM value stack.
+        pub const fn arity(self) -> u32 {
+            match self {
+                Syscall::GasLeft => 0,
+                Syscall::ReadContext => 2,
+                Syscall::StorageRead => 4,
+                Syscall::StorageWrite => 4,
+                Syscall::StorageScanRange => 4,
+                Syscall::EmitLog => 4,
+            }
+        }
+
+        /// Number of result slots pushed on success (always 1 in v1).
+        pub const fn result_count(self) -> u32 {
+            1
+        }
+    }
+
+    /// Canonical uppercase name of a syscall ID, or `None` if unassigned/reserved.
+    pub const fn name(id: SyscallId) -> Option<&'static str> {
+        match Syscall::from_id(id) {
+            Some(s) => Some(s.name()),
+            None => None,
+        }
+    }
+
+    /// `gas-v1` cost-table key of a syscall ID, or `None` if unassigned/reserved.
+    pub const fn cost_name(id: SyscallId) -> Option<&'static str> {
+        match Syscall::from_id(id) {
+            Some(s) => Some(s.cost_name()),
+            None => None,
+        }
+    }
+
+    /// VM stack argument arity of a syscall ID, or `None` if unassigned/reserved.
+    pub const fn arity(id: SyscallId) -> Option<u32> {
+        match Syscall::from_id(id) {
+            Some(s) => Some(s.arity()),
+            None => None,
+        }
+    }
+
+    /// Decode an ID into a v1 syscall enum.
+    pub const fn from_id(id: SyscallId) -> Option<Syscall> {
+        Syscall::from_id(id)
+    }
+
+    /// True when `id` is assigned in the v1 ABI (1..=6).
+    pub const fn is_valid_id(id: SyscallId) -> bool {
+        id >= MIN_SYSCALL_ID_V1 && id <= MAX_SYSCALL_ID_V1
+    }
+
+    /// True when `id` is reserved (0 or >= 64) or unassigned (7..=63).
+    pub const fn is_unassigned_id(id: SyscallId) -> bool {
+        !is_valid_id(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::v1::*;
+
+    #[test]
+    fn ids_are_stable() {
+        assert_eq!(GAS_LEFT, 1);
+        assert_eq!(READ_CONTEXT, 2);
+        assert_eq!(STORAGE_READ, 3);
+        assert_eq!(STORAGE_WRITE, 4);
+        assert_eq!(STORAGE_SCAN_RANGE, 5);
+        assert_eq!(EMIT_LOG, 6);
+        assert_eq!(MIN_SYSCALL_ID_V1, 1);
+        assert_eq!(MAX_SYSCALL_ID_V1, 6);
+        assert_eq!(RESERVED_ID_MIN, 64);
+    }
+
+    #[test]
+    fn names_and_arities() {
+        assert_eq!(name(1), Some("GAS_LEFT"));
+        assert_eq!(name(2), Some("READ_CONTEXT"));
+        assert_eq!(name(3), Some("STORAGE_READ"));
+        assert_eq!(name(4), Some("STORAGE_WRITE"));
+        assert_eq!(name(5), Some("STORAGE_SCAN_RANGE"));
+        assert_eq!(name(6), Some("EMIT_LOG"));
+        assert_eq!(name(0), None);
+        assert_eq!(name(7), None);
+        assert_eq!(name(64), None);
+
+        assert_eq!(cost_name(1), Some("gas_left"));
+        assert_eq!(cost_name(6), Some("emit_log"));
+        assert_eq!(cost_name(7), None);
+
+        assert_eq!(arity(1), Some(0));
+        assert_eq!(arity(2), Some(2));
+        assert_eq!(arity(3), Some(4));
+        assert_eq!(arity(4), Some(4));
+        assert_eq!(arity(5), Some(4));
+        assert_eq!(arity(6), Some(4));
+        assert_eq!(arity(7), None);
+    }
+
+    #[test]
+    fn syscall_enum_round_trips() {
+        for s in [
+            Syscall::GasLeft,
+            Syscall::ReadContext,
+            Syscall::StorageRead,
+            Syscall::StorageWrite,
+            Syscall::StorageScanRange,
+            Syscall::EmitLog,
+        ] {
+            assert_eq!(Syscall::from_id(s.id()), Some(s));
+            assert_eq!(from_id(s.id()), Some(s));
+            assert_eq!(name(s.id()), Some(s.name()));
+            assert_eq!(arity(s.id()), Some(s.arity()));
+            assert_eq!(s.result_count(), 1);
+        }
+    }
+
+    #[test]
+    fn reserved_ids_are_rejected() {
+        for id in [0u32, 7, 8, 63, 64, 65, u32::MAX] {
+            assert!(is_unassigned_id(id));
+            assert!(!is_valid_id(id));
+            assert_eq!(Syscall::from_id(id), None);
+        }
+        for id in 1..=6u32 {
+            assert!(is_valid_id(id));
+            assert!(!is_unassigned_id(id));
+        }
+    }
+}

@@ -1,0 +1,48 @@
+# rattle-mir-lower
+
+The MIR → `.rvm` lowerer for **rattle-vm v1**: the subset gate, the layout and
+metadata structures, and the little-endian container/instruction encoders.
+A **std** crate (CONVENTIONS §12), `#![forbid(unsafe_code)]`, dependencies only
+`vm-spec` + `vm-types`.
+
+Authority: `docs/design/mir-subset-v1.md` (keep/reject table),
+`docs/design/lowering.md` (pipeline and per-statement lowering),
+`docs/design/CONVENTIONS.md` §5/§6/§10, `docs/design/bytecode-v1.md`
+(container + instruction encodings).
+
+## What is real today
+
+| Module | Contents | Status |
+|---|---|---|
+| `gate` | `GateDecision`, `RejectionReason` (29 categories), `SubsetProfile` + `SUBSET_V1` allowlists, descriptor `MirKind::accepts` / `accepts_v1` | real, exhaustive tests |
+| `mir` | hand-written mirror of Rattle MIR (`Statement` 17, `Rvalue` 28, `UnaryOp` 12, `BinaryOp` 28, `WideOp` 5, `BulkOp` 4, `Mode` 4, `Intrinsic` 28, `Ty` 10, `IntTy` 10, `Term` 11, `AbortKind` 5, …), `MirProgram` | real, no Rattle dependency |
+| `check` | `gate_program` walk over a `MirProgram`, `validate_limits` (const width ≤ 64, locals ≤ 4096 from `vm-spec` limits, counts) | real, tested |
+| `layout` | `TypeLayout`/`TypeDetail`, `FunctionMeta`, `LocalLayout`, `ConstEntry`, `StaticEntry`, `ProgramImage` + section encoders | real, tested against `vm_spec::bytecode::parse_container` |
+| `encode` | LE writers for header (28 bytes), directory, `OperandRef` (5), `PlaceEnc` (11 + projections), instructions (all `0x00xx`–`0x08xx` encodings) | real, tested |
+| `deploy` | manifest helpers (`CONVENTIONS` §10): `build_manifest`, `proof_status_for_verdict`, `set_bytecode_hash` | real, tested |
+| `example` | `fn add(a: u32, b: u32) -> u32 { a + b }`: `MirProgram`, `ProgramImage`, canonical 240-byte container | real, tested |
+
+`lower(program)` runs `validate_limits` and `gate_program` (both real), then
+`todo!("SPEC: lowering.md §4-§7: …")`. Decoding Rattle's packed MIR, layout
+resolution from Rattle's rules, and section/manifest emission are specified in
+`docs/design/lowering.md`.
+
+## Trust boundary
+
+The lowerer is trusted to emit only well-formed bytecode. `vm-validate`
+re-checks the same allowlist and every layout invariant at deploy time on the
+`.rvm` container (defense in depth, CONVENTIONS §5). `vm-spec` owns every number
+used here; `fn lower` itself is not trusted until the lowering refinement
+theorem exists.
+
+## Evidence (checkouts are not vendored)
+
+- `rattle: compiler/mir/src/{body,rvalue,operator,ty,item,constant}.rt` — the
+  MIR variant sets and counts.
+- `rattle: logic/semantics/language/src/Target.antt` — `is_report`,
+  `has_intrinsic`; `Layout.antt`, `Layout/{Scalars,Shapes,Rules}.antt` — layout
+  rules.
+- `rattle: compiler/backend/passes/quick-specialize/README.md`,
+  `compiler/cli/rattle/src/bodies.rt`, `compiler/cli/src/exports.rt` — what
+  `rattle bodies` writes and what the specializer leaves.
+- `ashen: crates/vm-spec/src/lib.rs` — naming/style parity.

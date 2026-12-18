@@ -1,0 +1,8 @@
+[package]
+name = "vm-types"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Primitive shared types for rattle-vm (gas, words, guest addresses, read context)."
+
+[dependencies]

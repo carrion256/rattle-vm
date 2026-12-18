@@ -1,0 +1,10 @@
+[package]
+name = "vm-gas"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Compiled-in gas-v1 schedule and GasMeter for rattle-vm v1: abstract-cycle costs per MIR-shaped opcode, 4 KiB page overlay, 32-byte word rounding, syscall costs."
+
+[dependencies]
+vm-types = { path = "../vm-types" }
+vm-spec = { path = "../vm-spec" }

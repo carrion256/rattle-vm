@@ -1,0 +1,303 @@
+//! `TYPES` section (tag 2) decoder and layout checker.
+//!
+//! Layouts are emitted concretely by `rattle-mir-lower` (the VM never re-derives
+//! Rattle's layout algorithm); this module re-checks the invariants in
+//! `docs/design/bytecode-v1.md` §3.4: kind/flags/sizes/alignments, field
+//! offsets in bounds, aligned to the field type's alignment and non-overlapping,
+//! enum tag placement and unique discriminants, array stride/size consistency,
+//! and no cyclic self-reference.
+
+use alloc::vec::Vec;
+
+use vm_spec::bytecode::{TypeKind, TYPE_FLAG_SIGNED};
+use vm_spec::error::ErrorCode;
+use vm_spec::limits::ResourceLimits;
+
+use crate::reader::Reader;
+use crate::view::{FieldMeta, TypeLayout, TypeMeta, VariantMeta};
+
+fn align_is_valid(align: u32) -> bool {
+    matches!(align, 1 | 2 | 4 | 8)
+}
+
+pub(crate) fn parse_types(section: &[u8], limits: &ResourceLimits) -> Result<Vec<TypeMeta>, ErrorCode> {
+    let mut rd = Reader::new(section);
+    let count = rd.read_u32(ErrorCode::BadLayout)?;
+    if count > limits.max_types {
+        return Err(ErrorCode::BadLayout);
+    }
+    let mut types: Vec<TypeMeta> = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let kind = TypeKind::from_u8(rd.read_u8(ErrorCode::BadLayout)?).ok_or(ErrorCode::BadLayout)?;
+        let flags = rd.read_u8(ErrorCode::BadLayout)?;
+        let size = rd.read_u32(ErrorCode::BadLayout)?;
+        let align = rd.read_u32(ErrorCode::BadLayout)?;
+        let layout = match kind {
+            TypeKind::Unit | TypeKind::Bool | TypeKind::Ref | TypeKind::Int => TypeLayout::Scalar,
+            TypeKind::Record => {
+                let field_count = rd.read_u32(ErrorCode::BadLayout)?;
+                // Each field is 8 bytes; bound the allocation by what is left.
+                if field_count as usize > rd.remaining() / 8 {
+                    return Err(ErrorCode::BadLayout);
+                }
+                let mut fields = Vec::with_capacity(field_count as usize);
+                for _ in 0..field_count {
+                    let offset = rd.read_u32(ErrorCode::BadLayout)?;
+                    let ty = rd.read_u32(ErrorCode::BadLayout)?;
+                    fields.push(FieldMeta { offset, ty });
+                }
+                TypeLayout::Record { fields }
+            }
+            TypeKind::Enum => {
+                let tag_offset = rd.read_u32(ErrorCode::BadLayout)?;
+                let tag_size = rd.read_u8(ErrorCode::BadLayout)?;
+                let variant_count = rd.read_u32(ErrorCode::BadLayout)?;
+                // Each variant needs at least discriminant(4) + field_count(4).
+                if variant_count as usize > rd.remaining() / 8 {
+                    return Err(ErrorCode::BadLayout);
+                }
+                let mut variants = Vec::with_capacity(variant_count as usize);
+                for _ in 0..variant_count {
+                    let discriminant = rd.read_u32(ErrorCode::BadLayout)?;
+                    let field_count = rd.read_u32(ErrorCode::BadLayout)?;
+                    if field_count as usize > rd.remaining() / 8 {
+                        return Err(ErrorCode::BadLayout);
+                    }
+                    let mut fields = Vec::with_capacity(field_count as usize);
+                    for _ in 0..field_count {
+                        let offset = rd.read_u32(ErrorCode::BadLayout)?;
+                        let ty = rd.read_u32(ErrorCode::BadLayout)?;
+                        fields.push(FieldMeta { offset, ty });
+                    }
+                    variants.push(VariantMeta {
+                        discriminant,
+                        fields,
+                    });
+                }
+                TypeLayout::Enum {
+                    tag_offset,
+                    tag_size,
+                    variants,
+                }
+            }
+            TypeKind::Array => {
+                let elem_ty = rd.read_u32(ErrorCode::BadLayout)?;
+                let count = rd.read_u32(ErrorCode::BadLayout)?;
+                let elem_stride = rd.read_u32(ErrorCode::BadLayout)?;
+                TypeLayout::Array {
+                    elem_ty,
+                    count,
+                    elem_stride,
+                }
+            }
+        };
+        types.push(TypeMeta {
+            kind,
+            flags,
+            size,
+            align,
+            layout,
+        });
+    }
+    if !rd.is_exhausted() {
+        return Err(ErrorCode::BadLayout);
+    }
+    validate_layouts(&types)?;
+    Ok(types)
+}
+
+fn validate_layouts(types: &[TypeMeta]) -> Result<(), ErrorCode> {
+    for (index, meta) in types.iter().enumerate() {
+        match meta.kind {
+            TypeKind::Unit => {
+                if meta.flags != 0 || meta.size != 0 || meta.align != 1 {
+                    return Err(ErrorCode::BadLayout);
+                }
+                if !matches!(meta.layout, TypeLayout::Scalar) {
+                    return Err(ErrorCode::BadLayout);
+                }
+            }
+            TypeKind::Bool => {
+                if meta.flags != 0 || meta.size != 1 || meta.align != 1 {
+                    return Err(ErrorCode::BadLayout);
+                }
+                if !matches!(meta.layout, TypeLayout::Scalar) {
+                    return Err(ErrorCode::BadLayout);
+                }
+            }
+            TypeKind::Ref => {
+                if meta.flags != 0 || meta.size != 4 || meta.align != 4 {
+                    return Err(ErrorCode::BadLayout);
+                }
+                if !matches!(meta.layout, TypeLayout::Scalar) {
+                    return Err(ErrorCode::BadLayout);
+                }
+            }
+            TypeKind::Int => {
+                if meta.flags & !TYPE_FLAG_SIGNED != 0 {
+                    return Err(ErrorCode::BadLayout);
+                }
+                if !matches!(meta.size, 1 | 2 | 4 | 8) {
+                    return Err(ErrorCode::BadLayout);
+                }
+                if meta.align != meta.size {
+                    return Err(ErrorCode::BadLayout);
+                }
+                if !matches!(meta.layout, TypeLayout::Scalar) {
+                    return Err(ErrorCode::BadLayout);
+                }
+            }
+            TypeKind::Record => {
+                if meta.flags != 0 || !align_is_valid(meta.align) {
+                    return Err(ErrorCode::BadLayout);
+                }
+                if meta.size % meta.align != 0 {
+                    return Err(ErrorCode::BadLayout);
+                }
+                match &meta.layout {
+                    TypeLayout::Record { fields } => {
+                        validate_fields(fields, meta.size, types, index, None)?;
+                    }
+                    _ => return Err(ErrorCode::BadLayout),
+                }
+            }
+            TypeKind::Enum => {
+                if meta.flags != 0 || !align_is_valid(meta.align) {
+                    return Err(ErrorCode::BadLayout);
+                }
+                if meta.size % meta.align != 0 {
+                    return Err(ErrorCode::BadLayout);
+                }
+                match &meta.layout {
+                    TypeLayout::Enum {
+                        tag_offset,
+                        tag_size,
+                        variants,
+                    } => {
+                        if !matches!(*tag_size, 1 | 2 | 4) {
+                            return Err(ErrorCode::BadLayout);
+                        }
+                        let tag_start = *tag_offset as u64;
+                        let tag_end = tag_start
+                            .checked_add(*tag_size as u64)
+                            .ok_or(ErrorCode::BadLayout)?;
+                        if tag_end > meta.size as u64 {
+                            return Err(ErrorCode::BadLayout);
+                        }
+                        // Discriminants must fit the tag width and be unique.
+                        let max_discriminant: u64 = if *tag_size == 4 {
+                            u32::MAX as u64
+                        } else {
+                            (1u64 << (8 * (*tag_size as u32))) - 1
+                        };
+                        let mut seen: Vec<u32> = Vec::with_capacity(variants.len());
+                        for variant in variants.iter() {
+                            if variant.discriminant as u64 > max_discriminant {
+                                return Err(ErrorCode::BadLayout);
+                            }
+                            seen.push(variant.discriminant);
+                        }
+                        seen.sort_unstable();
+                        for pair in seen.windows(2) {
+                            if pair[0] == pair[1] {
+                                return Err(ErrorCode::BadLayout);
+                            }
+                        }
+                        for variant in variants.iter() {
+                            validate_fields(
+                                &variant.fields,
+                                meta.size,
+                                types,
+                                index,
+                                Some((tag_start, tag_end)),
+                            )?;
+                        }
+                    }
+                    _ => return Err(ErrorCode::BadLayout),
+                }
+            }
+            TypeKind::Array => {
+                if meta.flags != 0 || !align_is_valid(meta.align) {
+                    return Err(ErrorCode::BadLayout);
+                }
+                if meta.size % meta.align != 0 {
+                    return Err(ErrorCode::BadLayout);
+                }
+                match &meta.layout {
+                    TypeLayout::Array {
+                        elem_ty,
+                        count,
+                        elem_stride,
+                    } => {
+                        let elem_index = *elem_ty as usize;
+                        if elem_index >= types.len() || elem_index == index {
+                            return Err(ErrorCode::BadLayout);
+                        }
+                        let elem = &types[elem_index];
+                        if *elem_stride < elem.size {
+                            return Err(ErrorCode::BadLayout);
+                        }
+                        if elem.align == 0 || *elem_stride % elem.align != 0 {
+                            return Err(ErrorCode::BadLayout);
+                        }
+                        let total = (*count as u64)
+                            .checked_mul(*elem_stride as u64)
+                            .ok_or(ErrorCode::BadLayout)?;
+                        if total != meta.size as u64 {
+                            return Err(ErrorCode::BadLayout);
+                        }
+                    }
+                    _ => return Err(ErrorCode::BadLayout),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check one field list: type indices valid, offsets aligned to the field
+/// type's alignment, in bounds, non-overlapping, and clear of an optional
+/// enum-tag range.
+fn validate_fields(
+    fields: &[FieldMeta],
+    container_size: u32,
+    types: &[TypeMeta],
+    owner: usize,
+    tag_range: Option<(u64, u64)>,
+) -> Result<(), ErrorCode> {
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(fields.len());
+    for field in fields {
+        let field_index = field.ty as usize;
+        if field_index >= types.len() || field_index == owner {
+            return Err(ErrorCode::BadLayout);
+        }
+        let field_ty = &types[field_index];
+        if field_ty.align == 0 || field.offset % field_ty.align != 0 {
+            return Err(ErrorCode::BadLayout);
+        }
+        let start = field.offset as u64;
+        let end = start
+            .checked_add(field_ty.size as u64)
+            .ok_or(ErrorCode::BadLayout)?;
+        if end > container_size as u64 {
+            return Err(ErrorCode::BadLayout);
+        }
+        if let Some((tag_start, tag_end)) = tag_range {
+            if start < tag_end && tag_start < end {
+                return Err(ErrorCode::BadLayout);
+            }
+        }
+        spans.push((start, end));
+    }
+    spans.sort_unstable_by_key(|span| span.0);
+    let mut prev_end = 0u64;
+    for (i, &(start, end)) in spans.iter().enumerate() {
+        if i > 0 && start < prev_end {
+            return Err(ErrorCode::BadLayout);
+        }
+        if end > prev_end {
+            prev_end = end;
+        }
+    }
+    Ok(())
+}

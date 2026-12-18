@@ -1,0 +1,235 @@
+{
+  "id": "gas-v1",
+  "version": 1,
+  "schema_version": 1,
+  "notes": "Canonical gas schedule for rattle-vm v1 (abstract cycles). Opcode costs are per MIR-shaped bytecode instruction; memory costs are a 4 KiB logical-page pricing overlay on Rattle block/arena memory; syscall costs add dispatch_base 30 plus the syscall entry. Numbers carried from ashen gas-v1 and every divergence are recorded in docs/design/gas-v1.md.",
+  "tables": {
+    "opcode_costs": [
+      {
+        "name": "assign",
+        "cost": 1,
+        "notes": "local/const moves (PUSH_CONST, PUSH_STATIC, GET_LOCAL, SET_LOCAL)"
+      },
+      {
+        "name": "stack",
+        "cost": 1,
+        "notes": "operand-stack bookkeeping (POP, DUP, SWAP)"
+      },
+      {
+        "name": "arith",
+        "cost": 1,
+        "notes": "integer add/sub/neg/abs/min/max/bitwise (ashen alu analogue)"
+      },
+      {
+        "name": "shift_bitmanip",
+        "cost": 2,
+        "notes": "shifts, rotates, bit count/deposit/extract, byte/bit reversal (ashen shift_bitmanip analogue)"
+      },
+      {
+        "name": "mul",
+        "cost": 5,
+        "notes": "integer multiply and carryless multiply (ashen mul analogue)"
+      },
+      {
+        "name": "div_rem",
+        "cost": 20,
+        "notes": "integer divide and remainder (ashen div_rem analogue)"
+      },
+      {
+        "name": "compare",
+        "cost": 1,
+        "notes": "integer comparisons and three-way compare (result bool or i8)"
+      },
+      {
+        "name": "load",
+        "cost": 2,
+        "notes": "LOAD instruction base; memory/page overlay charged separately"
+      },
+      {
+        "name": "store",
+        "cost": 2,
+        "notes": "STORE instruction base; memory/page overlay charged separately"
+      },
+      {
+        "name": "address_of",
+        "cost": 1,
+        "notes": "ADDRESS_OF place computation; no memory access"
+      },
+      {
+        "name": "alloc_storage",
+        "cost": 50,
+        "notes": "ALLOC_STORAGE block first-touch analogue of a WithStorage block (ashen page_fault_first_touch=50)"
+      },
+      {
+        "name": "free_storage",
+        "cost": 2,
+        "notes": "FREE_STORAGE arena mark restore (new category, no ashen counterpart)"
+      },
+      {
+        "name": "cast",
+        "cost": 2,
+        "notes": "CAST/TRUNCATING_CAST/SATURATING_CAST/BIT_CAST (includes range checks)"
+      },
+      {
+        "name": "aggregate",
+        "cost": 4,
+        "notes": "CONSTRUCT/EXTRACT/VARIANT_OF/VARIANT_AT aggregate access"
+      },
+      {
+        "name": "layout_query",
+        "cost": 1,
+        "notes": "SIZE_OF/ALIGN_OF type-layout query"
+      },
+      {
+        "name": "branch",
+        "cost": 2,
+        "notes": "JUMP/JUMP_IF_ZERO/EXIT (ashen branch_jump analogue; taken/not-taken normalized)"
+      },
+      {
+        "name": "switch",
+        "cost": 2,
+        "notes": "SWITCH dispatch base; key scans are covered by predecode_per_byte"
+      },
+      {
+        "name": "label",
+        "cost": 1,
+        "notes": "LABEL no-op anchor"
+      },
+      {
+        "name": "call",
+        "cost": 10,
+        "notes": "direct CALL frame setup and marshalling (new category, no ashen counterpart)"
+      },
+      {
+        "name": "return",
+        "cost": 5,
+        "notes": "RETURN frame teardown and copy-out (new category, no ashen counterpart)"
+      },
+      {
+        "name": "abort",
+        "cost": 1,
+        "notes": "ABORT/UNREACHABLE terminal trap"
+      },
+      {
+        "name": "syscall",
+        "cost": 1,
+        "notes": "SYSCALL instruction base; dispatch_base 30 plus syscall entry charged separately"
+      }
+    ],
+    "memory_costs": [
+      {
+        "name": "load_warm_stack_rodata_aligned",
+        "cost": 2,
+        "notes": "aligned load from warm stack/rodata page"
+      },
+      {
+        "name": "load_cold_stack_rodata",
+        "cost": 6,
+        "notes": "load from cold stack/rodata page"
+      },
+      {
+        "name": "load_warm_heap_data",
+        "cost": 4,
+        "notes": "aligned load from warm heap/data page"
+      },
+      {
+        "name": "load_cold_heap_data",
+        "cost": 10,
+        "notes": "load from cold heap/data page"
+      },
+      {
+        "name": "store_warm_stack",
+        "cost": 2,
+        "notes": "store to warm stack page"
+      },
+      {
+        "name": "store_warm_heap_data",
+        "cost": 6,
+        "notes": "store to warm heap/data page"
+      },
+      {
+        "name": "store_cold_heap_data",
+        "cost": 12,
+        "notes": "store to cold heap/data page"
+      },
+      {
+        "name": "page_boundary_cross_penalty",
+        "cost": 4,
+        "notes": "applied when a single access crosses a 4 KiB page boundary"
+      },
+      {
+        "name": "page_fault_first_touch",
+        "cost": 50,
+        "notes": "applied once per newly touched 4 KiB page (pricing overlay, never a guest fault)"
+      },
+      {
+        "name": "dirty_page_first_write",
+        "cost": 10,
+        "notes": "applied once per page on first write"
+      },
+      {
+        "name": "predecode_per_byte",
+        "cost": 1,
+        "notes": "charged per byte when decoding/predecoding an instruction (prevents free CPU work)"
+      }
+    ],
+    "syscall_costs": [
+      {
+        "name": "dispatch_base",
+        "base": 30,
+        "per_32b_input": 0,
+        "per_32b_output": 0,
+        "notes": "added to all syscalls"
+      },
+      {
+        "name": "gas_left",
+        "base": 5,
+        "per_32b_input": 0,
+        "per_32b_output": 0,
+        "notes": "query remaining gas budget"
+      },
+      {
+        "name": "read_context",
+        "base": 20,
+        "per_32b_input": 0,
+        "per_32b_output": 0,
+        "notes": "read sender/value/block metadata"
+      },
+      {
+        "name": "storage_read_warm",
+        "base": 200,
+        "per_32b_input": 0,
+        "per_32b_output": 4,
+        "notes": "warm read; charged on returned value length (per 32B output word)"
+      },
+      {
+        "name": "storage_read_cold",
+        "base": 600,
+        "per_32b_input": 0,
+        "per_32b_output": 8,
+        "notes": "cold read; charged on returned value length (per 32B output word)"
+      },
+      {
+        "name": "storage_write",
+        "base": 400,
+        "per_32b_input": 8,
+        "per_32b_output": 0,
+        "notes": "charged on written value length (per 32B input word)"
+      },
+      {
+        "name": "storage_scan_range",
+        "base": 800,
+        "per_32b_input": 4,
+        "per_32b_output": 8,
+        "notes": "range scan; charged on query bytes (input) + returned entries bytes (output)"
+      },
+      {
+        "name": "emit_log",
+        "base": 150,
+        "per_32b_input": 20,
+        "per_32b_output": 4,
+        "notes": "topics (32B each, 20 per word) + data bytes (4 per 32B word); 30+150+topics*20+words32(data)*4"
+      }
+    ]
+  }
+}
