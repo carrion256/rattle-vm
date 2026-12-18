@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vm-types",
+    "crates/vm-spec",
+    "crates/vm-memory",
+    "crates/vm-gas",
+    "crates/vm-syscalls",
+    "crates/vm-exec-core",
+    "crates/vm-interp",
+    "crates/vm-validate",
+    "crates/vm-conformance",
+    "crates/rattle-mir-lower",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+vm-types = { path = "crates/vm-types" }
+vm-spec = { path = "crates/vm-spec" }
+vm-memory = { path = "crates/vm-memory" }
+vm-gas = { path = "crates/vm-gas" }
+vm-syscalls = { path = "crates/vm-syscalls" }
+vm-exec-core = { path = "crates/vm-exec-core" }
+vm-interp = { path = "crates/vm-interp" }
+vm-validate = { path = "crates/vm-validate" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

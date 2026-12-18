@@ -1,0 +1,9 @@
+target/
+**/target/
+.DS_Store
+*.swp
+/spec-build/
+bench-out/
+.env
+.env.*
+*.log

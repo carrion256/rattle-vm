@@ -1,0 +1,10 @@
+[package]
+name = "vm-validate"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Deploy-time structural validator for .rvm bytecode containers and rattle-vm v1 manifests."
+
+[dependencies]
+vm-types = { path = "../vm-types" }
+vm-spec = { path = "../vm-spec" }

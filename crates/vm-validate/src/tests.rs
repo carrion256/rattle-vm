@@ -1,0 +1,694 @@
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::{
+    canonical_hash_bytes, validate, validate_manifest, validate_manifest_for_program,
+};
+use vm_spec::bytecode::{
+    find_section, parse_directory, profile_id_field, SectionTag, TypeKind, DIRECTORY_ENTRY_LEN,
+    DIRECTORY_ENTRIES_OFFSET, HEADER_LEN,
+};
+use vm_spec::manifest::{ContractDeployManifestV1, ProofStatus};
+use vm_spec::{
+    ErrorCode, BYTECODE_MAGIC, BYTECODE_VERSION_V1, CONTRACT_ABI_VERSION_V1, GAS_SCHEDULE_ID_V1,
+    PROFILE_ID_V1,
+};
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn align4(value: usize) -> usize {
+    (value + 3) & !3
+}
+
+/// Build a canonical `.rvm` container from section bodies in canonical order.
+fn build_container_raw(sections: &[(SectionTag, Vec<u8>)]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&BYTECODE_MAGIC);
+    push_u16(&mut out, BYTECODE_VERSION_V1);
+    push_u16(&mut out, CONTRACT_ABI_VERSION_V1);
+    out.extend_from_slice(&profile_id_field());
+    push_u32(&mut out, 0);
+    push_u32(&mut out, sections.len() as u32);
+
+    let dir_end = HEADER_LEN + 4 + sections.len() * DIRECTORY_ENTRY_LEN;
+    let mut entries: Vec<(u16, u32, u32)> = Vec::new();
+    let mut offset = align4(dir_end);
+    for (tag, body) in sections.iter() {
+        entries.push((tag.as_u16(), offset as u32, body.len() as u32));
+        offset = align4(offset + body.len());
+    }
+    for (tag, off, len) in entries.iter() {
+        push_u16(&mut out, *tag);
+        push_u32(&mut out, *off);
+        push_u32(&mut out, *len);
+    }
+    let first = align4(dir_end);
+    while out.len() < first {
+        out.push(0);
+    }
+    for (index, (_, body)) in sections.iter().enumerate() {
+        let target = entries[index].1 as usize;
+        while out.len() < target {
+            out.push(0);
+        }
+        out.extend_from_slice(body);
+        if index + 1 < sections.len() {
+            let next = align4(out.len());
+            while out.len() < next {
+                out.push(0);
+            }
+        }
+    }
+    out
+}
+
+fn int_type(size: u32, signed: bool) -> Vec<u8> {
+    let mut entry: Vec<u8> = Vec::new();
+    entry.push(TypeKind::Int.as_u8());
+    entry.push(if signed { vm_spec::bytecode::TYPE_FLAG_SIGNED } else { 0 });
+    push_u32(&mut entry, size);
+    push_u32(&mut entry, size);
+    entry
+}
+
+fn record_type(size: u32, align: u32, fields: &[(u32, u32)]) -> Vec<u8> {
+    let mut entry: Vec<u8> = Vec::new();
+    entry.push(TypeKind::Record.as_u8());
+    entry.push(0);
+    push_u32(&mut entry, size);
+    push_u32(&mut entry, align);
+    push_u32(&mut entry, fields.len() as u32);
+    for (offset, ty) in fields.iter() {
+        push_u32(&mut entry, *offset);
+        push_u32(&mut entry, *ty);
+    }
+    entry
+}
+
+fn types_body(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_u32(&mut body, entries.len() as u32);
+    for entry in entries.iter() {
+        body.extend_from_slice(entry);
+    }
+    body
+}
+
+fn consts_body(entries: &[(u32, u64)]) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_u32(&mut body, entries.len() as u32);
+    for (ty, value) in entries.iter() {
+        push_u32(&mut body, *ty);
+        push_u64(&mut body, *value);
+    }
+    body
+}
+
+fn statics_body(entries: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    // (align, offset, bytes) written verbatim; callers choose canonical offsets.
+    let mut body: Vec<u8> = Vec::new();
+    push_u32(&mut body, entries.len() as u32);
+    for (align, offset, bytes) in entries.iter() {
+        push_u32(&mut body, *align);
+        push_u32(&mut body, *offset);
+        push_u32(&mut body, bytes.len() as u32);
+        body.extend_from_slice(bytes);
+    }
+    body
+}
+
+#[derive(Clone)]
+struct FnSpec {
+    code_offset: u32,
+    code_len: u32,
+    param_count: u32,
+    local_count: u32,
+    local_bytes: u32,
+    temp_bytes: u32,
+    max_stack: u32,
+    max_storage_depth: u32,
+    return_ty: u32,
+    locals: Vec<(u32, u32, u32)>,
+}
+
+fn functions_body(specs: &[FnSpec]) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_u32(&mut body, specs.len() as u32);
+    for spec in specs.iter() {
+        push_u32(&mut body, spec.code_offset);
+        push_u32(&mut body, spec.code_len);
+        push_u32(&mut body, spec.param_count);
+        push_u32(&mut body, spec.local_count);
+        push_u32(&mut body, spec.local_bytes);
+        push_u32(&mut body, spec.temp_bytes);
+        push_u32(&mut body, spec.max_stack);
+        push_u32(&mut body, spec.max_storage_depth);
+        push_u32(&mut body, spec.return_ty);
+        for (offset, size, ty) in spec.locals.iter() {
+            push_u32(&mut body, *offset);
+            push_u32(&mut body, *size);
+            push_u32(&mut body, *ty);
+        }
+    }
+    body
+}
+
+fn valid_subset() -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_u32(&mut body, 0); // flags
+    push_u32(&mut body, 32); // pointer_bits
+    push_u32(&mut body, 65_536); // page_size
+    push_u32(&mut body, 0); // reserved
+    body
+}
+
+/// Assemble a complete container from typed parts.
+fn build(
+    types: &[Vec<u8>],
+    consts: &[(u32, u64)],
+    statics: &[(u32, u32, Vec<u8>)],
+    specs: &[FnSpec],
+    code: Vec<u8>,
+    manifest: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let mut sections: Vec<(SectionTag, Vec<u8>)> = vec![
+        (SectionTag::Functions, functions_body(specs)),
+        (SectionTag::Types, types_body(types)),
+        (SectionTag::Consts, consts_body(consts)),
+        (SectionTag::Statics, statics_body(statics)),
+        (SectionTag::Code, code),
+        (SectionTag::Subset, valid_subset()),
+    ];
+    if let Some(m) = manifest {
+        sections.push((SectionTag::Manifest, m));
+    }
+    build_container_raw(&sections)
+}
+
+fn code_return_const(const_index: u32) -> Vec<u8> {
+    let mut code: Vec<u8> = Vec::new();
+    push_u16(&mut code, 0x0100); // PUSH_CONST
+    push_u32(&mut code, const_index);
+    push_u16(&mut code, 0x0000); // RETURN
+    code
+}
+
+fn code_add() -> Vec<u8> {
+    let mut code: Vec<u8> = Vec::new();
+    push_u16(&mut code, 0x0200); // GET_LOCAL
+    push_u32(&mut code, 0);
+    push_u16(&mut code, 0x0200); // GET_LOCAL
+    push_u32(&mut code, 1);
+    push_u16(&mut code, 0x0410); // BINARY_ADD
+    code.push(3); // ty = U64
+    code.push(0); // mode = Strict
+    push_u16(&mut code, 0x0000); // RETURN
+    code
+}
+
+fn code_abort() -> Vec<u8> {
+    let mut code: Vec<u8> = Vec::new();
+    push_u16(&mut code, 0x0006); // ABORT
+    code.push(0); // UserAbort
+    code
+}
+
+fn return_const_spec() -> FnSpec {
+    FnSpec {
+        code_offset: 0,
+        code_len: 8,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![],
+    }
+}
+
+fn valid_return_const() -> Vec<u8> {
+    build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    )
+}
+
+fn valid_add() -> Vec<u8> {
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: 18,
+        param_count: 2,
+        local_count: 2,
+        local_bytes: 16,
+        temp_bytes: 0,
+        max_stack: 2,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![(0, 8, 0), (8, 8, 0)],
+    };
+    build(&[int_type(8, false)], &[], &[], &[spec], code_add(), None)
+}
+
+fn valid_abort() -> Vec<u8> {
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: 3,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 0,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![],
+    };
+    build(
+        &[int_type(8, false)],
+        &[],
+        &[],
+        &[spec],
+        code_abort(),
+        None,
+    )
+}
+
+fn code_section_offset(bytes: &[u8]) -> usize {
+    let entries = parse_directory(bytes).expect("valid directory");
+    find_section(&entries, SectionTag::Code).expect("code section").offset as usize
+}
+
+fn subset_section_offset(bytes: &[u8]) -> usize {
+    let entries = parse_directory(bytes).expect("valid directory");
+    find_section(&entries, SectionTag::Subset).expect("subset section").offset as usize
+}
+
+fn sample_manifest(entry_points: Vec<u32>, proof: ProofStatus) -> ContractDeployManifestV1 {
+    ContractDeployManifestV1 {
+        schema_version: 1,
+        profile_id: alloc::string::String::from(PROFILE_ID_V1),
+        rattle_commit: alloc::string::String::from("0123456789abcdef0123456789abcdef01234567"),
+        mir_encoding: 1,
+        abi_version: 1,
+        gas_schedule_id: alloc::string::String::from(GAS_SCHEDULE_ID_V1),
+        translator_version: 1,
+        proof_status: proof,
+        bytecode_hash: [7u8; 32],
+        entry_points,
+    }
+}
+
+#[test]
+fn accepts_valid_containers() {
+    let rc_bytes = valid_return_const();
+    let returned = validate(&rc_bytes).expect("return const validates");
+    assert_eq!(returned.function_count, 1);
+    assert_eq!(returned.type_count, 1);
+    assert_eq!(returned.const_count, 1);
+    assert_eq!(returned.constants[0].value, 7);
+    assert_eq!(returned.functions[0].max_stack, 1);
+    assert_eq!(returned.function_code(0).expect("code").len(), 8);
+
+    let add_bytes = valid_add();
+    let added = validate(&add_bytes).expect("add validates");
+    assert_eq!(added.functions[0].local_count, 2);
+    assert_eq!(added.functions[0].param_count, 2);
+    assert_eq!(added.functions[0].locals[1].offset, 8);
+
+    let abort_bytes = valid_abort();
+    let aborted = validate(&abort_bytes).expect("abort validates");
+    assert_eq!(aborted.functions[0].max_stack, 0);
+}
+
+#[test]
+fn rejects_bad_header_and_junk() {
+    let mut bytes = valid_return_const();
+    bytes[0] = 0;
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadMagic));
+
+    let mut bytes = valid_return_const();
+    bytes[4] = 2;
+    assert_eq!(validate(&bytes), Err(ErrorCode::UnsupportedBytecodeVersion));
+
+    let mut bytes = valid_return_const();
+    bytes[6] = 2;
+    assert_eq!(validate(&bytes), Err(ErrorCode::UnsupportedAbi));
+
+    let mut bytes = valid_return_const();
+    bytes[8] = b'X';
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadProfile));
+
+    let mut bytes = valid_return_const();
+    bytes[24] = 1;
+    assert_eq!(validate(&bytes), Err(ErrorCode::MalformedContainer));
+
+    assert_eq!(validate(&[0u8; 10]), Err(ErrorCode::MalformedContainer));
+
+    let mut bytes = valid_return_const();
+    bytes.push(0);
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadSectionDirectory));
+}
+
+#[test]
+fn rejects_duplicate_section_tag() {
+    // Change the directory entry for TYPES into a second FUNCTIONS tag.
+    let mut bytes = valid_return_const();
+    bytes[DIRECTORY_ENTRIES_OFFSET + DIRECTORY_ENTRY_LEN] = SectionTag::Functions.as_u16() as u8;
+    bytes[DIRECTORY_ENTRIES_OFFSET + DIRECTORY_ENTRY_LEN + 1] = 0;
+    assert_eq!(validate(&bytes), Err(ErrorCode::DuplicateSection));
+}
+
+#[test]
+fn rejects_missing_mandatory_section() {
+    let spec = return_const_spec();
+    let sections: Vec<(SectionTag, Vec<u8>)> = vec![
+        (SectionTag::Functions, functions_body(&[spec])),
+        (SectionTag::Types, types_body(&[int_type(8, false)])),
+        (SectionTag::Consts, consts_body(&[(0, 7)])),
+        (SectionTag::Statics, statics_body(&[])),
+        (SectionTag::Code, code_return_const(0)),
+        // SUBSET deliberately omitted.
+    ];
+    let bytes = build_container_raw(&sections);
+    assert_eq!(validate(&bytes), Err(ErrorCode::MissingSection));
+}
+
+#[test]
+fn rejects_subset_violation() {
+    let mut bytes = valid_return_const();
+    let offset = subset_section_offset(&bytes);
+    bytes[offset] = 1; // flags = threads
+    assert_eq!(validate(&bytes), Err(ErrorCode::SubsetViolation));
+
+    let mut bytes = valid_return_const();
+    let offset = subset_section_offset(&bytes);
+    bytes[offset + 4] = 64; // pointer_bits != 32
+    assert_eq!(validate(&bytes), Err(ErrorCode::SubsetViolation));
+}
+
+#[test]
+fn rejects_bad_code_and_operands() {
+    // Unassigned/reserved opcode 0x0900.
+    let mut bytes = valid_return_const();
+    let offset = code_section_offset(&bytes);
+    bytes[offset] = 0x00;
+    bytes[offset + 1] = 0x09;
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadOpcode));
+
+    // Local index out of range in GET_LOCAL.
+    let mut code: Vec<u8> = Vec::new();
+    push_u16(&mut code, 0x0200);
+    push_u32(&mut code, 5);
+    push_u16(&mut code, 0x0000);
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: 8,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![],
+    };
+    let bytes = build(&[int_type(8, false)], &[], &[], &[spec], code, None);
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadOpcode));
+
+    // Branch target not on an instruction boundary.
+    let mut code: Vec<u8> = Vec::new();
+    push_u16(&mut code, 0x0001); // JUMP
+    push_u32(&mut code, 1);
+    push_u16(&mut code, 0x0000); // RETURN
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: 8,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 0,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![],
+    };
+    let bytes = build(&[int_type(8, false)], &[], &[], &[spec], code, None);
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadBranchTarget));
+
+    // RETURN pops from an empty stack.
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: 2,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![],
+    };
+    let bytes = build(
+        &[int_type(8, false)],
+        &[],
+        &[],
+        &[spec],
+        vec![0x00u8, 0x00u8],
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadCode));
+
+    // Function does not end in a terminator (falls off the end).
+    let mut code: Vec<u8> = Vec::new();
+    push_u16(&mut code, 0x0200);
+    push_u32(&mut code, 0);
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: 6,
+        param_count: 0,
+        local_count: 1,
+        local_bytes: 8,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![(0, 8, 0)],
+    };
+    let bytes = build(&[int_type(8, false)], &[], &[], &[spec], code, None);
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadCode));
+}
+
+#[test]
+fn rejects_bad_function_metadata() {
+    // Declared max_stack does not cover the reachable depth.
+    let mut spec = return_const_spec();
+    spec.max_stack = 0;
+    let bytes = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[],
+        &[spec],
+        code_return_const(0),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadFunctionTable));
+
+    // Code slices do not cover the CODE section exactly.
+    let mut spec = return_const_spec();
+    spec.code_len = 6;
+    let bytes = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[],
+        &[spec],
+        code_return_const(0),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadFunctionTable));
+
+    // Local storage is not canonically packed (offset gap).
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: 18,
+        param_count: 2,
+        local_count: 2,
+        local_bytes: 24,
+        temp_bytes: 0,
+        max_stack: 2,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![(0, 8, 0), (16, 8, 0)],
+    };
+    let bytes = build(&[int_type(8, false)], &[], &[], &[spec], code_add(), None);
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadFunctionTable));
+}
+
+#[test]
+fn rejects_bad_const_pool() {
+    // u8 constant with value 256 is not canonical.
+    let spec = return_const_spec();
+    let bytes = build(
+        &[int_type(1, false)],
+        &[(0, 256)],
+        &[],
+        &[spec],
+        code_return_const(0),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadConstPool));
+
+    // Constant with an aggregate type.
+    let bytes = build(
+        &[record_type(0, 1, &[])],
+        &[(0, 0)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadConstPool));
+}
+
+#[test]
+fn rejects_bad_layout_and_statics() {
+    // Field offset 1 is not aligned to the u64 field's alignment 8.
+    let bytes = build(
+        &[int_type(8, false), record_type(16, 8, &[(1, 0)])],
+        &[],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    // return_const references const 0 which does not exist -> set consts empty.
+    // Use a code that just returns a local instead: keep it simple by giving
+    // the record program a valid constant body is irrelevant; we only need the
+    // TYPES check to fire first.
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadLayout));
+
+    // Static offset 2 is not the canonical aligned offset (expected 0).
+    let bytes = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[(4, 2, vec![])],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadStaticTable));
+
+    // Non-power-of-two static alignment.
+    let bytes = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[(3, 0, vec![])],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadStaticTable));
+}
+
+#[test]
+fn validates_manifests() {
+    let good = sample_manifest(vec![0], ProofStatus::Unproven);
+    assert_eq!(validate_manifest(&good, &[7u8; 32]), Ok(()));
+    assert_eq!(validate_manifest(&good, &[8u8; 32]), Err(ErrorCode::BadManifest));
+    assert_eq!(
+        validate_manifest_for_program(&good, &[7u8; 32], 1),
+        Ok(())
+    );
+    assert_eq!(
+        validate_manifest_for_program(&good, &[7u8; 32], 0),
+        Err(ErrorCode::BadManifest)
+    );
+    let out_of_range = sample_manifest(vec![3], ProofStatus::Unproven);
+    assert_eq!(
+        validate_manifest_for_program(&out_of_range, &[7u8; 32], 1),
+        Err(ErrorCode::BadManifest)
+    );
+
+    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
+    bad.schema_version = 2;
+    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
+
+    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
+    bad.profile_id = alloc::string::String::from("other");
+    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
+
+    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
+    bad.gas_schedule_id = alloc::string::String::from("gas-v2");
+    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
+
+    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
+    bad.abi_version = 2;
+    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
+
+    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
+    bad.translator_version = 2;
+    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
+
+    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
+    bad.rattle_commit = alloc::string::String::from("abc");
+    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
+
+    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
+    bad.mir_encoding = 0;
+    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
+
+    let runtime = sample_manifest(vec![0], ProofStatus::VerifiedRuntime);
+    assert_eq!(validate_manifest(&runtime, &[7u8; 32]), Err(ErrorCode::BadManifest));
+
+    let source = sample_manifest(vec![0], ProofStatus::VerifiedSource);
+    assert_eq!(validate_manifest(&source, &[7u8; 32]), Ok(()));
+}
+
+#[test]
+fn embedded_manifest_round_trip_and_canonical_hash() {
+    let base = valid_return_const();
+    let manifest = sample_manifest(vec![0], ProofStatus::Unproven);
+    let manifest_bytes = manifest.encode().expect("encodes");
+    let embedded = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        Some(manifest_bytes),
+    );
+    // Container with an embedded manifest still validates structurally.
+    let program = validate(&embedded).expect("embedded manifest validates");
+    assert_eq!(program.manifest, Some(manifest));
+
+    // The manifest's bytecode_hash commits to the container without MANIFEST.
+    let canonical = canonical_hash_bytes(&embedded).expect("canonical bytes");
+    assert_eq!(canonical, base);
+    assert_eq!(canonical_hash_bytes(&base).expect("canonical bytes"), base);
+
+    // Manifest entry point out of range is caught at validation.
+    let bad_manifest = sample_manifest(vec![4], ProofStatus::Unproven);
+    let bad_embedded = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        Some(bad_manifest.encode().expect("encodes")),
+    );
+    assert_eq!(validate(&bad_embedded), Err(ErrorCode::BadManifest));
+}

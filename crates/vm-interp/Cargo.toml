@@ -1,0 +1,14 @@
+[package]
+name = "vm-interp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Reference rattle-vm v1 interpreter (no_std, wasm32-friendly): loads .rvm bytecode, steps vm-exec-core, gas loop."
+
+[dependencies]
+vm-types = { path = "../vm-types" }
+vm-spec = { path = "../vm-spec" }
+vm-memory = { path = "../vm-memory" }
+vm-gas = { path = "../vm-gas" }
+vm-syscalls = { path = "../vm-syscalls" }
+vm-exec-core = { path = "../vm-exec-core" }

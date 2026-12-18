@@ -1,0 +1,487 @@
+# Reference interpreter — `vm-exec-core` + `vm-interp`
+
+**Status:** design, frozen for the v1 skeleton. Conforms to
+`docs/design/CONVENTIONS.md` §3–§4, §8–§9, §12, §14 and
+`docs/design/bytecode-v1.md` §4–§6. The decoder, state and step relation live in
+`crates/vm-exec-core`; the loadable interpreter and step loop live in
+`crates/vm-interp`. Q9 in `docs/open-questions.md` (explicit call-frame stack,
+no wasm recursion) is the design driver for `VmState::frames`.
+
+Evidence cited inline:
+- `rattle: compiler/mir/src/body.rt` (`AbortKind`: `UserAbort`, `StackOverflow`,
+  `HeapOverflow`, `TypeOverflow`, `TableOverflow`)
+- `rattle: compiler/interpreter/src/language/operators.rt` (integer operator
+  semantics, `Fault::Overflow`, `ShiftOutOfRange`)
+- `rattle: compiler/interpreter/src/language/bits.rt` (`deposited`, `extracted`,
+  `carryless_product`)
+- `ashen: crates/vm-exec-core/src/lib.rs`, `ashen: crates/vm-interpreter/src/lib.rs`
+  (step/`VmState`/`Interpreter` shape)
+
+---
+
+## 1. What the interpreter is and is not
+
+It is the **artifact**: a `no_std` Rust interpreter that executes one `.rvm`
+program per call inside a NEAR WASM contract, with all host effects behind
+`vm_syscalls::SyscallHandler`. One instruction per `step`, all mutable state
+passed in (no globals).
+
+It does **not** do:
+- **Proof checking** (Rattle/AnTT is trusted; proofs are about MIR, not bytecode).
+- **Deploy validation** — `vm-validate` checks the full container, subset
+  allowlist, branch targets, stack discipline and layouts off-chain/at install.
+  `vm-exec-core::Program::parse` performs only the structural parsing needed to
+  execute (see §Load), and `decode_at` rejects unassigned opcodes /
+  malformed inline operands at run time as defense in depth.
+- **Manifest verification** (hash, `proof_status`, `entry_points` are host/deploy
+  data; the interpreter never trusts a manifest at run time).
+- **NEAR host functions or the `gas-v1` → NEAR wasm-gas conversion** (adapter
+  and Q4).
+- Threads/atomics/floats/vectors/precompiles/cross-contract calls/async
+  (`CONVENTIONS.md` §3, §13); there is no scheduling nondeterminism and no JSON.
+
+What is trusted here: the step relation is trusted to implement the VM
+semantics until the Phase 2 refinement theorem (`IsRunByVm` + `progress`,
+`docs/design/trust-model.md` §4) and the "twins"/extraction work exist. Kani is
+supplemental only (§Kani scope).
+
+## 2. Step model
+
+```
+fetch + decode at state.pc (current function's CODE slice)
+  → charge schedule.opcode(op)          # gas-v1, before semantics
+  → execute one instruction
+  → StepOutcome::Continue | StepOutcome::Halted(ExitReason::Return(v))
+      or Err(VmError)                  # trap / fault
+```
+
+- **Fetch/decode**: `VmState::pc` is a byte offset into the current function's
+  `CODE` slice (`code_offset..code_offset+code_len`, bytecode-v1 §3.7);
+  `decode_at(code, pc)` reads the `u16` opcode and its fixed-width inline
+  operands (no LEB128 in v1): `OperandRef` (5 B), `PlaceEnc` (11 B header +
+  projections), `SWITCH` arm tables, immediates. Unassigned/reserved opcode
+  numbers → `BadOpcode` (107); truncated instructions or an offset at/after the
+  end → `BadCode` (116). `SYSCALL` IDs decode as any `u16` and are validated at
+  execution (`IllegalSyscall` 500).
+- **Gas before semantics**: `gas.charge(schedule.opcode(op))` runs before the
+  instruction does anything. If the charge fails the step returns
+  `OutOfGas` (400) and no semantic effect of that instruction occurs. The
+  `SYSCALL` instruction charges `schedule.opcode(SYSCALL)` here; the handler
+  charges dispatch base + entry base + per-32B in/out inside `ecall`
+  (`docs/design/syscalls-v1.md` §3).
+- **Determinism**: no wall clock, randomness, threads, floats, or
+  address-dependent behavior. Same bytecode + same memory/statics + same host
+  trace + same gas budget ⇒ same steps, gas and result. Guest addresses are
+  fixed by the deterministic region layout (§Load).
+- **`step` result**:
+
+```rust
+pub enum StepOutcome { Continue, Halted(ExitReason) }
+pub enum ExitReason  { Return(Word) }
+pub enum VmError { Trap(ErrorCode), Memory(ErrorCode), Gas(ErrorCode),
+                   Syscall(ErrorCode), Decode(ErrorCode) }
+```
+
+  `VmError::code()` returns the `ErrorCode`; `From<ErrorCode>` classifies by
+  hundred-range (`1xx` Decode, `2xx` Trap, `3xx` Memory, `4xx` Gas, `5xx`/`6xx`
+  Syscall) and `Display` prints `vm <label>: <Name> (<number>)`.
+- **Halted is idempotent and free**: once `state.halted` is set, `step`
+  returns the same `Halted(reason)` without decoding or charging gas.
+
+## 3. Value stack and locals frame shape
+
+- **Slots are 64-bit** (`vm_types::Word`), canonical invariant per
+  `vm_types::Value`: `bool` is 0/1; an `iN`/`uN` is its raw two's-complement
+  bit pattern in the low N bits, zero-extended to 64 (`i8(-1)` is `0x00FF`);
+  pointers/`u32` are in the low 32 bits, upper bits zero; aggregates are a
+  `u32` guest address of an aggregate block in memory.
+- **Operand stack**: `VmState::stack: Vec<Word>` for the current frame (callers'
+  stacks live in `Frame::stack`). Depth is bounded by the function's
+  `FUNCTIONS.max_stack`; pushing past it traps `StackOverflow` (200). Two-operand
+  instructions pop right (top) then left; pushes for multi-argument pushes are
+  in order, first deepest. A pop on an empty stack traps `InternalError` (602) —
+  unreachable for validated bytecode.
+  - *Implementation note (deviation from bytecode-v1 §4.1):* the reference
+    implementation keeps scalar slot stacks in interpreter-owned `Vec<Word>`
+    rather than in the guest `Stack` region. The operand stack is not guest-
+    addressable (pointer-observing intrinsics are rejected, CONVENTIONS §5, and
+    no instruction observes the stack's address), so this is not observable by a
+    program. Aggregate local storage and temp blocks **do** live in the guest
+    `Stack` region (below). An implementation that stores the operand stack in
+    the `Stack` region is equally conformant.
+- **Locals**: one slot per local in `VmState::locals: Vec<Word>` (and
+  `Frame::locals`), zeroed on frame entry (bytecode-v1 §4.2). `GET_LOCAL i`:
+  - scalar/Unit (`TypeKind::{Unit,Bool,Int,Ref}`): push `locals[i]`;
+  - aggregate (`Record`, `Enum`, `Array`): push `frame_base + local.offset`
+    (`u32` zero-extended) — the aggregate's storage in the Stack region.
+  `SET_LOCAL i`: pops one slot; scalar writes `locals[i] = slot` (the whole slot
+  word); aggregate treats the popped slot as a source pointer (must fit `u32`,
+  else `BadAddress` 302), reads `TYPES[local.ty].size` bytes (must be in one
+  readable region and in bounds, else `3xx`) through a temporary copy and
+  copies them to `frame_base + local.offset` (overlap-safe: copying a local
+  onto itself, or overlapping aggregates, is safe). Size-0 aggregates write
+  nothing.
+- **Frame layout in the `Stack` region** (bytecode-v1 §4.2):
+
+```
+frame_base (8-aligned, grows upward from stack_base)
+  +0                       aggregate local storage, local_bytes bytes; local i at
+                           frame_base + local.offset (8-aligned)
+  +local_bytes             temp block, temp_bytes bytes (8-aligned start)
+frame_bytes = align_up(local_bytes + temp_bytes, 8)
+stack_top   = frame_base + frame_bytes   (<= stack_limit, else StackOverflow)
+```
+
+  `ResourceLimits::max_stack_bytes` caps the whole region; `vm-interp` sizes it
+  from `memory_size` (§Load). Each frame also records `heap_mark` (arena bump
+  pointer at entry) and `storage_marks` (`WithStorage` marks). `max_frames`
+  comes from `ResourceLimits::max_frames` (default 1024).
+- **Aggregate temporaries**: one temp block per frame at `frame_base +
+  local_bytes` (bytecode-v1 §4.3). Because MIR rvalues do not nest, at most one
+  aggregate temporary is live per statement; producers (`CONSTRUCT`, `EXTRACT`
+  of an aggregate field, `LOAD` of an aggregate, `CALL` returning an aggregate)
+  write it to the temp block and push its address. `temp_bytes` validates the
+  maximum needed; producers that need more than `temp_bytes` should trap
+  `InternalError` (602).
+
+## 4. Explicit call-frame stack (Q9 — no wasm recursion)
+
+Guest calls never recurse in wasm. The interpreter loop is a single wasm
+function iterating `step`; nested MIR calls are modelled by an explicit stack:
+
+```rust
+pub struct VmState {
+    pub program: Program, pub fn_index: u32, pub pc: u32,
+    pub locals: Vec<Word>, pub stack: Vec<Word>,   // current frame
+    pub frames: Vec<Frame>,                    // suspended callers, bottom = outermost
+    pub halted: Option<ExitReason>,
+    pub frame_base: GuestAddr, pub heap_mark: GuestAddr,
+    pub storage_marks: Vec<GuestAddr>,
+    pub stack_top: GuestAddr, pub layout: MemoryLayout, pub max_frames: u32,
+}
+
+pub struct Frame {
+    pub fn_index: u32, pub pc: u32,            // caller fn and resume offset (after CALL)
+    pub locals: Vec<Word>, pub stack: Vec<Word>,
+    pub frame_base: GuestAddr, pub heap_mark: GuestAddr,
+    pub storage_marks: Vec<GuestAddr>,
+}
+```
+
+On `CALL fn_index` (0x0700, **`todo!("SPEC: ...")` in the skeleton**):
+
+1. Look up `param_count` from `FUNCTIONS[fn_index]`.
+2. Check `frames.len() < max_frames` and that the callee frame
+   (`align_up(local_bytes + temp_bytes, 8)` bytes at `stack_top`) fits
+   `stack_limit`; otherwise trap `StackOverflow` (200).
+3. Pop `param_count` argument slots (top = last argument). Allocate the callee
+   frame: zero its locals, `frame_base = stack_top`, `heap_mark = state.heap_top`,
+   advance `stack_top`.
+4. Marshal each parameter local `i = param_count-1 .. 0` (popping order): scalar
+   → store the slot word; aggregate → popped slot is a source pointer, check
+   readable region/bounds for `TYPES[ty].size` bytes, copy into the local's
+   storage.
+5. Push `Frame { fn_index: caller, pc: next_pc (after CALL), locals, stack,
+   frame_base, heap_mark, storage_marks }` and switch the current frame to the
+   callee (`fn_index = fn_index`, `pc = 0`, empty stack).
+
+On `RETURN` (0x0000):
+
+1. Pop one slot (the return value).
+2. If `frames` is non-empty: pop the `Frame`, restore it as the current frame
+   (`fn_index`, `pc`, `locals`, `stack`, `frame_base`, `heap_mark`,
+   `storage_marks`), restore the heap arena to the callee's frame `heap_mark`
+   (freeing its `WithStorage` blocks), and push the return slot on the caller's
+   stack. For an aggregate `return_ty`, the popped slot is a pointer to the
+   callee's block: check readable region/bounds for `size` bytes, copy into the
+   **caller's** temp block, push the caller temp address (bytecode-v1 §4.5).
+3. If `frames` is empty: set `state.halted = Some(ExitReason::Return(value))`.
+
+Implemented now: `RETURN` already handles the frame-restore path (popping
+`frames`), so once `CALL` is implemented the protocol is complete. `CALL` itself
+is `todo!("SPEC: docs/design/interpreter.md §CALL protocol ...")`.
+
+## 5. `WithStorage`: `ALLOC_STORAGE` / `FREE_STORAGE` (arena blocks)
+
+`ALLOC_STORAGE ty, local` (0x0304, **todo in the skeleton**), from MIR
+`WithStorage(Local, Ty, body)`:
+
+1. `size = TYPES[ty].size`, `align = TYPES[ty].align` (≤ 8).
+2. `addr = align_up(heap_top, align)`; if `addr + size > heap_limit` (or over
+   `u32::MAX`) trap `HeapOverflow` (201).
+3. Zero-fill `size` bytes at `addr` (arena reuse after a free may hold stale
+   bytes; zeroing is mandatory for determinism).
+4. If `storage_marks.len() >= max_storage_depth_per_frame` trap
+   `StackOverflow` (200). Push the previous `heap_top` mark onto
+   `storage_marks`; set `heap_top = addr + size`.
+5. Store `addr` (a `u32` pointer slot) into `local` (a scalar/pointer local).
+   Stack: 0→0.
+
+`FREE_STORAGE` (0x0305, todo): pop the most recent mark and restore `heap_top`
+to it (LIFO; restoring past other allocations is the lowerer's validated
+balance — bytecode-v1 §8.4). On `RETURN`/trap the frame `heap_mark` restores the
+arena to its state at frame entry, releasing all remaining blocks of the frame.
+
+The arena is the `Heap` region `[heap_base, heap_limit)`; `VmState::heap_mark`
+starts at `layout.heap_base`. There is no per-block header: blocks are bump
+allocated and freed LIFO only.
+
+## 6. Memory ops: `LOAD` / `STORE` / `ADDRESS_OF` / `VARIANT_AT` and projections
+
+All four take a `PlaceEnc` (decoded to `PlaceEnc { ptr: OperandRef, ty: u32,
+projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
+§6.6 (all **`todo!("SPEC: ...")` in the skeleton**; the decoder is complete and
+tested):
+
+1. **Place evaluation** (inline operands only): resolve `ptr` (local slot or
+   const) to a `u64` value; `> u32::MAX` → `BadAddress` (302); `addr = value as
+   u32`, `cur_ty = ty`. For each projection left-to-right:
+   - `Field{variant, field}`: `TYPES[cur_ty]` is `Record` (`variant` must be 0)
+     or `Enum` (`variant < variant_count`); `addr += field.offset` (checked
+     `u32`, overflow `BadAddress`); `cur_ty = field.ty`.
+   - `Element(index)`: `TYPES[cur_ty]` is `Array`; index from the operand ref
+     (scalar slot) `< count` (else `OutOfBounds` 303), `delta = index *
+     elem_stride` in `u64`, `addr + delta <= u32::MAX` (else `BadAddress`),
+     `addr += delta`, `cur_ty = elem_ty`.
+   - `Further(n)`: `delta = n * TYPES[cur_ty].size` in `u64`, checked as
+     above, `addr += delta`, `cur_ty` unchanged.
+   - `Unaligned`: set `unaligned = true` (suppresses the alignment check for the
+     final access only).
+2. **Access checks** (deterministic order): (1) if `!unaligned` and
+   `addr % TYPES[cur_ty].align != 0` → `UnalignedAccess` (301); (2) the accessed
+   range must be inside one region: outside every region → `OutOfRegion` (300),
+   crossing a region end → `OutOfBounds` (303), `addr + len > u32::MAX` →
+   `BadAddress` (302) — all size arithmetic checked in `u64`; (3) permission:
+   `LOAD` needs a readable region (`Executable`, `ReadOnly`, `Heap`, `Stack`),
+   `STORE` needs writable (`Heap`, `Stack`; writing `ReadOnly`/`Executable` →
+   `AccessViolation` 304).
+3. `ADDRESS_OF` does step 1 and the 32-bit overflow check only — no
+   alignment/region/permission check (no access happens).
+4. `LOAD` (0→1): scalar/Unit final type reads `size` bytes little-endian and
+   pushes a canonical slot (`Unit` pushes 0 without access; `Bool` 1 byte;
+   `Int` `size` bytes zero-extended; `Ref` 4 bytes zero-extended). Aggregate
+   final type copies `size` bytes into the frame temp block and pushes its
+   address.
+5. `STORE` (1→0): pops value first. Scalar/Unit writes the low `size` bytes of
+   the slot (`Unit` writes nothing). Aggregate: popped slot is a source
+   pointer; check the source block readable/bounds (no alignment requirement on
+   the source), check the destination (alignment/region/writable), copy
+   `size` bytes overlap-safely.
+6. `VARIANT_AT` (0→1): final place type must be `Enum`; reads `tag_size` bytes
+   LE at `addr + tag_offset` with alignment/region checks (the tag access is
+   the accessed range for check 2) and pushes the discriminant zero-extended.
+7. `CONSTRUCT` / `EXTRACT` / `VARIANT_OF` use `TYPES[ty]` layouts and the temp
+   block (bytecode-v1 §6.6); `SIZE_OF` / `ALIGN_OF` push `TYPES[ty].size` /
+   `.align` and are implemented.
+
+## 7. Traps vs faults
+
+- **MIR faults are ruled out for proved programs** (`HasNoMirFault`, trust-model
+  §4.1): a fault (3xx memory, 207 overflow, 208 shift, 206 division by zero,
+  `InvalidOperand`, `MissingReturn`) is only reachable by unproved code or is
+  the theorem's "unless killed/fault" escape; the VM does not attempt to
+  recover.
+- **Aborts mirror MIR `AbortKind`** (`rattle: compiler/mir/src/body.rt`):
+  `ABORT kind` traps `kind.trap_code()` — `UserAbort` 204, `StackOverflow` 200,
+  `HeapOverflow` 201, `TypeOverflow` 202, `TableOverflow` 203 (`vm_spec::opcodes::
+  AbortKind::trap_code`). `UNREACHABLE` traps 205.
+- **Out-of-gas** (400) is the refinement escape ("killed"); charged before
+  semantics, so the run stops at the first instruction/syscall it cannot afford.
+  `OutOfGas` is not a MIR abort and is the only non-MIR escape the theorem
+  leaves uncovered besides host failures and faults unreachable for proved-safe
+  MIR; `progress` (trust-model §4.1) must rule it out for runs that fit the
+  budget.
+- **Syscall statuses** (`5xx`/`6xx`) trap with the returned code; the host
+  reverts atomically.
+- **Single terminal event**: one trap/abort ends the call; no partially visible
+  state (NEAR reverts storage, logs and state atomically — CONVENTIONS §3).
+  The interpreter keeps mutating its own linear memory freely and commits only
+  through host calls.
+- **Stack/heap aborts are VM-controlled**: operand-stack overflow, frame
+  depth/stack region exhaustion and arena exhaustion trap the MIR abort codes
+  before wasm can trap its 8 KiB operand stack (Q9).
+
+## 8. Load, halt and exit conditions
+
+`Interpreter::new(bytecode, memory_size, gas_limit)`:
+
+1. `Program::parse(bytecode)` — container header/directory via
+   `vm_spec::bytecode::parse_container`, six mandatory sections present,
+   `SUBSET` profile via `SubsetInfoV1::parse_valid`, section bodies parsed
+   (`FUNCTIONS`, `TYPES`, `CONSTS`, `STATICS`, `CODE`), counts checked against
+   `ResourceLimits` defaults, code slices inside `CODE`, local/return type
+   indices valid, statics within `ReadOnly`. Errors map to `1xx` `VmError::Decode`.
+2. Deterministic fixed region layout, page-aligned to the 64 KiB wasm page:
+   - `Executable`: `[0, align_up(bytecode.len(), 65536))`;
+   - `ReadOnly`: next, sized `align_up(statics_data_bytes, 65536)` (0 if no
+     statics);
+   - `Stack`: `min(ResourceLimits.max_stack_bytes, remaining)`;
+   - `Heap`: `min(ResourceLimits.max_heap_bytes, remaining_after_stack)`;
+   - any leftover memory beyond the caps is unused.
+   `memory_size` smaller than `Executable + ReadOnly` → `InternalError` (602).
+   Bytecode is copied to address 0; static bytes are copied to
+   `readonly_base + STATICS[i].offset`. Regions are installed with
+   `LinearMemory::set_region` (`Executable`, `ReadOnly`, `Heap`, `Stack`).
+3. `VmState::new(program, entry_fn, layout)` allocates the entry frame at
+   `stack_base` (zeroed locals); `StackOverflow` if it does not fit.
+4. `GasMeter::new(gas_limit)`, `schedule = GasSchedule::v1()`.
+
+`Interpreter::new_with_entry(..., entry_fn)` picks another entry index;
+`Interpreter::enter(fn_index, args)` restarts at an entry function with scalar
+argument slots placed in its parameter locals (the host adapter's marshalling
+hook; aggregate entry parameters are rejected with `InvalidOperand`).
+
+Halt conditions (`Interpreter::run`):
+
+- **Normal return**: entry `RETURN` with `frames` empty →
+  `Ok(ExitReason::Return(value))`. The host adapter writes return bytes back to
+  NEAR (aggregate return = guest address of the block).
+- **Traps/faults**: `Err(VmError)` (first error ends the run).
+- **Out-of-gas**: `Err(VmError::Gas(OutOfGas))`.
+- **Host step bound**: `run(syscalls, max_steps)` returns
+  `Err(InternalError)` (602) if `max_steps` instructions executed without a
+  halt. This is a host safety bound, not VM gas; the adapter sizes it from the
+  outer wasm gas budget.
+
+## 9. Parameters, `Program` metadata and syscalls
+
+- `Program` holds parsed `functions` (`code_offset`, `code_len`, `param_count`,
+  `local_count`, `local_bytes`, `temp_bytes`, `max_stack`, `max_storage_depth`,
+  `return_ty`, `locals`), `types` (`TypeInfo` with kind/flags/size/align/fields/
+  enum tag/variants/array info), `consts` (slot values), `statics` and `code`.
+  Zero runtime parsing of JSON; no `alloc` beyond these containers.
+- `SYSCALL` (0x0800, **implemented**): `id = syscall_id as u32`; arity from
+  `vm_spec::syscalls::v1::arity(id)` (unassigned/reserved → `IllegalSyscall` 500);
+  pop `arity` slots into `args` (a0 deepest … a{arity-1} top); call
+  `syscalls.ecall(id, &args[..arity], memory, gas, schedule)`; on `Ok(v)` push
+  `v` as one slot; on `Err(code)` propagate as a trap. `max arity = 4`
+  (`vm_syscalls::MAX_SYSCALL_ARGS_V1`). All encodings/semantics:
+  `docs/design/syscalls-v1.md`.
+
+## 10. Implemented vs `todo!` in the skeleton
+
+| Opcode group | Status |
+|---|---|
+| `RETURN`, `JUMP`, `JUMP_IF_ZERO`, `EXIT` (= `JUMP`), `LABEL`, `ABORT`, `UNREACHABLE` | implemented, tested |
+| `PUSH_CONST`, `PUSH_STATIC`, `POP`, `DUP`, `SWAP` | implemented, tested |
+| `GET_LOCAL`, `SET_LOCAL` (scalar + aggregate) | implemented, tested |
+| `0x04xx` unary/binary integer ops | implemented, tested — except `BIT_DEPOSIT`, `BIT_EXTRACT`, `CARRYLESS_MUL` (`todo!`, need `rattle: compiler/interpreter/src/language/bits.rt` `deposited`/`extracted`/`carryless_product`) |
+| `SIZE_OF`, `ALIGN_OF` | implemented, tested |
+| `SYSCALL` wiring | implemented, tested (`TestSyscallHandler` / `NullSyscallHandler`) |
+| `SWITCH`, `CALL`, `LOAD`, `STORE`, `ADDRESS_OF`, `VARIANT_AT`, `ALLOC_STORAGE`, `FREE_STORAGE`, `CONSTRUCT`, `EXTRACT`, `VARIANT_OF`, `CAST`, `TRUNCATING_CAST`, `SATURATING_CAST`, `BIT_CAST` | decoder complete + tested; execute arm is `todo!("SPEC: ...")` pointing at the section above / bytecode-v1 §6 |
+
+Assumptions recorded for the implemented arithmetic (bytecode-v1 §6.4):
+`UNARY_NEG` on unsigned types is strict mathematical negation (only `0` fits;
+nonzero traps `Overflow`); `Saturating` mode on shifts/rotates behaves like
+`Wrapping` (reduced shift amount); `Min`/`Max` ignore the mode byte (validator
+requires 0).
+
+## 11. Kani scope
+
+`crates/vm-exec-core/src/kani.rs` (`#[cfg(kani)] mod kani;`) holds
+**supplemental** harnesses: decode on arbitrary bytes never panics; error
+classification preserves the code; slot-width masking is total. They mirror
+`ashen: crates/vm-exec-core/src/kani.rs` in CI only. They are **not** the
+refinement guarantee: `IsRunByVm` is an AnTT theorem about a whole run against
+MIR; Kani cannot prove the lowering, the MIR correspondence, or the compiled
+wasm artifact. Any Kani prose in this repo must say "supplemental".
+
+## 12. wasm32 build notes
+
+- `#![no_std]`, `#![forbid(unsafe_code)]`, deny `clippy::panic`/`unwrap_used`/
+  `expect_used` outside tests, `#[cfg(test)] extern crate std;` in every crate.
+- **Dependencies**: `core` + `alloc` only — no external crates in the
+  interpreter path (`vm-spec`, `vm-memory`, `vm-gas`, `vm-syscalls`,
+  `vm-exec-core`, `vm-interp`). `alloc::vec::Vec` is used for the loaded program
+  metadata, globals/statics table and frame stacks.
+- **Allocator**: `no_std + alloc` on `wasm32-unknown-unknown` needs a
+  `#[global_allocator]`; none is defined inside the library crates (no external
+  crates allowed). The contract artifact (the NEAR wrapper crate, Phase 0)
+  supplies one — e.g. NEAR's default or a bump allocator over a static buffer.
+  This is an open integration detail (not solved by this crate).
+- **Profile**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`,
+  `panic = "abort"`, `strip = true` (workspace `Cargo.toml`). Target size
+  budget < ~300 KB wasm (`CONVENTIONS.md` §14, `docs/open-questions.md` Q3);
+  one memory, one table, no SIMD/threads/memory64 (NEAR restrictions,
+  `docs/research/near-constraints.md`).
+- **No floats** (no f32/f64 instructions generated), no `unsafe`, no wasm
+  recursion for guest calls (Q9); interpreter-host calls are bounded wasm
+  frames (the step loop is iterative).
+- The bytecode loader (`Program::parse`) runs once per call in state mode
+  (bytecode read from NEAR storage) or once at build time in data-section mode;
+  either way it is the same `Interpreter::new`.
+
+## 13. API summary
+
+`vm-exec-core`:
+
+```rust
+// decode.rs
+pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError>;
+// op.rs
+pub enum OperandRef { Local(u32), Const(u32) }
+pub enum Projection { Field{variant:u32, field:u32}, Element(OperandRef), Further(OperandRef), Unaligned }
+pub struct PlaceEnc { pub ptr: OperandRef, pub ty: u32, pub projections: Vec<Projection> }
+pub struct SwitchArm { pub keys: Vec<u64>, pub target: u32 }
+pub struct SwitchTable { pub arms: Vec<SwitchArm>, pub otherwise_target: u32 }
+pub enum Operand { None, Target(u32), Label(u32), Abort(AbortKind), ConstIndex(u32),
+                   StaticIndex(u32), Local(u32), Place(PlaceEnc), AllocStorage{ty:u32, local:u32},
+                   UnaryArith{ty:ArithType}, UnaryAbs{ty:ArithType, mode:ArithMode},
+                   BinaryArith{ty:ArithType, mode:ArithMode}, Cast{from_ty:u32, to_ty:u32},
+                   Construct{ty:u32, variant:u32}, Extract{ty:u32, variant:u32, field:u32},
+                   TypeIndex(u32), Call(u32), Syscall(u16), Switch(SwitchTable) }
+pub struct DecodedOp { pub opcode: Opcode, pub len: u32, pub operand: Operand }
+// program.rs
+pub struct Program { pub functions: Vec<FunctionInfo>, pub types: Vec<TypeInfo>,
+                     pub consts: Vec<Word>, pub statics: Vec<StaticInfo>, pub code: Vec<u8> }
+impl Program { pub fn parse(container: &[u8]) -> Result<Self, ErrorCode>; pub fn function(&self, i: u32) -> Option<&FunctionInfo>;
+               pub fn type_info(&self, i: u32) -> Option<&TypeInfo>; pub fn statics_data_bytes(&self) -> u64; }
+// state.rs
+pub struct MemoryLayout { pub readonly_base, heap_base, heap_limit, stack_base, stack_limit: GuestAddr }
+pub struct Frame { pub fn_index: u32, pub pc: u32, pub locals: Vec<Word>, pub stack: Vec<Word>,
+                   pub frame_base: GuestAddr, pub heap_mark: GuestAddr, pub storage_marks: Vec<GuestAddr> }
+pub enum ExitReason { Return(Word) }
+pub enum StepOutcome { Continue, Halted(ExitReason) }
+pub enum VmError { Trap(ErrorCode), Memory(ErrorCode), Gas(ErrorCode), Syscall(ErrorCode), Decode(ErrorCode) }
+impl VmError { pub const fn from_code(ErrorCode) -> Self; pub const fn code(&self) -> ErrorCode; pub const fn is_trap(&self) -> bool }
+impl VmState { pub fn new(program: Program, entry_fn: u32, layout: MemoryLayout) -> Result<Self, VmError>;
+               pub fn is_halted(&self) -> bool; pub fn current_function(&self) -> Option<&FunctionInfo> }
+pub fn frame_bytes_for(function: &FunctionInfo) -> u32;
+// lib.rs
+pub fn step<H: SyscallHandler>(state: &mut VmState, memory: &mut LinearMemory, syscalls: &mut H,
+                               gas: &mut GasMeter, schedule: &GasSchedule) -> Result<StepOutcome, VmError>;
+```
+
+`vm-interp`:
+
+```rust
+pub const DEFAULT_MEMORY_SIZE_BYTES_V1: GuestAddr;   // 128 MiB
+pub struct Interpreter { pub state: VmState, pub memory: LinearMemory,
+                         pub gas: GasMeter, pub schedule: &'static GasSchedule }
+impl Interpreter {
+    pub fn new(bytecode: &[u8], memory_size: GuestAddr, gas_limit: Gas) -> Result<Self, VmError>;
+    pub fn new_with_entry(bytecode: &[u8], memory_size: GuestAddr, gas_limit: Gas, entry_fn: u32) -> Result<Self, VmError>;
+    pub fn enter(&mut self, fn_index: u32, args: &[Word]) -> Result<(), VmError>;
+    pub fn step<H: SyscallHandler>(&mut self, syscalls: &mut H) -> Result<(), VmError>;
+    pub fn run<H: SyscallHandler>(&mut self, syscalls: &mut H, max_steps: u64) -> Result<ExitReason, VmError>;
+    pub fn gas_remaining(&self) -> Gas;
+}
+```
+
+`vm-syscalls`:
+
+```rust
+pub trait SyscallHandler { fn ecall(&mut self, id: SyscallId, args: &[u64], memory: &mut LinearMemory,
+                                    gas: &mut GasMeter, schedule: &GasSchedule) -> Result<u64, ErrorCode>; }
+pub fn arity(id: SyscallId) -> Option<u8>;
+pub fn syscall_name_v1(id: SyscallId) -> Option<&'static str>;
+pub fn gas_cost_name_v1(id: SyscallId) -> Option<&'static str>;
+pub const fn storage_read_cost_name(warm: bool) -> &'static str;
+pub fn charge_syscall(gas: &mut GasMeter, schedule: &GasSchedule, id: SyscallId, input_bytes: u64, output_bytes: u64) -> Result<(), ErrorCode>;
+pub fn charge_syscall_cost(gas: &mut GasMeter, schedule: &GasSchedule, entry: &SyscallCost, input_bytes: u64, output_bytes: u64) -> Result<(), ErrorCode>;
+pub fn read_guest_bytes<'a>(memory: &'a LinearMemory, ptr: u64, len: u64) -> Result<&'a [u8], ErrorCode>;
+pub fn write_guest_bytes(memory: &mut LinearMemory, ptr: u64, len: u64, bytes: &[u8]) -> Result<(), ErrorCode>;
+pub struct NullSyscallHandler; pub struct TestSyscallHandler { pub calls: u32, pub last_id: Option<SyscallId>,
+    pub last_args: [u64; 4], pub last_arg_count: usize, pub context: ReadContextV1 };
+pub mod v1 { /* re-export of vm_spec::syscalls::v1 */ }
+```

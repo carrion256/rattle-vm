@@ -1,0 +1,23 @@
+# vm-syscalls
+
+Stable **syscall ABI v1** host boundary for rattle-vm (`docs/design/CONVENTIONS.md` §7,
+`docs/design/syscalls-v1.md`).
+
+- `SyscallHandler::ecall(id, args, memory, gas, schedule) -> Result<u64, ErrorCode>` is the
+  **only** door out of the VM. It mirrors `ashen: crates/vm-syscalls/src/lib.rs` (synchronous,
+  continuation style) but passes the popped VM argument slots `a0..a{arity-1}` and returns the
+  single result slot value.
+- Numeric IDs and arities come from `vm_spec::syscalls::v1` (IDs 1..=6); IDs 0 and >= 64 are
+  reserved. `v1` is re-exported here.
+- Helpers: `arity(id)`, `gas_cost_name_v1(id)`, `storage_read_cost_name(warm)`,
+  `charge_syscall` / `charge_syscall_cost` (dispatch base + entry base + per-32B input/output),
+  `read_guest_bytes` / `write_guest_bytes` (pointer/length argument helpers).
+- `NullSyscallHandler` (rejects everything) and `TestSyscallHandler` (implements `GAS_LEFT` and
+  `READ_CONTEXT`, records the last call) are available for tests and conformance harnesses.
+
+What is trusted here: nothing executes and no concrete chain is implemented; the trait is the
+boundary the interpreter calls and a host adapter implements. `no_std`, `forbid(unsafe_code)`,
+no external dependencies; the only allocations are none (handlers are allocation-free).
+
+Byte encodings of arguments/outputs and per-syscall semantics live in
+`docs/design/syscalls-v1.md`.

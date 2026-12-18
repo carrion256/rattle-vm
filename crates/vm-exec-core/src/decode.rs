@@ -1,0 +1,596 @@
+//! Instruction decoder for bytecode v1 (`docs/design/bytecode-v1.md` §2/§5).
+//!
+//! `decode_at(code, offset)` decodes one instruction starting at byte offset
+//! `offset` of a **function's `CODE` slice** (`code` must already be sliced to
+//! the function: branch targets and `pc` are offsets relative to that slice,
+//! `docs/design/bytecode-v1.md` §3.7). Every `vm_spec::opcodes::Opcode`
+//! variant is covered; its inline operands are read per the fixed-width
+//! little-endian encodings documented in `vm_spec::opcodes` (no LEB128 in v1).
+//!
+//! Error mapping:
+//! - unassigned/reserved opcode numbers, unknown operand/projection tags,
+//!   invalid `ArithType`/`ArithMode`/`AbortKind` bytes → `ErrorCode::BadOpcode` (107);
+//! - truncated instruction bytes or an `offset` at/after the end of `code` →
+//!   `ErrorCode::BadCode` (116).
+//!
+//! `SYSCALL` ids are decoded syntactically (any `u16`); the *validity* of the
+//! id (1..=6) is checked at execution time (`IllegalSyscall` 500) and by
+//! `vm-validate` at deploy time (`docs/design/bytecode-v1.md` §6.7: "illegal/
+//! unassigned ID → IllegalSyscall (500) (also rejected by validation)").
+
+use alloc::vec::Vec;
+
+use vm_spec::bytecode::read_u64_le;
+use vm_spec::bytecode::{read_u16_le, read_u32_le};
+use vm_spec::error::ErrorCode;
+use vm_spec::opcodes::{
+    AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag,
+};
+
+use crate::op::{
+    DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchArm, SwitchTable,
+};
+use crate::state::VmError;
+
+/// Bounds-checked little-endian cursor over an instruction stream.
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn u8(&mut self) -> Result<u8, ErrorCode> {
+        let byte = *self.data.get(self.pos).ok_or(ErrorCode::BadCode)?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn u16(&mut self) -> Result<u16, ErrorCode> {
+        let v = read_u16_le(self.data, self.pos).ok_or(ErrorCode::BadCode)?;
+        self.pos += 2;
+        Ok(v)
+    }
+
+    fn u32(&mut self) -> Result<u32, ErrorCode> {
+        let v = read_u32_le(self.data, self.pos).ok_or(ErrorCode::BadCode)?;
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn u64(&mut self) -> Result<u64, ErrorCode> {
+        let v = read_u64_le(self.data, self.pos).ok_or(ErrorCode::BadCode)?;
+        self.pos += 8;
+        Ok(v)
+    }
+
+    /// `OperandRef` = `u8` tag + `u32` index (5 bytes).
+    fn operand_ref(&mut self) -> Result<OperandRef, ErrorCode> {
+        let tag_raw = self.u8()?;
+        let index = self.u32()?;
+        let tag = OperandTag::from_u8(tag_raw).ok_or(ErrorCode::BadOpcode)?;
+        match tag {
+            OperandTag::Local => Ok(OperandRef::Local(index)),
+            OperandTag::Const => Ok(OperandRef::Const(index)),
+        }
+    }
+
+    /// `PlaceEnc` = `OperandRef ptr` + `u32 ty` + `u16 nprj` + projections.
+    fn place_enc(&mut self) -> Result<PlaceEnc, ErrorCode> {
+        let ptr = self.operand_ref()?;
+        let ty = self.u32()?;
+        let nprj = self.u16()?;
+        let mut projections: Vec<Projection> = Vec::new();
+        let mut i: u32 = 0;
+        while i < nprj as u32 {
+            let tag_raw = self.u8()?;
+            let tag = ProjectionTag::from_u8(tag_raw).ok_or(ErrorCode::BadOpcode)?;
+            let projection = match tag {
+                ProjectionTag::Field => {
+                    let variant = self.u32()?;
+                    let field = self.u32()?;
+                    Projection::Field { variant, field }
+                }
+                ProjectionTag::Element => Projection::Element(self.operand_ref()?),
+                ProjectionTag::Further => Projection::Further(self.operand_ref()?),
+                ProjectionTag::Unaligned => Projection::Unaligned,
+            };
+            projections.push(projection);
+            i += 1;
+        }
+        Ok(PlaceEnc {
+            ptr,
+            ty,
+            projections,
+        })
+    }
+}
+
+fn decode_switch(cur: &mut Cursor<'_>) -> Result<SwitchTable, ErrorCode> {
+    let n_arms = cur.u16()?;
+    let mut arms: Vec<SwitchArm> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n_arms as u32 {
+        let n_keys = cur.u16()?;
+        let mut keys: Vec<u64> = Vec::new();
+        let mut k: u32 = 0;
+        while k < n_keys as u32 {
+            keys.push(cur.u64()?);
+            k += 1;
+        }
+        let target = cur.u32()?;
+        arms.push(SwitchArm { keys, target });
+        i += 1;
+    }
+    let otherwise_target = cur.u32()?;
+    Ok(SwitchTable {
+        arms,
+        otherwise_target,
+    })
+}
+
+/// Decode one instruction at `offset` in the per-function `code` slice.
+///
+/// Returns the decoded opcode, total encoded byte length (including the
+/// 2-byte opcode) and decoded operands. Does not validate branch targets,
+/// index bounds or stack discipline (`vm-validate`'s job).
+pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
+    let start = offset as usize;
+    let tail = code.get(start..).ok_or(ErrorCode::BadCode)?;
+    let mut cur = Cursor::new(tail);
+    let raw = cur.u16()?;
+    let opcode = Opcode::from_u16(raw).ok_or(ErrorCode::BadOpcode)?;
+
+    let operand = match opcode {
+        // 0x00xx control
+        Opcode::Return
+        | Opcode::Unreachable
+        | Opcode::Pop
+        | Opcode::Dup
+        | Opcode::Swap
+        | Opcode::FreeStorage => Operand::None,
+        Opcode::Jump | Opcode::JumpIfZero | Opcode::Exit => Operand::Target(cur.u32()?),
+        Opcode::Label => Operand::Label(cur.u32()?),
+        Opcode::Abort => {
+            let raw_kind = cur.u8()?;
+            let kind = AbortKind::from_u8(raw_kind).ok_or(ErrorCode::BadOpcode)?;
+            Operand::Abort(kind)
+        }
+        Opcode::Switch => Operand::Switch(decode_switch(&mut cur)?),
+
+        // 0x01xx stack / const / exchange
+        Opcode::PushConst => Operand::ConstIndex(cur.u32()?),
+        Opcode::PushStatic => Operand::StaticIndex(cur.u32()?),
+
+        // 0x02xx locals
+        Opcode::GetLocal | Opcode::SetLocal => Operand::Local(cur.u32()?),
+
+        // 0x03xx memory
+        Opcode::Load | Opcode::Store | Opcode::AddressOf | Opcode::VariantAt => {
+            Operand::Place(cur.place_enc()?)
+        }
+        Opcode::AllocStorage => {
+            let ty = cur.u32()?;
+            let local = cur.u32()?;
+            Operand::AllocStorage { ty, local }
+        }
+
+        // 0x04xx integer arithmetic / logic
+        Opcode::UnaryNeg
+        | Opcode::UnaryNot
+        | Opcode::UnaryLeadingZeros
+        | Opcode::UnaryTrailingZeros
+        | Opcode::UnaryCountOnes
+        | Opcode::UnarySwapBytes
+        | Opcode::UnaryReverseBits => {
+            let raw_ty = cur.u8()?;
+            let ty = ArithType::from_u8(raw_ty).ok_or(ErrorCode::BadOpcode)?;
+            Operand::UnaryArith { ty }
+        }
+        Opcode::UnaryAbs => {
+            let raw_ty = cur.u8()?;
+            let ty = ArithType::from_u8(raw_ty).ok_or(ErrorCode::BadOpcode)?;
+            let raw_mode = cur.u8()?;
+            let mode = ArithMode::from_u8(raw_mode).ok_or(ErrorCode::BadOpcode)?;
+            Operand::UnaryAbs { ty, mode }
+        }
+        Opcode::BinaryAdd
+        | Opcode::BinarySub
+        | Opcode::BinaryMul
+        | Opcode::BinaryDiv
+        | Opcode::BinaryRem
+        | Opcode::BinaryMin
+        | Opcode::BinaryMax
+        | Opcode::BinaryBitAnd
+        | Opcode::BinaryBitOr
+        | Opcode::BinaryBitXor
+        | Opcode::BinaryBitNand
+        | Opcode::BinaryShl
+        | Opcode::BinaryShr
+        | Opcode::BinaryRotateLeft
+        | Opcode::BinaryRotateRight
+        | Opcode::BinaryBitDeposit
+        | Opcode::BinaryBitExtract
+        | Opcode::BinaryCarrylessMul
+        | Opcode::BinaryEq
+        | Opcode::BinaryNe
+        | Opcode::BinaryLt
+        | Opcode::BinaryLe
+        | Opcode::BinaryGt
+        | Opcode::BinaryGe
+        | Opcode::BinaryThreeWay => {
+            let raw_ty = cur.u8()?;
+            let ty = ArithType::from_u8(raw_ty).ok_or(ErrorCode::BadOpcode)?;
+            let raw_mode = cur.u8()?;
+            let mode = ArithMode::from_u8(raw_mode).ok_or(ErrorCode::BadOpcode)?;
+            Operand::BinaryArith { ty, mode }
+        }
+
+        // 0x05xx casts
+        Opcode::Cast | Opcode::TruncatingCast | Opcode::SaturatingCast | Opcode::BitCast => {
+            let from_ty = cur.u32()?;
+            let to_ty = cur.u32()?;
+            Operand::Cast { from_ty, to_ty }
+        }
+
+        // 0x06xx aggregates / layout queries
+        Opcode::Construct => {
+            let ty = cur.u32()?;
+            let variant = cur.u32()?;
+            Operand::Construct { ty, variant }
+        }
+        Opcode::Extract => {
+            let ty = cur.u32()?;
+            let variant = cur.u32()?;
+            let field = cur.u32()?;
+            Operand::Extract { ty, variant, field }
+        }
+        Opcode::VariantOf | Opcode::SizeOf | Opcode::AlignOf => Operand::TypeIndex(cur.u32()?),
+
+        // 0x07xx calls
+        Opcode::Call => Operand::Call(cur.u32()?),
+
+        // 0x08xx host / syscall
+        Opcode::Syscall => Operand::Syscall(cur.u16()?),
+    };
+
+    let len = u32::try_from(cur.pos).map_err(|_| ErrorCode::BadCode)?;
+    Ok(DecodedOp {
+        opcode,
+        len,
+        operand,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm_spec::opcodes::Opcode;
+
+    fn le16(v: u16) -> [u8; 2] {
+        v.to_le_bytes()
+    }
+    fn le32(v: u32) -> [u8; 4] {
+        v.to_le_bytes()
+    }
+    fn le64(v: u64) -> [u8; 8] {
+        v.to_le_bytes()
+    }
+
+    #[test]
+    fn decodes_return_and_unreachable() {
+        let op = decode_at(&[0x00, 0x00], 0).expect("return");
+        assert_eq!(op.opcode, Opcode::Return);
+        assert_eq!(op.len, 2);
+        assert_eq!(op.operand, Operand::None);
+
+        let op2 = decode_at(&[0x07, 0x00], 0).expect("unreachable");
+        assert_eq!(op2.opcode, Opcode::Unreachable);
+        assert_eq!(op2.len, 2);
+    }
+
+    #[test]
+    fn decodes_jump_target_and_label() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&le16(Opcode::Jump.to_u16()));
+        bytes.extend_from_slice(&le32(0x1234));
+        bytes.extend_from_slice(&le16(Opcode::Label.to_u16()));
+        bytes.extend_from_slice(&le32(7));
+        let op = decode_at(&bytes, 0).expect("jump");
+        assert_eq!(op.opcode, Opcode::Jump);
+        assert_eq!(op.len, 6);
+        assert_eq!(op.operand, Operand::Target(0x1234));
+        let op2 = decode_at(&bytes, 6).expect("label");
+        assert_eq!(op2.opcode, Opcode::Label);
+        assert_eq!(op2.len, 6);
+        assert_eq!(op2.operand, Operand::Label(7));
+    }
+
+    #[test]
+    fn decodes_push_const_get_local_abort() {
+        let mut push_const = Vec::new();
+        push_const.extend_from_slice(&le16(Opcode::PushConst.to_u16()));
+        push_const.extend_from_slice(&le32(7));
+        let op = decode_at(&push_const, 0).expect("push_const");
+        assert_eq!(op.opcode, Opcode::PushConst);
+        assert_eq!(op.len, 6);
+        assert_eq!(op.operand, Operand::ConstIndex(7));
+
+        let mut get_local = Vec::new();
+        get_local.extend_from_slice(&le16(Opcode::GetLocal.to_u16()));
+        get_local.extend_from_slice(&le32(3));
+        let op2 = decode_at(&get_local, 0).expect("get_local");
+        assert_eq!(op2.opcode, Opcode::GetLocal);
+        assert_eq!(op2.operand, Operand::Local(3));
+
+        let mut abort = Vec::new();
+        abort.extend_from_slice(&le16(Opcode::Abort.to_u16()));
+        abort.push(4u8);
+        let op3 = decode_at(&abort, 0).expect("abort");
+        assert_eq!(op3.opcode, Opcode::Abort);
+        assert_eq!(op3.len, 3);
+        assert_eq!(op3.operand, Operand::Abort(AbortKind::TableOverflow));
+    }
+
+    #[test]
+    fn decodes_worked_example_binary_add_and_return() {
+        // docs/design/bytecode-v1.md §9: GET_LOCAL 0; GET_LOCAL 1;
+        // BINARY_ADD ty=U64(3), mode=Strict(0); RETURN.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&le16(Opcode::GetLocal.to_u16()));
+        bytes.extend_from_slice(&le32(0));
+        bytes.extend_from_slice(&le16(Opcode::GetLocal.to_u16()));
+        bytes.extend_from_slice(&le32(1));
+        bytes.extend_from_slice(&[0x10, 0x04, 0x03, 0x00]);
+        bytes.extend_from_slice(&[0x00, 0x00]);
+        assert_eq!(bytes.len(), 18);
+
+        let op0 = decode_at(&bytes, 0).expect("get_local 0");
+        assert_eq!(op0.len, 6);
+        assert_eq!(op0.operand, Operand::Local(0));
+        let op1 = decode_at(&bytes, 6).expect("get_local 1");
+        assert_eq!(op1.operand, Operand::Local(1));
+        let op2 = decode_at(&bytes, 12).expect("add");
+        assert_eq!(op2.opcode, Opcode::BinaryAdd);
+        assert_eq!(op2.len, 4);
+        assert_eq!(
+            op2.operand,
+            Operand::BinaryArith {
+                ty: ArithType::U64,
+                mode: ArithMode::Strict
+            }
+        );
+        let op3 = decode_at(&bytes, 16).expect("return");
+        assert_eq!(op3.opcode, Opcode::Return);
+        assert_eq!(op3.len, 2);
+    }
+
+    #[test]
+    fn decodes_unary_abs_and_size_of_align_of() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&le16(Opcode::UnaryAbs.to_u16()));
+        bytes.extend_from_slice(&[7, 2]);
+        bytes.extend_from_slice(&le16(Opcode::SizeOf.to_u16()));
+        bytes.extend_from_slice(&le32(5));
+        let op = decode_at(&bytes, 0).expect("abs");
+        assert_eq!(op.opcode, Opcode::UnaryAbs);
+        assert_eq!(op.len, 4);
+        assert_eq!(
+            op.operand,
+            Operand::UnaryAbs {
+                ty: ArithType::I64,
+                mode: ArithMode::Saturating
+            }
+        );
+        let op2 = decode_at(&bytes, 4).expect("size_of");
+        assert_eq!(op2.opcode, Opcode::SizeOf);
+        assert_eq!(op2.operand, Operand::TypeIndex(5));
+    }
+
+    #[test]
+    fn decodes_switch_arm_table() {
+        // 1 arm with 1 key (5) -> target 36; otherwise -> 40.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&le16(Opcode::Switch.to_u16()));
+        bytes.extend_from_slice(&le16(1)); // n_arms
+        bytes.extend_from_slice(&le16(1)); // n_keys
+        bytes.extend_from_slice(&le64(5)); // key
+        bytes.extend_from_slice(&le32(36)); // arm target
+        bytes.extend_from_slice(&le32(40)); // otherwise target
+        let op = decode_at(&bytes, 0).expect("switch");
+        assert_eq!(op.opcode, Opcode::Switch);
+        assert_eq!(op.len, 22);
+        match &op.operand {
+            Operand::Switch(table) => {
+                assert_eq!(table.arms.len(), 1);
+                assert_eq!(table.arms[0].keys.len(), 1);
+                assert_eq!(table.arms[0].keys[0], 5u64);
+                assert_eq!(table.arms[0].target, 36);
+                assert_eq!(table.otherwise_target, 40);
+            }
+            other => panic!("expected switch, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decodes_place_enc_with_field_projection() {
+        // LOAD with ptr=Local(0), ty=1, nprj=1, Field{variant 0, field 1}.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&le16(Opcode::Load.to_u16()));
+        bytes.push(0u8); // OperandTag::Local
+        bytes.extend_from_slice(&le32(0));
+        bytes.extend_from_slice(&le32(1));
+        bytes.extend_from_slice(&le16(1));
+        bytes.push(0u8); // ProjectionTag::Field
+        bytes.extend_from_slice(&le32(0));
+        bytes.extend_from_slice(&le32(1));
+        let op = decode_at(&bytes, 0).expect("load");
+        assert_eq!(op.opcode, Opcode::Load);
+        assert_eq!(op.len, 22);
+        match &op.operand {
+            Operand::Place(place) => {
+                assert_eq!(place.ptr, OperandRef::Local(0));
+                assert_eq!(place.ty, 1);
+                assert_eq!(place.projections.len(), 1);
+                assert_eq!(
+                    place.projections[0],
+                    Projection::Field { variant: 0, field: 1 }
+                );
+            }
+            other => panic!("expected place, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decodes_element_further_unaligned_projections() {
+        // STORE with ptr=Const(2), ty=3, nprj=3: Element(Local(4)), Further(Const(1)), Unaligned.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&le16(Opcode::Store.to_u16()));
+        bytes.push(1u8); // OperandTag::Const
+        bytes.extend_from_slice(&le32(2));
+        bytes.extend_from_slice(&le32(3));
+        bytes.extend_from_slice(&le16(3));
+        bytes.push(1u8); // Element
+        bytes.push(0u8); // OperandTag::Local
+        bytes.extend_from_slice(&le32(4));
+        bytes.push(2u8); // Further
+        bytes.push(1u8); // OperandTag::Const
+        bytes.extend_from_slice(&le32(1));
+        bytes.push(3u8); // Unaligned
+        let op = decode_at(&bytes, 0).expect("store");
+        assert_eq!(op.opcode, Opcode::Store);
+        let expected_len = 2 + 11 + (1 + 5) + (1 + 5) + 1;
+        assert_eq!(op.len as usize, expected_len);
+        match &op.operand {
+            Operand::Place(place) => {
+                assert_eq!(place.ptr, OperandRef::Const(2));
+                assert_eq!(place.ty, 3);
+                assert_eq!(place.projections.len(), 3);
+                assert_eq!(place.projections[0], Projection::Element(OperandRef::Local(4)));
+                assert_eq!(place.projections[1], Projection::Further(OperandRef::Const(1)));
+                assert_eq!(place.projections[2], Projection::Unaligned);
+            }
+            other => panic!("expected place, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decodes_alloc_storage_construct_extract_call_syscall() {
+        let mut bytes = Vec::new();
+        // ALLOC_STORAGE ty=2, local=1
+        bytes.extend_from_slice(&le16(Opcode::AllocStorage.to_u16()));
+        bytes.extend_from_slice(&le32(2));
+        bytes.extend_from_slice(&le32(1));
+        // CONSTRUCT ty=4, variant=1
+        bytes.extend_from_slice(&le16(Opcode::Construct.to_u16()));
+        bytes.extend_from_slice(&le32(4));
+        bytes.extend_from_slice(&le32(1));
+        // EXTRACT ty=4, variant=1, field=2
+        bytes.extend_from_slice(&le16(Opcode::Extract.to_u16()));
+        bytes.extend_from_slice(&le32(4));
+        bytes.extend_from_slice(&le32(1));
+        bytes.extend_from_slice(&le32(2));
+        // CALL fn_index=9
+        bytes.extend_from_slice(&le16(Opcode::Call.to_u16()));
+        bytes.extend_from_slice(&le32(9));
+        // SYSCALL id=3
+        bytes.extend_from_slice(&le16(Opcode::Syscall.to_u16()));
+        bytes.extend_from_slice(&le16(3));
+
+        let alloc = decode_at(&bytes, 0).expect("alloc");
+        assert_eq!(alloc.opcode, Opcode::AllocStorage);
+        assert_eq!(alloc.len, 10);
+        assert_eq!(alloc.operand, Operand::AllocStorage { ty: 2, local: 1 });
+
+        let construct = decode_at(&bytes, 10).expect("construct");
+        assert_eq!(construct.opcode, Opcode::Construct);
+        assert_eq!(construct.len, 10);
+        assert_eq!(construct.operand, Operand::Construct { ty: 4, variant: 1 });
+
+        let extract = decode_at(&bytes, 20).expect("extract");
+        assert_eq!(extract.opcode, Opcode::Extract);
+        assert_eq!(extract.len, 14);
+        assert_eq!(
+            extract.operand,
+            Operand::Extract {
+                ty: 4,
+                variant: 1,
+                field: 2
+            }
+        );
+
+        let call = decode_at(&bytes, 34).expect("call");
+        assert_eq!(call.opcode, Opcode::Call);
+        assert_eq!(call.len, 6);
+        assert_eq!(call.operand, Operand::Call(9));
+
+        let syscall = decode_at(&bytes, 40).expect("syscall");
+        assert_eq!(syscall.opcode, Opcode::Syscall);
+        assert_eq!(syscall.len, 4);
+        assert_eq!(syscall.operand, Operand::Syscall(3));
+    }
+
+    #[test]
+    fn decodes_casts() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&le16(Opcode::TruncatingCast.to_u16()));
+        bytes.extend_from_slice(&le32(1));
+        bytes.extend_from_slice(&le32(2));
+        let op = decode_at(&bytes, 0).expect("cast");
+        assert_eq!(op.opcode, Opcode::TruncatingCast);
+        assert_eq!(op.len, 10);
+        assert_eq!(op.operand, Operand::Cast { from_ty: 1, to_ty: 2 });
+    }
+
+    #[test]
+    fn rejects_unassigned_opcodes_with_bad_opcode() {
+        for raw in [0x0008u16, 0x00FF, 0x0105, 0x0701, 0x0801, 0x0900, 0xFFFF] {
+            let bytes = raw.to_le_bytes();
+            match decode_at(&bytes, 0) {
+                Err(err) => assert_eq!(err.code(), ErrorCode::BadOpcode),
+                Ok(op) => panic!("unexpected decode of {:?}", op),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_and_bad_operand_bytes() {
+        // Opcode only, missing the u32 target.
+        let bytes = le16(Opcode::Jump.to_u16());
+        match decode_at(&bytes, 0) {
+            Err(err) => assert_eq!(err.code(), ErrorCode::BadCode),
+            Ok(op) => panic!("unexpected decode of {:?}", op),
+        }
+        // Invalid OperandTag 2 in a PlaceEnc.
+        let mut bad_tag = Vec::new();
+        bad_tag.extend_from_slice(&le16(Opcode::Load.to_u16()));
+        bad_tag.push(2u8);
+        bad_tag.extend_from_slice(&le32(0));
+        bad_tag.extend_from_slice(&le32(0));
+        bad_tag.extend_from_slice(&le16(0));
+        match decode_at(&bad_tag, 0) {
+            Err(err) => assert_eq!(err.code(), ErrorCode::BadOpcode),
+            Ok(op) => panic!("unexpected decode of {:?}", op),
+        }
+        // Invalid ArithType 8.
+        let bad_ty = [0x10, 0x04, 0x08, 0x00];
+        match decode_at(&bad_ty, 0) {
+            Err(err) => assert_eq!(err.code(), ErrorCode::BadOpcode),
+            Ok(op) => panic!("unexpected decode of {:?}", op),
+        }
+        // Invalid AbortKind 5.
+        let bad_abort = [0x06, 0x00, 0x05];
+        match decode_at(&bad_abort, 0) {
+            Err(err) => assert_eq!(err.code(), ErrorCode::BadOpcode),
+            Ok(op) => panic!("unexpected decode of {:?}", op),
+        }
+        // Offset past the end.
+        match decode_at(&[0x00, 0x00], 2) {
+            Err(err) => assert_eq!(err.code(), ErrorCode::BadCode),
+            Ok(op) => panic!("unexpected decode of {:?}", op),
+        }
+    }
+}

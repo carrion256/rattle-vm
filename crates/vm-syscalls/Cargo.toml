@@ -1,0 +1,12 @@
+[package]
+name = "vm-syscalls"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Syscall ABI v1 host boundary for rattle-vm: SyscallHandler trait, ID helpers, gas-cost helpers."
+
+[dependencies]
+vm-types = { path = "../vm-types" }
+vm-spec = { path = "../vm-spec" }
+vm-memory = { path = "../vm-memory" }
+vm-gas = { path = "../vm-gas" }
