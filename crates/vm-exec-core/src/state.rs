@@ -214,11 +214,7 @@ impl VmState {
     /// Traps `StackOverflow` (200) if the entry frame does not fit the Stack
     /// region; `BadFunctionTable` (110) for an out-of-range entry index;
     /// `BadLayout` (109) for a local type index out of range.
-    pub fn new(
-        program: Program,
-        entry_fn: u32,
-        layout: MemoryLayout,
-    ) -> Result<Self, VmError> {
+    pub fn new(program: Program, entry_fn: u32, layout: MemoryLayout) -> Result<Self, VmError> {
         let function = program
             .function(entry_fn)
             .ok_or(ErrorCode::BadFunctionTable)?;
@@ -272,12 +268,13 @@ impl VmState {
 }
 
 /// Bytes a frame occupies in the `Stack` region (multiple of 8):
-/// `align_up(local_bytes + temp_bytes, 8)`. Aggregate local storage and the
-/// frame temp block live here; operand slots live on `VmState`/`Frame`
-/// vectors (`docs/design/interpreter.md` §Value stack and locals).
+/// `align_up(local_bytes + temp_bytes + max_stack * 8, 8)`. Operand slots
+/// physically live in vectors, but still reserve their logical guest Stack
+/// capacity (bytecode-v1 §4.2), independent of the storage strategy.
 pub fn frame_bytes_for(function: &FunctionInfo) -> u32 {
     let total = (function.local_bytes as u64)
         .saturating_add(function.temp_bytes as u64)
+        .saturating_add((function.max_stack as u64) * 8)
         .saturating_add(7);
     let aligned = total & !7u64;
     if aligned > u32::MAX as u64 {

@@ -26,13 +26,9 @@ use vm_spec::error::ErrorCode;
 use vm_spec::limits::{
     MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ARMS_V1, MAX_SWITCH_KEYS_PER_ARM_V1,
 };
-use vm_spec::opcodes::{
-    AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag,
-};
+use vm_spec::opcodes::{AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag};
 
-use crate::op::{
-    DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchArm, SwitchTable,
-};
+use crate::op::{DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchArm, SwitchTable};
 use crate::state::VmError;
 
 /// Bounds-checked little-endian cursor over an instruction stream.
@@ -508,7 +504,10 @@ mod tests {
                 assert_eq!(place.projections.len(), 1);
                 assert_eq!(
                     place.projections[0],
-                    Projection::Field { variant: 0, field: 1 }
+                    Projection::Field {
+                        variant: 0,
+                        field: 1
+                    }
                 );
             }
             other => panic!("expected place, got {:?}", other),
@@ -540,8 +539,14 @@ mod tests {
                 assert_eq!(place.ptr, OperandRef::Const(2));
                 assert_eq!(place.ty, 3);
                 assert_eq!(place.projections.len(), 3);
-                assert_eq!(place.projections[0], Projection::Element(OperandRef::Local(4)));
-                assert_eq!(place.projections[1], Projection::Further(OperandRef::Const(1)));
+                assert_eq!(
+                    place.projections[0],
+                    Projection::Element(OperandRef::Local(4))
+                );
+                assert_eq!(
+                    place.projections[1],
+                    Projection::Further(OperandRef::Const(1))
+                );
                 assert_eq!(place.projections[2], Projection::Unaligned);
             }
             other => panic!("expected place, got {:?}", other),
@@ -613,7 +618,13 @@ mod tests {
         let op = decode_at(&bytes, 0).expect("cast");
         assert_eq!(op.opcode, Opcode::TruncatingCast);
         assert_eq!(op.len, 10);
-        assert_eq!(op.operand, Operand::Cast { from_ty: 1, to_ty: 2 });
+        assert_eq!(
+            op.operand,
+            Operand::Cast {
+                from_ty: 1,
+                to_ty: 2
+            }
+        );
     }
 
     #[test]

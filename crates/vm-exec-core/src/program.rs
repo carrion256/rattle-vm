@@ -81,7 +81,8 @@ impl TypeInfo {
 
     /// True for signed `Int` types (`flags` bit 0).
     pub fn is_signed_int(&self) -> bool {
-        matches!(self.kind, TypeKind::Int) && (self.flags & vm_spec::bytecode::TYPE_FLAG_SIGNED) != 0
+        matches!(self.kind, TypeKind::Int)
+            && (self.flags & vm_spec::bytecode::TYPE_FLAG_SIGNED) != 0
     }
 }
 
@@ -183,18 +184,18 @@ impl Program {
     /// time).
     pub fn parse(container: &[u8]) -> Result<Self, ErrorCode> {
         let (_header, entries) = bytecode::parse_container(container)?;
-        let functions_bytes =
-            section_slice(container, &entries, SectionTag::Functions).ok_or(ErrorCode::MissingSection)?;
-        let types_bytes =
-            section_slice(container, &entries, SectionTag::Types).ok_or(ErrorCode::MissingSection)?;
-        let consts_bytes =
-            section_slice(container, &entries, SectionTag::Consts).ok_or(ErrorCode::MissingSection)?;
-        let statics_bytes =
-            section_slice(container, &entries, SectionTag::Statics).ok_or(ErrorCode::MissingSection)?;
-        let code_bytes =
-            section_slice(container, &entries, SectionTag::Code).ok_or(ErrorCode::MissingSection)?;
-        let subset_bytes =
-            section_slice(container, &entries, SectionTag::Subset).ok_or(ErrorCode::MissingSection)?;
+        let functions_bytes = section_slice(container, &entries, SectionTag::Functions)
+            .ok_or(ErrorCode::MissingSection)?;
+        let types_bytes = section_slice(container, &entries, SectionTag::Types)
+            .ok_or(ErrorCode::MissingSection)?;
+        let consts_bytes = section_slice(container, &entries, SectionTag::Consts)
+            .ok_or(ErrorCode::MissingSection)?;
+        let statics_bytes = section_slice(container, &entries, SectionTag::Statics)
+            .ok_or(ErrorCode::MissingSection)?;
+        let code_bytes = section_slice(container, &entries, SectionTag::Code)
+            .ok_or(ErrorCode::MissingSection)?;
+        let subset_bytes = section_slice(container, &entries, SectionTag::Subset)
+            .ok_or(ErrorCode::MissingSection)?;
         SubsetInfoV1::parse_valid(subset_bytes)?;
 
         let limits = ResourceLimits::default();
@@ -251,7 +252,10 @@ impl<'a> Reader<'a> {
     }
 
     fn u8(&mut self) -> Result<u8, ErrorCode> {
-        let byte = *self.data.get(self.pos).ok_or(ErrorCode::MalformedContainer)?;
+        let byte = *self
+            .data
+            .get(self.pos)
+            .ok_or(ErrorCode::MalformedContainer)?;
         self.pos += 1;
         Ok(byte)
     }
@@ -277,7 +281,10 @@ impl<'a> Reader<'a> {
 
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], ErrorCode> {
         let data: &'a [u8] = self.data;
-        let end = self.pos.checked_add(n).ok_or(ErrorCode::MalformedContainer)?;
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(ErrorCode::MalformedContainer)?;
         let slice = data
             .get(self.pos..end)
             .ok_or(ErrorCode::MalformedContainer)?;
