@@ -17,7 +17,10 @@ Single linear guest memory for **rattle-vm v1** (`#![no_std]`,
   writes → `AccessViolation` 304).
 - All accesses are bounds- and permission-checked, returning `3xx`
   `vm_spec::ErrorCode`s (`OutOfRegion` 300, `BadAddress` 302, `OutOfBounds`
-  303, `AccessViolation` 304). Scalar reads/writes are little-endian.
+  303, `AccessViolation` 304). Scalar reads/writes are little-endian. A
+  zero-length access performs no memory access and never faults: the address
+  is not validated against memory/regions (it may be arbitrary, at/past
+  `len()`), and no bytes or warm/dirty bits are touched.
 - Warm/dirty state is two bit vectors indexed by logical page
   (`logical_page(addr) = addr / 4096`). They are **pricing bookkeeping only**:
   the overlay never changes whether an access succeeds (no guard pages, no

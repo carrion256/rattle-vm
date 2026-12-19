@@ -928,10 +928,12 @@ remaining proposals must not be read as existing APIs.
    each index `< function_count` (validated at install).
 9. **Warm-set-at-entry is part of the host trace `H`** (§12 item 9), and
    memory-page warm/cold is a pricing overlay only.
-10. **Allocation of zero-length accesses** and **alignment of `ADDRESS_OF`**
-    rules should be pinned (bytecode-v1 §6.1 already says `ADDRESS_OF` skips
-    region/permission; zero-size semantics are not stated) — see security-review
-    §A.14.
+10. **Zero-length accesses and `ADDRESS_OF`** (resolved; security-review J.9):
+    `len == 0` / size-0 `LOAD`/`STORE` performs no memory access and no
+    alignment/region/bounds/permission fault (place pointer/overflow checks
+    still trap `BadAddress`); `ADDRESS_OF` returns the computed `u32` even if
+    unaligned/unmapped. Pinned in bytecode-v1 §6.1–§6.3, memory-model §3, and
+    security-review §A.14/§D.2.
 11. **Doc-location note:** the open-questions file is `docs/open-questions.md`
     (not `docs/design/open-questions.md`); references in this repo should use
     that path.

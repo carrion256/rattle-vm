@@ -34,8 +34,10 @@
 //!
 //! Bounds and permission checks return `vm_spec::ErrorCode` values in the
 //! `3xx` range: `OutOfRegion` (300), `BadAddress` (302), `OutOfBounds` (303),
-//! `AccessViolation` (304). The optional [`BumpArena`] returns `HeapOverflow`
-//! (201) when its range is exhausted.
+//! `AccessViolation` (304). Zero-length accesses perform no memory access and
+//! never fault (no region/permission/bounds check; the address may be
+//! arbitrary, including at/past the end of memory). The optional [`BumpArena`]
+//! returns `HeapOverflow` (201) when its range is exhausted.
 //!
 //! Loader ordering: [`LinearMemory::copy_into`] enforces write permission, so
 //! copy the bytecode image and static initializers into memory (default
@@ -206,10 +208,10 @@ impl LinearMemory {
     /// Assign `region` to every logical page intersecting `[addr, addr + len)`.
     ///
     /// Bounds are checked as a `3xx` memory fault; with `len == 0` this is a
-    /// no-op returning `Ok(())` if `addr <= len()`. Because the table is
-    /// page-granular, a range covering part of a page assigns the whole page
-    /// (v1 callers align regions to 4 KiB boundaries per CONVENTIONS §4).
-    /// On error no entry is changed.
+    /// no-op (no memory access and no bounds/region fault, even for an
+    /// arbitrary `addr`). Because the table is page-granular, a range covering
+    /// part of a page assigns the whole page (v1 callers align regions to
+    /// 4 KiB boundaries per CONVENTIONS §4). On error no entry is changed.
     pub fn set_region(
         &mut self,
         addr: GuestAddr,
@@ -297,7 +299,8 @@ impl LinearMemory {
     /// Checked read-only slice of `len` bytes at `addr`.
     ///
     /// Requires `[addr, addr + len)` to lie inside the memory and every page
-    /// it touches to permit reads (all v1 regions do).
+    /// it touches to permit reads (all v1 regions do). A zero-length slice is
+    /// always `Ok(&[])`: it performs no memory access and never faults.
     pub fn slice(&self, addr: GuestAddr, len: usize) -> Result<&[u8], ErrorCode> {
         let range = self.checked_range(addr, len)?;
         self.check_range(&range, false)?;
@@ -308,7 +311,9 @@ impl LinearMemory {
     ///
     /// Requires `[addr, addr + len)` to lie inside the memory and every page
     /// it touches to be writable (`Heap` or `Stack`); a write into
-    /// `Executable`/`ReadOnly` fails with `AccessViolation` (304).
+    /// `Executable`/`ReadOnly` fails with `AccessViolation` (304). A
+    /// zero-length slice is always `Ok(&mut [])` and does not check region or
+    /// permission.
     pub fn slice_mut(&mut self, addr: GuestAddr, len: usize) -> Result<&mut [u8], ErrorCode> {
         let range = self.checked_range(addr, len)?;
         self.check_range(&range, true)?;
@@ -401,28 +406,25 @@ impl LinearMemory {
 
     /// Validate `[addr, addr + len)` and return its byte range.
     ///
-    /// Deterministic fault order: 32-bit address arithmetic overflow
-    /// (`BadAddress` 302), start at/after the end of memory (`OutOfRegion` 300),
-    /// or the access extending past the end of memory (`OutOfBounds` 303).
+    /// Deterministic fault order for nonzero accesses: 32-bit address
+    /// arithmetic overflow (`BadAddress` 302), start at/after the end of
+    /// memory (`OutOfRegion` 300), or the access extending past the end of
+    /// memory (`OutOfBounds` 303). A zero-length access performs no memory
+    /// access and never faults: the address is not checked against memory or
+    /// regions (even an arbitrary/past-end `addr` yields an empty range).
     fn checked_range(&self, addr: GuestAddr, len: usize) -> Result<Range<usize>, ErrorCode> {
         let start = addr as u64;
-        let end = start
-            .checked_add(len as u64)
-            .ok_or(ErrorCode::BadAddress)?;
+        let end = start.checked_add(len as u64).ok_or(ErrorCode::BadAddress)?;
         // The guest address space is 32-bit: an access range must end at or
         // before 2^32 (the byte at address u32::MAX is the last guest byte).
         let address_space_end = (u32::MAX as u64) + 1;
         if end > address_space_end {
             return Err(ErrorCode::BadAddress);
         }
-        let mem_len = self.data.len() as u64;
         if len == 0 {
-            if start > mem_len {
-                return Err(ErrorCode::OutOfRegion);
-            }
-            let at = start as usize;
-            return Ok(at..at);
+            return Ok(0..0);
         }
+        let mem_len = self.data.len() as u64;
         if start >= mem_len {
             return Err(ErrorCode::OutOfRegion);
         }
@@ -704,6 +706,14 @@ mod tests {
         assert!(memory.read_u8(0).is_ok());
         assert!(memory.read_u8(4096).is_ok());
         assert!(memory.write_u8(8192, 7).is_ok());
+        // Zero-length accesses never fault, even on read-only or unmapped
+        // addresses.
+        assert!(memory.slice_mut(0, 0).is_ok());
+        assert!(memory.slice_mut(4096, 0).is_ok());
+        assert!(memory.slice_mut(u32::MAX, 0).is_ok());
+        memory
+            .copy_into(0, b"")
+            .expect("zero-length copy to Executable");
 
         assert_eq!(memory.write_u8(0, 1), Err(ErrorCode::AccessViolation));
         assert_eq!(memory.write_u8(4096, 1), Err(ErrorCode::AccessViolation));
@@ -728,6 +738,56 @@ mod tests {
             Err(ErrorCode::OutOfBounds)
         );
         assert_eq!(memory.page_region(8192), Some(PageRegion::Stack));
+    }
+
+    #[test]
+    fn address_zero_is_executable_readable_and_write_rejected() {
+        let mut memory = LinearMemory::new(4096);
+        memory.write_u32(0, 0x1122_3344).expect("preload");
+        memory
+            .set_region(0, 4096, PageRegion::Executable)
+            .expect("exec");
+        assert_eq!(memory.page_region(0), Some(PageRegion::Executable));
+        assert_eq!(memory.read_u32(0), Ok(0x1122_3344));
+        assert_eq!(
+            memory.slice(0, 4).expect("aligned read at 0"),
+            &[0x44, 0x33, 0x22, 0x11]
+        );
+        assert_eq!(memory.write_u32(0, 0), Err(ErrorCode::AccessViolation));
+        assert_eq!(memory.write_u8(0, 0), Err(ErrorCode::AccessViolation));
+        assert_eq!(memory.copy_into(0, b"x"), Err(ErrorCode::AccessViolation));
+        assert_eq!(
+            memory.slice_mut(0, 1).unwrap_err(),
+            ErrorCode::AccessViolation
+        );
+    }
+
+    #[test]
+    fn zero_size_accesses_never_mark_or_fault() {
+        let mut memory = LinearMemory::new(4096);
+        memory.write_u8(0, 0xAA).expect("preload");
+        memory
+            .set_region(0, 4096, PageRegion::Executable)
+            .expect("exec");
+        for addr in [0u32, 4096, 4097, u32::MAX] {
+            assert!(memory.slice(addr, 0).expect("slice").is_empty());
+            assert!(memory.slice_mut(addr, 0).expect("slice_mut").is_empty());
+            let read = memory.record_read(addr, 0).expect("record_read");
+            assert!(!read.is_cold);
+            assert!(!read.crosses_page_boundary);
+            assert_eq!(read.newly_touched_pages, 0);
+            assert_eq!(read.newly_dirty_pages, 0);
+            let write = memory.record_write(addr, 0).expect("record_write");
+            assert!(!write.is_cold);
+            assert!(!write.crosses_page_boundary);
+            assert_eq!(write.newly_touched_pages, 0);
+            assert_eq!(write.newly_dirty_pages, 0);
+            memory.mark_range_warm(addr, 0).expect("mark_range_warm");
+            memory.copy_into(addr, b"").expect("empty copy");
+        }
+        assert_eq!(memory.read_u8(0), Ok(0xAA));
+        assert!(!memory.is_warm(0));
+        assert!(!memory.is_dirty(0));
     }
 
     #[test]
@@ -767,11 +827,22 @@ mod tests {
         assert_eq!(memory.write_u64(4093, 0), Err(ErrorCode::OutOfBounds));
         assert_eq!(memory.write_u8(4096, 0), Err(ErrorCode::OutOfRegion));
 
-        // Zero-length access at the end of memory is allowed; past the end is
-        // out of region.
+        // Zero-length access is a no-op: no memory access and no bounds or
+        // region fault, at address 0, at memory end, or past it.
+        assert!(memory.slice(0, 0).expect("empty at 0").is_empty());
         assert!(memory.slice(4096, 0).expect("empty end").is_empty());
-        assert_eq!(memory.slice(4097, 0), Err(ErrorCode::OutOfRegion));
+        assert!(memory.slice(4097, 0).expect("empty past end").is_empty());
+        assert!(memory
+            .slice(u32::MAX, 0)
+            .expect("empty arbitrary address")
+            .is_empty());
 
+        // Nonzero accesses at/past memory end still fault as documented.
+        assert_eq!(memory.slice(4096, 1), Err(ErrorCode::OutOfRegion));
+        assert_eq!(
+            memory.slice_mut(4096, 1).unwrap_err(),
+            ErrorCode::OutOfRegion
+        );
         // Huge length must fail deterministically, never panic.
         assert_eq!(memory.slice(0, usize::MAX), Err(ErrorCode::BadAddress));
         assert_eq!(memory.slice_mut(0, 5000).unwrap_err(), ErrorCode::OutOfBounds);

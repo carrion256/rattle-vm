@@ -13,7 +13,8 @@ Decode + execute one `.rvm` v1 instruction per call (`docs/design/interpreter.md
   call-frame stack `Vec<Frame>` (guest calls never use wasm recursion, Q9), guest
   frame/arena bookkeeping and the loaded `Program` metadata.
 - `step(state, memory, syscalls, gas, schedule)` fetches/decodes at `state.pc`, charges
-  `schedule.opcode(op)` **before** executing, then dispatches. Returns `StepOutcome::Continue`
+  opcode base + `predecode_per_byte × encoded_instruction_len` (gas-v1 §3.1)
+  **before** executing, then dispatches. Returns `StepOutcome::Continue`
   or `StepOutcome::Halted(ExitReason::Return(value))`; traps and faults are `VmError`.
 - `Program::parse(&container)` is the minimal `.rvm` loader used by `vm-interp`
   (header/directory via `vm_spec::bytecode`, `FUNCTIONS`/`TYPES`/`CONSTS`/`STATICS`/`CODE`/
@@ -21,9 +22,11 @@ Decode + execute one `.rvm` v1 instruction per call (`docs/design/interpreter.md
 
 Real, tested semantics: `RETURN`, `JUMP`, `JUMP_IF_ZERO`, `EXIT` (alias of `JUMP`), `LABEL`,
 `PUSH_CONST`, `PUSH_STATIC`, `POP`, `DUP`, `SWAP`, `GET_LOCAL`, `SET_LOCAL` (scalar and
-aggregate), all 0x04xx unary/binary integer ops except `BIT_DEPOSIT`/`BIT_EXTRACT`/
-`CARRYLESS_MUL`, `SIZE_OF`, `ALIGN_OF`, `ABORT`/`UNREACHABLE` traps, and `SYSCALL` wiring.
-`todo!("SPEC: ...")` stubs: `SWITCH`, `CALL`, `LOAD`/`STORE`/`ADDRESS_OF`/`VARIANT_AT`,
+aggregate), `LOAD`/`STORE`/`ADDRESS_OF` (place projections, alignment/region/permission
+faults, zero-size and address-0 rules, aggregate copy), all 0x04xx unary/binary integer
+ops except `BIT_DEPOSIT`/`BIT_EXTRACT`/`CARRYLESS_MUL`, `SIZE_OF`, `ALIGN_OF`,
+`ABORT`/`UNREACHABLE` traps, and `SYSCALL` wiring.
+`todo!("SPEC: ...")` stubs: `SWITCH`, `CALL`, `VARIANT_AT`,
 `ALLOC_STORAGE`/`FREE_STORAGE`, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`, the four casts.
 
 What is trusted here: the interpreter step is trusted to implement the VM semantics (the

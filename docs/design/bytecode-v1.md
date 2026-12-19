@@ -81,7 +81,9 @@ MIR rvalues never nest (their operands are `Operand` = `Copy(Local)` or
 - An instruction is a `u16` opcode followed by inline operands. Operand widths
   are fixed per opcode (documented in §5); **no LEB128 is used in v1** (future
   versions may use canonical unsigned LEB128 — overlong encodings would be
-  invalid). Instructions are variable-length overall because operands vary.
+  invalid). Fixed-width operands deliberately simplify decoding and proofs;
+  compact operands/LEB are a **bytecode-v2 candidate**, gated on measured
+  compute-loop costs and encoded size, not a v1 change. Instructions are variable-length overall because operands vary.
 - Value slots are 64-bit (`u64` LE when in data sections); `TYPES`/`FUNCTIONS`/
   `CONSTS` indices are `u32`.
 - **Branch targets are `u32` byte offsets relative to the start of the
@@ -321,8 +323,9 @@ A flat concatenation of instruction streams in function-index order; the
 `FUNCTIONS` entries slice it (`code_offset`, `code_len`). There are no
 relocations and no per-function headers inside `CODE`. Validation decodes every
 slice completely: opcodes assigned, operands in bounds, operand tags valid,
-indices/type indices valid, branch targets on instruction boundaries, final
-instruction a terminator, no trailing bytes.
+indices/type indices valid, final instruction a terminator, no trailing bytes.
+Current target-boundary checks cover reachable instructions only; checking
+unreachable branch targets remains pending (`vm-validate/src/code.rs`).
 
 ### 3.8 `SUBSET` section (tag 6)
 
@@ -349,11 +352,13 @@ fixed LE header (`schema_version`, `abi_version`, `mir_encoding`,
 `translator_version`, `proof_status: u8`, 3 reserved zero bytes), then
 length-prefixed `u16` strings `profile_id`, `gas_schedule_id`, `rattle_commit`,
 then `bytecode_hash: [u8;32]`, then `entry_points: u32 count + count*u32`. See
-`manifest.rs` for the exact table. `bytecode_hash` is blake3 over the canonical
-container **without the MANIFEST section** (header + directory for tags 1..=6 +
-sections, truncated after `SUBSET`), avoiding self-reference. The deploy
-pipeline may attach the manifest externally instead; an embedded manifest is
-checked for equality with the hashed container.
+`manifest.rs` for the exact table. `bytecode_hash` is
+`blake3(vm_validate::canonical_hash_bytes(bytecode))`: the reconstructed
+canonical container **without MANIFEST**, with a six-entry directory, avoiding
+self-reference (not a raw-file hash or simple truncation). The deploy pipeline
+may attach the manifest externally instead. `validate()` checks embedded
+manifest structure only; deploy tooling must supply the canonical digest to
+`validate_manifest_for_program` to check equality.
 
 ---
 
@@ -361,10 +366,11 @@ checked for equality with the hashed container.
 
 ### 4.1 Slot stack (operand stack)
 
-Each function frame has an operand stack of 64-bit slots, stored in guest
-memory in the Stack region at frame offset `local_bytes + temp_bytes`, growing
-upward from slot 0 (`slot_address = frame_base + local_bytes + temp_bytes + 8 *
-depth`). `max_stack` from `FUNCTIONS` is the validated maximum depth; pushing
+Each function frame has an operand stack of 64-bit slots and reserves
+`max_stack * 8` guest Stack bytes at frame offset `local_bytes + temp_bytes`.
+The current interpreter stores slots in owned Vecs, not guest-addressable
+memory; this must not change the logical frame-size/resource rule.
+`max_stack` from `FUNCTIONS` bounds the validated reachable depth; pushing
 when `depth == max_stack` traps `StackOverflow` (200). A frame starts with depth
 0. `pops` remove the top `N` slots; instructions with two operands pop right
 (top) then left.
@@ -377,7 +383,7 @@ Stack region (size <= limits.max_stack_bytes, frames allocated upward from base)
   +0                  local storage, `local_bytes` bytes
                       local i lives at frame_base + local.offset (8-aligned)
   +local_bytes        temp block, `temp_bytes` bytes (8-aligned start)
-  +local_bytes+temp_bytes  operand stack, `max_stack * 8` bytes
+  +local_bytes+temp_bytes  logical operand-stack reservation, `max_stack * 8` bytes
 frame_bytes = local_bytes + temp_bytes + max_stack * 8   (all multiples of 8)
 ```
 
@@ -418,12 +424,15 @@ the frame's storage mark stack (capacity `max_storage_depth`; overflow
 `StackOverflow` 200), and stores the block address as a slot into `local`
 (which is a scalar pointer/`u32` local). Allocation past
 `limits.max_heap_bytes` traps `HeapOverflow` (201). `FREE_STORAGE` pops the most
-recent mark and restores the arena bump pointer. Validation checks the code
-maintains LIFO balance (the lowerer emits matching frees on every path that
-leaves a `WithStorage` body, see §8.4). On function return/trap, the frame's
+recent mark and restores the arena bump pointer. Validation **must** check LIFO
+balance, but this check is unimplemented (including merges/underflow). The
+planned lowerer emits matching frees on every path leaving `WithStorage` (§8.4). On function return/trap, the frame's
 `heap_mark` restores the arena to its state at call entry.
 
 ### 4.5 Call/return marshalling
+
+Required protocol; `CALL` and aggregate-return copying, arena restoration and
+frame reclamation remain unfinished (`interpreter.md` §4).
 
 - `CALL fn_index`: pop `param_count` argument slots (top = last argument).
   Allocate callee frame (locals zeroed). For each parameter local
@@ -459,9 +468,9 @@ Stack column is `pops -> pushes`.
 | `0x0006` | `ABORT` | `kind: u8` | 0 -> 0 | `Abort(AbortKind)` 0=UserAbort, 1=StackOverflow, 2=HeapOverflow, 3=TypeOverflow, 4=TableOverflow → trap 204/200/201/202/203 |
 | `0x0007` | `UNREACHABLE` | — | 0 -> 0 | `Unreachable` → trap 205 |
 
-`SWITCH` test values are canonical slots; the lowerer canonicalizes each key to
-the operand's integer width (zero-extended bit pattern, key < 2^64 in v1).
-Keys with high 128-bit parts (from MIR `u128` keys) are rejected in v1.
+`SWITCH` test values are canonical slots; accepted keys are preserved by
+`u64::try_from`, never narrowed to the test width. Out-of-width keys cannot
+match a canonical narrower slot. Keys with high 128-bit parts are rejected.
 
 ### 5.2 `0x01xx` — stack / const / exchange
 
@@ -486,7 +495,7 @@ Keys with high 128-bit parts (from MIR `u128` keys) are rejected in v1.
 |---|---|---|---|---|
 | `0x0300` | `LOAD` | `PlaceEnc` | 0 -> 1 | `Load(Place)`: read scalar or copy aggregate into temp block |
 | `0x0301` | `STORE` | `PlaceEnc` | 1 -> 0 | `Store(Place, Operand)`: pop value; write scalar bytes or copy aggregate bytes from popped pointer |
-| `0x0302` | `ADDRESS_OF` | `PlaceEnc` | 0 -> 1 | `AddressOf(Place)`: push computed address (no access/region check) |
+| `0x0302` | `ADDRESS_OF` | `PlaceEnc` | 0 -> 1 | `AddressOf(Place)`: push computed address (projections + 32-bit overflow check only; no alignment/region/bounds/permission check) |
 | `0x0303` | `VARIANT_AT` | `PlaceEnc` | 0 -> 1 | `VariantAt(Place)`: read enum discriminant at place (final type must be Enum) |
 | `0x0304` | `ALLOC_STORAGE` | `ty: u32, local: u32` | 0 -> 0 | `WithStorage(Local, Ty, body)` begin |
 | `0x0305` | `FREE_STORAGE` | — | 0 -> 0 | `WithStorage` end (or before `Exit` leaving body) |
@@ -584,24 +593,40 @@ prefix is invalid (`BadOpcode`). Numbers are never reused.
 1. Read `ptr` operand (`OperandRef`): `Local` → slot word (aggregate local
    invalid; validator checks pointer/`u32`-compatible operand); `Const` → const
    slot word. If value > `u32::MAX` → `BadAddress` (302). `addr = value as u32`.
-2. `cur_ty = ty`. For each projection:
+   `Executable.base = 0`, so guest address 0 is a mapped `Executable` address
+   (the first bytecode byte), not a null pointer: an aligned `LOAD` at 0 reads
+   bytecode bytes, while a `STORE` at 0 runs the normal checks and traps
+   `AccessViolation` (304) because `Executable` is read-only.
+2. `cur_ty = ty`; `TYPES[cur_ty]` must exist (else `BadLayout` 109). For each
+   projection:
    - **Field(variant, field)**: `TYPES[cur_ty]` must be `Record` (requires
      `variant == 0`) or `Enum` (`variant < variant_count`). Let `f` be the
      selected field. `addr = checked_add_u32(addr, f.offset)` (overflow →
      `BadAddress`); `cur_ty = f.ty`.
-   - **Element(index)**: read `index` operand as slot → usize value. Require
+   - **Element(index)**: read `index` operand as slot → `u64` value. Require
      `TYPES[cur_ty]` is `Array`, `index <= u32::MAX`, `index < count` (else
      `OutOfBounds` 303). `delta = index * elem_stride` computed in `u64`; if
      `addr + delta > u32::MAX` → `BadAddress`. `addr += delta`; `cur_ty =
      elem_ty`.
    - **Further(n)**: read `n` operand as slot. Require `TYPES[cur_ty]` any
-     sized type. `delta = n * TYPES[cur_ty].size` in `u64`; if
-     `addr + delta > u32::MAX` → `BadAddress`; `addr += delta`; `cur_ty`
-     unchanged.
+     sized type (`size > 0`, else `OutOfBounds` 303). `delta = n *
+     TYPES[cur_ty].size` in `u64`; if `addr + delta > u32::MAX` → `BadAddress`;
+     `addr += delta`; `cur_ty` unchanged.
    - **Unaligned**: set `unaligned = true`.
+   A projection that does not match `TYPES[cur_ty]`, or whose variant/field/
+   element is out of range, traps `OutOfBounds` (303) (e.g. `Record` with
+   `variant != 0`, or `field` past the selected field list).
 3. Result is `(addr, cur_ty, unaligned)`.
 
-Access checks for `LOAD`/`STORE`/`VARIANT_AT` (order is deterministic):
+Zero-size rule: for `LOAD`/`STORE` whose final `TYPES[cur_ty].size == 0`
+(`Unit`, empty `Record`, etc.), the access-check steps below are skipped: the
+instruction performs no memory access and no alignment, region, bounds, or
+permission check, no page-overlay charge (`gas-v1` §3.3), and no warm/dirty
+change. Place evaluation above still runs, so a pointer slot above `u32::MAX` or
+projection address overflow still traps `BadAddress` (302) and invalid
+projections still trap `OutOfBounds` (303).
+
+Access checks for nonzero `LOAD`/`STORE`/`VARIANT_AT` (order is deterministic):
 
 1. If `!unaligned` and `addr % TYPES[cur_ty].align != 0` → `UnalignedAccess`
    (301).
@@ -614,27 +639,37 @@ Access checks for `LOAD`/`STORE`/`VARIANT_AT` (order is deterministic):
    `Heap`, `Stack`); `STORE` requires writable (`Heap`, `Stack`; writing
    `ReadOnly`/`Executable` → `AccessViolation` 304).
 
-`ADDRESS_OF` performs only step 1–2 projections and the 32-bit overflow check;
-it does not check alignment/region/permission (no access happens).
+`ADDRESS_OF` performs place evaluation only (step 1–2 projections and the
+32-bit overflow checks; projection errors rejected as above); it does not
+check alignment, region, bounds, or permission on the resulting address and
+returns the computed `u32` address even if it is unaligned or unmapped
+(including 0).
 
 ### 6.2 `LOAD`
 
-- Final `cur_ty` scalar/`Unit`: `Unit` pushes 0 without memory access (size 0);
-  otherwise read `size` bytes LE from `addr`; push canonical slot: `Bool` reads
-  1 byte (0/1), `Int` reads `size` bytes with upper bits zero-extended, `Ref`
-  reads 4 bytes zero-extended.
-- Final `cur_ty` aggregate: check region/bounds/alignment for `size` bytes,
-  copy them into the frame temp block, push temp address (u32 zero-extended).
+- Zero-size final type (`size == 0`): no memory access or access check; `Unit`
+  pushes 0, and an aggregate (`Record`/`Enum`/`Array`) pushes the frame
+  temp-block address (`frame_base + local_bytes`, u32 zero-extended) after a
+  0-byte copy.
+- Nonzero scalar/`Unit`: read `size` bytes LE from `addr`; push canonical slot:
+  `Bool` reads 1 byte (0/1), `Int` reads `size` bytes with upper bits
+  zero-extended, `Ref` reads 4 bytes zero-extended.
+- Nonzero aggregate: check region/bounds/alignment for `size` bytes, copy them
+  into the frame temp block, push temp address (u32 zero-extended).
 
 ### 6.3 `STORE`
 
-Pops value slot first. Scalar/`Unit`: `Unit` writes nothing; `Bool` writes 1
-byte (`slot & 1`? validated values are 0/1; write the low byte), `Int` writes
-the low `size` bytes of the slot, `Ref` writes low 4 bytes. Aggregate: the
-popped slot is a source pointer; check the source block `[src, src+size)` is in
-a readable region (bounds/faults as above; no alignment requirement on the
-source pointer), check destination alignment/region/read-write, then copy `size`
-bytes (overlap-safe if source and destination overlap).
+For a zero-size final type (`Unit` or a zero-size aggregate), `STORE` writes
+nothing, performs no memory access or alignment/region/permission check, and
+simply pops/discards the value slot (a zero-size aggregate source pointer is
+not dereferenced). For nonzero types, pops the value slot first. Scalar/`Unit`:
+`Unit` writes nothing; `Bool` writes 1 byte (`slot & 1`? validated values are
+0/1; write the low byte), `Int` writes the low `size` bytes of the slot, `Ref`
+writes low 4 bytes. Aggregate: the popped slot is a source pointer; check the
+source block `[src, src+size)` is in a readable region (bounds/faults as above;
+no alignment requirement on the source pointer), check destination
+alignment/region/read-write, then copy `size` bytes (overlap-safe if source and
+destination overlap).
 
 ### 6.4 Integer arithmetic and comparisons
 
@@ -718,7 +753,7 @@ signed/unsigned per `from_ty`; produce the target:
 
 Pop `arity(id)` slots: `arg0` deepest, `arg{arity-1}` top. Call the host
 handler with registers `a0.. = args` (continuation style per CONVENTIONS §7,
-`SyscallHandler::ecall(id, regs, memory, gas, schedule)`). Charge gas per
+`SyscallHandler::ecall(id, args, memory, gas, schedule)`). Charge gas per
 `gas-v1` (dispatch base + syscall entry + per-32B bytes, owned by `vm-gas`).
 
 - Success (`status == 0`): push one result slot (64-bit zero-extended value;
@@ -924,7 +959,7 @@ any path.
 
 - `Assign(L, Binary(Add, U64, Copy(a), Copy(b)))` →
   `GET_LOCAL a; GET_LOCAL b; BINARY_ADD 3,0; SET_LOCAL L`.
-  Stack peak = 2; `max_stack` computed by linear scan of stack effects.
+  Stack peak = 2; `max_stack` computed by reachable control-flow depth propagation.
 - `Store(place, Operand)` → push operand, then `STORE place_enc` (stack peak 1
   during the store; place evaluation uses inline operands only).
 - `Call(dst, fn, [a, b])` → `GET_LOCAL a; GET_LOCAL b; CALL fn_idx; SET_LOCAL
@@ -1007,19 +1042,23 @@ One trap terminates the contract call and the host reverts state atomically
 6. `CONSTS`: scalar types, canonical values (`BadConstPool`).
 7. `STATICS`: canonical alignment/packing, bounds (`BadStaticTable`).
 8. `FUNCTIONS`: header/local invariants, code slices contiguous, `return_ty`
-   valid, `temp_bytes` covers aggregate producers, `max_stack` matches linear
-   scan (`BadFunctionTable`).
+   valid, `temp_bytes` covers aggregate producers, `max_stack` bounds reachable
+   control-flow depth propagation (`BadFunctionTable`).
 9. `CODE`: full decode of every slice; assigned opcodes; operand tags/indices
-   valid; TYPES references valid; stack discipline & type consistency
-   (validator-level typing using local types, const types, instruction
-   operands); branch/switch/exit targets are instruction boundaries within the
+   valid; TYPES references valid; reachable stack **depths** and joins checked;
+   reachable branch/switch/exit targets are instruction boundaries within the
    slice; every function ends with a terminator (`BadOpcode`/`BadCode`/
-   `BadBranchTarget`).
-10. `MANIFEST` (if present): `ContractDeployManifestV1::decode_valid`, and
-    `bytecode_hash` equals blake3 over the container without the MANIFEST
-    section; each `entry_points` index < `function_count`.
+   `BadBranchTarget`). **Pending:** typed-stack consistency at returns, local
+   stores, calls and joins; WithStorage LIFO/balance; unreachable target checks.
+   Acceptance does not establish canonical typed slots for arbitrary bytecode.
+10. `MANIFEST` (if present): `ContractDeployManifestV1::decode_valid`;
+    `entry_points` strictly increasing, unique and < `function_count`.
+    Deploy tooling must separately compute
+    `blake3(vm_validate::canonical_hash_bytes(bytecode))` and check equality
+    with `bytecode_hash` via `validate_manifest_for_program`; `validate()`
+    does not hash.
 11. Record the result and `proof_status` honestly (`Unproven` default; v1 can
-    at most claim `VerifiedSource`).
+    at most claim `VerifiedSource` with attestation).
 
 Beyond the static checks the interpreter still enforces dynamic checks: gas
 (`OutOfGas`), stack/heap limits, memory region/permission/alignment, arithmetic

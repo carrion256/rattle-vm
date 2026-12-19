@@ -49,7 +49,7 @@ page-aligned (CONVENTIONS §4; `crates/vm-memory/src/lib.rs` `PageRegion`):
 | `Executable` | `.rvm` bytecode image (loaded container/metadata image) | yes | no | writing → `AccessViolation` (304) |
 | `ReadOnly` | static initializers / rodata / constant pool image | yes | no | writing → `AccessViolation` (304) |
 | `Heap` | arena/bump blocks: guest allocations and `WithStorage` blocks | yes | yes | `ALLOC_STORAGE` target |
-| `Stack` | VM call frames: locals, temp blocks, operand stacks | yes | yes | frame storage (bytecode-v1 §4.2) |
+| `Stack` | VM call frames: locals/temp blocks and logical operand-slot reservation | yes | yes | frame storage (bytecode-v1 §4.2) |
 
 `PageRegion` has no `Guard` variant (unlike ashen's five-region enum,
 `ashen: crates/vm-memory/src/lib.rs` `PageRegion`): every byte inside
@@ -69,20 +69,32 @@ layout bug).
 Region bases are computed deterministically by the loader:
 
 ```text
-align4k(x) = ((x + 4095) / 4096) * 4096
+align64k(x) = ceil(x / 65536) * 65536
 Executable.base = 0
-Executable.size = align4k(container_image_bytes)        // <= 1 MiB
-ReadOnly.base   = Executable.base + Executable.size
-ReadOnly.size   = align4k(statics_total_bytes)           // <= container size
-Heap.base       = ReadOnly.base + ReadOnly.size
-Heap.size       = limits.max_heap_bytes                  // 32 MiB default
-Stack.base      = Heap.base + Heap.size
-Stack.size      = limits.max_stack_bytes                 // 1 MiB default
-memory_size     = align4k(Stack.base + Stack.size)
+Executable.size = align64k(container_image_bytes)
+ReadOnly.base   = Executable.size
+ReadOnly.size   = align64k(statics_total_bytes)
+Heap.base      = ReadOnly.base + ReadOnly.size
+remaining      = caller_memory_size - Heap.base       // reject if negative
+Stack.size     = min(limits.max_stack_bytes, remaining) // reserve stack first
+Heap.size      = min(limits.max_heap_bytes, remaining - Stack.size)
+Stack.base     = Heap.base + Heap.size
+mapped_size    = Stack.base + Stack.size
 ```
 
-`LinearMemory::new_with_limits(memory_size, limits)` establishes the mapped
-range; `set_region` assigns the four ranges. Guest addresses are chosen by
+Because `Executable.base = 0`, guest address 0 is mapped to the first byte of
+the bytecode image; it is a mapped readable address, not a null pointer. An
+aligned `LOAD` at 0 reads bytecode bytes (allowed), while a `STORE` at 0 traps
+`AccessViolation` (304) through the normal `Executable` region permission check
+(not `OutOfRegion`/`BadAddress`).
+
+`vm-interp::compute_layout` implements this algorithm. Backing storage is
+allocated only through `mapped_size` (`stack_limit`); the caller's unused tail
+is unmapped. `set_region` assigns the four ranges. Executable/ReadOnly are
+64 KiB-rounded; heap/stack sizes use the supplied remainder without additional
+rounding. Default sizes give aligned bases; arbitrary caller totals can give a
+non-page-aligned Stack base, so page-granular boundary isolation for those
+layouts remains an integration obligation. Guest addresses are chosen by
 this layout (and by the deterministic bump arena, §5); Rattle proofs quantify
 over every allowed placement, so an implementation-chosen deterministic
 placement is sound and need not match the reference interpreter
@@ -170,12 +182,22 @@ from `crates/vm-spec/src/error.rs`:
 | write to `Executable`/`ReadOnly` | `AccessViolation` | 304 |
 | not aligned to `TYPES[ty].align` (when place not marked `Unaligned`) | `UnalignedAccess` | 301 (checked in exec-core) |
 
-`LinearMemory::checked_range` checks in that order: 32-bit overflow
-(`BadAddress`), then region start (`OutOfRegion`), then end
-(`OutOfBounds`). A zero-length access at exactly `len()` is allowed and
-returns an empty slice; a zero-length access past `len()` is `OutOfRegion`.
-`slice_mut`/`copy_into`/`write_*` then check write permission over every
-logical page in the range (`AccessViolation`); all regions permit reads.
+`LinearMemory::checked_range` applies that order for nonzero accesses:
+32-bit overflow (`BadAddress`), then region start (`OutOfRegion`), then end
+(`OutOfBounds`). A zero-length access performs no memory access and never
+faults: the pointer is not checked against memory or regions, an empty slice
+is returned, warm/dirty bits are untouched, and `slice_mut`/`copy_into` do not
+check write permission. `LOAD`/`STORE` of a zero-size final type likewise skip
+alignment, region, bounds, and permission checks and the page-overlay charge,
+but place evaluation still checks the pointer slot (`> u32::MAX` →
+`BadAddress`) and projection arithmetic in `u64` (overflow → `BadAddress`) even
+when the final size is 0. Nonzero `LOAD`/`STORE` checks run alignment → region
+start → region end → permission; `slice_mut`/`copy_into`/`write_*` then check
+write permission over every logical page in the range (`AccessViolation`); all
+regions permit reads. `ADDRESS_OF` performs place projections and the 32-bit
+overflow check only (`OutOfBounds`/`BadAddress`), returning the computed
+address even if unaligned or unmapped; the next nonzero access applies these
+checks.
 
 Loader ordering: `copy_into` enforces write permission, so the `.rvm` image
 and static bytes are copied while pages are still the default `Heap`, then
@@ -223,8 +245,8 @@ blocks are `rattle: library/bump` and `rattle: library/arena`;
   stores the block address (`u32` zero-extended) into the local slot; zeroes
   the block; traps `HeapOverflow` 201 if it exceeds `limits.max_heap_bytes`.
 - `FREE_STORAGE`: pops the most recent mark and restores the arena cursor
-  (LIFO; nested `WithStorage` bodies nest). Validation checks LIFO balance
-  on all paths.
+  (LIFO; nested `WithStorage` bodies nest). Validator LIFO/balance checking
+  on all paths is required but unimplemented.
 - Each call frame records `heap_mark = arena.mark()` at `CALL` entry; on
   `RETURN` or any trap the frame's `heap_mark` restores the arena, freeing
   every block the frame allocated (including `WithStorage` blocks left by a
@@ -248,32 +270,35 @@ allocator is used by guest libraries it is still bounded by the 32 MiB
 
 ## 5. Locals, aggregates and VM frames in `Stack`
 
-Frames live in the `Stack` region (writable) and never use wasm call
-recursion: the interpreter is an iterative `step` loop with an explicit VM
-frame stack in linear memory (`docs/design/CONVENTIONS.md` §14; bytecode-v1
-§4.1–§4.5). Frame layout (all multiples of 8, `frame_base` 8-aligned):
+Guest frame storage/reservations live in `Stack`; the iterative interpreter
+keeps frame metadata, scalar locals and operand slots in owned Vecs, never
+using wasm call recursion (interpreter §3–§4). Logical frame layout (all spans
+multiples of 8; aligned bases required):
 
 ```text
 frame_base
 +0                       local storage, local_bytes bytes
                          local i at frame_base + local.offset (8-aligned)
 +local_bytes             temp block, temp_bytes bytes (8-aligned)
-+local_bytes+temp_bytes  operand stack, max_stack * 8 bytes
++local_bytes+temp_bytes  logical operand-stack reservation, max_stack * 8 bytes
 frame_bytes = local_bytes + temp_bytes + max_stack * 8
 ```
 
-- Scalar/Unit locals have 8 bytes holding the 64-bit slot word.
+- Scalar/Unit locals reserve 8 guest bytes; current values physically live in
+  `VmState::locals` / `Frame::locals` Vecs.
   Aggregate locals have `align_up(TYPES[ty].size, 8)` bytes; `GET_LOCAL` of
   an aggregate pushes the storage address (`u32`); `SET_LOCAL` copies
   `TYPES[ty].size` bytes from the popped pointer into the local's storage
-  (overlap-safe; self-copy is a no-op).
+  (overlap-safe; self-copy preserves bytes but still pays the overlay).
 - `temp_bytes` holds the single aggregate temporary block for `CONSTRUCT`,
   aggregate `EXTRACT`, aggregate `LOAD`, and aggregate-returning `CALL`
   marshalling (MIR rvalues do not nest, so at most one temporary is live per
   statement; bytecode-v1 §4.3). `CALL` allocates the callee frame at the
   current stack top; `RETURN` pops it. Exceeding `limits.max_stack_bytes`
   or `limits.max_frames` traps `StackOverflow` (200). All locals are zeroed
-  on frame entry (deterministic).
+  on frame entry (deterministic). This is the required call protocol, not a
+  completion claim: CALL, aggregate-return copying, arena restoration and
+  `stack_top` reclamation remain unfinished (interpreter §4).
 - Aggregate bytes are little-endian and laid out per `TYPES`; padding bytes
   are zero when constructed, and aggregate copies preserve all `size` bytes
   (bytecode-v1 §3.4/§6.6). Type alignment (`TYPES[ty].align` ≤ 8) is checked
@@ -307,7 +332,9 @@ frame_bytes = local_bytes + temp_bytes + max_stack * 8
   the optional `record_read`/`record_write` helpers, which validate the range
   and return `AccessRecord { is_cold, crosses_page_boundary,
   newly_touched_pages, newly_dirty_pages }`). A faulting access (3xx) flips
-  no bits.
+  no bits. Aggregate `SET_LOCAL` now validates both ranges and combines the
+  read/write overlay in one charge before marking/copying; other memory/call
+  opcode stubs still owe integration (`vm-exec-core/src/lib.rs`).
 - This mirrors `ashen: crates/vm-memory/src/lib.rs`, where `slice`/`load` and
   `analyze_access`/`record_read`/`record_write` are separate too, but with
   the v1 overlay semantics below.

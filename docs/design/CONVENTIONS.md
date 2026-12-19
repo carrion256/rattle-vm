@@ -347,7 +347,7 @@ input file and can shell out only in tools/tests).
    load before guest-memory copy, `gas-v1` §3.4; security-review J.6); every opcode
   costs at least 1; syscall byte charging uses declared input/output lengths
   (worst case), never returned byte counts; no refunds in v1;
-  `storage_remove` is absent (empty value is not delete); zero-size-access and `ADDRESS_OF` rules are stated there.
+  `storage_remove` is absent (empty value is not delete); zero-size-access and `ADDRESS_OF` rules are pinned in `docs/design/bytecode-v1.md` §6.1–§6.3 and `docs/design/memory-model.md` §3 (security-review J.9).
 - **Charge grouping:** checked opcode + predecode arithmetic precedes one charge;
   precondition checks follow. Aggregate `SET_LOCAL` combines source/destination
   memory overlay in a second charge before marking/copying. Failed charges leave

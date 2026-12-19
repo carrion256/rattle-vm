@@ -1,6 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 #![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
 
 //! Syscall ABI v1 host boundary for **rattle-vm**
@@ -146,9 +149,7 @@ pub fn charge_syscall(
     input_bytes: u64,
     output_bytes: u64,
 ) -> Result<(), ErrorCode> {
-    let entry = schedule
-        .syscall(id)
-        .ok_or(ErrorCode::GasScheduleMismatch)?;
+    let entry = schedule.syscall(id).ok_or(ErrorCode::GasScheduleMismatch)?;
     charge_syscall_cost(gas, schedule, entry, input_bytes, output_bytes)
 }
 
@@ -215,7 +216,8 @@ pub fn read_guest_bytes<'a>(
 /// enough; an undersized buffer is `BadSyscallArgument` 501 and **nothing**
 /// is written), `ptr`/`len` fit `u32`, and the guest memory write succeeds.
 /// Memory faults map to `BadSyscallArgument` 501 (bad pointer argument).
-/// Writing zero bytes performs no memory access.
+/// The full declared capacity is checked even when the result is empty.
+/// Zero capacity performs no memory access.
 pub fn write_guest_bytes(
     memory: &mut LinearMemory,
     ptr: u64,
@@ -228,13 +230,29 @@ pub fn write_guest_bytes(
     if bytes.len() as u64 > len {
         return Err(ErrorCode::BadSyscallArgument);
     }
+    validate_output_capacity(memory, ptr, len)?;
     if bytes.is_empty() {
         return Ok(());
     }
-    let addr = ptr as u32;
     memory
-        .copy_into(addr, bytes)
+        .copy_into(ptr as u32, bytes)
         .map_err(|_| ErrorCode::BadSyscallArgument)?;
+    Ok(())
+}
+
+fn validate_output_capacity(
+    memory: &mut LinearMemory,
+    ptr: u64,
+    len: u64,
+) -> Result<(), ErrorCode> {
+    if ptr > u32::MAX as u64 || len > u32::MAX as u64 {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    if len != 0 {
+        memory
+            .slice_mut(ptr as u32, len as usize)
+            .map_err(|_| ErrorCode::BadSyscallArgument)?;
+    }
     Ok(())
 }
 
@@ -271,10 +289,10 @@ impl SyscallHandler for NullSyscallHandler {
 /// and implements the two syscalls that need no host state:
 ///
 /// - `GAS_LEFT` (1): charges schedule cost, returns `gas.remaining()`.
-/// - `READ_CONTEXT` (2): writes the encoded [`ReadContextV1`] in `self.context`
-///   (default: empty accounts, zero deposit, zero height/timestamp) as Borsh
-///   bytes to `(out_ptr, out_len)` and returns the byte count;
-///   an undersized buffer is `BadSyscallArgument` (501).
+/// - `READ_CONTEXT` (2): encodes [`ReadContextV1`] from `self.context` and
+///   writes the Borsh bytes to `(out_ptr, out_len)`, returning the byte count;
+///   an empty predecessor/sender account (including the default context) is
+///   `ContextFault` (600) and an undersized buffer is `BadSyscallArgument` (501).
 ///
 /// `STORAGE_READ`/`STORAGE_WRITE`/`STORAGE_SCAN_RANGE`/`EMIT_LOG` charge their
 /// schedule cost and fail with `UnsupportedHostOperation` (603).
@@ -363,7 +381,8 @@ impl SyscallHandler for TestSyscallHandler {
                 if out_len < needed as u64 {
                     return Err(ErrorCode::BadSyscallArgument);
                 }
-                charge_syscall(gas, schedule, id, 0, needed as u64)?;
+                validate_output_capacity(memory, out_ptr, out_len)?;
+                charge_syscall(gas, schedule, id, 0, out_len)?;
                 write_guest_bytes(memory, out_ptr, out_len, &buf[..needed])?;
                 Ok(needed as u64)
             }
@@ -380,8 +399,8 @@ mod tests {
     extern crate alloc;
     extern crate std;
 
-    use alloc::vec::Vec;
     use super::*;
+    use alloc::vec::Vec;
     use vm_memory::PageRegion;
 
     #[test]
@@ -454,8 +473,16 @@ mod tests {
         let mut gas = GasMeter::new(100_000);
         let schedule = GasSchedule::v1();
         let mut h = TestSyscallHandler::new();
+        h.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
+        h.context.sender_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
         let result = h
-            .ecall(v1::READ_CONTEXT, &[16, 169], &mut memory, &mut gas, schedule)
+            .ecall(
+                v1::READ_CONTEXT,
+                &[16, 169],
+                &mut memory,
+                &mut gas,
+                schedule,
+            )
             .expect("read_context succeeds");
         assert_eq!(result, h.context.borsh_len() as u64);
         assert_eq!(h.last_args[0], 16);
@@ -477,10 +504,68 @@ mod tests {
         let mut gas = GasMeter::new(100_000);
         let schedule = GasSchedule::v1();
         let mut h = TestSyscallHandler::new();
+        h.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
+        h.context.sender_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
         assert_eq!(
             h.ecall(v1::READ_CONTEXT, &[0, 4], &mut memory, &mut gas, schedule),
             Err(ErrorCode::BadSyscallArgument)
         );
+    }
+
+    #[test]
+    fn test_handler_read_context_rejects_empty_accounts_as_context_fault() {
+        let mut memory = LinearMemory::new(512);
+        memory
+            .set_region(0, 512, PageRegion::Heap)
+            .expect("set heap region");
+        let schedule = GasSchedule::v1();
+        let mut h = TestSyscallHandler::new();
+        let mut gas = GasMeter::new(100_000);
+
+        // Default context: both accounts empty.
+        assert_eq!(
+            h.ecall(
+                v1::READ_CONTEXT,
+                &[16, 169],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::ContextFault)
+        );
+        assert_eq!(gas.consumed(), 0);
+        assert_eq!(memory.read_u8(16), Ok(0));
+
+        // Empty predecessor, valid sender.
+        h.context.sender_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        assert_eq!(
+            h.ecall(
+                v1::READ_CONTEXT,
+                &[16, 169],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::ContextFault)
+        );
+        assert_eq!(gas.consumed(), 0);
+        assert_eq!(memory.read_u8(16), Ok(0));
+
+        // Valid predecessor, empty sender.
+        h.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
+        h.context.sender_account_id = AccountIdV1::empty();
+        assert_eq!(
+            h.ecall(
+                v1::READ_CONTEXT,
+                &[16, 169],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::ContextFault)
+        );
+        assert_eq!(gas.consumed(), 0);
+        assert_eq!(memory.read_u8(16), Ok(0));
     }
 
     #[test]
@@ -494,9 +579,50 @@ mod tests {
             Err(ErrorCode::IllegalSyscall)
         );
         assert_eq!(
-            h.ecall(v1::STORAGE_WRITE, &[0, 0, 0, 0], &mut memory, &mut gas, schedule),
+            h.ecall(
+                v1::STORAGE_WRITE,
+                &[0, 0, 0, 0],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
             Err(ErrorCode::UnsupportedHostOperation)
         );
+    }
+
+    #[test]
+    fn output_capacity_is_checked_before_charge_and_across_regions() {
+        let mut memory = LinearMemory::new(8192);
+        memory.set_region(4096, 4096, PageRegion::Stack).unwrap();
+        assert_eq!(
+            write_guest_bytes(&mut memory, 4095, 2, &[9]),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        memory.set_region(4096, 4096, PageRegion::ReadOnly).unwrap();
+        assert_eq!(
+            write_guest_bytes(&mut memory, 4096, 1, &[]),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(
+            write_guest_bytes(&mut memory, u32::MAX as u64, 2, &[9]),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(memory.read_u8(4095), Ok(0));
+        let mut handler = TestSyscallHandler::new();
+        handler.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
+        handler.context.sender_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        let mut gas = GasMeter::new(0);
+        assert_eq!(
+            handler.ecall(
+                v1::READ_CONTEXT,
+                &[4095, 169],
+                &mut memory,
+                &mut gas,
+                GasSchedule::v1()
+            ),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(gas.consumed(), 0);
     }
 
     #[test]
@@ -505,7 +631,10 @@ mod tests {
         memory
             .set_region(0, 256, PageRegion::Heap)
             .expect("set heap region");
-        assert_eq!(read_guest_bytes(&memory, 1, 0).expect("empty"), &[] as &[u8]);
+        assert_eq!(
+            read_guest_bytes(&memory, 1, 0).expect("empty"),
+            &[] as &[u8]
+        );
         assert_eq!(
             read_guest_bytes(&memory, 1u64 << 33, 4),
             Err(ErrorCode::BadSyscallArgument)
@@ -514,7 +643,50 @@ mod tests {
             write_guest_bytes(&mut memory, 0, 3, &[1, 2, 3, 4]),
             Err(ErrorCode::BadSyscallArgument)
         );
+        assert_eq!(
+            write_guest_bytes(&mut memory, 255, 2, &[9]),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(
+            write_guest_bytes(&mut memory, 255, 2, &[]),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(memory.read_u8(255), Ok(0));
         write_guest_bytes(&mut memory, 8, 4, &[1, 2, 3, 4]).expect("write");
-        assert_eq!(read_guest_bytes(&memory, 8, 4).expect("read"), &[1, 2, 3, 4]);
+        assert_eq!(
+            read_guest_bytes(&memory, 8, 4).expect("read"),
+            &[1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn zero_length_guest_buffers_are_noops() {
+        let mut memory = LinearMemory::new(256);
+        memory.write_u8(0, 0xAA).expect("preload");
+        memory
+            .set_region(0, 256, PageRegion::Executable)
+            .expect("set exec region");
+        for ptr in [0u64, 256, 4096, u32::MAX as u64] {
+            assert_eq!(
+                read_guest_bytes(&memory, ptr, 0).expect("empty read"),
+                &[] as &[u8]
+            );
+            write_guest_bytes(&mut memory, ptr, 0, &[]).expect("empty write");
+        }
+        // A pointer slot above u32::MAX is still a noncanonical argument.
+        assert_eq!(
+            read_guest_bytes(&memory, 1u64 << 33, 0),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        // Nonzero accesses at/past the region end still fault.
+        assert_eq!(
+            read_guest_bytes(&memory, 256, 1),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(
+            write_guest_bytes(&mut memory, 256, 1, &[1]),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(memory.read_u8(0), Ok(0xAA));
     }
 }

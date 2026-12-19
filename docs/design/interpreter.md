@@ -236,8 +236,8 @@ allocated and freed LIFO only.
 
 All four take a `PlaceEnc` (decoded to `PlaceEnc { ptr: OperandRef, ty: u32,
 projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
-§6.6 (all **`todo!("SPEC: ...")` in the skeleton**; the decoder is complete and
-tested):
+§6.6 (`LOAD`/`STORE`/`ADDRESS_OF` are implemented and tested; `VARIANT_AT`
+remains **`todo!("SPEC: ...")`**; the decoder is complete and tested):
 
 1. **Place evaluation** (inline operands only): resolve `ptr` (local slot or
    const) to a `u64` value; `> u32::MAX` → `BadAddress` (302); `addr = value as
@@ -279,6 +279,14 @@ tested):
 7. `CONSTRUCT` / `EXTRACT` / `VARIANT_OF` use `TYPES[ty]` layouts and the temp
    block (bytecode-v1 §6.6); `SIZE_OF` / `ALIGN_OF` push `TYPES[ty].size` /
    `.align` and are implemented.
+   Zero-size rule (A.14/J.9): if the final `TYPES` size is 0, place evaluation
+   still runs (pointer slot > `u32::MAX`/projection overflow → `BadAddress`;
+   invalid projections → `OutOfBounds`), but access checks, overlay charge and
+   memory effects are skipped; `Unit` `LOAD` pushes 0, a zero-size aggregate
+   pushes the frame temp address, `STORE` pops/discards. `ADDRESS_OF` performs
+   place evaluation only and returns the computed `u32` even if unaligned or
+   unmapped. Guest address 0 maps to `Executable` (`LOAD` allowed; `STORE` →
+   `AccessViolation`).
 
 ## 7. Traps vs faults
 
@@ -387,7 +395,8 @@ Halt conditions (`Interpreter::run`):
 | `0x04xx` unary/binary integer ops | implemented, tested — except `BIT_DEPOSIT`, `BIT_EXTRACT`, `CARRYLESS_MUL` (`todo!`, need `rattle: compiler/interpreter/src/language/bits.rt` `deposited`/`extracted`/`carryless_product`) |
 | `SIZE_OF`, `ALIGN_OF` | implemented, tested |
 | `SYSCALL` wiring | implemented, tested (`TestSyscallHandler` / `NullSyscallHandler`) |
-| `SWITCH`, `CALL`, `LOAD`, `STORE`, `ADDRESS_OF`, `VARIANT_AT`, `ALLOC_STORAGE`, `FREE_STORAGE`, `CONSTRUCT`, `EXTRACT`, `VARIANT_OF`, `CAST`, `TRUNCATING_CAST`, `SATURATING_CAST`, `BIT_CAST` | decoder complete + tested; execute arm is `todo!("SPEC: ...")` pointing at the section above / bytecode-v1 §6 |
+| `LOAD`, `STORE`, `ADDRESS_OF` | implemented, tested (place projections/errors, alignment → region/bounds → permission order, zero-size and address-0 rules, scalar/aggregate copy; `VARIANT_AT` still `todo!`) |
+| `SWITCH`, `CALL`, `VARIANT_AT`, `ALLOC_STORAGE`, `FREE_STORAGE`, `CONSTRUCT`, `EXTRACT`, `VARIANT_OF`, `CAST`, `TRUNCATING_CAST`, `SATURATING_CAST`, `BIT_CAST` | decoder complete + tested; execute arm is `todo!("SPEC: ...")` pointing at the section above / bytecode-v1 §6 |
 
 Assumptions recorded for the implemented arithmetic (bytecode-v1 §6.4):
 `UNARY_NEG` on unsigned types is strict mathematical negation (only `0` fits;
