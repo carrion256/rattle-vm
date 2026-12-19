@@ -9,9 +9,10 @@
 
 **Guiding rule.** A phase is done only when its exit criteria are demonstrated
 with real output in the repo (logs/vectors/results), and no phase is allowed to
-quietly claim more proof status than it has. The honest label stays **verified
-source, unverified runtime** until Phase 2's refinement theorem exists and Phase
-3 closes the WASM gap (`docs/design/trust-model.md`).
+quietly claim more proof status than it has. Default `Unproven` means **unverified source, unverified runtime**.
+Only attested `VerifiedSource` may use **verified source, unverified runtime**;
+runtime assurance requires Phase 2's theorem and Phase 3's WASM/TCB path
+(`docs/design/trust-model.md`).
 
 ---
 
@@ -32,15 +33,28 @@ does one MIR op cost in Tgas?
   under `tests/fixtures/` with the pack format notes (field order, `mir_encoding`).
 - A hand-written `.rvm` for the same function (no lowerer yet) plus a note of
   every instruction used; this doubles as the first conformance vector.
-- Minimal `vm-interp` (can be a prototype binary, not the final crate layout)
-  built with `cargo build --target wasm32-unknown-unknown --release`, size
-  measured, deployed to a local NEAR sandbox (`near-sandbox` / `near-workspaces`);
+- A minimal NEAR wrapper/cdylib crate (not yet implemented) around `vm-interp`,
+  built for `wasm32-unknown-unknown --release`, actual `.wasm` size measured,
+  deployed to a local NEAR sandbox (`near-sandbox` / `near-workspaces`);
+  the current `cargo build -p vm-interp --target wasm32-unknown-unknown --release`
+  only compiles a `no_std` library (`libvm_interp.rlib`), not a deployable contract;
   one call that executes the hand-lowered program and returns the expected bytes.
 - A benchmark: Tgas per MIR op (empty loop, arithmetic, call, memory load/store,
   one storage read) measured over enough iterations; report the 50–200× overhead
   estimate against the feasibility brief. Also measure: interpreter wasm size,
   warm-up cost, memory used, a 1000-iteration loop's Tgas, and how NEAR's outer
-  wasm gas relates to the inner op count.
+  wasm gas relates to the inner op count. Benchmark both compute loops and
+  storage-heavy workloads. Record min/median/max outer gas per VM cycle per
+  opcode, including cheap ops and syscalls; record absolute outer cost for
+  failed-charge terminal attempts (zero inner charge has no ratio), including
+  decode/validation/error return and later memory/syscall charge failures.
+  Pin `k` conservatively from the worst case, not the average, and reserve
+  terminal work in pinned overhead; re-pin per interpreter build/protocol.
+- Inspect actual wrapper wasm dispatch lowering (`match` → `br_table` versus
+  a chain) under `opt-level="z"`; compare `"s"` only alongside artifact-size
+  measurements. Measure per-step decode allocation counts/bytes, warm-up and
+  actual wasm size, not the `.rlib` size. These are measurements owed, not wins
+  already demonstrated.
 - A short written decision memo: does the gas overhead leave a usable budget for
   real contracts? Is state-mode vs data-section placement feasible within NEAR
   limits? Any surprises in `rattle bodies` output?
@@ -52,7 +66,9 @@ does one MIR op cost in Tgas?
   container/VM).
 - The hand-lowered bytecode and the MIR fixture are checked in, with the
   `VM` execution trace showing op-by-op gas.
-- A go/no-go written note on the 50–200× overhead.
+- A go/no-go written note on the unmeasured 50–200× overhead estimate, replaced
+  by reproducible results; worst-case charged-step `k` and bounded terminal
+  overhead justified separately (gas-v1 §4), with protocol/build pinned.
 
 **Dependencies.** An x86-64 Linux host (macOS dev machines cannot build Rattle),
 6 h build time, Rust with `wasm32-unknown-unknown`, NEAR sandbox/toolchain,
@@ -109,8 +125,8 @@ Still no theorem: the manifest must say `Unproven`.
   rounding, block first-touch and dirty-write costs, no literal page faults.
 - **Validation + manifest** (`vm-validate`): full container/section/opcode/subset
   check, layout sanity, entry points; manifest encode/decode/validate; canonical
-  blake3 hash; `proof_status` enum with `Unproven` as the only value allowed in
-  v1 tests. Fuzz the validator against mutated valid bytecode (no panics, no
+  blake3 hash; generated/default deployment manifests must use `Unproven`;
+  tests may exercise all proof-status enum values and their rejection policies. Fuzz the validator against mutated valid bytecode (no panics, no
   accepting out-of-subset bytecode).
 - **Conformance/edge docs** as listed in the README doc map: `mir-subset-v1.md`,
   `lowering.md`, `memory-model.md`, `gas-v1.md`, `syscalls-v1.md`,
@@ -118,8 +134,8 @@ Still no theorem: the manifest must say `Unproven`.
 
 **Exit criteria**
 - `cargo check --workspace`, `cargo test --workspace` clean; `wasm32` build of
-  `vm-interp` succeeds and passes Phase-0-style deployment test with a lowered
-  program (not hand-written).
+  `vm-interp` succeeds; its NEAR wrapper passes a Phase-0-style deployment test
+  with a lowered program (not hand-written).
 - All v1 vector programs execute identically on `vm-interp` and agree with
   `rattle interpret --seed` on observable behavior (with documented caveats and
   any exceptions pinned in a test file).
@@ -179,15 +195,16 @@ should be promised in a schedule until Phase 1's semantics are frozen.
   killed/aborted escape (`OutOfGas`, overflow abort matching MIR `AbortKind`,
   host error).
 - **Gas-exhaustion mapping**: prove which VM terminations count as the killed
-  escape and state the separate progress lemma ("if a MIR run completes within
-  gas G, the VM run with budget G completes with the same result") — the escape
+  escape and state the separate progress lemma ("if a MIR run returns
+  successfully with feasible resources and successful host replies within
+  gas G, the VM run with budget G returns the same result") — the escape
   hatch alone is too weak to say anything about finite-gas completion.
 - **Trust boundary shrinks**: publish the residual TCB (frontend, MIR semantics,
   subset gate/lowerer, interpreter port, NEAR Wasmtime/finite-wasm, adapter,
   build) and mark which parts each theorem actually moves out of the trusted set.
 - Manifest `proof_status` can move from `Unproven` to `VerifiedSource` (when
-  Rattle checked the source proofs) only after the user-facing labeling rule is
-  agreed; `VerifiedRuntime` is **not** reachable in Phase 2 alone because the
+  Rattle checked the MIR proofs) only with an attestation process binding the
+  verdict to the deployed bytes and agreed user-facing labeling; `VerifiedRuntime` is **not** reachable in Phase 2 alone because the
   interpreter sits on unverified WASM/NEAR (see Phase 3).
 
 **Exit criteria**
@@ -293,7 +310,7 @@ Explicitly out of scope (`CONVENTIONS.md` §13), with the reason:
 | Interpreter wasm exceeds 4 MiB code / 16 MiB instrumented / memory 128 MiB | Contract cannot deploy or runs out of memory | `opt-level=z`, LTO, no_std, no serde in runtime, size check in CI; heap/stack limits in `ResourceLimits` |
 | 8 KiB operand stack per wasm function and recursive MIR calls | Deep recursion traps in host before VM-level `StackOverflow` | Explicit VM frame stack in linear memory with a configurable depth limit; treat host trap as failure; Q9 |
 | Validator accepts malformed bytecode or panics | Contract can crash or execute outside subset | Fuzz validator; no panics in no_std (deny unwrap/panic); reject-at-deploy rule; validator is pure deterministic |
-| Manifest/bytecode attestation ambiguity (`proof_status` misread as a proof) | Users over-trust deployed contracts | `trust-model.md` defines labels; manifest defaults `Unproven`; docs use "verified source, unverified runtime"; Q5 contractor/attester question |
+| Manifest/bytecode attestation ambiguity (`proof_status` misread as a proof) | Users over-trust deployed contracts | `trust-model.md` defines labels; manifest defaults `Unproven`; docs use "verified source, unverified runtime" only with attestation (otherwise unverified source/runtime); Q5 contractor/attester question |
 | AnTT kernel/elaborator freshness and size | Proof base is young, unbudgeted | Same assumption Rattle makes (`rattle: docs/THREAT_MODEL.md`); budget Phase 2 learning; record known holes |
 
 ## First-week checklist
@@ -316,7 +333,8 @@ Explicitly out of scope (`CONVENTIONS.md` §13), with the reason:
 4. **Day 3–4:** Hand-lower the function to `.rvm` bytes; write it to a fixture
    with a comment per opcode; write the minimal prototype interpreter in
    `no_std` Rust (or stub into `vm-interp`) that can execute that bytecode.
-5. **Day 4–5:** Build it for `wasm32`, deploy to the sandbox, invoke it, and
+5. **Day 4–5:** Build the NEAR wrapper/cdylib for `wasm32` (not only the
+   `vm-interp` library), deploy to the sandbox, invoke it, and
    confirm the expected output. Add the Tgas-per-op benchmark and record numbers
    in a `docs/research/phase0-results.md` (new file, or a section in the
    feasibility brief if preferred).

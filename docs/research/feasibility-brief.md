@@ -84,9 +84,10 @@ See `docs/design/mir-subset-v1.md` for the full keep/reject table. Summary:
   (`rattle/library/heap/src/alloc.rt`), so with `has_mapping=false` the contract
   runtime needs a bump/arena allocator over a host-given region; `library/bump` and
   `library/arena` are the closest in-tree building blocks.
-- **Host boundary**: NEAR API (input, storage, context, …) becomes the platform
-  system-call set — exactly where Rattle already places syscalls
-  (`Platform` in `logic/semantics/denotation`).
+- **Host boundary**: six VM-level syscalls are specified, but accepted MIR can
+  reach only `report` → `EMIT_LOG`. Storage/context source access requires a
+  separately approved target/gate/lowering extension and proof bridge
+  (`docs/design/trust-model.md` §4.2).
 - **`usize`**: in Rattle, `usize` may be 32 bits unless the crate is
   `#![targets("x86_64-linux")]` (`rattle/docs/GUIDE.md`), which fits the
   contract target.
@@ -121,8 +122,9 @@ What is true today, and what changes with this VM:
   semantics definitions, stdlib contracts, the x86/Linux model, the driver and
   bootstrap.
 - **This VM replaces the backend.** Until a refinement theorem for it exists,
-  nothing carries the MIR proofs to VM runs. Honest label: **"verified source,
-  unverified runtime"**, carried in the manifest's `proof_status` field.
+  nothing carries the MIR proofs to VM runs. Attested `VerifiedSource` means
+  **"verified source, unverified runtime"**; default `Unproven` means
+  **"unverified source, unverified runtime"** (trust-model §6).
 - **Path to `VerifiedRuntime`:** define the bytecode VM's small-step semantics in
   AnTT; prove (i) the lowerer's output is simulated by MIR (or the reverse), and
   (ii) the interpreter matches that semantics (the twins pattern from
@@ -148,6 +150,6 @@ What is true today, and what changes with this VM:
 
 ## The one question that changes the build
 
-Is **Rattle a frontend to ashen's RV64 VM** (MIR → RV64IMC profile; only runs on
-64-bit-address hosts, so not NEAR wasm32), or is it a **Rattle-specific MIR-subset
+Is **Rattle a frontend to ashen's RV64 VM** (MIR → RV64IMC profile; wasm32 portability and resource fit need assessment,
+not ruled out by 64-bit guest addresses alone), or is it a **Rattle-specific MIR-subset
 bytecode VM for NEAR that borrows ashen's conventions** (this repo's choice)?

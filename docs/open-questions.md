@@ -9,8 +9,8 @@
 **Q1. Rattle as a frontend to ashen's RV64 VM, or a Rattle-specific MIR-subset
 bytecode VM for NEAR?**
 - *Why it matters:* It decides the entire product shape. Rattle→RV64 would
-  reuse ashen's mature VM, gas, and conformance corpus, but ashen's `GuestAddr`
-  is 64-bit and its ELF/RV64 binaries cannot run in NEAR's wasm32 sandbox; the
+  reuse ashen's mature VM, gas, and conformance corpus, but running its RV64 guest in wasm32 needs a portability/resource assessment
+  (64-bit guest addresses can be emulated, not used as host pointers); the
   alternative (this repo) is a new bytecode, lowerer, and theorem but fits
   NEAR's 32-bit address space and Rattle's target-parameterized semantics
   (`rattle: logic/semantics/language/src/Target.antt` has `bits32`).
@@ -37,7 +37,8 @@ section — and what is the interpreter size budget?**
   (NEAR: 4 MiB code, 16 MiB instrumented, 64 MiB initial / 128 MiB max memory;
   `docs/research/near-constraints.md`). It also affects how the manifest hash is
   checked.
-- *Default:* Both loaders are supported in `vm-interp`. Default mode for
+- *Default:* Both modes are planned host-adapter integrations; `vm-interp` currently
+  accepts a supplied byte slice and parses it at construction. Default mode for
   multi-program deployment is **state** (bytecode + manifest under a key; loaded
   with bounded `storage_read`/`storage_get_range`); **wasm data section** for
   small single-program contracts. Interpreter size target < ~300 KB wasm
@@ -48,7 +49,7 @@ section — and what is the interpreter size budget?**
 schedule be expressed in wasm-instruction units for determinism across NEAR's
 finite-wasm versions?**
 - *Why it matters:* NEAR meters with `finite-wasm` (since protocol 84),
-  1 Tgas ≈ 1 ms, 1000 Tgas/chunk, 1 PGas/tx. The interpreter burns 50–200×
+  1 Tgas ≈ 1 ms, 1000 Tgas/chunk, 1 PGas/tx. The interpreter is estimated to burn 50–200×
   wasm gas per MIR op, and the wasm instrumentation can change between protocol
   versions. If `gas-v1` were in wasm-instruction units, the contract-visible
   gas cost would change with the NEAR protocol and replay would break; if it
@@ -57,22 +58,28 @@ finite-wasm versions?**
   says so.
 - *Default:* `gas-v1` stays in **abstract cycles**, independent of wasm
   instruction units (`CONVENTIONS.md` §9). A conversion layer in the host
-  adapter sets the VM budget from NEAR's prepaid/used gas with a conservative
-  safety factor; measure in Phase 0; re-run benchmarks and re-pin safety margins
-  on each NEAR protocol release. Q4 stays open until both the conversion formula
-  and the "outer gas never cuts off a run the VM says is affordable" guarantee
-  are written down.
+  adapter uses `vm_budget = floor((prepaid_gas - pinned overhead) / k)`,
+  with `k > 0` outer-gas units per VM cycle and `outer(s) <= k * vm(s)` for
+  successful charged steps/syscalls. Pinned overhead must also bound terminal
+  failed-charge decode/validation/error-return work, including zero-inner-gas
+  attempts; `outer(call) <= pinned overhead + k * vm_spent(call)`.
+  Reject prepaid gas below overhead before subtraction. Overhead is
+  deterministic/prepaid-based; observed `used_gas` is diagnostics only and
+  excluded from budget derivation. Formula fixed by abi-and-lifecycle §7.4;
+  Q4 remains open for Phase 0 worst-case charged-step and failed-charge terminal measurements and re-pinning the
+  constants per interpreter build / NEAR protocol release.
 
 **Q5. Does deploy-time validation live in the interpreter contract or off-chain
 in the deploy tool, and who attests the manifest?**
 - *Why it matters:* On-chain validation makes the contract self-defending but
   costs deploy gas and put the validator into the deployed artifact (bigger
   wasm, bigger trust surface); off-chain validation trusts the deployer/tool,
-  with on-chain checks reduced to hashes. `proof_status` must not be a claim
+  with mandatory on-chain structural and canonical-hash checks. `proof_status` must not be a claim
   anyone can type into a JSON field without accountability.
 - *Default:* Off-chain `vm-validate` runs in the deploy tool and produces the
-  manifest; on-chain install optionally re-checks container structure and the
-  manifest/bytecode hash (small, cheap checks) storing the verified bytes. No
+  manifest; on-chain install must re-check container structure and
+  `blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash`
+  before storing bytes. Only full opcode validation remains optional on-chain. No
   trusted attestor exists in v1; `proof_status` defaults to `Unproven`, and
   `VerifiedSource` requires an attestation process (who runs `rattle` and
   records the verdict) that is not yet built. Open until Phase 1's deploy flow
@@ -152,8 +159,9 @@ registry contract, or something else?**
 - *Default:* For v1, (a) plus (c): one interpreter contract per interpreter
   build; programs installed by writing `(bytecode, manifest)` to contract
   storage under a keyed prefix (or compiled into data section for single-program
-  contracts), with the deploy tool computing the blake3 hash and the install
-  call checking it before storing. No separate registry contract, no upgrade
+  contracts), with the deploy tool computing
+  `blake3(vm_validate::canonical_hash_bytes(bytecode))` and the install
+  call checking that digest and structure before storing. No separate registry contract, no upgrade
   authority, no on-chain attestation of `proof_status`. Revisit when Q5's
   attestation process exists and when multiple programs share a contract in
   production.

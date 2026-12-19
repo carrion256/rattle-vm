@@ -21,7 +21,7 @@
 | `ashen: crates/vm-gas` | `vm-gas` | `gas-v1` schedule, `GasMeter`, `words32`, charge/refund | Same JSON schema and abstract-cycle denomination, but priced per **MIR operation** and per block/page overlay, compiled into `no_std` const tables (no runtime serde); profiling modules not in the runtime crate |
 | `ashen: crates/vm-syscalls` | `vm-syscalls` | Stable syscall ABI, `SyscallHandler::ecall` | Same continuation-style trait and ID→cost-name mapping; v1 set is smaller (no call/static_call/precompiles), different numeric IDs |
 | `ashen: crates/vm-exec-core` | `vm-exec-core` | Decode + execute one instruction (`step`), `VmError`, state | Same `step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)` shape and Kani-in-CI pattern, but a stack machine interpreting `.rvm`, not RV64 decode/basic blocks |
-| `ashen: crates/vm-interpreter` | `vm-interp` | Reference interpreter + WASM contract artifact | Same `Interpreter::new(program, memory_size, gas_limit)`/`step`/`gas_remaining` surface, `no_std`; ours builds as the NEAR contract and adds the host adapter trait |
+| `ashen: crates/vm-interpreter` | `vm-interp` | Reference interpreter library + future WASM wrapper | Same `Interpreter::new(program, memory_size, gas_limit)`/`step`/`gas_remaining` surface, `no_std`; ours compiles as a wasm32 `no_std` library; the deployable NEAR wrapper/cdylib is unimplemented Phase 0 work |
 | `ashen: crates/vm-elf-validate` | `vm-validate` | Deploy-time binary check + deployment manifest | Replaces ELF64 RV64 validation with `.rvm` container/subset validation; manifest same idea (`abi_version`, `gas_schedule_id`, `translator_version`) but adds `proof_status`, `rattle_commit`, `mir_encoding`, `bytecode_hash`, `entry_points`; little-endian fields instead of ashen's big-endian `NSDM` encoding |
 | `ashen: crates/vm-conformance` | `vm-conformance` | Deterministic corpora, differential tests, gas snapshots | Same corpus/snapshot/gas-equality idea and dev-dep on JSON; differential oracle is `rattle interpret --seed N` instead of ashen's interpreter/JIT/AOT tiers |
 | `ashen: crates/contract-rt` | *no crate; Rattle-side runtime* | Guest-side runtime shim (bump allocator, panic trap) | Not carried as a crate: the guest program is Rattle code linked by Rattle's frontend; we need an allocator over the `Heap` region (Rattle's `library/heap` uses `map_pages`, so use bump/arena equivalents) and a `report`/abort hook, not ashen's `ecall6` ABI |
@@ -78,7 +78,8 @@ analogue of a page fault; a store to a clean page is priced as dirty-first-write
 **Kani as the guarantee.**
 ashen's `ashen: crates/vm-exec-core/src/kani.rs` uses Kani harnesses (e.g.
 `decode32_never_panics`, `decode16_never_panics`) to prove bounded properties of
-the Rust implementation. We carry Kani harnesses in CI as regression checks, but
+the Rust implementation. We define supplemental Kani harnesses; CI integration
+and demonstrated runs are pending, and
 the actual guarantee for rattle-vm is an **AnTT refinement theorem** in the shape
 of Rattle's `IsCompiledFrom` (`docs/design/trust-model.md` §4): Kani proves the
 decoder doesn't panic; it cannot prove that a whole execution corresponds to the
@@ -117,14 +118,18 @@ the compiled wasm artifact nor NEAR's runtime).
 - **`SyscallHandler::ecall` and a stable ID table.**
   `ashen: crates/vm-syscalls/src/lib.rs` defines
   `fn ecall(&mut self, id, regs, memory, gas, schedule) -> Result<(), ErrorCode>`
-  and `gas_cost_name_v1(id)`. Ours keeps the exact trait shape (synchronous,
-  registers in/out, guest memory, gas meter, schedule), a stable numeric ID
+  and `gas_cost_name_v1(id)`. Ours borrows the synchronous pattern, but its signature is
+  `ecall(&mut self, id: SyscallId, args: &[u64], memory: &mut LinearMemory,
+  gas: &mut GasMeter, schedule: &GasSchedule) -> Result<u64, ErrorCode>`.
+  It uses argument slots and one result, not registers in/out, with a stable ID
   table in `vm_spec::syscalls::v1`, and a separate concrete host adapter (NEAR
   in production, a test host in conformance). IDs 0 and ≥ 64 are reserved.
 - **Step-based exec core.** `ashen: crates/vm-exec-core/src/lib.rs` exports
   `step`, state, decoded-instruction types and a `#[cfg(kani)]` module. Ours
   exports `step(state, memory, syscalls, gas, schedule)` with no global state,
-  the same ownership style, and Kani harnesses on decoder/arithmetic edges.
+  the same ownership style, and supplemental Kani harnesses for eight-byte
+  decoding, error classification and
+  width masking (not arithmetic-table or gas proofs).
 - **Conformance corpus + gas snapshots + JSON-vs-table test.**
   `ashen: crates/vm-conformance/src/corpus.rs` generates a deterministic
   (ChaCha20-seeded) corpus and compares tiers on gas and host-visible state hash;

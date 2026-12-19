@@ -13,7 +13,9 @@ bytecode is compiled to `wasm32` and deployed as the NEAR contract. The theorem
 owed at the end of this design is the analogue of Rattle's `IsCompiledFrom`
 (`rattle: compiler/backend/refinement/README.md`): every run of the VM on bytecode
 `B` corresponds to a run of the MIR `P` that `B` was lowered from. Until that
-theorem exists, the honest label is **verified source, unverified runtime**
+theorem exists, the honest label for attested `VerifiedSource` is
+**verified source, unverified runtime**; default `Unproven` means
+**unverified source, unverified runtime**
 (`docs/design/trust-model.md`).
 
 **What this is not.** Not a Rattle compiler (the frontend stays Rattle's). Not an
@@ -83,9 +85,9 @@ rattle-mir-lower  (vm-spec, vm-types; std)
 | `vm-spec` | The single source of truth for the profile: `PROFILE_ID_V1`, bytecode version, opcode enum + `to_u16` table (see `docs/design/bytecode-v1.md`), syscall ID table, `ErrorCode` ranges, `ResourceLimits`, manifest schema and constants. | Encoding/decoding logic with behavior; executable semantics; gas costs. |
 | `vm-memory` | One linear guest memory (`GuestAddr = u32`), page-aligned regions (`Executable`, `ReadOnly`, `Heap`, `Stack`), region access rights, per-4 KiB-logical-page warm/cold accounting hooks, block arena bookkeeping. | Heap allocation policy (that is guest-facing runtime/library), syscall effects, gas charging decisions (calls into `vm-gas`). |
 | `vm-gas` | Compiled-in `gas-v1` tables (opcode/memory/syscall costs in abstract cycles), `GasMeter` (`charge`, `refund`, `remaining`), `words32` rounding, block-first-touch and dirty-write pricing. | Deciding *when* to charge except at the call sites in `vm-exec-core`/`vm-syscalls`; JSON parsing at runtime. |
-| `vm-syscalls` | Stable syscall ABI v1: `SyscallHandler::ecall(id, regs, memory, gas, schedule)`, ID→cost-name mapping, argument validation helpers, error statuses. | Any concrete host: storage, context, logs live behind the trait. |
+| `vm-syscalls` | Stable syscall ABI v1: `SyscallHandler::ecall(id, args, memory, gas, schedule) -> Result<u64, ErrorCode>`, ID→cost-name mapping, argument validation helpers, error statuses. | Any concrete host: storage, context, logs live behind the trait. |
 | `vm-exec-core` | Decode + execute one instruction: `step(state, memory, syscalls, gas, schedule)`. Stack, locals frame, control flow, arithmetic, casts, aggregates, calls, memory ops. All gas charging happens here and in syscalls. | Program loading/validation, host I/O, NEAR calls, threading (there is none). |
-| `vm-interp` | Reference interpreter and the **contract artifact**: entry points, program/bytecode loading into memory, the `step` loop, host-adapter trait, `wasm32` build. `no_std`. | The NEAR-specific host functions (those are a thin adapter behind the trait; see §5), deploy-time validation. |
+| `vm-interp` | Reference interpreter library (basis for the future contract wrapper): entry points, program/bytecode loading into memory, the `step` loop, host-adapter trait, `wasm32` build. `no_std`. | The NEAR-specific host functions (those are a thin adapter behind the trait; see §5), deploy-time validation. |
 | `vm-validate` | Deploy-time checker for `.rvm` containers: header/ids, section bounds, declared metadata, opcode allowlist, subset flags, layout well-formedness, manifest decode/validation. Produces/checks the manifest; pure Rust, not compiled into the interpreter. | Trusting the lowerer; running the program; hosting the manifest on-chain. |
 | `vm-conformance` | Deterministic vectors, gas snapshot tests, differential harness against `rattle interpret --seed N`, JSON-vs-compiled gas-table equality test. | The shipped artifact; no runtime use. |
 | `rattle-mir-lower` | Reads `rattle bodies` MIR, applies the **subset gate** (same allowlist as `vm-validate`, enforced again here), lowers to `.rvm`. Determinism-affecting versioning lives in `vm-spec::TRANSLATOR_VERSION_V1`. | Any proof of correctness (theorems come in Phase 2); invoking Rattle at runtime (may shell out only in tools/tests). |
@@ -138,7 +140,8 @@ the `SUBSET` flag block matches the profile, layouts and constant pool are
 well-formed, entry-point indices exist, code slices are in bounds. Manifest v1
 (`CONVENTIONS.md` §10) records `profile_id`, `rattle_commit`, `mir_encoding`,
 `abi_version`, `gas_schedule_id`, `translator_version`, `proof_status`, the
-`bytecode_hash` (blake3 over canonical bytes), and `entry_points`. The manifest is
+`bytecode_hash` (`blake3(vm_validate::canonical_hash_bytes(bytecode))`,
+the reconstructed manifest-less container), and `entry_points`. The manifest is
 small, versioned metadata; `vm-validate` and `rattle-mir-lower` are the only
 writers, the interpreter never trusts it at runtime.
 
@@ -223,7 +226,7 @@ function imports from module `env`
 `https://nomicon.io/RuntimeSpec/Preparation`, checked Dec 2026). Target: one
 memory, one table, no `unsafe`, lean wasm (budget < ~300 KB, §13/Q3).
 
-**Program storage, two modes.**
+**Program storage, two planned adapter modes.**
 - *State mode* (default; supports many programs per deployed contract): bytecode
   and manifest bytes live in NEAR contract storage under a named key, read at call
   time with `storage_read`/`storage_get_range` (bounded read sizes to stay within
@@ -236,7 +239,8 @@ memory, one table, no `unsafe`, lean wasm (budget < ~300 KB, §13/Q3).
   bytecode reads cost only memory loads. It makes one interpreter wasm per
   program but keeps verification a pure function of the wasm artifact. Which mode
   is v1-default is open (Q3); either way the bytecode loader is the same
-  `vm-interp::load_program(bytes)` and validation is the same check.
+  `Interpreter::new(bytes, memory_size, gas_limit)` byte-slice interface;
+  it parses at construction in both modes. The host loaders are unimplemented.
 
 **Entry points.** The contract exposes a small, versioned NEAR entry-point
 surface (ABI version in `CONTRACT_ABI_VERSION_V1`): one call entry that takes a
@@ -257,9 +261,9 @@ calling NEAR host functions and translating errors:
 |---|---|---|
 | `GAS_LEFT` (1) | interpreter's own `vm-gas::GasMeter::remaining()` | VM gas, not NEAR wasm gas; the wasm counter is the outer budget. |
 | `READ_CONTEXT` (2) | `env::predecessor_account_id`, `signer_account_id`, `attached_deposit`, `block_height`, `block_timestamp`, `block_hash`, `current_account_id` | Serialized as borsh bytes; read-only. |
-| `STORAGE_READ` (3) | `storage_read(key)` / `storage_get_range(key, start, len)` | Warm/cold decided by host warm-set (deterministic within a call, persisted across calls per NEAR semantics; see `docs/design/syscalls-v1.md`). |
-| `STORAGE_WRITE` (4) | `storage_write(key, value)` (and `storage_remove` if a zero-length write means delete) | Charged on written value length. |
-| `STORAGE_SCAN_RANGE` (5) | `storage_get_range` loop with prefix bounds | Charged input+output bytes, key ordering is NEAR's lexicographic byte order. |
+| `STORAGE_READ` (3) | `storage_read(key)` / `storage_get_range(key, start, len)` | Adapter-owned warm set starts empty on every call; no persistence or dependence on NEAR caches (syscalls-v1 §6). |
+| `STORAGE_WRITE` (4) | `storage_write(key, value)` (empty value is not delete; no `storage_remove` in v1) | Charged on written value length. |
+| `STORAGE_SCAN_RANGE` (5) | Adapter-maintained key index / defined scan strategy (pending) | No direct native prefix-scan mapping; without a strategy return `UnsupportedHostOperation` (603). Charge declared input/output bytes; lexicographic keys. |
 | `EMIT_LOG` (6) | `env::log_str` (or `log_binary` where available) | Charged per 32 bytes; logs are observable output. |
 
 No `call`/`static_call`/precompile syscalls in v1 (`CONVENTIONS.md` §7, §13).
@@ -274,11 +278,21 @@ instrumentation charges per basic block, 1 Tgas ≈ 1 ms, 1000 Tgas/chunk,
 (`gas-v1` abstract cycles), deterministic and contract-visible: every opcode,
 memory touch and syscall is charged at the `vm-exec-core`/`vm-syscalls` call
 site; exhaustion yields `ErrorCode::OutOfGas` and the call reverts. The interpreter
-must convert the NEAR `prepaid_gas`/`env::used_gas` budget into a VM budget
-conservatively, and must guarantee the inner schedule can never be exhausted after
-the outer wasm budget is (the outer budget is always the hard ceiling; honest
+must use `vm_budget = floor((prepaid_gas - pinned overhead) / k)`, where
+`k > 0` is outer-gas units per VM cycle and `outer(s) <= k * vm(s)` for
+successful charged steps/syscalls. Pinned overhead also bounds terminal
+failed-charge decode/validation/error-return work, even when zero inner gas is
+spent; the call bound is `outer(call) <= pinned overhead + k * vm_spent(call)`.
+Phase 0 must measure these terminal cases and worst-case charged-step ratios,
+not just averages; re-pin per interpreter build/protocol.
+Reject prepaid below overhead before subtraction. Pinned overhead is
+deterministic/prepaid-based; observed `env::used_gas` is diagnostics only.
+It must guarantee the inner schedule can never be exhausted after
+the outer wasm budget is (the outer budget is always the hard ceiling; estimated
 overhead 50–200× per MIR op, §9 of `CONVENTIONS.md`). Mapping details are
-deferred to a gas-design doc and Q4.
+specified in `gas-v1.md` §4 and Q4; measurements remain Phase 0 work.
+The current `vm-interp` wasm32 release build produces `libvm_interp.rlib`, not
+`.wasm`; the deployable NEAR wrapper/cdylib crate is not yet implemented.
 
 ---
 

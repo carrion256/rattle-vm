@@ -24,8 +24,9 @@ the analogue of Rattle's existing refinement theorem:
 
 > every run of the VM corresponds to a run of its MIR.
 
-Until that theorem exists, the honest claim for anything run here is
-**"verified source, unverified runtime"** — see `docs/design/trust-model.md`.
+Until that theorem exists, attested `VerifiedSource` programs are
+**"verified source, unverified runtime"**; default `Unproven` programs are
+**"unverified source, unverified runtime"** — see `docs/design/trust-model.md`.
 
 ## Crate map
 
@@ -34,7 +35,7 @@ Until that theorem exists, the honest claim for anything run here is
 | `crates/vm-types` | Primitive types: `Gas`, `GuestAddr`, `Registers`, `ErrorCode`, context structs |
 | `crates/vm-spec` | Canonical spec: profile, bytecode encoding/opcodes, syscall IDs, limits, manifest schema |
 | `crates/vm-memory` | Linear guest memory, region table, page accounting |
-| `crates/vm-gas` | Versioned gas schedule `gas-v1` (per-MIR-op, memory, syscalls) + `GasMeter` |
+| `crates/vm-gas` | Versioned gas schedule `gas-v1` (bytecode instructions, memory, syscalls) + `GasMeter` |
 | `crates/vm-syscalls` | Stable syscall ABI (`SyscallHandler::ecall` style), host boundary |
 | `crates/vm-exec-core` | `step(state, memory, syscalls, gas, schedule)` — decode + execute one instruction |
 | `crates/vm-interp` | Reference interpreter, `no_std`, `wasm32`-first |
@@ -81,12 +82,15 @@ throughout. Guest addresses are 32-bit (`u32`) — the NEAR/WASM address space.
 ```
 cargo check --workspace            # all crates
 cargo test  -p vm-conformance     # when vectors exist
-cargo build --target wasm32-unknown-unknown -p vm-interp --release   # the contract artifact
+cargo build --target wasm32-unknown-unknown -p vm-interp --release   # no_std wasm32 library, not a contract
 ```
 
 (Developed and checked with `rustc 1.99.0`; no external runtime dependencies in the
 `vm-*` library crates — `vm-conformance` may use `serde_json` in dev-deps to check
 `gas-v1.json` against the compiled-in schedule.)
+
+This produces `libvm_interp.rlib`, not a `.wasm`/cdylib. The deployable NEAR
+wrapper contract crate is Phase 0 work, not yet implemented.
 
 ## Current state (verified)
 
