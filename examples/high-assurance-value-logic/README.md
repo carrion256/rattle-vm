@@ -39,9 +39,12 @@ pub fn deposit(&mut self, amount: u64)
     // add `amount` to balances[sender], add to total
 }
 
-/// Withdraw: subtract from one balance and from the total, in one step.
-pub fn withdraw(&mut self, to: AccountId, amount: u64)
-    requires { !self.paused && self.balances.has(to) }
+/// Guarded internal withdrawal; external entry checks these bounds or returns an error.
+fn withdraw(&mut self, to: AccountId, amount: u64)
+    requires {
+        !self.paused && self.balances.has(to)
+        && amount <= self.balances.at(to) && amount <= self.total
+    }
     ensures {
         self.balances.at(to).now ≡ self.balances.at(to).old - amount
         && self.total.now ≡ self.total.old - amount

@@ -27,8 +27,10 @@ VerificationRegistry (one NEAR contract)
 ```
 
 - **Content addressing**: `bytecode_hash` is blake3 over the canonical `.rvm`
-  bytes; the storage key for the program is that hash. The manifest commits to
-  `bytecode_hash` as well, so bytecode and manifest cannot be swapped.
+  bytes; the storage key for the program is that hash. The hash commits to
+  canonical bytecode content only; manifest immutability/replacement policy is
+  enforced separately at install (reject non-identical manifests for an existing
+  program ID).
 - **Registry records are program-agnostic**: `entry_points` come from the
   manifest; the host maps one wasm call entry (selector + arg bytes) to a manifest
   entry index (`docs/design/CONVENTIONS.md` §14, NEAR entry-point ABI).
@@ -41,12 +43,14 @@ VerificationRegistry (one NEAR contract)
 
 ## What makes the badge not fakeable (and what does not)
 
-The registry can guarantee **integrity** cheaply, because hashes do it:
+The registry can guarantee **bytecode integrity** cheaply, because the hash does it:
 
 - bytecode bytes ↔ `bytecode_hash` in manifest;
 - manifest fields ↔ `rattle_commit`, `mir_encoding`, `gas_schedule_id`,
   `translator_version`, `abi_version`, `profile_id`;
-- the whole record is a content address anyone can recompute off-chain.
+- the program ID commits to canonical bytecode bytes (recomputable off-chain),
+  not to the metadata or the whole record; manifest/attestation integrity needs
+  the external dossier/attestation and the duplicate-replacement policy.
 
 It **cannot** guarantee the badge's *truth* on-chain: the VM does not check proofs
 (Q1 of every Rattle-based design — proof checking is off-chain AnTT). So
@@ -73,7 +77,9 @@ contract.
 ```text
 install(bytecode: bytes, manifest: Manifest) -> Ok(hash)
     require: manifest.proof_status ∈ {Unproven, VerifiedSource}
-    require: blake3(bytecode) == manifest.bytecode_hash
+    require: blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash
+    require: existing manifest at this hash is absent or byte-identical
+    // Hash addresses canonical bytecode, not the whole manifest-bearing record.
     require: manifest.profile_id == "rattle-vm-v1"
     require: manifest.abi_version == CONTRACT_ABI_VERSION_V1
     require: manifest.gas_schedule_id == "gas-v1"
@@ -110,8 +116,9 @@ A candidate manifest example:
 
 ## What is proven vs. what is not
 
-**Proven on-chain by construction:** bytecode ↔ manifest binding (hash), profile
-and schedule compatibility, canonical encoding of the manifest, program namespace
+**Proven on-chain by construction:** bytecode ↔ `manifest.bytecode_hash` binding,
+install-time rejection of non-identical manifests for an existing program ID,
+profile and schedule compatibility, canonical encoding of the manifest, program namespace
 isolation in storage (key prefixing), one interpreter version for all programs.
 
 **Not proven:**

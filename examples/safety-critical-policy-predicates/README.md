@@ -83,7 +83,9 @@ contract (`rattle: examples/exprc/README.md`).
 
 ## What is proven vs. what is not
 
-**Proven:** totality (no trap for any input), no integer overflow, agreement with
+**Intended MIR proof obligations:** totality (termination and specified fault
+freedom, not freedom from VM gas/resource traps or host failures), no integer
+overflow, agreement with
 the twin definition, correct rounding mode at every operation, correct enum
 match exhaustiveness.
 

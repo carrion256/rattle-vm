@@ -37,8 +37,10 @@ stated as a theorem (`rattle: docs/THREAT_MODEL.md`). The cost moves from
    or a `Result`-style error in `ensures`).
 3. **The manifest** — `proof_status`, `rattle_commit`, `mir_encoding`,
    `gas_schedule_id`, `translator_version`, `bytecode_hash`, `entry_points`.
-   This tells the auditor *which* proofs were checked and *which* runtime version
-   will execute the bytecode.
+   These commit to bytecode and declared profile metadata, not proof identities
+   or a deployed interpreter build. Require an external attestation/reproducibility
+   dossier identifying source/MIR/proofs/verdict and the deployed interpreter
+   commit and artifact hash for those conclusions.
 4. **The VM TCB, once per version**:
    - `vm-types`, `vm-spec`, `vm-memory`, `vm-gas`, `vm-syscalls`,
      `vm-exec-core`, `vm-interp`, `vm-validate` at the pinned versions;
