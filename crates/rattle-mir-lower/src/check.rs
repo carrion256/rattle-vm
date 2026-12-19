@@ -9,12 +9,13 @@
 
 use crate::error::LowerError;
 use crate::gate::{
-    accepts_system_call_name, binary_takes_mode, UnaryOpKind, MAX_FUNCTIONS_V1, MAX_LOCALS_V1,
-    MAX_STATICS_V1, MAX_TYPES_V1, MirKind, RejectionReason,
+    accepts_system_call_name, binary_takes_mode, MirKind, RejectionReason, UnaryOpKind,
+    MAX_FUNCTIONS_V1, MAX_LOCALS_V1, MAX_STATICS_V1, MAX_TYPES_V1,
 };
 use crate::mir::{
-    canonical_switch_key, Body, Constant, DeclarationKind, Entry, Function, FunctionRef, GenericArg,
-    Generics, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Rvalue, Statement, Term, Ty,
+    canonical_switch_key, Body, Constant, DeclarationKind, Entry, Function, FunctionRef,
+    GenericArg, Generics, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Rvalue,
+    Statement, Term, Ty,
 };
 
 fn reject(reason: RejectionReason, context: impl Into<String>) -> LowerError {
@@ -66,7 +67,9 @@ pub fn gate_operand(operand: &Operand, local_count: u32, context: &str) -> Resul
         .map_err(|reason| reject(reason, format!("{context}: operand")))?;
     match operand {
         Operand::Copy(local) => check_local(*local, local_count, context),
-        Operand::Constant(ty, _) => gate_ty(ty, context),
+        Operand::Constant(ty, bits) => {
+            gate_constant(&Constant::Scalar(*ty, u128::from(*bits)), context)
+        }
         Operand::WideConstant(_, _) => Ok(()), // rejected above (Int128)
     }
 }
@@ -219,7 +222,9 @@ pub fn gate_rvalue(
             }
             Ok(())
         }
-        Rvalue::Extract(operand, _variant, _field) => gate_aggregate_operand(operand, local_count, context),
+        Rvalue::Extract(operand, _variant, _field) => {
+            gate_aggregate_operand(operand, local_count, context)
+        }
         Rvalue::VariantOf(operand) => gate_aggregate_operand(operand, local_count, context),
         Rvalue::Load(place) | Rvalue::AddressOf(place) | Rvalue::VariantAt(place) => {
             gate_place(place, local_count, context)
@@ -256,7 +261,11 @@ pub fn gate_rvalue(
 
 /// `Extract` and `VariantOf` read an aggregate from an operand; in v1 the
 /// operand must name a local (there are no aggregate constants in the pool).
-fn gate_aggregate_operand(operand: &Operand, local_count: u32, context: &str) -> Result<(), LowerError> {
+fn gate_aggregate_operand(
+    operand: &Operand,
+    local_count: u32,
+    context: &str,
+) -> Result<(), LowerError> {
     gate_operand(operand, local_count, context)?;
     match operand {
         Operand::Copy(_) => Ok(()),
@@ -292,7 +301,12 @@ pub fn gate_statement(
 ) -> Result<(), LowerError> {
     MirKind::Statement(statement.kind())
         .accepts_v1()
-        .map_err(|reason| reject(reason, format!("{context}: statement {:?}", statement.kind())))?;
+        .map_err(|reason| {
+            reject(
+                reason,
+                format!("{context}: statement {:?}", statement.kind()),
+            )
+        })?;
     match statement {
         Statement::Assign(local, rvalue) => {
             check_local(*local, local_count, context)?;
@@ -313,12 +327,33 @@ pub fn gate_statement(
         Statement::WithStorage(local, ty, body) => {
             check_local(*local, local_count, context)?;
             gate_ty(ty, context)?;
-            gate_body(body, generics, local_count, scope_depth, function_name, context)
+            gate_body(
+                body,
+                generics,
+                local_count,
+                scope_depth,
+                function_name,
+                context,
+            )
         }
         Statement::Cond(test, on_true, on_false) => {
             gate_operand(test, local_count, context)?;
-            gate_body(on_true, generics, local_count, scope_depth, function_name, context)?;
-            gate_body(on_false, generics, local_count, scope_depth, function_name, context)
+            gate_body(
+                on_true,
+                generics,
+                local_count,
+                scope_depth,
+                function_name,
+                context,
+            )?;
+            gate_body(
+                on_false,
+                generics,
+                local_count,
+                scope_depth,
+                function_name,
+                context,
+            )
         }
         Statement::Switch(test, arms, otherwise) => {
             gate_operand(test, local_count, context)?;
@@ -328,13 +363,32 @@ pub fn gate_statement(
                         return Err(LowerError::limit("switch_key_bits", 128, 64));
                     }
                 }
-                gate_body(&arm.body, generics, local_count, scope_depth, function_name, context)?;
+                gate_body(
+                    &arm.body,
+                    generics,
+                    local_count,
+                    scope_depth,
+                    function_name,
+                    context,
+                )?;
             }
-            gate_body(otherwise, generics, local_count, scope_depth, function_name, context)
+            gate_body(
+                otherwise,
+                generics,
+                local_count,
+                scope_depth,
+                function_name,
+                context,
+            )
         }
-        Statement::Block(body) | Statement::Loop(body) => {
-            gate_body(body, generics, local_count, scope_depth + 1, function_name, context)
-        }
+        Statement::Block(body) | Statement::Loop(body) => gate_body(
+            body,
+            generics,
+            local_count,
+            scope_depth + 1,
+            function_name,
+            context,
+        ),
         Statement::Exit(depth) => {
             if (*depth as usize) >= scope_depth {
                 return Err(LowerError::malformed(format!(
@@ -388,7 +442,10 @@ pub fn gate_body(
 pub fn gate_function(function: &Function) -> Result<(), LowerError> {
     let context = format!("fn {}", function.name);
     if matches!(function.entry, Entry::Resume) {
-        return Err(reject(RejectionReason::Coroutines, format!("{context}: coroutine Entry::Resume")));
+        return Err(reject(
+            RejectionReason::Coroutines,
+            format!("{context}: coroutine Entry::Resume"),
+        ));
     }
     for term in &function.generics.terms {
         gate_term(term, &context)?;
@@ -558,6 +615,18 @@ pub fn validate_limits(program: &MirProgram) -> Result<(), LowerError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pointer_operand_constants_match_static_gate() {
+        for ty in [super::Ty::RawPointer, super::Ty::NonNull] {
+            for bits in [0u64, 1, u64::MAX] {
+                let operand = super::gate_operand(&super::Operand::Constant(ty, bits), 0, "test");
+                let constant =
+                    super::gate_constant(&super::Constant::Scalar(ty, u128::from(bits)), "test");
+                assert_eq!(operand.is_ok(), bits == 0);
+                assert_eq!(operand, constant);
+            }
+        }
+    }
     use super::*;
     use crate::example::add_program;
     use crate::gate::BinaryOpKind;
@@ -697,7 +766,11 @@ mod tests {
         let function = Function {
             body: vec![Statement::Assign(
                 1,
-                Rvalue::Unary(crate::mir::UnaryOp::Abs(Mode::Strict), Ty::Int(IntTy::U32), Operand::Copy(0)),
+                Rvalue::Unary(
+                    crate::mir::UnaryOp::Abs(Mode::Strict),
+                    Ty::Int(IntTy::U32),
+                    Operand::Copy(0),
+                ),
             )],
             variables: vec![Ty::Int(IntTy::U32)],
             ..base_function()
@@ -775,10 +848,7 @@ mod tests {
         }
 
         let mut f = base_function();
-        f.body = vec![Statement::Assign(
-            1,
-            Rvalue::ConstValue(4),
-        )];
+        f.body = vec![Statement::Assign(1, Rvalue::ConstValue(4))];
         f.variables = vec![Ty::Int(IntTy::U32)];
         let err = gate_program(&program_with(f)).expect_err("unresolved ConstValue rejected");
         if let LowerError::Gate(failure) = err {
@@ -808,10 +878,7 @@ mod tests {
         }
 
         let mut f = base_function();
-        f.body = vec![Statement::Assign(
-            1,
-            Rvalue::SizeFrom(GenericArg::Known(0)),
-        )];
+        f.body = vec![Statement::Assign(1, Rvalue::SizeFrom(GenericArg::Known(0)))];
         f.variables = vec![Ty::Int(IntTy::U32)];
         let err = gate_program(&program_with(f)).expect_err("SizeFrom rejected");
         if let LowerError::Gate(failure) = err {
@@ -881,7 +948,11 @@ mod tests {
     #[test]
     fn reject_indirect_and_unlisted_intrinsics() {
         let mut f = base_function();
-        f.body = vec![Statement::Call(0, FunctionRef::Indirect(Operand::Copy(0)), Vec::new())];
+        f.body = vec![Statement::Call(
+            0,
+            FunctionRef::Indirect(Operand::Copy(0)),
+            Vec::new(),
+        )];
         let err = gate_program(&program_with(f)).expect_err("indirect rejected");
         if let LowerError::Gate(failure) = err {
             assert_eq!(failure.reason, RejectionReason::IndirectCall);
@@ -890,7 +961,10 @@ mod tests {
         let mut f = base_function();
         f.body = vec![Statement::Assign(
             1,
-            Rvalue::Intrinsic(crate::mir::Intrinsic::BlackBox(Ty::Int(IntTy::U32)), vec![Operand::Copy(0)]),
+            Rvalue::Intrinsic(
+                crate::mir::Intrinsic::BlackBox(Ty::Int(IntTy::U32)),
+                vec![Operand::Copy(0)],
+            ),
         )];
         f.variables = vec![Ty::Int(IntTy::U32)];
         let err = gate_program(&program_with(f)).expect_err("black_box rejected");
@@ -932,7 +1006,10 @@ mod tests {
         assert!(matches!(err, LowerError::Malformed(_)));
 
         let mut f = base_function();
-        f.body = vec![Statement::Block(vec![Statement::Exit(0), Statement::Loop(vec![Statement::Exit(1)])])];
+        f.body = vec![Statement::Block(vec![
+            Statement::Exit(0),
+            Statement::Loop(vec![Statement::Exit(1)]),
+        ])];
         assert_eq!(gate_program(&program_with(f)), Ok(()));
 
         let mut f = base_function();

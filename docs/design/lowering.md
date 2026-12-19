@@ -168,6 +168,10 @@ hand-written mirror):
    list is the function's `Generics { parameter_count, terms }`, with
    parameters 0..`parameter_count` and terms after that). Unresolvable →
    `RejectionReason::GenericNotEliminated`. Only `Entry::Start`.
+   **Status:** concrete `Ty::Term` resolution is unimplemented; today's
+   `lower()` runs the rejecting gate before the deferred resolution stage.
+   Conditional acceptance requires resolution before that gate. `Known` argument
+   form checks currently do not establish contextual term resolution.
 4. **Run the subset gate** (`gate_program` in `src/check.rs`): everything in
    the tables of `mir-subset-v1.md` §3–§9; returns
    `LowerError::Gate { reason, context }`. `validate_limits` checks counts and
@@ -347,14 +351,15 @@ emit callee types before their uses (post-order). Index 0..N-1; count ≤
 - `max_stack`: maximum operand-stack depth in slots over the function's
   instruction stream, from the per-opcode stack effects (bytecode-v1 §5):
   `PUSH_CONST/PUSH_STATIC/GET_LOCAL/SIZE_OF/ALIGN_OF` +1; `LOAD/ADDRESS_OF/
-  VARIANT_AT/EXTRACT` +1 (pop 1 push 1); `UNARY_*` 0 (1→1); `BINARY_*` −1;
+  VARIANT_AT` +1 (0→1); `EXTRACT` 0 (1→1); `UNARY_*` 0 (1→1); `BINARY_*` −1;
   `CAST` family 0; `CONSTRUCT` `1 - nfields`; `VARIANT_OF` 0;
-  `SET_LOCAL/STORE/POP/RETURN/JUMP_IF_ZERO/SWITCH/ABORT/UNREACHABLE` pop;
-  `CALL` `1 - callee.param_count`; `SYSCALL` `1 - arity(id)`; `DUAL` etc. +1.
-  Compute with a linear scan tracking the running depth; a target must be an
-  instruction start, and the depth at every merge point must agree (for v1,
-  compute as max over the scan of a depth simulation; validate with the same
-  linear scan as `vm-validate` — sup is the max). `max_stack` ≥ 0 and ≤
+  `SET_LOCAL/STORE/POP/RETURN/JUMP_IF_ZERO/SWITCH` −1;
+  `ABORT/UNREACHABLE` 0; `CALL` `1 - callee.param_count`;
+  `SYSCALL` `1 - arity(id)`; `DUP` +1; `SWAP` 0.
+  Propagate depths with a control-flow worklist from entry over reachable
+  branches; require equal depths at joins and take the maximum. Targets must
+  be instruction starts (validator currently checks only reachable targets).
+  `max_stack` ≥ 0 and ≤
   `max_stack_slots_per_frame`.
 - `max_storage_depth`: maximum number of simultaneously-live `WithStorage`
   blocks on any path; the static nesting depth of `WithStorage` statements is a
@@ -479,7 +484,7 @@ stack; `Assign` then `SET_LOCAL`s it.
 | `BitCast` | `BIT_CAST from_ty, to_ty` (equal sizes; gate). |
 | `Construct(ty, variant, fields)` | `push_operand` for each field in order (field 0 first, last on top) ; `CONSTRUCT ty_index, variant`. The interpreter pops `field_count` (from `TYPES[ty]` for `variant`), zero-fills a temp block, writes fields, writes the enum tag, pushes the temp address. Record ⇒ `variant = 0`. |
 | `Extract(operand, variant, field)` | The operand must be `Copy(local)` (gate). Let `T = local_ty`. `push_operand(operand)` ; `EXTRACT T_index, variant, field`. `T_index` is the aggregate's `TYPES` index (for a Record, `variant = 0`; for an Enum the variant index). |
-| `VariantOf(operand)` | Operand is `Copy(local)`; `T = local_ty`; `push_operand(operand)` ; `VARIANT_OF T_index`. |
+| `VariantOf(operand)` | Operand is `Copy(local)`; `T = local_ty`. For Enum: `push_operand(operand)` ; `VARIANT_OF T_index`. For an untagged single-variant Record: emit the constant variant index 0 (u32 slot), not `VARIANT_OF`, which requires Enum. |
 | `Load(place)` | `LOAD place_enc`. |
 | `AddressOf(place)` | `ADDRESS_OF place_enc`. |
 | `VariantAt(place)` | `VARIANT_AT place_enc` (place's final type must be `Enum`). |
@@ -487,7 +492,7 @@ stack; `Assign` then `SET_LOCAL`s it.
 | `AlignOf(ty)` | `ALIGN_OF ty_index`. |
 | `ConstValue(term)` | Resolve `Generics::constant_of(term)` → `n: u64` (gate ensures it resolves). In v1 `ConstValue` is accepted only as the whole RHS of `Assign(local, ConstValue(t))`: the destination local's declared type gives the `TYPES` index; intern `(ty_index, canonical n)` in `CONSTS` and emit `PUSH_CONST k`. Any other use (not possible via `Assign`'s shape; `Operand` positions do not take rvalues) is rejected. |
 | `StaticPointer(id)` | `PUSH_STATIC static_index` (id → `STATICS` entry index). |
-| `Intrinsic(SystemCall("report"), [text, size])` | `PUSH_CONST k0` (0), `PUSH_CONST k0` (0), `push_operand(text)`, `push_operand(size)`, `SYSCALL 6`, then `SET_LOCAL dst` (by the enclosing `Assign`). `SYSCALL 6` is `EMIT_LOG`, arity 4 `(topics_ptr, topics_len, data_ptr, data_len)` (`vm_spec::syscalls::v1`) → pushes one result slot (0). The two zero constants are `Unit`/`u32` `0` entries (topics empty). **Open point:** the `EMIT_LOG` argument encoding is owned by `docs/design/syscalls-v1.md` (vm-syscalls); if an empty topics list requires a valid pointer or sentinel instead of `(0, 0)`, this arm is the only place to change. |
+| `Intrinsic(SystemCall("report"), [text, size])` | Materialize a readable four-byte LE zero `topic_count` blob in STATICS; `PUSH_STATIC topics_index`, `PUSH_CONST k4` (u32 length 4), `push_operand(text)`, `push_operand(size)`, `SYSCALL 6`, then `SET_LOCAL dst`. `EMIT_LOG` takes `(topics_ptr, topics_len, data_ptr, data_len)` and pushes 0. `(0, 0)` is not a valid empty topics encoding (syscalls-v1 §4.6). Emission remains unimplemented. |
 | all rejected rvalues | rejected by the gate before emission. |
 
 ### 7.3 `PlaceEnc` from `Place` (`bytecode-v1.md` §2, §6.1)
@@ -497,7 +502,9 @@ TYPES index of place.ty, nprj: projections.len(), projections }`:
 
 - `pointer` `Copy(i)` → `OperandRef::local(i)`; `Constant` → `OperandRef::constant(k)`
   (the pool entry must be scalar; `Ref` value = `u32` LE; a pointer constant
-  other than 0 cannot arise in v1).
+  other than 0 is rejected for both MIR operands and static scalar initializers
+  by `check.rs::gate_constant`. This is a MIR gate restriction, not pointer
+  unforgeability for arbitrary bytecode: `CONSTS` accepts any canonical u32 Ref).
 - `Projection::Field(v, f)` → `PlaceProjection::Field { variant: v, field: f }`
   (tag `0x00`, payload `v: u32, f: u32`).
 - `Projection::Element(op)` → tag `0x01`, payload `OperandRef(op)`.
@@ -614,7 +621,7 @@ them:
 | `gas_schedule_id` | `"gas-v1"` |
 | `translator_version` | `TRANSLATOR_VERSION_V1` = 1 |
 | `proof_status` | `Unproven` by default; `VerifiedSource` **only if** the Rattle verdict says the MIR is proved (`deploy::proof_status_for_verdict(true)`); never `VerifiedRuntime` in v1 (`build_manifest` rejects it) |
-| `bytecode_hash` | 32-byte blake3 over the canonical `.rvm` bytes **without** the `MANIFEST` section (`ProgramImage::encode()`), computed by the deploy tooling and set with `deploy::set_bytecode_hash` (this crate has no hash dependency; `vm-spec` has none) |
+| `bytecode_hash` | 32-byte blake3 over `vm_validate::canonical_hash_bytes(bytecode)` (the reconstructed canonical `.rvm` container **without** `MANIFEST`; equivalent to manifest-less `ProgramImage::encode()`), computed by the deploy tooling and set with `deploy::set_bytecode_hash` (this crate has no hash dependency; `vm-spec` has none) |
 | `entry_points` | `Vec<u32>` of `FUNCTIONS` indices callable from the host (sorted, unique, each `< function_count`) |
 
 Options for the embed: the pipeline may attach the manifest externally or
@@ -623,7 +630,9 @@ which validates and encodes via `ContractDeployManifestV1::encode`). The hash
 never covers the `MANIFEST` section (avoids self-reference), and embedding
 shifts the section directory and offsets by one 10-byte entry, so the hash
 input is always the **manifest-less** `image.encode()` bytes. `vm-validate`
-re-checks the embedded manifest and compares the hash. `ProofStatus` labels:
+re-checks embedded manifest fields/entry indices but does not hash. Deploy
+tooling must separately compute `blake3(vm_validate::canonical_hash_bytes(bytes))`
+and supply it to `validate_manifest_for_program` to check digest equality. `ProofStatus` labels:
 `Unproven` = nothing checked; `VerifiedSource` = Rattle checked MIR
 contracts/proofs for this source, the VM refinement theorem does **not** cover
 execution; `VerifiedRuntime` = both (not achievable in v1).

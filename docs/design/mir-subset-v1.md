@@ -390,7 +390,7 @@ Kept: **8**; rejected: **2**. `MAX_INT_WIDTH_BITS_V1 = 64`. `ArithType` in
 | `Usize` | KEEP | | `Int`, unsigned, size 4, align 4 (`pointer_size = bits32`) |
 | `Isize` | KEEP | | `Int`, signed, size 4, align 4 |
 | `RawPointer` | KEEP | | `Ref`, size 4, align 4 |
-| `NonNull` | KEEP | | `Ref`, size 4, align 4 (null is not constructible without rejected intrinsics) |
+| `NonNull` | KEEP | | `Ref`, size 4, align 4 (zero scalar constants currently pass the gate; NonNull validity remains a typing/validation obligation) |
 | `Int(IntTy)` | KEEP iff `IntTy` kept | `Int128` for `U128`/`I128`; rest kept | `Int` |
 | `Float(Format)` | REJECT | `Floats` | — |
 | `MaybeNan(Format)` | REJECT | `Floats` | — |
@@ -501,8 +501,9 @@ parameters and variables are all gated `Ty`; `local_count = parameters.len() +
 variables.len()` must be ≤ `MAX_LOCALS_V1` (4096,
 `ResourceLimits::max_locals_per_function`). Generics must be eliminated or
 resolvable: every `generics.terms` entry is gated (§7.4), every generic
-argument is `Known`, and every `Ty::Term`/`ConstValue` must resolve through the
-function's own terms (§10).
+argument is `Known`. `ConstValue` resolves through the function's terms (§10);
+`Ty::Term` currently always rejects. Concrete-type resolution before the gate
+is planned, not implemented.
 
 ---
 
@@ -524,18 +525,19 @@ The gate requires:
 - no `WithWitness`, `ReadConstant`, `Method`, `Indirect`, `IndirectC`,
   `TablePointer`, `FunctionPointer`, `CFunctionPointer`, `ThreadLocalPointer`,
   `SizeFrom`, `AlignFrom`, `IsSame`;
-- every `Ty::Term(i)` resolves (via the function's `Generics`: parameter
-  terms are 0..`parameter_count`; `terms[i - parameter_count]` must be a
-  concrete `Term::Type`, `FixedArray`, `Named`/`Array` with concrete argument
-  terms) to a concrete type — otherwise reject `GenericNotEliminated`;
+- every `Ty::Term(i)` currently rejects `GenericNotEliminated`, even when
+  the function's `Generics` contains a concrete `Term::Type`. A planned
+  resolution pass must replace it with a concrete type **before** `gate_ty`;
+  conditional acceptance is not implemented (`check.rs::gate_function`,
+  `mir.rs::tests`);
 - every `ConstValue(i)` resolves through `Generics::constant_of`
   (`rattle: compiler/mir/src/generics.rt`) to `Term::Const(n)` — otherwise
   reject `GenericNotEliminated`;
 - a generic function that the specializer left shared (the README names
   "a function with [an unaligned load naming a part] stays shared", `dyn`/
   function-pointer code, and fuel-exhausted functions) still has its concrete
-  terms in its own `Generics` if specialized; if it does not resolve, the gate
-  rejects it. A post-v1 runtime-generic interpreter is out of scope.
+  terms in its own `Generics` if specialized; unresolved `Known` terms must
+  be rejected, but contextual resolution is still pending in the current gate. A post-v1 runtime-generic interpreter is out of scope.
 
 Functions with zero generic arguments and zero generic terms trivially pass.
 
@@ -563,8 +565,8 @@ Functions with zero generic arguments and zero generic terms trivially pass.
 
 ## 12. What `vm-validate` re-checks at deploy
 
-The validator sees only the container, so it re-checks everything the lowerer
-promised (bytecode-v1 §12):
+The validator sees only the container. Its current checks (bytecode-v1 §12)
+do not establish every lowerer promise:
 
 - `SUBSET` is exactly flags 0, pointer_bits 32, page_size 65536, reserved 0
   (`SubsetInfoV1::validate`) — all nine extension flags zero.
@@ -575,16 +577,22 @@ promised (bytecode-v1 §12):
   invalid) — no vector/bulk/coroutine instruction can appear.
 - `CALL` takes a `u32` function index only: there is no encoding for
   `Method`/`Indirect`/`IndirectC`, no function-pointer or table-pointer operand.
-- `SYSCALL` IDs only 1..=6 (7..=63 unassigned, `IllegalSyscall`).
+- `SYSCALL` IDs only 1..=6 (unassigned IDs reject `BadOpcode` 107 at
+  validation; `IllegalSyscall` 500 belongs to the runtime boundary).
 - `CONSTS` scalar-only and canonical (`Unit`→0, `Bool`→0/1, `Int` < 2^N,
   `Ref` ≤ `u32::MAX`).
 - `FUNCTIONS`: counts against `ResourceLimits`, `local_count ≤
-  max_locals_per_function`, canonical local packing, `max_stack` matches the
-  linear stack scan, `temp_bytes` covers aggregate producers, each code slice
+  max_locals_per_function`, canonical local packing, `max_stack` bounds
+  reachable control-flow depth propagation, `temp_bytes` covers aggregate producers, each code slice
   ends in a terminator.
-- Branch/switch/exit targets are instruction boundaries inside the slice.
-- If a `MANIFEST` is embedded: fields validate and `bytecode_hash` equals
-  blake3 over the manifest-less container; `entry_points` < `function_count`.
+- Reachable branch/switch/exit targets are instruction boundaries inside the slice.
+  Unreachable target checking, typed-stack consistency and WithStorage
+  LIFO/balance validation remain unimplemented.
+- If a `MANIFEST` is embedded: structure/fields validate; `entry_points`
+  are strictly increasing, unique and < `function_count`. `validate()` does
+  not check hash equality: deploy tooling must compute
+  `blake3(vm_validate::canonical_hash_bytes(bytecode))` and separately call
+  `validate_manifest_for_program` with that digest.
 - `proof_status` is only as honest as its attestation: v1 claims at most
   `VerifiedSource`, and only when the Rattle verdict said the program is proved.
 
@@ -594,7 +602,10 @@ The validator **cannot** re-check that the lowering preserved MIR semantics
 
 ---
 
-## 13. Counts (from the enum bodies; asserted in `gate.rs`)
+## 13. Counts (from the enum bodies; kind-enum counts asserted in `gate.rs`)
+
+`Constant` is checked by `check.rs::gate_constant`; its count is not currently
+asserted by `gate.rs::source_counts_match_rattle`.
 
 | Enum | Variants | Kept in v1 |
 |---|---|---|
@@ -619,7 +630,7 @@ The validator **cannot** re-check that the lowering preserved MIR semantics
 | `FunctionRef` | 4 | 1 |
 | `GenericArg` | 3 | 1 |
 | `AbortKind` | 5 | 5 |
-| `Constant` | 6 | 4 |
+| `Constant` | 6 | 3 (`Scalar`, `Aggregate`, `Repeat`) |
 | `Declaration` | 4 | 2 (+`Impl` ignored) |
 | `Entry` | 2 | 1 (`Start`) |
 
@@ -657,12 +668,14 @@ The validator **cannot** re-check that the lowering preserved MIR semantics
    `Extract`/`VariantOf` operand that is not a local), `LayoutNotRepresentable`,
    `WritableStatic`, `RelocatableStatic`. All are "when unsure, reject" outcomes.
 7. **Types not spelled out in §5:** `Unit`, `Usize`, `Isize`, `RawPointer`,
-   `NonNull` are kept and mapped as in §7.3; `Ty::Term` is rejected only when
-   unresolved (it is `GenericNotEliminated` whenever it reaches the gate —
-   concrete types are expressed by their `Ty` or by `Term::Type`).
+   `NonNull` are kept and mapped as in §7.3; `Ty::Term` always rejects
+   `GenericNotEliminated` in the current gate. Planned concrete-type
+   resolution must run before the gate (§10).
 8. **`GenericArg::Known` still needs resolution.** §5 only says reject
    `FromTable`/`TablePart`; v1 also requires `Known(term)` to resolve through
-   the callee's `Generics` and rejects unresolved terms (`GenericNotEliminated`).
+   the callee's `Generics` and reject unresolved terms (`GenericNotEliminated`).
+   **Pending:** current `gate_generic_arg` checks only the `Known` form, not
+   contextual term lookup; acceptance does not establish resolution.
 9. **`Label` kept** per §5; it lowers to a no-op `LABEL` marker.
 
 ---
