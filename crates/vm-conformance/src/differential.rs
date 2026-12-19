@@ -13,6 +13,7 @@
 //! substitutes for the `IsRunByVm` refinement theorem
 //! (`docs/design/trust-model.md` §4).
 //!
+//! Intended contract (runner pending; current comparison gaps below):
 //! For each seed in the sweep:
 //! 1. run `$RATTLE_BIN interpret <source_crate> --seed <seed>` and parse
 //!    stdout, exit code, and the `faulted: <Fault>` line;
@@ -24,8 +25,8 @@
 //!      interpreter picks random allocation addresses from the seed —
 //!      `rattle: compiler/interpreter/README.md` "A new block goes at a random
 //!      address" — and `rattle: logic/semantics/README.md` says proofs
-//!      quantify over every placement, so address values are normalized, never
-//!      compared);
+//!      quantify over every placement). The current untyped heuristic also
+//!      masks integers and storage bytes; it is not sound semantic comparison);
 //!    - **exit / fault class**: normal completion vs `faulted: <Fault>`, with
 //!      Fault names mapped to [`vm_spec::ErrorCode`] by [`map_rattle_fault`];
 //!    - **host trace / post-state**: for stateful programs, the ordered
@@ -40,6 +41,10 @@
 //! choices); sweeping seeds explores those choices. `vm-interp`'s deterministic
 //! arena picks one permitted placement, which is sound by the semantics
 //! universal quantification.
+//!
+//! Current comparison ignores `VmReport.logs` and has no oracle trace
+//! extraction or post-state comparison. Return values are discarded by
+//! `run_vector`'s classification. These are pending evidence, not guarantees.
 //!
 //! The runner itself is a `todo!` until the `rattle` toolchain build (Phase 0,
 //! x86-64 Linux) and `rattle-mir-lower` exist in the workspace.
@@ -120,19 +125,14 @@ pub struct VmReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Divergence {
     /// Stdout bytes differ after address normalization.
-    StdoutMismatch {
-        oracle: Vec<u8>,
-        vm: Vec<u8>,
-    },
+    StdoutMismatch { oracle: Vec<u8>, vm: Vec<u8> },
     /// Fault class and VM exit disagree.
     ExitClassMismatch {
         oracle: FaultClass,
         vm: ExpectedExit,
     },
     /// Oracle faulted with a name this harness does not map.
-    UnmappedFaultClass {
-        name: String,
-    },
+    UnmappedFaultClass { name: String },
     /// Host-call traces differ at index.
     HostTraceMismatch {
         index: usize,
@@ -140,10 +140,7 @@ pub enum Divergence {
         vm: String,
     },
     /// Host-call trace lengths differ.
-    HostTraceLength {
-        oracle_len: usize,
-        vm_len: usize,
-    },
+    HostTraceLength { oracle_len: usize, vm_len: usize },
 }
 
 impl fmt::Display for Divergence {
@@ -161,16 +158,15 @@ impl fmt::Display for Divergence {
             Divergence::UnmappedFaultClass { name } => {
                 write!(f, "oracle faulted with unmapped class `{name}`")
             }
-            Divergence::HostTraceMismatch {
-                index,
-                oracle,
-                vm,
-            } => write!(
+            Divergence::HostTraceMismatch { index, oracle, vm } => write!(
                 f,
                 "host trace[{index}] mismatch: oracle=`{oracle}` vm=`{vm}`"
             ),
             Divergence::HostTraceLength { oracle_len, vm_len } => {
-                write!(f, "host trace length mismatch: oracle={oracle_len} vm={vm_len}")
+                write!(
+                    f,
+                    "host trace length mismatch: oracle={oracle_len} vm={vm_len}"
+                )
             }
         }
     }
@@ -314,11 +310,12 @@ pub fn map_rattle_fault(name: &str) -> Option<ErrorCode> {
 /// The reference interpreter chooses block addresses at random per seed
 /// (`rattle: compiler/interpreter/README.md`: "A new block goes at a random
 /// address"), while the VM has a deterministic arena. The MIR semantics
-/// quantifies over all placements (`rattle: logic/semantics/README.md`), so
-/// address values are not observable program behavior and are folded to
-/// `<addr>` before comparison. Runs of `0x` plus at least 8 hex digits are
-/// treated as addresses; shorter constants are left intact so small computed
-/// values are still compared exactly.
+/// quantifies over all placements (`rattle: logic/semantics/README.md`).
+/// This unfinished heuristic folds runs of `0x` plus at least 8 hex digits
+/// to `<addr>` without type information, including integer values and storage
+/// bytes. It can hide semantic disagreements. Before using differential
+/// results as semantic evidence, normalize only explicitly tagged pointer
+/// fields and compare semantic bytes unchanged (conformance.md §(b)).
 pub fn normalize_stdout(input: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(input.len());
     let mut index = 0usize;
@@ -374,9 +371,7 @@ pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergenc
                 oracle: oracle.fault_class.clone(),
                 vm: vm.exit,
             }),
-            None => divergences.push(Divergence::UnmappedFaultClass {
-                name: name.clone(),
-            }),
+            None => divergences.push(Divergence::UnmappedFaultClass { name: name.clone() }),
         },
         _ => divergences.push(Divergence::ExitClassMismatch {
             oracle: oracle.fault_class.clone(),

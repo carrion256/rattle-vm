@@ -1,12 +1,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{
-    canonical_hash_bytes, validate, validate_manifest, validate_manifest_for_program,
-};
+use crate::{canonical_hash_bytes, validate, validate_manifest, validate_manifest_for_program};
 use vm_spec::bytecode::{
-    find_section, parse_directory, profile_id_field, SectionTag, TypeKind, DIRECTORY_ENTRY_LEN,
-    DIRECTORY_ENTRIES_OFFSET, HEADER_LEN,
+    find_section, parse_directory, profile_id_field, SectionTag, TypeKind,
+    DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN, HEADER_LEN,
 };
 use vm_spec::manifest::{ContractDeployManifestV1, ProofStatus};
 use vm_spec::{
@@ -263,7 +261,11 @@ fn build_container_raw(sections: &[(SectionTag, Vec<u8>)]) -> Vec<u8> {
 fn int_type(size: u32, signed: bool) -> Vec<u8> {
     let mut entry: Vec<u8> = Vec::new();
     entry.push(TypeKind::Int.as_u8());
-    entry.push(if signed { vm_spec::bytecode::TYPE_FLAG_SIGNED } else { 0 });
+    entry.push(if signed {
+        vm_spec::bytecode::TYPE_FLAG_SIGNED
+    } else {
+        0
+    });
     push_u32(&mut entry, size);
     push_u32(&mut entry, size);
     entry
@@ -466,24 +468,21 @@ fn valid_abort() -> Vec<u8> {
         return_ty: 0,
         locals: vec![],
     };
-    build(
-        &[int_type(8, false)],
-        &[],
-        &[],
-        &[spec],
-        code_abort(),
-        None,
-    )
+    build(&[int_type(8, false)], &[], &[], &[spec], code_abort(), None)
 }
 
 fn code_section_offset(bytes: &[u8]) -> usize {
     let entries = parse_directory(bytes).expect("valid directory");
-    find_section(&entries, SectionTag::Code).expect("code section").offset as usize
+    find_section(&entries, SectionTag::Code)
+        .expect("code section")
+        .offset as usize
 }
 
 fn subset_section_offset(bytes: &[u8]) -> usize {
     let entries = parse_directory(bytes).expect("valid directory");
-    find_section(&entries, SectionTag::Subset).expect("subset section").offset as usize
+    find_section(&entries, SectionTag::Subset)
+        .expect("subset section")
+        .offset as usize
 }
 
 fn sample_manifest(entry_points: Vec<u32>, proof: ProofStatus) -> ContractDeployManifestV1 {
@@ -796,11 +795,11 @@ fn rejects_bad_layout_and_statics() {
 fn validates_manifests() {
     let good = sample_manifest(vec![0], ProofStatus::Unproven);
     assert_eq!(validate_manifest(&good, &[7u8; 32]), Ok(()));
-    assert_eq!(validate_manifest(&good, &[8u8; 32]), Err(ErrorCode::BadManifest));
     assert_eq!(
-        validate_manifest_for_program(&good, &[7u8; 32], 1),
-        Ok(())
+        validate_manifest(&good, &[8u8; 32]),
+        Err(ErrorCode::BadManifest)
     );
+    assert_eq!(validate_manifest_for_program(&good, &[7u8; 32], 1), Ok(()));
     assert_eq!(
         validate_manifest_for_program(&good, &[7u8; 32], 0),
         Err(ErrorCode::BadManifest)
@@ -810,40 +809,66 @@ fn validates_manifests() {
         validate_manifest_for_program(&out_of_range, &[7u8; 32], 1),
         Err(ErrorCode::BadManifest)
     );
+}
 
+#[track_caller]
+fn assert_bad_manifest(mutate: impl FnOnce(&mut ContractDeployManifestV1)) {
     let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
-    bad.schema_version = 2;
-    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
+    mutate(&mut bad);
+    assert_eq!(
+        validate_manifest(&bad, &[7u8; 32]),
+        Err(ErrorCode::BadManifest)
+    );
+}
 
-    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
-    bad.profile_id = alloc::string::String::from("other");
-    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
+#[test]
+fn manifest_rejects_invalid_fields() {
+    assert_bad_manifest(|m| m.schema_version = 2);
+    assert_bad_manifest(|m| m.profile_id = alloc::string::String::from("other"));
+    assert_bad_manifest(|m| m.gas_schedule_id = alloc::string::String::from("gas-v2"));
+    assert_bad_manifest(|m| m.abi_version = 2);
+    assert_bad_manifest(|m| m.translator_version = 2);
+    assert_bad_manifest(|m| m.rattle_commit = alloc::string::String::from("abc"));
+    assert_bad_manifest(|m| m.mir_encoding = 0);
+}
 
-    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
-    bad.gas_schedule_id = alloc::string::String::from("gas-v2");
-    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
-
-    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
-    bad.abi_version = 2;
-    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
-
-    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
-    bad.translator_version = 2;
-    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
-
-    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
-    bad.rattle_commit = alloc::string::String::from("abc");
-    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
-
-    let mut bad = sample_manifest(vec![0], ProofStatus::Unproven);
-    bad.mir_encoding = 0;
-    assert_eq!(validate_manifest(&bad, &[7u8; 32]), Err(ErrorCode::BadManifest));
-
+#[test]
+fn manifest_checks_proof_status() {
     let runtime = sample_manifest(vec![0], ProofStatus::VerifiedRuntime);
-    assert_eq!(validate_manifest(&runtime, &[7u8; 32]), Err(ErrorCode::BadManifest));
+    assert_eq!(
+        validate_manifest(&runtime, &[7u8; 32]),
+        Err(ErrorCode::BadManifest)
+    );
 
     let source = sample_manifest(vec![0], ProofStatus::VerifiedSource);
     assert_eq!(validate_manifest(&source, &[7u8; 32]), Ok(()));
+}
+
+#[test]
+fn manifest_rejects_duplicate_and_unsorted_entry_points() {
+    for entries in [vec![0, 0], vec![1, 0]] {
+        let manifest = sample_manifest(entries, ProofStatus::Unproven);
+        assert_eq!(
+            validate_manifest_for_program(&manifest, &[7u8; 32], 2),
+            Err(ErrorCode::BadManifest)
+        );
+    }
+
+    // Bypass encode's field validation to exercise the embedded-manifest path.
+    let mut raw = sample_manifest(vec![0, 1], ProofStatus::Unproven)
+        .encode()
+        .expect("valid manifest");
+    let last = raw.len() - 4;
+    raw[last..].copy_from_slice(&0u32.to_le_bytes());
+    let embedded = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        Some(raw),
+    );
+    assert_eq!(validate(&embedded).unwrap_err(), ErrorCode::BadManifest);
 }
 
 #[test]
