@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use vm_spec::bytecode::{
     self, read_u16_le, read_u32_le, read_u64_le, section_slice, SectionTag, SubsetInfoV1, TypeKind,
 };
-use vm_spec::limits::ResourceLimits;
+use vm_spec::limits::{ResourceLimits, MAX_FIELDS_PER_TYPE_V1, MAX_PARAMS_PER_FUNCTION_V1};
 use vm_spec::ErrorCode;
 use vm_types::Word;
 
@@ -308,7 +308,8 @@ fn parse_functions(data: &[u8], limits: ResourceLimits) -> Result<Vec<FunctionIn
         let max_stack = r.u32()?;
         let max_storage_depth = r.u32()?;
         let return_ty = r.u32()?;
-        if param_count > local_count
+        if param_count > MAX_PARAMS_PER_FUNCTION_V1
+            || param_count > local_count
             || local_count > limits.max_locals_per_function
             || max_stack > limits.max_stack_slots_per_frame
             || max_storage_depth > limits.max_storage_depth_per_frame
@@ -369,6 +370,9 @@ fn parse_types(data: &[u8], limits: ResourceLimits) -> Result<Vec<TypeInfo>, Err
             TypeKind::Unit | TypeKind::Bool | TypeKind::Int | TypeKind::Ref => {}
             TypeKind::Record => {
                 let field_count = r.u32()?;
+                if field_count > MAX_FIELDS_PER_TYPE_V1 {
+                    return Err(ErrorCode::BadLayout);
+                }
                 let mut i = 0u32;
                 while i < field_count {
                     let offset = r.u32()?;
@@ -385,6 +389,9 @@ fn parse_types(data: &[u8], limits: ResourceLimits) -> Result<Vec<TypeInfo>, Err
                 while vi < variant_count {
                     let discriminant = r.u32()?;
                     let field_count = r.u32()?;
+                    if field_count > MAX_FIELDS_PER_TYPE_V1 {
+                        return Err(ErrorCode::BadLayout);
+                    }
                     let mut vfields: Vec<FieldInfo> = Vec::new();
                     let mut fi = 0u32;
                     while fi < field_count {
@@ -472,4 +479,45 @@ fn parse_statics(data: &[u8], limits: ResourceLimits) -> Result<Vec<StaticInfo>,
         return Err(ErrorCode::MalformedContainer);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_caps_fields_before_payload() {
+        for kind in [TypeKind::Record, TypeKind::Enum] {
+            let mut data = 1u32.to_le_bytes().to_vec();
+            data.extend_from_slice(&[kind.as_u8(), 0]);
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            if kind == TypeKind::Enum {
+                data.extend_from_slice(&0u32.to_le_bytes()); // tag offset
+                data.push(1);
+                data.extend_from_slice(&1u32.to_le_bytes()); // variants
+                data.extend_from_slice(&0u32.to_le_bytes()); // discriminant
+            }
+            data.extend_from_slice(&(MAX_FIELDS_PER_TYPE_V1 + 1).to_le_bytes());
+            // No field payload: the shape error must precede a truncated read.
+            assert_eq!(
+                parse_types(&data, ResourceLimits::default()).unwrap_err(),
+                ErrorCode::BadLayout
+            );
+        }
+    }
+
+    #[test]
+    fn shape_caps_params_before_locals() {
+        let count = MAX_PARAMS_PER_FUNCTION_V1 + 1;
+        let mut data = Vec::new();
+        for value in [1u32, 0, 8, count, count, count * 8, 0, 1, 0, 0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        // No locals payload: without the cap this returns MalformedContainer.
+        assert_eq!(
+            parse_functions(&data, ResourceLimits::default()).unwrap_err(),
+            ErrorCode::BadFunctionTable
+        );
+    }
 }

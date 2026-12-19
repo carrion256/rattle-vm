@@ -14,6 +14,138 @@ use vm_spec::{
     PROFILE_ID_V1,
 };
 
+#[test]
+fn shape_caps_record_and_enum_fields() {
+    use vm_spec::limits::MAX_FIELDS_PER_TYPE_V1;
+    for count in [MAX_FIELDS_PER_TYPE_V1, MAX_FIELDS_PER_TYPE_V1 + 1] {
+        for is_enum in [false, true] {
+            let fields: Vec<_> = (0..count).map(|i| (i + u32::from(is_enum), 0)).collect();
+            let aggregate = if is_enum {
+                let mut entry = vec![TypeKind::Enum.as_u8(), 0];
+                push_u32(&mut entry, count + 1);
+                push_u32(&mut entry, 1);
+                push_u32(&mut entry, 0); // tag offset
+                entry.push(1); // tag size
+                push_u32(&mut entry, 1); // variants
+                push_u32(&mut entry, 0); // discriminant
+                push_u32(&mut entry, count);
+                for (offset, ty) in &fields {
+                    push_u32(&mut entry, *offset);
+                    push_u32(&mut entry, *ty);
+                }
+                entry
+            } else {
+                record_type(count, 1, &fields)
+            };
+            let bytes = build(
+                &[int_type(1, false), aggregate],
+                &[(0, 7)],
+                &[],
+                &[return_const_spec()],
+                code_return_const(0),
+                None,
+            );
+            if count == MAX_FIELDS_PER_TYPE_V1 {
+                assert!(validate(&bytes).is_ok());
+            } else {
+                assert_eq!(validate(&bytes).unwrap_err(), ErrorCode::BadLayout);
+            }
+        }
+    }
+}
+
+#[test]
+fn shape_caps_function_params() {
+    use vm_spec::limits::MAX_PARAMS_PER_FUNCTION_V1;
+    for count in [MAX_PARAMS_PER_FUNCTION_V1, MAX_PARAMS_PER_FUNCTION_V1 + 1] {
+        let mut spec = return_const_spec();
+        spec.param_count = count;
+        spec.local_count = count;
+        spec.local_bytes = count * 8;
+        spec.locals = (0..count).map(|i| (i * 8, 8, 0)).collect();
+        let bytes = build(
+            &[int_type(8, false)],
+            &[(0, 7)],
+            &[],
+            &[spec],
+            code_return_const(0),
+            None,
+        );
+        if count == MAX_PARAMS_PER_FUNCTION_V1 {
+            assert!(validate(&bytes).is_ok());
+        } else {
+            assert_eq!(validate(&bytes).unwrap_err(), ErrorCode::BadFunctionTable);
+        }
+    }
+}
+
+fn shape_switch_container(arms: u16, keys: u16) -> Vec<u8> {
+    let mut code = Vec::new();
+    push_u16(&mut code, 0x0100); // selector
+    push_u32(&mut code, 0);
+    push_u16(&mut code, 0x0003);
+    push_u16(&mut code, arms);
+    let target = 6 + 4 + u32::from(arms) * (6 + 8 * u32::from(keys)) + 4;
+    for arm in 0..arms {
+        push_u16(&mut code, keys);
+        for key in 0..keys {
+            push_u64(&mut code, u64::from(arm) * u64::from(keys) + u64::from(key));
+        }
+        push_u32(&mut code, target);
+    }
+    push_u32(&mut code, target);
+    code.extend(code_return_const(0));
+    let mut spec = return_const_spec();
+    spec.code_len = code.len() as u32;
+    build(&[int_type(8, false)], &[(0, 7)], &[], &[spec], code, None)
+}
+
+#[test]
+fn shape_caps_switch_arms() {
+    use vm_spec::limits::MAX_SWITCH_ARMS_V1;
+    assert!(validate(&shape_switch_container(MAX_SWITCH_ARMS_V1, 1)).is_ok());
+    assert_eq!(
+        validate(&shape_switch_container(MAX_SWITCH_ARMS_V1 + 1, 1)).unwrap_err(),
+        ErrorCode::BadCode
+    );
+}
+
+#[test]
+fn shape_caps_switch_keys() {
+    use vm_spec::limits::MAX_SWITCH_KEYS_PER_ARM_V1;
+    assert!(validate(&shape_switch_container(1, MAX_SWITCH_KEYS_PER_ARM_V1)).is_ok());
+    assert_eq!(
+        validate(&shape_switch_container(1, MAX_SWITCH_KEYS_PER_ARM_V1 + 1)).unwrap_err(),
+        ErrorCode::BadCode
+    );
+}
+
+#[test]
+fn shape_caps_place_projections() {
+    use vm_spec::limits::MAX_PROJECTIONS_PER_PLACE_V1;
+    for count in [
+        MAX_PROJECTIONS_PER_PLACE_V1,
+        MAX_PROJECTIONS_PER_PLACE_V1 + 1,
+    ] {
+        let mut code = Vec::new();
+        push_u16(&mut code, 0x0300); // LOAD
+        code.push(1); // Const pointer
+        push_u32(&mut code, 0);
+        push_u32(&mut code, 0);
+        push_u16(&mut code, count);
+        code.extend(core::iter::repeat_n(3, count as usize)); // Unaligned
+        push_u16(&mut code, 0); // RETURN
+        let mut spec = return_const_spec();
+        spec.code_len = code.len() as u32;
+        let bytes = build(&[int_type(4, false)], &[(0, 0)], &[], &[spec], code, None);
+        if count == MAX_PROJECTIONS_PER_PLACE_V1 {
+            assert!(validate(&bytes).is_ok());
+        } else {
+            assert_eq!(validate(&bytes).unwrap_err(), ErrorCode::BadCode);
+        }
+    }
+}
+
 fn push_u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_le_bytes());
 }

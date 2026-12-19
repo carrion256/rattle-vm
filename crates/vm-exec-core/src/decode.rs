@@ -23,6 +23,9 @@ use alloc::vec::Vec;
 use vm_spec::bytecode::read_u64_le;
 use vm_spec::bytecode::{read_u16_le, read_u32_le};
 use vm_spec::error::ErrorCode;
+use vm_spec::limits::{
+    MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ARMS_V1, MAX_SWITCH_KEYS_PER_ARM_V1,
+};
 use vm_spec::opcodes::{
     AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag,
 };
@@ -83,6 +86,9 @@ impl<'a> Cursor<'a> {
         let ptr = self.operand_ref()?;
         let ty = self.u32()?;
         let nprj = self.u16()?;
+        if nprj > MAX_PROJECTIONS_PER_PLACE_V1 {
+            return Err(ErrorCode::BadCode);
+        }
         let mut projections: Vec<Projection> = Vec::new();
         let mut i: u32 = 0;
         while i < nprj as u32 {
@@ -111,10 +117,16 @@ impl<'a> Cursor<'a> {
 
 fn decode_switch(cur: &mut Cursor<'_>) -> Result<SwitchTable, ErrorCode> {
     let n_arms = cur.u16()?;
+    if n_arms > MAX_SWITCH_ARMS_V1 {
+        return Err(ErrorCode::BadCode);
+    }
     let mut arms: Vec<SwitchArm> = Vec::new();
     let mut i: u32 = 0;
     while i < n_arms as u32 {
         let n_keys = cur.u16()?;
+        if n_keys > MAX_SWITCH_KEYS_PER_ARM_V1 {
+            return Err(ErrorCode::BadCode);
+        }
         let mut keys: Vec<u64> = Vec::new();
         let mut k: u32 = 0;
         while k < n_keys as u32 {
@@ -269,6 +281,65 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
 mod tests {
     use super::*;
     use vm_spec::opcodes::Opcode;
+
+    #[test]
+    fn shape_caps_place_projections() {
+        for count in [
+            MAX_PROJECTIONS_PER_PLACE_V1,
+            MAX_PROJECTIONS_PER_PLACE_V1 + 1,
+        ] {
+            let mut bytes = Opcode::Load.to_u16().to_le_bytes().to_vec();
+            bytes.push(1);
+            bytes.extend_from_slice(&le32(0));
+            bytes.extend_from_slice(&le32(0));
+            bytes.extend_from_slice(&le16(count));
+            bytes.extend(core::iter::repeat_n(3, count as usize));
+            if count == MAX_PROJECTIONS_PER_PLACE_V1 {
+                assert!(decode_at(&bytes, 0).is_ok());
+            } else {
+                assert_eq!(decode_at(&bytes, 0).unwrap_err().code(), ErrorCode::BadCode);
+                // Invalid first tag proves the count is checked before projection decoding.
+                bytes[13] = 255;
+                assert_eq!(decode_at(&bytes, 0).unwrap_err().code(), ErrorCode::BadCode);
+            }
+        }
+    }
+
+    fn switch_bytes(arms: u16, keys: u16) -> Vec<u8> {
+        let mut bytes = Opcode::Switch.to_u16().to_le_bytes().to_vec();
+        bytes.extend_from_slice(&le16(arms));
+        for arm in 0..arms {
+            bytes.extend_from_slice(&le16(keys));
+            for key in 0..keys {
+                bytes.extend_from_slice(&le64(u64::from(arm) * u64::from(keys) + u64::from(key)));
+            }
+            bytes.extend_from_slice(&le32(0));
+        }
+        bytes.extend_from_slice(&le32(0));
+        bytes
+    }
+
+    #[test]
+    fn shape_caps_switch_arms() {
+        assert!(decode_at(&switch_bytes(MAX_SWITCH_ARMS_V1, 1), 0).is_ok());
+        assert_eq!(
+            decode_at(&switch_bytes(MAX_SWITCH_ARMS_V1 + 1, 1), 0)
+                .unwrap_err()
+                .code(),
+            ErrorCode::BadCode
+        );
+    }
+
+    #[test]
+    fn shape_caps_switch_keys() {
+        assert!(decode_at(&switch_bytes(1, MAX_SWITCH_KEYS_PER_ARM_V1), 0).is_ok());
+        assert_eq!(
+            decode_at(&switch_bytes(1, MAX_SWITCH_KEYS_PER_ARM_V1 + 1), 0)
+                .unwrap_err()
+                .code(),
+            ErrorCode::BadCode
+        );
+    }
 
     fn le16(v: u16) -> [u8; 2] {
         v.to_le_bytes()

@@ -47,6 +47,26 @@ pub const MAX_FRAMES_V1: u32 = 1024;
 /// Default max log bytes emitted per contract call (64 KiB; host adapter may tighten).
 pub const MAX_LOG_BYTES_PER_CALL_V1: u64 = 64 * 1024;
 
+/// Maximum SWITCH arms, checked before allocation/iteration (security-review J.5).
+/// See docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
+pub const MAX_SWITCH_ARMS_V1: u16 = 1024;
+
+/// Maximum keys in each SWITCH arm, checked before allocation/iteration (security-review J.5).
+/// See docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
+pub const MAX_SWITCH_KEYS_PER_ARM_V1: u16 = 1024;
+
+/// Maximum projections in a PlaceEnc, checked before allocation/iteration (security-review J.5).
+/// See docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
+pub const MAX_PROJECTIONS_PER_PLACE_V1: u16 = 16;
+
+/// Maximum fields per record or enum-variant field list, checked before allocation/iteration (security-review J.5).
+/// See docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
+pub const MAX_FIELDS_PER_TYPE_V1: u32 = 1024;
+
+/// Maximum parameters per function, checked before allocation/iteration (security-review J.5).
+/// See docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
+pub const MAX_PARAMS_PER_FUNCTION_V1: u32 = 1024;
+
 /// Resource limits for v1 execution/deployment.
 ///
 /// Fields are all `u64`/`u32` so the struct is `Copy` and stable across
@@ -168,6 +188,15 @@ pub type Slot = Word;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shape_caps_match_v1() {
+        assert_eq!(MAX_SWITCH_ARMS_V1, 1024);
+        assert_eq!(MAX_SWITCH_KEYS_PER_ARM_V1, 1024);
+        assert_eq!(MAX_PROJECTIONS_PER_PLACE_V1, 16);
+        assert_eq!(MAX_FIELDS_PER_TYPE_V1, 1024);
+        assert_eq!(MAX_PARAMS_PER_FUNCTION_V1, 1024);
+    }
 
     #[test]
     fn defaults_match_proposed_values() {

@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use vm_spec::bytecode::{TypeKind, TYPE_FLAG_SIGNED};
 use vm_spec::error::ErrorCode;
-use vm_spec::limits::ResourceLimits;
+use vm_spec::limits::{ResourceLimits, MAX_FIELDS_PER_TYPE_V1};
 
 use crate::reader::Reader;
 use crate::view::{FieldMeta, TypeLayout, TypeMeta, VariantMeta};
@@ -20,7 +20,10 @@ fn align_is_valid(align: u32) -> bool {
     matches!(align, 1 | 2 | 4 | 8)
 }
 
-pub(crate) fn parse_types(section: &[u8], limits: &ResourceLimits) -> Result<Vec<TypeMeta>, ErrorCode> {
+pub(crate) fn parse_types(
+    section: &[u8],
+    limits: &ResourceLimits,
+) -> Result<Vec<TypeMeta>, ErrorCode> {
     let mut rd = Reader::new(section);
     let count = rd.read_u32(ErrorCode::BadLayout)?;
     if count > limits.max_types {
@@ -28,7 +31,8 @@ pub(crate) fn parse_types(section: &[u8], limits: &ResourceLimits) -> Result<Vec
     }
     let mut types: Vec<TypeMeta> = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let kind = TypeKind::from_u8(rd.read_u8(ErrorCode::BadLayout)?).ok_or(ErrorCode::BadLayout)?;
+        let kind =
+            TypeKind::from_u8(rd.read_u8(ErrorCode::BadLayout)?).ok_or(ErrorCode::BadLayout)?;
         let flags = rd.read_u8(ErrorCode::BadLayout)?;
         let size = rd.read_u32(ErrorCode::BadLayout)?;
         let align = rd.read_u32(ErrorCode::BadLayout)?;
@@ -36,6 +40,9 @@ pub(crate) fn parse_types(section: &[u8], limits: &ResourceLimits) -> Result<Vec
             TypeKind::Unit | TypeKind::Bool | TypeKind::Ref | TypeKind::Int => TypeLayout::Scalar,
             TypeKind::Record => {
                 let field_count = rd.read_u32(ErrorCode::BadLayout)?;
+                if field_count > MAX_FIELDS_PER_TYPE_V1 {
+                    return Err(ErrorCode::BadLayout);
+                }
                 // Each field is 8 bytes; bound the allocation by what is left.
                 if field_count as usize > rd.remaining() / 8 {
                     return Err(ErrorCode::BadLayout);
@@ -60,6 +67,9 @@ pub(crate) fn parse_types(section: &[u8], limits: &ResourceLimits) -> Result<Vec
                 for _ in 0..variant_count {
                     let discriminant = rd.read_u32(ErrorCode::BadLayout)?;
                     let field_count = rd.read_u32(ErrorCode::BadLayout)?;
+                    if field_count > MAX_FIELDS_PER_TYPE_V1 {
+                        return Err(ErrorCode::BadLayout);
+                    }
                     if field_count as usize > rd.remaining() / 8 {
                         return Err(ErrorCode::BadLayout);
                     }

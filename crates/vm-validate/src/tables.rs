@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use vm_spec::bytecode::TypeKind;
 use vm_spec::error::ErrorCode;
-use vm_spec::limits::ResourceLimits;
+use vm_spec::limits::{ResourceLimits, MAX_PARAMS_PER_FUNCTION_V1};
 
 use crate::reader::Reader;
 use crate::view::{ConstMeta, FunctionMeta, LocalMeta, StaticMeta, TypeMeta};
@@ -162,7 +162,7 @@ pub(crate) fn parse_functions(
             return Err(ErrorCode::BadFunctionTable);
         }
 
-        if param_count > local_count {
+        if param_count > MAX_PARAMS_PER_FUNCTION_V1 || param_count > local_count {
             return Err(ErrorCode::BadFunctionTable);
         }
         if local_count > limits.max_locals_per_function {

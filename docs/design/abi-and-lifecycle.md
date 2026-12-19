@@ -880,9 +880,16 @@ candidate for the next CONVENTIONS amendment:
    `MAX_CALL_ARGS_BYTES_V1 = 1 MiB`, `MAX_RETURN_BYTES_V1 = 1 MiB`,
    `MAX_CALL_REQUEST_BYTES_V1 = 1 MiB + 42`, `MAX_MANIFEST_BYTES_V1 = 4 KiB`,
    `MAX_GUEST_KEY_BYTES_V1 = 256`, `MAX_GUEST_VALUE_BYTES_V1 = 64 KiB`,
-   `MAX_SCAN_OUT_BYTES_V1 = 64 KiB`, `MAX_PROJECTIONS_PER_PLACE_V1 = 16`,
-   `MAX_SWITCH_ARMS_V1 = 1024`, `MAX_SWITCH_KEYS_PER_ARM_V1 = 1024`.
-   These close the decode-cost and amplification holes (security-review §B).
+   `MAX_SCAN_OUT_BYTES_V1 = 64 KiB`.
+   **Implemented shape caps** in `vm-spec/src/limits.rs`:
+   `MAX_PROJECTIONS_PER_PLACE_V1 = 16`, `MAX_SWITCH_ARMS_V1 = 1024`,
+   `MAX_SWITCH_KEYS_PER_ARM_V1 = 1024`, `MAX_FIELDS_PER_TYPE_V1 = 1024`
+   (per record or enum-variant field list), `MAX_PARAMS_PER_FUNCTION_V1 = 1024`.
+   Validator and runtime parsers check these before allocation/iteration;
+   errors are `BadCode` (116), `BadLayout` (109) for fields, and
+   `BadFunctionTable` (110) for parameters (validation-and-manifest §9).
+   These resolve the missing shape caps in security-review J.5, not the
+   remaining outer-gas measurement or load-pricing work.
 5. **A `load`/`mem_init` gas category** (or a pinned constant charge) for
    program load at call time: copy to `Executable`, copy `STATICS`, zero-frame
    work, hash-if-enabled. Without it, load work is paid only in outer wasm gas

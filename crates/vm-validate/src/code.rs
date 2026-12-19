@@ -22,9 +22,10 @@ use alloc::vec::Vec;
 
 use vm_spec::bytecode::TypeKind;
 use vm_spec::error::ErrorCode;
-use vm_spec::opcodes::{
-    AbortKind, ArithMode, ArithType, OperandTag, Opcode, ProjectionTag,
+use vm_spec::limits::{
+    MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ARMS_V1, MAX_SWITCH_KEYS_PER_ARM_V1,
 };
+use vm_spec::opcodes::{AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag};
 use vm_spec::syscalls::v1::Syscall;
 
 use crate::reader::Reader;
@@ -116,9 +117,12 @@ fn decode_place(
         return Err(ErrorCode::BadOpcode);
     }
     let projection_count = rd.read_u16(ErrorCode::BadCode)?;
+    if projection_count > MAX_PROJECTIONS_PER_PLACE_V1 {
+        return Err(ErrorCode::BadCode);
+    }
     for _ in 0..projection_count {
-        let tag = ProjectionTag::from_u8(rd.read_u8(ErrorCode::BadCode)?)
-            .ok_or(ErrorCode::BadCode)?;
+        let tag =
+            ProjectionTag::from_u8(rd.read_u8(ErrorCode::BadCode)?).ok_or(ErrorCode::BadCode)?;
         match tag {
             ProjectionTag::Field => {
                 let variant = rd.read_u32(ErrorCode::BadCode)?;
@@ -265,6 +269,9 @@ pub(crate) fn validate_function(
             }
             Opcode::Switch => {
                 let n_arms = rd.read_u16(ErrorCode::BadCode)?;
+                if n_arms > MAX_SWITCH_ARMS_V1 {
+                    return Err(ErrorCode::BadCode);
+                }
                 // Every arm needs n_keys(2) + target(4) bytes at minimum.
                 if n_arms as usize > rd.remaining() / 6 {
                     return Err(ErrorCode::BadCode);
@@ -272,6 +279,9 @@ pub(crate) fn validate_function(
                 let mut targets: Vec<u32> = Vec::with_capacity(n_arms as usize + 1);
                 for _ in 0..n_arms {
                     let n_keys = rd.read_u16(ErrorCode::BadCode)?;
+                    if n_keys > MAX_SWITCH_KEYS_PER_ARM_V1 {
+                        return Err(ErrorCode::BadCode);
+                    }
                     if n_keys as usize > rd.remaining() / 8 {
                         return Err(ErrorCode::BadCode);
                     }
@@ -479,10 +489,14 @@ pub(crate) fn validate_function(
             }
             Opcode::Call => {
                 let fn_index = rd.read_u32(ErrorCode::BadCode)?;
-                let callee = functions.get(fn_index as usize).ok_or(ErrorCode::BadOpcode)?;
+                let callee = functions
+                    .get(fn_index as usize)
+                    .ok_or(ErrorCode::BadOpcode)?;
                 pops = callee.param_count;
                 pushes = 1;
-                let ret_meta = types.get(callee.return_ty as usize).ok_or(ErrorCode::BadOpcode)?;
+                let ret_meta = types
+                    .get(callee.return_ty as usize)
+                    .ok_or(ErrorCode::BadOpcode)?;
                 if is_aggregate(ret_meta.kind) {
                     max_temp_needed = max_temp_needed.max(ret_meta.size as u64);
                 }

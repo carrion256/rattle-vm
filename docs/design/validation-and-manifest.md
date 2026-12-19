@@ -74,6 +74,11 @@ these checks in this order, returning the first `1xx` code that fails:
 
 Notes:
 
+- **Shape caps (§9):** before allocation/count-driven loops, reject record or
+  enum-variant fields >1024 (`BadLayout` 109), parameters >1024
+  (`BadFunctionTable` 110), SWITCH arms or keys per arm >1024, and PlaceEnc
+  projections >16 (`BadCode` 116).
+
 - **Canonicality vs coverage.** The validator enforces `max_stack` and
   `temp_bytes` *cover* what the reachable code needs (`observed <= declared`).
   The bytecode doc describes them as the *least* sufficient value; the
@@ -322,6 +327,23 @@ escape; a separate `progress` lemma is owed (`trust-model.md` §4.3).
 ---
 
 ## 9. Limits
+
+Fixed shape caps in `crates/vm-spec/src/limits.rs` (security-review J.5)
+are enforced by both validator and runtime decoders **before the associated
+allocation or count-driven loop**, including before remaining-byte checks:
+
+| Constant | Value | Rejection |
+|---|---|---|
+| `MAX_SWITCH_ARMS_V1` | 1024 | `BadCode` 116 |
+| `MAX_SWITCH_KEYS_PER_ARM_V1` | 1024 per arm | `BadCode` 116 |
+| `MAX_PROJECTIONS_PER_PLACE_V1` | 16 | `BadCode` 116 |
+| `MAX_FIELDS_PER_TYPE_V1` | 1024 per record or enum-variant field list | `BadLayout` 109 |
+| `MAX_PARAMS_PER_FUNCTION_V1` | 1024 | `BadFunctionTable` 110 |
+
+These are fixed v1 caps, independent of caller-supplied `ResourceLimits`.
+Exact-cap valid containers and cap+1 rejections are covered by
+`vm-validate/src/tests.rs::shape_caps_*`; runtime checks have corresponding
+tests in `vm-exec-core/src/{decode,program}.rs`.
 
 `crates/vm-spec/src/limits.rs::ResourceLimits::default_limits()` (NEAR 4 MiB
 wasm code, 128 MiB memory ceiling; defaults tuned with headroom):
