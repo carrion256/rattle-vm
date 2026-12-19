@@ -30,6 +30,11 @@
 
 use vm_gas::{words32, GasMeter, GasSchedule, SyscallCost};
 use vm_memory::LinearMemory;
+use vm_spec::limits::{
+    MAX_LOG_BYTES_PER_CALL_V1, MAX_LOG_DATA_BYTES_V1, MAX_LOG_TOPICS_BYTES_V1, MAX_LOG_TOPICS_V1,
+    MAX_LOG_TOPIC_BYTES_V1, MAX_STORAGE_KEY_BYTES_V1, MAX_STORAGE_SCAN_OUT_BYTES_V1,
+    MAX_STORAGE_VALUE_BYTES_V1,
+};
 use vm_spec::ErrorCode;
 use vm_types::{
     AccountIdV1, ReadContextV1, SyscallId, READ_CONTEXT_BORSH_MAX_LEN, READ_CONTEXT_VERSION_V1,
@@ -254,6 +259,105 @@ fn validate_output_capacity(
             .map_err(|_| ErrorCode::BadSyscallArgument)?;
     }
     Ok(())
+}
+
+/// Reject a storage key length above [`MAX_STORAGE_KEY_BYTES_V1`] (501).
+pub fn validate_storage_key_len(key_len: u64) -> Result<(), ErrorCode> {
+    if key_len > MAX_STORAGE_KEY_BYTES_V1 {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    Ok(())
+}
+
+/// Reject a storage value length above [`MAX_STORAGE_VALUE_BYTES_V1`] (501).
+pub fn validate_storage_value_len(value_len: u64) -> Result<(), ErrorCode> {
+    if value_len > MAX_STORAGE_VALUE_BYTES_V1 {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    Ok(())
+}
+
+/// Reject a declared scan output capacity above [`MAX_STORAGE_SCAN_OUT_BYTES_V1`] (501).
+pub fn validate_storage_scan_out_len(out_len: u64) -> Result<(), ErrorCode> {
+    if out_len > MAX_STORAGE_SCAN_OUT_BYTES_V1 {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    Ok(())
+}
+
+fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Result<u32, ErrorCode> {
+    let end = pos.checked_add(4).ok_or(ErrorCode::BadSyscallArgument)?;
+    let raw = bytes.get(*pos..end).ok_or(ErrorCode::BadSyscallArgument)?;
+    *pos = end;
+    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+}
+
+/// Validate the canonical topics blob: `u32 count`, then `count` pairs of
+/// `u32 len` + bytes, consuming the buffer exactly. Caps: at most
+/// [`MAX_LOG_TOPICS_V1`] topics of at most [`MAX_LOG_TOPIC_BYTES_V1`] bytes
+/// each; any violation is 501.
+pub fn validate_log_topics_blob(bytes: &[u8]) -> Result<(), ErrorCode> {
+    if bytes.len() as u64 > MAX_LOG_TOPICS_BYTES_V1 {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    let mut pos = 0usize;
+    let count = read_u32_le(bytes, &mut pos)?;
+    if count > MAX_LOG_TOPICS_V1 {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    for _ in 0..count {
+        let len = read_u32_le(bytes, &mut pos)? as u64;
+        if len > MAX_LOG_TOPIC_BYTES_V1 {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        let next = pos
+            .checked_add(len as usize)
+            .ok_or(ErrorCode::BadSyscallArgument)?;
+        if next > bytes.len() {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        pos = next;
+    }
+    if pos != bytes.len() {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    Ok(())
+}
+
+/// Per-call cumulative log accounting owned by a syscall adapter.
+/// `account_log` validates per-event caps and the running sum before adding;
+/// failure is 501 and leaves the budget unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CumulativeLogBudget {
+    used_bytes: u64,
+}
+
+impl CumulativeLogBudget {
+    pub const fn new() -> Self {
+        Self { used_bytes: 0 }
+    }
+
+    pub const fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    pub fn account_log(&mut self, topics_len: u64, data_len: u64) -> Result<(), ErrorCode> {
+        if topics_len > MAX_LOG_TOPICS_BYTES_V1 || data_len > MAX_LOG_DATA_BYTES_V1 {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        let event = topics_len
+            .checked_add(data_len)
+            .ok_or(ErrorCode::BadSyscallArgument)?;
+        let next = self
+            .used_bytes
+            .checked_add(event)
+            .ok_or(ErrorCode::BadSyscallArgument)?;
+        if next > MAX_LOG_BYTES_PER_CALL_V1 {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
 }
 
 fn arg(args: &[u64], index: usize) -> Result<u64, ErrorCode> {
@@ -688,5 +792,92 @@ mod tests {
             Err(ErrorCode::BadSyscallArgument)
         );
         assert_eq!(memory.read_u8(0), Ok(0xAA));
+    }
+
+    #[test]
+    fn storage_and_scan_caps_accept_exact_and_reject_plus_one() {
+        for (validate, max) in [
+            (
+                validate_storage_key_len as fn(u64) -> Result<(), ErrorCode>,
+                MAX_STORAGE_KEY_BYTES_V1,
+            ),
+            (validate_storage_value_len, MAX_STORAGE_VALUE_BYTES_V1),
+            (validate_storage_scan_out_len, MAX_STORAGE_SCAN_OUT_BYTES_V1),
+        ] {
+            assert_eq!(validate(max), Ok(()));
+            assert_eq!(validate(max + 1), Err(ErrorCode::BadSyscallArgument));
+            assert_eq!(validate(u64::MAX), Err(ErrorCode::BadSyscallArgument));
+        }
+    }
+
+    #[test]
+    fn log_topics_blob_validates_count_lengths_and_exact_consumption() {
+        let empty = [0u8; 4];
+        assert_eq!(validate_log_topics_blob(&empty), Ok(()));
+        assert_eq!(
+            validate_log_topics_blob(&[0, 0, 0]),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+
+        let five = [5u8, 0, 0, 0];
+        assert_eq!(
+            validate_log_topics_blob(&five),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+
+        let oversized = [1u8, 0, 0, 0, 33, 0, 0, 0];
+        assert_eq!(
+            validate_log_topics_blob(&oversized),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        let truncated = [1u8, 0, 0, 0, 1, 0, 0, 0];
+        assert_eq!(
+            validate_log_topics_blob(&truncated),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        let trailing = [0u8, 0, 0, 0, 1];
+        assert_eq!(
+            validate_log_topics_blob(&trailing),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        let over_cap = [0u8; MAX_LOG_TOPICS_BYTES_V1 as usize + 1];
+        assert_eq!(
+            validate_log_topics_blob(&over_cap),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+
+        let mut max_topics = Vec::new();
+        max_topics.extend_from_slice(&MAX_LOG_TOPICS_V1.to_le_bytes());
+        for _ in 0..MAX_LOG_TOPICS_V1 {
+            max_topics.extend_from_slice(&(MAX_LOG_TOPIC_BYTES_V1 as u32).to_le_bytes());
+            max_topics.extend_from_slice(&[7u8; 32]);
+        }
+        assert_eq!(max_topics.len(), MAX_LOG_TOPICS_BYTES_V1 as usize);
+        assert_eq!(validate_log_topics_blob(&max_topics), Ok(()));
+    }
+
+    #[test]
+    fn cumulative_log_budget_enforces_per_event_and_call_caps() {
+        let mut budget = CumulativeLogBudget::new();
+        assert_eq!(budget.account_log(4, 100), Ok(()));
+        assert_eq!(budget.used_bytes(), 104);
+
+        assert_eq!(
+            budget.account_log(4, MAX_LOG_DATA_BYTES_V1 + 1),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(budget.used_bytes(), 104);
+        assert_eq!(
+            budget.account_log(u64::MAX, u64::MAX),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(budget.used_bytes(), 104);
+
+        let mut full = CumulativeLogBudget::new();
+        let remaining = MAX_LOG_BYTES_PER_CALL_V1 - MAX_LOG_TOPICS_BYTES_V1;
+        assert_eq!(full.account_log(MAX_LOG_TOPICS_BYTES_V1, remaining), Ok(()));
+        assert_eq!(full.used_bytes(), MAX_LOG_BYTES_PER_CALL_V1);
+        assert_eq!(full.account_log(4, 0), Err(ErrorCode::BadSyscallArgument));
+        assert_eq!(full.used_bytes(), MAX_LOG_BYTES_PER_CALL_V1);
     }
 }

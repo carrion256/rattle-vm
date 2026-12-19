@@ -96,20 +96,20 @@ with `words32(n) = ceil(n / 32) = (n + 31) / 32` (`ashen: crates/vm-gas/src/lib.
 with checked arithmetic (`GasOverflow` 402) and one `GasMeter::charge` call
 (`OutOfGas` 400).
 
-**Order:** `vm-exec-core::step` charges `schedule.opcode(SYSCALL)` before
-executing the instruction; the handler then charges the syscall cost **before**
-performing any guest-memory write, log emission or storage mutation. If the
-charge fails with `OutOfGas`, nothing else happens and the call reverts. Gas is
-charged in full for a syscall that later fails on its own argument check?
-**No** — argument-vs-memory checks (`501`) are decided before charging only
-when no host work was needed; the ordering used by the reference handlers is:
+**Order:** `vm-exec-core::step` charges opcode + predecode together before
+executing the instruction. The executor does not charge syscall costs.
+Inside `ecall`, the handler follows this order (production storage/context/log
+adapters remain unimplemented; `TestSyscallHandler` implements `READ_CONTEXT`):
 
-1. validate the ID (`IllegalSyscall` 500);
-2. validate pointer/length shape and buffer capacity (`501`);
-3. charge the schedule cost using the *actual* input/output byte counts
-   (which may require reading the host value first, e.g. `STORAGE_READ` output
-   length — the host lookup is not itself metered);
-4. perform the write/emit/storage mutation;
+1. validate the ID (`IllegalSyscall` 500) and arity (`501`);
+2. validate arguments, pointer/length shape and the **full declared** readable/
+   writable buffer ranges and required capacity (`501`), even for short results;
+3. charge the schedule cost using **declared** input/output lengths (worst
+   case), before host lookup or any effect; no refunds in v1 (CONVENTIONS §15,
+   abi-and-lifecycle §14). Warm/cold classification is supplied by the host
+   trace, not inferred by an uncharged value lookup;
+4. perform the host lookup/write/emit/storage mutation; reject an oversized
+   result before writing beyond the declared output buffer;
 5. return the result count.
 
 Handlers must not emit logs or mutate storage before step 3 succeeds.
@@ -117,11 +117,11 @@ Handlers must not emit logs or mutate storage before step 3 succeeds.
 | ID | Cost entry | `input_bytes` | `output_bytes` | Warm/cold |
 |---|---|---|---|---|
 | 1 `GAS_LEFT` | `gas_left` | 0 | 0 | — |
-| 2 `READ_CONTEXT` | `read_context` | 0 | bytes written (encoded length) | — |
-| 3 `STORAGE_READ` | `storage_read_warm` / `storage_read_cold` | `key_len` | value length actually returned (0 if absent) | host warm set |
+| 2 `READ_CONTEXT` | `read_context` | 0 | declared `out_len` (rate is zero) | — |
+| 3 `STORAGE_READ` | `storage_read_warm` / `storage_read_cold` | declared `key_len` (rate is zero) | declared `out_len`, including absent/short values | host warm set |
 | 4 `STORAGE_WRITE` | `storage_write` | `val_len` | 0 | — |
-| 5 `STORAGE_SCAN_RANGE` | `storage_scan_range` | `prefix_len` | total encoded result bytes (header + all matching records) | — |
-| 6 `EMIT_LOG` | `emit_log` | `topics_len + data_len` | 0 | — |
+| 5 `STORAGE_SCAN_RANGE` | `storage_scan_range` | declared `prefix_len` | declared `out_len` | — |
+| 6 `EMIT_LOG` | `emit_log` | declared topic bytes (mapping gap in §4.6) | declared `data_len` (output-rate column is a pricing label, not a guest write) | — |
 
 `storage_read` is the only warm/cold-dependent entry; `gas_cost_name_v1(STORAGE_READ)`
 returns `None` (ashen parity) and handlers pick the entry via
@@ -132,6 +132,36 @@ returns `None` (ashen parity) and handlers pick the entry via
 are covered only by the base entry. Whether key length should also contribute
 to per-32B input is recorded as an open question (§8); changing it is a gas
 schedule change.
+
+### 3.4 J.12 argument and cumulative-log caps
+
+Syscall adapters validate these caps before any host effect or host-side grow;
+cap violations return `BadSyscallArgument` (501). Pointers/ranges are then
+checked in the mapped guest regions as specified in §3. The constants are
+compiled into `vm-spec::limits`:
+
+| Input / event property | Cap |
+| --- | ---: |
+| `READ_STORAGE` / `STORAGE_EXISTS` key bytes | 1024 |
+| `STORAGE_WRITE` value bytes | 64 KiB |
+| `STORAGE_SCAN_RANGE` declared output bytes | 64 KiB |
+| `EMIT_LOG` topics per event | 4 |
+| `EMIT_LOG` bytes per topic | 32 |
+| Encoded `EMIT_LOG` topics blob | 148 bytes = `4 + 4 × (4 + 32)` |
+| `EMIT_LOG` opaque data bytes per event | 64 KiB |
+| Cumulative topics-blob + data bytes across one call | 64 KiB |
+
+The topics blob retains §4.6's exact-consumption encoding: `u32 count`, then
+count entries of `u32 len + len opaque bytes`; count above 4, a topic length
+above 32, a blob over 148 bytes, truncation or trailing bytes reject with 501.
+`vm_syscalls::validate_log_topics_blob` checks that format without allocating.
+
+The adapter owns a single `vm_syscalls::CumulativeLogBudget` starting at zero
+per contract call. `account_log(topics_len, data_len)` checks the per-event caps
+and checked running sum before any gas charge, guest write or host effect; a
+failure does not change the budget. There are no log-budget refunds in v1.
+These helpers establish bounds; they do not claim that concrete storage,
+scanning or production NEAR logging adapters are already implemented.
 
 ## 4. Per-syscall specification
 
@@ -165,7 +195,7 @@ schedule change.
 - Result: number of bytes written.
 - Errors: `501` if `out_len < encoded_len` (nothing written); `600`
   `ContextFault` if the host cannot produce/encode the context.
-- Gas: `output_bytes = encoded_len`.
+- Gas: `output_bytes = out_len` (declared capacity; rate is zero).
 
 ### 4.3 ID 3 — `STORAGE_READ` (arity 4, cost `storage_read_warm`/`storage_read_cold`)
 
@@ -181,14 +211,15 @@ schedule change.
   `storage_read_cold` for a cold key and `storage_read_warm` for a warm one.
 - Errors: `501` bad pointer/length or undersized buffer; `601` host storage
   failure.
-- Gas: `input_bytes = key_len`, `output_bytes = n` (0 if absent).
+- Gas: `input_bytes = key_len`, `output_bytes = out_len` (declared lengths,
+  even for absent/short values; no refunds).
 
 ### 4.4 ID 4 — `STORAGE_WRITE` (arity 4, cost `storage_write`)
 
 - Args: `a0 = key_ptr`, `a1 = key_len`, `a2 = val_ptr`, `a3 = val_len`.
 - Semantics: write `key -> value` (opaque byte strings). **`val_len == 0`
-  deletes the key** (NEAR's `storage_write` with an empty value removes the
-  entry; adapters may call `storage_remove`). Writes are visible to later
+  writes an empty value, not deletion** (CONVENTIONS §15; abi-and-lifecycle
+  §9). No `storage_remove` in v1. Writes are visible to later
   `STORAGE_READ`/`STORAGE_SCAN_RANGE` calls in the same run (host storage is
   the single mutable host state). On trap/out-of-gas NEAR reverts all writes
   atomically.
@@ -220,9 +251,10 @@ schedule change.
 - Errors: `501` bad pointer/length/undersized buffer; `601` storage fault;
   `603` `UnsupportedHostOperation` if the adapter has no prefix-scan strategy
   configured.
-- Gas: `input_bytes = prefix_len`, `output_bytes = total encoded length`
-  (charged even for the bytes the host had to enumerate, which makes a denied
-  oversized buffer cost the full scan).
+- Gas: `input_bytes = prefix_len`, `output_bytes = out_len` (declared
+  lengths); charge before scanning, no refunds for fewer results. Enumeration
+  must stop once overflow of the declared capacity is known, not scan an
+  unbounded result set first.
 
 ### 4.6 ID 6 — `EMIT_LOG` (arity 4, cost `emit_log`)
 
@@ -246,7 +278,12 @@ schedule change.
   `topics_len + data_len > ResourceLimits::max_log_bytes_per_call` (default
   64 KiB, `vm_spec::limits::MAX_LOG_BYTES_PER_CALL_V1`); `502`/`600` host log
   failure.
-- Gas: `input_bytes = topics_len + data_len`, `output_bytes = 0`.
+- Gas: the compiled schedule uses separate topic/data pricing columns:
+  `per_32b_input = 20` for topic bytes and `per_32b_output = 4` for declared
+  `data_len` (a pricing label, not an output buffer). The exact topic-byte
+  mapping remains unresolved: the blob above is length-prefixed, whereas
+  gas-v1 assumes 32-byte topics (`topics * 20`). Do not implement a handler
+  until the canonical topic representation and charge mapping agree.
 
 ## 5. Deliberately absent from v1
 
@@ -264,8 +301,8 @@ schedule change.
   `READ_CONTEXT`; anything nondeterministic (beacon, wall clock) is excluded
   from v1 rather than exposed as a syscall that could diverge between replayers
   (`docs/design/ashen-alignment.md` §4).
-- **No `storage_remove` syscall of its own**: `STORAGE_WRITE` with `val_len == 0`
-  deletes.
+- **No `storage_remove` in v1**: `STORAGE_WRITE` with `val_len == 0`
+  stores an empty value; it does not delete.
 - **No async/continuations**: `ecall` is synchronous; the handler must not
   reenter the interpreter or call back into another contract.
 
@@ -304,10 +341,10 @@ be verified against the near-sdk docs/source for the pinned protocol**
 
 | VM syscall | NEAR host surface (verify names) | Adapter notes |
 |---|---|---|
-| `GAS_LEFT` (1) | interpreter's `vm_gas::GasMeter::remaining()` | VM gas, not NEAR gas. `env::used_gas()` / `gas_burnt` only size the outer budget. |
+| `GAS_LEFT` (1) | interpreter's `vm_gas::GasMeter::remaining()` | VM gas, not NEAR gas. Observed `env::used_gas()` / `gas_burnt` are diagnostics only, never inputs to VM budget derivation (§3; abi-and-lifecycle §7.4). |
 | `READ_CONTEXT` (2) | `env::predecessor_account_id()`, `env::signer_account_id()`, `env::attached_deposit()`, `env::block_height()`, `env::block_timestamp()` | Encode with `ReadContextV1::encode_borsh`. `current_account_id`, `block_hash` are not in `ReadContextV1` v1. Account ids must pass `AccountIdV1` validation (else `600`). |
 | `STORAGE_READ` (3) | `env::storage_read(key)` (returns `Option<Vec<u8>>`), optionally `env::storage_has_key(key)` | Absent → result 0. Adapter's warm set decides `storage_read_warm`/`storage_read_cold`. Near-sdk's `storage_read` returns the whole value; `storage_get_range` (if present in the pinned near-sdk) can bound reads to `out_len` — verify its existence, argument order and bounds. |
-| `STORAGE_WRITE` (4) | `env::storage_write(key, value)`, `env::storage_remove(key)` when `val_len == 0` | Check `env::storage_write` semantics for empty values on the pinned version (NEAR removes the key on empty value; `storage_remove` is explicit). |
+| `STORAGE_WRITE` (4) | `env::storage_write(key, value)` | Empty value remains a value; no `storage_remove` mapping in v1 (CONVENTIONS §15). |
 | `STORAGE_SCAN_RANGE` (5) | **No native prefix-scan host function.** | Adapter strategy required; see below. If not configured → `603`. |
 | `EMIT_LOG` (6) | `env::log_str(&str)` / `env::log_utf8` / `log_binary` (verify which exist on the pinned near-sdk) | Emit the canonical encoding of `(topics_blob, data)` as one byte string. NEAR's `log_utf8` requires valid UTF-8; define a deterministic fallback encoding (e.g. hex/base64 framing) in the adapter so arbitrary bytes log identically on every replay. Enforce `max_log_bytes_per_call`. |
 
@@ -320,7 +357,7 @@ committed in v1:
 
 1. **Prefix registry / ordered index in contract storage.** The adapter keeps
    a secondary index of keys (e.g. one append-only, sorted, length-prefixed key
-   list or sharded buckets) maintained by `STORAGE_WRITE`/delete under a
+   list or sharded buckets) maintained by `STORAGE_WRITE` under a
    reserved key namespace not visible to the guest. A scan reads the index
    (bounded chunks via `storage_get_range` if available, else whole-value
    `storage_read` with size caps) and filters by prefix, then reads matching
@@ -350,11 +387,8 @@ committed in v1:
 - `STORAGE_WRITE` per-32B input: value length only (current, per
   `CONVENTIONS.md` §7) vs `key_len + val_len`.
 - Prefix-scan adapter strategy and whether scan is supported in v1 production.
-- Warm-set persistence: strictly per-call (this document) vs persisted across
-  calls per NEAR semantics (`docs/design/architecture.md` §5 mentions
-  "persisted across calls per NEAR semantics" — this doc's per-call rule is the
-  deterministic requirement the VM relies on; the adapter must reconcile the
-  two).
+- Storage warmth is settled: the adapter set starts empty every call (§6),
+  independent of NEAR caches; it must not persist between calls.
 - Whether `EMIT_LOG`'s nested topic list is needed by any MIR `report` lowering
   or whether a single data blob would suffice (the blob encoding is already
   extensible via `topic_count`).

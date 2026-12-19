@@ -47,6 +47,28 @@ pub const MAX_FRAMES_V1: u32 = 1024;
 /// Default max log bytes emitted per contract call (64 KiB; host adapter may tighten).
 pub const MAX_LOG_BYTES_PER_CALL_V1: u64 = 64 * 1024;
 
+/// Maximum opaque storage key length accepted by a host adapter (security-review J.12).
+pub const MAX_STORAGE_KEY_BYTES_V1: u64 = 1024;
+
+/// Maximum opaque storage value length accepted by a host adapter.
+pub const MAX_STORAGE_VALUE_BYTES_V1: u64 = 64 * 1024;
+
+/// Maximum declared `STORAGE_SCAN_RANGE` output buffer length.
+pub const MAX_STORAGE_SCAN_OUT_BYTES_V1: u64 = 64 * 1024;
+
+/// Maximum topics in one `EMIT_LOG` event.
+pub const MAX_LOG_TOPICS_V1: u32 = 4;
+
+/// Maximum bytes in one topic.
+pub const MAX_LOG_TOPIC_BYTES_V1: u64 = 32;
+
+/// Maximum encoded topics blob length (count, lengths and four 32-byte topics).
+pub const MAX_LOG_TOPICS_BYTES_V1: u64 =
+    4 + MAX_LOG_TOPICS_V1 as u64 * (4 + MAX_LOG_TOPIC_BYTES_V1);
+
+/// Maximum opaque data bytes in one `EMIT_LOG` event.
+pub const MAX_LOG_DATA_BYTES_V1: u64 = 64 * 1024;
+
 /// Maximum SWITCH arms, checked before allocation/iteration (security-review J.5).
 /// See docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
 pub const MAX_SWITCH_ARMS_V1: u16 = 1024;
