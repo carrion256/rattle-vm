@@ -36,8 +36,9 @@
 //! `SUBSET`). This avoids a self-referential hash when the manifest is
 //! embedded in the container; when the manifest is attached externally the
 //! deploy pipeline hashes the same canonical container bytes (which have no
-//! manifest section). `vm-validate`/the deploy tooling computes blake3;
-//! `vm-spec` has no hash dependency.
+//! manifest section). Deploy tooling computes blake3 over
+//! `vm_validate::canonical_hash_bytes(bytecode)`; neither `vm-validate` nor
+//! `vm-spec` has a hash dependency.
 //!
 //! ## `proof_status` semantics
 //!
@@ -135,13 +136,14 @@ pub struct ContractDeployManifestV1 {
     pub abi_version: u16,
     /// Must equal [`GAS_SCHEDULE_ID_V1`] (`"gas-v1"`).
     pub gas_schedule_id: String,
-    /// Must equal [`TRANSLATOR_VERSION_V1`] (1).
+    /// Accepted range: `1..=TRANSLATOR_VERSION_V1`; older translators remain valid.
+    /// Runtime verification claims require equality (CONVENTIONS §15).
     pub translator_version: u16,
     /// Honest verification label.
     pub proof_status: ProofStatus,
     /// blake3 digest over canonical bytecode bytes without MANIFEST section.
     pub bytecode_hash: [u8; 32],
-    /// Function indices callable from the host (`FUNCTIONS` table indices).
+    /// Strictly increasing, unique function indices callable from the host.
     pub entry_points: Vec<u32>,
 }
 
@@ -184,7 +186,9 @@ impl ContractDeployManifestV1 {
         if !is_hex_commit(&self.rattle_commit) {
             return Err(ErrorCode::BadManifest);
         }
-        if self.entry_points.len() as u32 > MAX_ENTRY_POINTS_V1 {
+        if self.entry_points.len() > MAX_ENTRY_POINTS_V1 as usize
+            || self.entry_points.windows(2).any(|pair| pair[0] >= pair[1])
+        {
             return Err(ErrorCode::BadManifest);
         }
         Ok(())
@@ -205,7 +209,16 @@ impl ContractDeployManifestV1 {
         }
         let entry_count = self.entry_points.len() as u32;
         let mut out = Vec::with_capacity(
-            4 * 2 + 8 + 3 + 3 * 2 + profile.len() + gas.len() + commit.len() + 32 + 4 + 4 * self.entry_points.len(),
+            4 * 2
+                + 8
+                + 3
+                + 3 * 2
+                + profile.len()
+                + gas.len()
+                + commit.len()
+                + 32
+                + 4
+                + 4 * self.entry_points.len(),
         );
         out.extend_from_slice(&self.schema_version.to_le_bytes());
         out.extend_from_slice(&self.abi_version.to_le_bytes());
@@ -244,21 +257,11 @@ impl ContractDeployManifestV1 {
             return Err(ErrorCode::BadManifest);
         }
         pos += 3;
-        let profile_id = read_bounded_string(
-            bytes,
-            &mut pos,
-            MAX_PROFILE_ID_LEN_V1 as usize,
-        )?;
-        let gas_schedule_id = read_bounded_string(
-            bytes,
-            &mut pos,
-            MAX_GAS_SCHEDULE_ID_LEN_V1 as usize,
-        )?;
-        let rattle_commit = read_bounded_string(
-            bytes,
-            &mut pos,
-            MAX_RATTLE_COMMIT_LEN_V1 as usize,
-        )?;
+        let profile_id = read_bounded_string(bytes, &mut pos, MAX_PROFILE_ID_LEN_V1 as usize)?;
+        let gas_schedule_id =
+            read_bounded_string(bytes, &mut pos, MAX_GAS_SCHEDULE_ID_LEN_V1 as usize)?;
+        let rattle_commit =
+            read_bounded_string(bytes, &mut pos, MAX_RATTLE_COMMIT_LEN_V1 as usize)?;
         let hash_slice = bytes.get(pos..pos + 32).ok_or(ErrorCode::BadManifest)?;
         let mut bytecode_hash = [0u8; 32];
         bytecode_hash.copy_from_slice(hash_slice);
@@ -315,11 +318,7 @@ fn write_len_prefixed(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), ErrorCode> 
 }
 
 /// Read `u16` LE length-prefixed UTF-8 string, bounded by `max_len`.
-fn read_bounded_string(
-    bytes: &[u8],
-    pos: &mut usize,
-    max_len: usize,
-) -> Result<String, ErrorCode> {
+fn read_bounded_string(bytes: &[u8], pos: &mut usize, max_len: usize) -> Result<String, ErrorCode> {
     let len = read_u16_le(bytes, *pos).ok_or(ErrorCode::BadManifest)? as usize;
     *pos += 2;
     if len > max_len {
@@ -373,6 +372,29 @@ mod tests {
         let bytes = m.encode().expect("encodes");
         let decoded = ContractDeployManifestV1::decode_valid(&bytes).expect("decodes");
         assert_eq!(decoded, m);
+    }
+
+    #[test]
+    fn entry_points_must_be_strictly_increasing() {
+        for entries in [alloc::vec![0, 0], alloc::vec![2, 1], alloc::vec![0, 2, 2]] {
+            let mut manifest = sample();
+            manifest.entry_points = entries;
+            assert_eq!(manifest.validate(), Err(ErrorCode::BadManifest));
+            assert_eq!(manifest.encode(), Err(ErrorCode::BadManifest));
+        }
+        for entries in [alloc::vec![], alloc::vec![0], alloc::vec![0, 2, u32::MAX]] {
+            let mut manifest = sample();
+            manifest.entry_points = entries;
+            assert_eq!(manifest.validate(), Ok(()));
+        }
+        // decode() is structural; decode_valid() also enforces canonical ordering.
+        let mut bytes = sample().encode().expect("valid encoding");
+        let last = bytes.len() - 4;
+        bytes[last..].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            ContractDeployManifestV1::decode_valid(&bytes),
+            Err(ErrorCode::BadManifest)
+        );
     }
 
     #[test]
@@ -441,11 +463,14 @@ mod tests {
         ] {
             assert_eq!(ProofStatus::from_u8(raw), Some(status));
             assert_eq!(status.as_u8(), raw);
-            assert_eq!(status.name(), match status {
-                ProofStatus::Unproven => "Unproven",
-                ProofStatus::VerifiedSource => "VerifiedSource",
-                ProofStatus::VerifiedRuntime => "VerifiedRuntime",
-            });
+            assert_eq!(
+                status.name(),
+                match status {
+                    ProofStatus::Unproven => "Unproven",
+                    ProofStatus::VerifiedSource => "VerifiedSource",
+                    ProofStatus::VerifiedRuntime => "VerifiedRuntime",
+                }
+            );
         }
         assert_eq!(ProofStatus::from_u8(3), None);
         assert_eq!(ProofStatus::default(), ProofStatus::Unproven);

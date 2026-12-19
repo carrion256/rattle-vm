@@ -29,7 +29,7 @@ MIR  ──► Layer 1: MIR subset gate (rattle-mir-lower, docs/design/mir-subse
 manifest + bytecode ──► deploy tooling hashes canonical bytes (blake3), validates manifest
         │
         ▼
-on-chain install (optional hash/structure re-check) ──► interpreter executes
+on-chain install (mandatory canonical hash/structure re-check) ──► interpreter executes
 ```
 
 Layer 1 and layer 2 enforce the **same allowlist twice** (defense in depth,
@@ -70,7 +70,7 @@ these checks in this order, returning the first `1xx` code that fails:
 | 8 | `STATICS` (`tables.rs`): `static_count <= limits.max_statics`, align ∈ {1,2,4,8}, offset aligned to `align` and equal to `align_up(prev_end, align)` (canonical packing), `offset + size` no overflow and total area `<= limits.max_memory_bytes` (coarse ReadOnly budget; exact region placement is `vm-memory`'s), no trailing bytes | `BadStaticTable` 115 |
 | 8a | Full four-region capacity (`lib.rs`): `layout_fits_for(container_len, max(static.offset + static.size))`, static extent 0 when empty; checked wasm-page-aligned Executable + ReadOnly + heap cap + stack cap ≤ `max_memory_bytes`; zero page size or overflow rejects, before layout-based allocation | `MalformedContainer` 100 |
 | 9 | `FUNCTIONS` (`tables.rs`): `1 <= function_count <= limits.max_functions`, 36-byte headers, `code_len > 0`, contiguous code slices starting at 0 summing to `CODE` length, `param_count <= local_count`, `local_count <= limits.max_locals_per_function`, `max_stack <= limits.max_stack_slots_per_frame`, `max_storage_depth <= limits.max_storage_depth_per_frame`, `local_bytes`/`temp_bytes` multiples of 8, locales canonically packed (offset == running offset, size 8 for scalar/Unit or `align_up(TYPES[ty].size,8)` for aggregates, sum == `local_bytes`), `return_ty` valid, frame bytes `local_bytes + temp_bytes + 8*max_stack <= limits.max_stack_bytes`, no trailing bytes | `BadFunctionTable` 110 |
-| 10 | `CODE` (`crates/vm-validate/src/code.rs`), each function slice fully decoded: every opcode assigned by `Opcode::from_u16`; every inline operand decoded (operand tags, local/const/static/type/function/syscall IDs in range, `ABORT` kind 0..=4, arithmetic `ty`/`mode` valid, modes for ops without MIR `Mode` must be `Strict`, `UNARY_ABS` signed, casts both `Int`, `BIT_CAST` equal size, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`/`VARIANT_AT` layout-valid, `ALLOC_STORAGE` local pointer-compatible, place pointer operand `Ref`/`u32`-compatible); all branch/switch/exit targets lie in `[0, code_len)` and at instruction starts; final instruction is a terminator (`RETURN`, `JUMP`, `EXIT`, `SWITCH`, `ABORT`, `UNREACHABLE`); operand-stack dataflow holds (no underflow, joins agree in depth) and observed depth `<= max_stack`; `temp_bytes` covers the largest aggregate producer (`CONSTRUCT`, aggregate `EXTRACT`/`LOAD`, aggregate-returning `CALL`) | `BadOpcode` 107 / `BadCode` 116 / `BadBranchTarget` 112 / `BadFunctionTable` 110 |
+| 10 | `CODE` (`crates/vm-validate/src/code.rs`), each function slice fully decoded: every opcode assigned by `Opcode::from_u16`; every inline operand decoded (operand tags, local/const/static/type/function/syscall IDs in range, `ABORT` kind 0..=4, arithmetic `ty`/`mode` valid, modes for ops without MIR `Mode` must be `Strict`, `UNARY_ABS` signed, casts both `Int`, `BIT_CAST` equal size, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`/`VARIANT_AT` layout-valid, `ALLOC_STORAGE` local pointer-compatible, place pointer operand `Ref`/`u32`-compatible); reachable branch/switch/exit targets lie in `[0, code_len)` and at instruction starts; final instruction is a terminator (`RETURN`, `JUMP`, `EXIT`, `SWITCH`, `ABORT`, `UNREACHABLE`); operand-stack dataflow holds (no underflow, joins agree in depth) and observed depth `<= max_stack`; `temp_bytes` covers the largest aggregate producer (`CONSTRUCT`, aggregate `EXTRACT`/`LOAD`, aggregate-returning `CALL`) | `BadOpcode` 107 / `BadCode` 116 / `BadBranchTarget` 112 / `BadFunctionTable` 110 |
 | 11 | Optional embedded `MANIFEST`: `ContractDeployManifestV1::decode_valid` (canonical LE layout, no trailing bytes), then manifest field rules (§5 below) and every `entry_points` index `< function_count` | `BadManifest` 113 |
 
 Notes:
@@ -80,6 +80,9 @@ Notes:
   (`BadFunctionTable` 110), SWITCH arms or keys per arm >1024, and PlaceEnc
   projections >16 (`BadCode` 116).
 
+- **Pending checks:** typed-stack consistency (including returns/locals/calls/joins),
+  WithStorage LIFO/balance and unreachable branch targets are not enforced.
+  Current acceptance is narrower than the intended `ValidBytecode` predicate.
 - **Canonicality vs coverage.** The validator enforces `max_stack` and
   `temp_bytes` *cover* what the reachable code needs (`observed <= declared`).
   The bytecode doc describes them as the *least* sufficient value; the
@@ -115,8 +118,9 @@ So the honest picture: layer 1 keeps out-of-subset MIR out of the pipeline;
 layer 2 keeps malformed/out-of-profile containers out of the interpreter from
 any producer; **neither** establishes that the running contract refines the
 proved MIR. That bridge is owed (`IsRunByVm`, Phase 2) and, until then, the
-only honest label for a deployed program is **verified source, unverified
-runtime** (`docs/design/trust-model.md` §6). Attestation is the human/process
+honest label is **verified source, unverified runtime** only for attested
+`VerifiedSource`; default `Unproven` is **unverified source, unverified runtime**
+(`docs/design/trust-model.md` §6). Attestation is the human/process
 step that turns "someone claims `VerifiedSource`" into "Rattle was run at
 commit X on this source and accepted the proofs"; it sits *outside* both
 validation layers and is not built in v1.
@@ -174,14 +178,14 @@ big-endian; intentionally not mirrored, `CONVENTIONS.md` §14).
 | 1 | `schema_version` | `u16` | `MANIFEST_SCHEMA_VERSION_V1` = 1 |
 | 2 | `abi_version` | `u16` | `CONTRACT_ABI_VERSION_V1` = 1 |
 | 3 | `mir_encoding` | `u16` | Rattle MIR pack encoding version; `vm-validate` requires non-zero (0 is the unset default; Q6 pins the value per Rattle commit) |
-| 4 | `translator_version` | `u16` | `TRANSLATOR_VERSION_V1` = 1 (bump on any determinism-affecting lowering change) |
+| 4 | `translator_version` | `u16` | `1..=TRANSLATOR_VERSION_V1` (currently 1); equality reserved for future runtime-verification claims |
 | 5 | `proof_status` | `u8` | 0=`Unproven`, 1=`VerifiedSource`, 2=`VerifiedRuntime` |
 | 6 | reserved | 3 bytes | must be zero |
 | 7 | `profile_id` | `u16` len + UTF-8 | must be `"rattle-vm-v1"`; max 64 bytes |
 | 8 | `gas_schedule_id` | `u16` len + UTF-8 | must be `"gas-v1"`; max 32 bytes |
 | 9 | `rattle_commit` | `u16` len + UTF-8 | exactly 40 ASCII hex chars (commit of `github.com/anthropics/rattle`) |
 | 10 | `bytecode_hash` | 32 bytes | blake3 digest of canonical container without `MANIFEST` (§7) |
-| 11 | `entry_points` | `u32` count + `count * u32` | `FUNCTIONS` indices callable from the host; `<= 4096`; each `< function_count` |
+| 11 | `entry_points` | `u32` count + `count * u32` | `FUNCTIONS` indices callable from the host; count `<= 4096`; strictly increasing and unique; each `< function_count` |
 
 Encoding (all little-endian, no trailing bytes; `encode` validates fields
 first; `decode` checks structure/lengths/UTF-8 and `decode_valid` also checks
@@ -197,8 +201,8 @@ u32 entry_count | entry_count * u32 entry_point
 
 ### `proof_status` semantics (`trust-model.md` §6, `CONVENTIONS.md` §10)
 
-- **`Unproven` (0)** — nothing checked. **Default and the only value v1 tooling
-  should emit.**
+- **`Unproven` (0)** — nothing checked. **Deployment-policy default without attestation.** Helpers can explicitly
+  encode `VerifiedSource`; those helpers do not attest a verdict.
 - **`VerifiedSource` (1)** — Rattle's frontend/AnTT checked MIR contracts and
   proofs for this source. It says nothing about the VM run: the refinement
   theorem is not proved, so execution remains unverified. It is
@@ -210,7 +214,8 @@ u32 entry_count | entry_count * u32 entry_point
   rejects it (`BadManifest`) so no v1 artifact can claim it. No Phase 1/2
   artifact may claim it.
 
-The honest label until Phase 2/3: **verified source, unverified runtime**
+For attested `VerifiedSource` only: **verified source, unverified runtime**;
+for default `Unproven`: **unverified source, unverified runtime**
 (`docs/design/trust-model.md` §6).
 
 ---
@@ -226,8 +231,9 @@ Default (Q5/Q10, `CONVENTIONS.md` §14):
    This is where the full structural validation runs; the validator is a
    library (optionally a CLI) in the deploy tool.
 2. **On-chain install** (the interpreter contract's install/`__vm_validate`
-   entry, if present) performs only cheap checks: bytecode hash against the
-   manifest and/or container structure, then stores `(bytecode, manifest)` in
+   entry, if present) must perform cheap checks: both
+   `blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash`
+   and header/directory/`SUBSET` structure, then stores `(bytecode, manifest)` in
    contract state (state mode) or uses the wasm data-section mode for a
    single-program contract (Q3). The contract never trusts the manifest at
    runtime; it is metadata.
@@ -237,8 +243,8 @@ Default (Q5/Q10, `CONVENTIONS.md` §14):
    the structural rules above.
 
 Open until the Phase 1 deploy flow is exercised: whether on-chain install
-re-validates structure (as opposed to only the hash), and who attests
-`VerifiedSource` (Q5/Q10). The validator being `no_std` + `alloc` means the
+runs the full opcode validator (cheap structure/hash checks are mandatory),
+and who attests `VerifiedSource` (Q5/Q10). The validator being `no_std` + `alloc` means the
 same code can be compiled into the contract for a structural re-check if
 wanted, but v1's default puts full validation off-chain and reduces on-chain
 work to the hash/structure check.
@@ -403,6 +409,10 @@ takes limits as a parameter so a host adapter can tighten them; the default
 
 ## 11. Known gaps / follow-ups
 
+- Entry ordering/uniqueness is enforced by `manifest::validate`, including
+  `decode_valid` and both embedded/external validation paths; program-specific
+  bounds are checked separately. Duplicate/unsorted negative tests cover these
+  paths (`vm-spec/src/manifest.rs`, `vm-validate/src/tests.rs`).
 - Hash equality for an embedded manifest is checked only through
   `validate_manifest` (caller supplies the blake3 digest); `validate()`
   deliberately has no hash dependency.
