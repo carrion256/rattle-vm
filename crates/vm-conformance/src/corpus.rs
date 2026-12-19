@@ -4,12 +4,12 @@
 //! (`docs/design/bytecode-v1.md` §3/§5) so the corpus has no external file
 //! dependency and every vector's container layout is auditable here.
 //!
-//! Vectors are kept tiny on purpose: they pin exit classification first. Exact
-//! gas numbers belong to the `gas-v1` snapshot test (`gas_tests`); once
-//! `docs/gas-schedules/gas-v1.json` and `vm-gas` are pinned, fill in
-//! `expected_gas_remaining` for each vector.
+//! These tiny vectors pin exit classification and exact gas remaining. The
+//! `gas_tests` snapshot independently checks the compiled schedule against
+//! `docs/gas-schedules/gas-v1.json`.
 
 use super::{ConformanceVector, ExpectedExit, SyscallStrategy};
+use vm_exec_core::{frame_bytes_for, Program};
 use vm_types::{Gas, GuestAddr};
 
 /// Memory size handed to `vm-interp::Interpreter::new` for tiny vectors
@@ -42,7 +42,11 @@ fn align4(value: usize) -> usize {
 fn int_type(size: u32, signed: bool) -> Vec<u8> {
     let mut entry = Vec::new();
     entry.push(vm_spec::bytecode::TypeKind::Int.as_u8());
-    entry.push(if signed { vm_spec::bytecode::TYPE_FLAG_SIGNED } else { 0 });
+    entry.push(if signed {
+        vm_spec::bytecode::TYPE_FLAG_SIGNED
+    } else {
+        0
+    });
     push_u32(&mut entry, size);
     push_u32(&mut entry, size);
     entry
@@ -60,12 +64,7 @@ struct FnSpec {
     locals: Vec<(u32, u32, u32)>,
 }
 
-fn build_rvm(
-    types: &[Vec<u8>],
-    consts: &[(u32, u64)],
-    specs: &[FnSpec],
-    code: Vec<u8>,
-) -> Vec<u8> {
+fn build_rvm(types: &[Vec<u8>], consts: &[(u32, u64)], specs: &[FnSpec], code: Vec<u8>) -> Vec<u8> {
     // Section bodies.
     let mut types_body: Vec<u8> = Vec::new();
     push_u32(&mut types_body, types.len() as u32);
@@ -110,10 +109,16 @@ fn build_rvm(
     push_u32(&mut subset_body, 0); // reserved
 
     let sections: Vec<(u16, Vec<u8>)> = vec![
-        (vm_spec::bytecode::SectionTag::Functions.as_u16(), functions_body),
+        (
+            vm_spec::bytecode::SectionTag::Functions.as_u16(),
+            functions_body,
+        ),
         (vm_spec::bytecode::SectionTag::Types.as_u16(), types_body),
         (vm_spec::bytecode::SectionTag::Consts.as_u16(), consts_body),
-        (vm_spec::bytecode::SectionTag::Statics.as_u16(), statics_body),
+        (
+            vm_spec::bytecode::SectionTag::Statics.as_u16(),
+            statics_body,
+        ),
         (vm_spec::bytecode::SectionTag::Code.as_u16(), code),
         (vm_spec::bytecode::SectionTag::Subset.as_u16(), subset_body),
     ];
@@ -127,9 +132,8 @@ fn build_rvm(
     push_u32(&mut out, 0); // flags
     push_u32(&mut out, sections.len() as u32);
 
-    let dir_end = vm_spec::bytecode::HEADER_LEN
-        + 4
-        + sections.len() * vm_spec::bytecode::DIRECTORY_ENTRY_LEN;
+    let dir_end =
+        vm_spec::bytecode::HEADER_LEN + 4 + sections.len() * vm_spec::bytecode::DIRECTORY_ENTRY_LEN;
     let mut entries: Vec<(u16, u32, u32)> = Vec::new();
     let mut offset = align4(dir_end);
     for (tag, body) in sections.iter() {
@@ -159,6 +163,19 @@ fn build_rvm(
         }
     }
     out
+}
+
+/// Checked load-time `mem_init` charge for a corpus container (entry function 0).
+fn load_cost(bytecode: &[u8]) -> Gas {
+    let program = Program::parse(bytecode).expect("corpus container parses");
+    let statics_bytes: u64 = program
+        .statics
+        .iter()
+        .map(|s| s.bytes.len() as u64)
+        .sum();
+    let frame_bytes = frame_bytes_for(program.function(0).expect("entry function 0")) as u64;
+    vm_interp::load_mem_init_cost(bytecode.len() as u64, statics_bytes, frame_bytes)
+        .expect("load cost")
 }
 
 /// `PUSH_CONST 0; RETURN` (8 bytes).
@@ -217,7 +234,48 @@ fn return_const_bytecode() -> Vec<u8> {
         return_ty: 0,
         locals: vec![],
     };
-    build_rvm(&[int_type(8, false)], &[(0, 7)], &[spec], code_return_const())
+    build_rvm(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[spec],
+        code_return_const(),
+    )
+}
+
+fn gas_left_vector() -> ConformanceVector {
+    let mut code = Vec::new();
+    push_u16(&mut code, 0x0800); // SYSCALL
+    push_u16(&mut code, 1); // GAS_LEFT
+    push_u16(&mut code, 0x0000); // RETURN
+    let spec = FnSpec {
+        code_len: 6,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 1,
+        return_ty: 0,
+        locals: vec![],
+    };
+    let mut result = vector(
+        "gas_left_charges_itself",
+        build_rvm(&[int_type(8, false)], &[], &[spec], code),
+        DEFAULT_GAS_LIMIT,
+        ExpectedExit::Ok,
+        Some(999_765),
+    ); // Load 188; SYSCALL 1+4, handler 30+5, RETURN 5+2.
+    result.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    result
+}
+
+fn gas_left_out_of_gas_vector() -> ConformanceVector {
+    let mut result = gas_left_vector();
+    result.name = "gas_left_insufficient_handler_budget";
+    // Load paid first; 30 cycles remain for execution.
+    result.gas_limit = load_cost(&result.bytecode) + 30;
+    result.expected_exit = ExpectedExit::Trap(vm_spec::ErrorCode::OutOfGas);
+    result.expected_gas_remaining = Some(25); // 1+4 paid; combined handler charge fails.
+    result
 }
 
 fn add_bytecode() -> Vec<u8> {
@@ -288,45 +346,46 @@ fn vector(
 
 /// Canonical v1 conformance vectors.
 ///
-/// Gas numbers are intentionally `None` until `gas-v1` is pinned; the exit
-/// classification is fully specified. Each vector's bytecode is a complete,
-/// canonically packed `.rvm` container (header, 6-section directory, sections).
+/// Gas and exit classification are fully specified. Each vector's bytecode is
+/// a complete, canonically packed `.rvm` container (header, directory, sections).
 pub fn vectors_v1() -> Vec<ConformanceVector> {
     vec![
+        gas_left_vector(),
+        gas_left_out_of_gas_vector(),
         vector(
             "return_const_7",
             return_const_bytecode(),
             DEFAULT_GAS_LIMIT,
             ExpectedExit::Ok,
-            None,
+            Some(999_786), // Load 200; bases 1 + 5; predecode 6 + 2 bytes.
         ),
         vector(
             "add_two_u64_locals",
             add_bytecode(),
             DEFAULT_GAS_LIMIT,
             ExpectedExit::Ok,
-            None,
+            Some(999_726), // Load 248; bases 1 + 1 + 1 + 5; predecode 18 bytes.
         ),
         vector(
             "abort_user",
             abort_bytecode(),
             DEFAULT_GAS_LIMIT,
             ExpectedExit::Trap(vm_spec::ErrorCode::UserAbort),
-            None,
+            Some(999_820), // Load 176; ABORT base 1 + 3 bytes before trap.
         ),
         vector(
             "out_of_gas_zero_budget",
             return_const_bytecode(),
-            0,
+            load_cost(&return_const_bytecode()),
             ExpectedExit::Trap(vm_spec::ErrorCode::OutOfGas),
-            None,
+            Some(0), // Load paid; zero execution budget; failed first dispatch leaves 0.
         ),
         vector(
             "div_by_zero_traps",
             div_by_zero_bytecode(),
             DEFAULT_GAS_LIMIT,
             ExpectedExit::Trap(vm_spec::ErrorCode::DivisionByZero),
-            None,
+            Some(999_730), // Load 232; bases 1 + 1 + 20; 16 bytes; RETURN never executes.
         ),
     ]
 }
@@ -345,6 +404,11 @@ mod tests {
             );
             assert!(vector.bytecode.len() >= vm_spec::bytecode::HEADER_LEN + 4);
             assert!(vector.max_steps > 0, "{}: max_steps sanity", vector.name);
+            assert!(
+                vector.expected_gas_remaining.is_some(),
+                "{}: gas is pinned",
+                vector.name
+            );
         }
     }
 

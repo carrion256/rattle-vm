@@ -25,15 +25,21 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
 - `ExpectedExit { Ok, Trap(ErrorCode), StepLimit }`.
 - `SyscallStrategy { RejectAll, DeterministicTestHost }`; the reference host
   `TestSyscallHost` implements `vm_syscalls::SyscallHandler::ecall` and records
-  every call (`GAS_LEFT` returns the meter remainder; other calls return 0).
+  every call. It charges dispatch + entry + declared-byte costs before mock
+  effects/results, tracks per-call storage-key warmth, and returns the post-charge
+  remainder for `GAS_LEFT` (other calls return 0). It is not a production
+  storage/context/log implementation or complete argument-validation reference.
 - Bytecode is assembled in-process by helpers from the `vm-spec` encodings
   (`docs/design/bytecode-v1.md` §3/§5): canonical header, 6-section directory,
   `FUNCTIONS`/`TYPES`/`CONSTS`/`STATICS`/`CODE`/`SUBSET`. No external fixtures
   are needed for the core corpus.
 - V1 corpus: `return_const_7`, `add_two_u64_locals`, `abort_user`,
-  `out_of_gas_zero_budget` (gas budget 0 → the first instruction charge fails
-  `OutOfGas` regardless of the cost table), `div_by_zero_traps` (constant
-  divisor 0, strict division).
+  `out_of_gas_zero_budget` (gas budget equals the `mem_init` load cost, leaving
+  zero for execution → the first instruction charge fails `OutOfGas`),
+  `div_by_zero_traps` (constant divisor 0, strict division),
+  `gas_left_charges_itself`, and `gas_left_insufficient_handler_budget` (budget
+  is load cost + 30: opcode/predecode consumes 5; failed handler charge of 35
+  retains 25).
 
 **How a vector runs** (`vm-conformance/src/lib.rs::run_vector`):
 
@@ -47,9 +53,12 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
 4. assert `result.exit == expected_exit`; assert `expected_gas_remaining` when
    `Some`.
 
-**Why fully specified.** `expected_exit` and (once pinned)
-`expected_gas_remaining` are written out literally rather than derived from the
-gas schedule, so any change to decoding, semantics, limits or cost is caught
+**Current coverage: exit/gas, not complete outcomes.** `expected_exit` and
+`expected_gas_remaining` are literal expectations, independent of schedule
+lookups. They catch changes affecting exit classification or gas, but
+`classify_run` discards the returned `Word`: returning 0 instead of 7 at the
+same cost can pass. Return-value assertions are required before claiming full
+semantic regression coverage
 (`ashen: crates/vm-conformance/src/lib.rs` does the same for gas). The corpus
 is extended as the subset grows: one vector per construct in
 `docs/design/mir-subset-v1.md` / `docs/design/bytecode-v1.md` §7, plus edge
@@ -58,10 +67,12 @@ order, recursion/call frames, `Exit` depth and `WithStorage` frees, casts
 `Truncating`/`Saturating`/`BitCast`, aggregates `Construct`/`Extract`/`VariantOf`/
 `VariantAt`, syscall arity and trap mapping).
 
-**Gas numbers are `Option<Gas>`.** They stay `None` in `corpus.rs` until
-`docs/gas-schedules/gas-v1.json` and `vm-gas` are pinned (currently absent from
-the workspace). When the schedule lands, fill each `expected_gas_remaining`
-from the gas snapshot (§e) so the vectors pin exact remaining gas.
+**Gas numbers are `Option<Gas>`.** Every current `corpus.rs` vector has a
+literal `Some` value derived from the pinned `gas-v1` load-time `mem_init`,
+opcode/predecode and syscall charges, including charges before traps. `docs/gas-schedules/gas-v1.json` and
+`vm-gas` are checked by the gas snapshot (§e); vector tests pin exact
+remaining gas, and the load boundary vectors set `gas_limit` to `load_cost`
+(zero execution budget) or `load_cost + 30`.
 
 ---
 
@@ -107,19 +118,19 @@ cover every placement".
 | host trace | program's printed host-call block / oracle fixture | normalized `vm-interp` syscall trace | element-wise after address normalization |
 | post-state (stateful programs) | ordered storage reads/writes/scans, logs, context reads under the same fixture | same trace from `vm-interp` | values compared; keys/values/logs byte-equal; *not* memory dumps |
 
-**Normalizing nondeterministic addresses.** Because the oracle picks random
-block addresses per seed while the VM's arena is deterministic, any address in
-output is normalized (`normalize_stdout`: runs of `0x` + ≥8 hex digits become
-`<addr>`) or, better, programs under differential test print semantic values
-and use a shared fixture host for storage/context so addresses never surface.
-Addresses are not observable behavior (`rattle: logic/semantics/README.md`), so
-this does not hide a semantic disagreement. Short constants (<8 hex digits) are
-left intact so ordinary computed values are compared exactly.
+**Normalization gap.** The current `normalize_stdout` replaces every run of
+`0x` + ≥8 hex digits with `<addr>` and is also applied to host-event strings.
+This heuristic can hide semantic differences: both integer outputs
+`0x12345678` and `0x87654321`, or storage keys with those bytes, compare equal.
+It is not sound semantic comparison. Before differential results count as
+semantic evidence, normalization must be restricted to explicitly typed/tagged
+pointer fields; integer output, storage keys/values and logs must remain byte-exact.
+Counterexample tests for these cases are pending.
 
 **Corpus generation (Phase 1/2).** Source crates covering every kept MIR
 construct (`CONVENTIONS.md` §5): each statement/rvalue/type in
-`docs/design/mir-subset-v1.md`, plus stateful programs (storage
-read/write/scan, logs, `READ_CONTEXT`), fault cases (overflow, div-by-zero,
+`docs/design/mir-subset-v1.md`, plus VM-level stateful fixtures (storage
+read/write/scan, logs, `READ_CONTEXT`; a MIR bridge beyond `report` is pending), fault cases (overflow, div-by-zero,
 unreachable, aborts), recursion/`Exit`/`WithStorage`, aggregates, casts, and
 `Switch`. A deterministic generator (fixed seed; same shape as
 `ashen: crates/vm-conformance/src/corpus.rs` ChaCha20-seeded scenarios) can
@@ -134,7 +145,11 @@ generator's test-side code is ours; the oracle is Rattle's interpreter.
 exist. `RATTLE_BIN` names the `rattle` binary; `build_interpret_command`
 constructs `rattle interpret <crate> --seed <N> [--max-interpreted-steps <n>]`,
 `parse_oracle_output` extracts stdout/exit/`faulted:` class, and
-`compare_oracle_and_vm` implements the comparison contract above.
+`compare_oracle_and_vm` currently compares normalized stdout, exit class and
+caller-supplied host-event strings only. It does not inspect `VmReport.logs`;
+extra VM logs with otherwise matching reports are not detected. Oracle trace
+extraction, byte-exact log comparison and post-state comparison remain pending;
+the table above is the intended contract, not implemented evidence.
 
 **Caveats to write in test READMEs** (roadmap Phase 1): the oracle is proved
 safe, not proved faithful; x86-64 target only; no foreign code; limited system
@@ -158,12 +173,12 @@ Planned for Phase 1 (alongside `rattle-mir-lower`):
   and stack effect (`docs/design/bytecode-v1.md` §5). Also assert unassigned
   numbers (`0x0008`, `0x00FF`, `0x0900`, `0xFFFF`, …) are rejected as
   `BadOpcode`.
-- **Gas monotonicity**: for a fixed program and input, gas consumed is
-  non-increasing in the budget (remaining = budget − fixed consumption);
-  `charge` never over-refunds; `GasMeter::remaining` + consumed invariant;
-  charging a sequence of operations never decreases total charged. This is a
-  property of `vm-gas` and the exec-core call sites, tested with a
-  deterministic host.
+- **Gas conservation / trace monotonicity**: along one execution without
+  refunds, remaining + consumed = initial budget, and total charged never
+  decreases; failed charges leave the meter unchanged. Equal total consumption
+  across budgets is asserted only for the same completed trace without
+  gas-dependent branching. Out-of-gas prefixes can consume less, and `GAS_LEFT`
+  can change control flow as budgets change. No v1 execution path calls refund.
 - **Bounded memory**: guest accesses never escape the guest regions; every
   memory fault is a deterministic `3xx` code (`OutOfRegion`/`UnalignedAccess`/
   `BadAddress`/`OutOfBounds`/`AccessViolation`), no panics, no OOM for
@@ -207,7 +222,7 @@ the AnTT VM semantics. The guarantee is the Phase 2 AnTT theorem (`IsRunByVm` +
   entries); human table `docs/gas-schedules/gas-v1.md`. Denominations are
   abstract cycles (`CONVENTIONS.md` §9).
 - Compiled tables in `vm-gas` (`no_std`, no runtime JSON parsing) per
-  `CONVENTIONS.md` §9: opcode cost per MIR-op group, memory costs per 4 KiB
+  `CONVENTIONS.md` §9: opcode cost per bytecode category, memory costs per 4 KiB
   logical page warm/cold plus `words32` bulk costs / block first-touch /
   dirty-first-write, syscall dispatch base + per-syscall base + per-32B
   input/output. `words32(bytes) = ceil(bytes / 32)`.
@@ -249,7 +264,7 @@ exit criteria):
 3. `vm-validate` unit tests (valid/malformed containers, manifests) and a
    validator fuzz smoke run over mutated containers (never panics, never
    accepts out-of-profile bytes).
-4. `vm-conformance` vector tests (expected exit; expected gas once pinned) and
+4. `vm-conformance` vector tests (expected exit and exact gas) and
    the gas snapshot test (`gas-v1.json` == compiled `vm-gas` tables).
 5. Differential seed sweep vs `RATTLE_BIN` (when the toolchain and lowerer
    exist): every seed in the sweep compares stdout/exit/fault class (and host
@@ -280,4 +295,6 @@ exit criteria):
   vectors and generator; missing cases are unknown-unknowns, not proof.
 
 Honest label until Phase 2/3 complete: **verified source, unverified runtime**
+only for attested `VerifiedSource`; default `Unproven` means **unverified source,
+unverified runtime**
 (`docs/design/trust-model.md` §6).

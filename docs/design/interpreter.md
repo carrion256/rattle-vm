@@ -21,15 +21,17 @@ Evidence cited inline:
 
 ## 1. What the interpreter is and is not
 
-It is the **artifact**: a `no_std` Rust interpreter that executes one `.rvm`
-program per call inside a NEAR WASM contract, with all host effects behind
+It is a **library**: a `no_std` Rust interpreter intended to execute one `.rvm`
+program per call inside a NEAR WASM wrapper (Phase 0, not yet implemented), with all host effects behind
 `vm_syscalls::SyscallHandler`. One instruction per `step`, all mutable state
 passed in (no globals).
 
 It does **not** do:
 - **Proof checking** (Rattle/AnTT is trusted; proofs are about MIR, not bytecode).
 - **Deploy validation** — `vm-validate` checks the full container, subset
-  allowlist, branch targets, stack discipline and layouts off-chain/at install.
+  allowlist, reachable branch targets, stack depths and layouts off-chain.
+  Typed-stack consistency, WithStorage balance and unreachable target checking
+  remain pending; acceptance is not yet the full `ValidBytecode` predicate.
   `vm-exec-core::Program::parse` performs only the structural parsing needed to
   execute (see §Load), and `decode_at` rejects unassigned opcodes /
   malformed inline operands at run time as defense in depth.
@@ -49,7 +51,7 @@ supplemental only (§Kani scope).
 
 ```
 fetch + decode at state.pc (current function's CODE slice)
-  → charge schedule.opcode(op)          # gas-v1, before semantics
+  → charge opcode(op) + encoded_len * PredecodePerByte  # one checked charge
   → execute one instruction
   → StepOutcome::Continue | StepOutcome::Halted(ExitReason::Return(v))
       or Err(VmError)                  # trap / fault
@@ -63,10 +65,11 @@ fetch + decode at state.pc (current function's CODE slice)
   numbers → `BadOpcode` (107); truncated instructions or an offset at/after the
   end → `BadCode` (116). `SYSCALL` IDs decode as any `u16` and are validated at
   execution (`IllegalSyscall` 500).
-- **Gas before semantics**: `gas.charge(schedule.opcode(op))` runs before the
+- **Gas before semantics**: compute opcode base + encoded length ×
+  `PredecodePerByte` with checked arithmetic, then charge once before the
   instruction does anything. If the charge fails the step returns
   `OutOfGas` (400) and no semantic effect of that instruction occurs. The
-  `SYSCALL` instruction charges `schedule.opcode(SYSCALL)` here; the handler
+  `SYSCALL` instruction pays the same combined charge here; the handler
   charges dispatch base + entry base + per-32B in/out inside `ecall`
   (`docs/design/syscalls-v1.md` §3).
 - **Determinism**: no wall clock, randomness, threads, floats, or
@@ -107,8 +110,9 @@ pub enum VmError { Trap(ErrorCode), Memory(ErrorCode), Gas(ErrorCode),
     addressable (pointer-observing intrinsics are rejected, CONVENTIONS §5, and
     no instruction observes the stack's address), so this is not observable by a
     program. Aggregate local storage and temp blocks **do** live in the guest
-    `Stack` region (below). An implementation that stores the operand stack in
-    the `Stack` region is equally conformant.
+    `Stack` region (below). Both storage strategies must reserve `max_stack * 8`
+    logical guest Stack bytes in every frame (`state::frame_bytes_for`); using Vecs cannot bypass
+    `StackOverflow` or change resource accounting.
 - **Locals**: one slot per local in `VmState::locals: Vec<Word>` (and
   `Frame::locals`), zeroed on frame entry (bytecode-v1 §4.2). `GET_LOCAL i`:
   - scalar/Unit (`TypeKind::{Unit,Bool,Int,Ref}`): push `locals[i]`;
@@ -116,8 +120,9 @@ pub enum VmError { Trap(ErrorCode), Memory(ErrorCode), Gas(ErrorCode),
     (`u32` zero-extended) — the aggregate's storage in the Stack region.
   `SET_LOCAL i`: pops one slot; scalar writes `locals[i] = slot` (the whole slot
   word); aggregate treats the popped slot as a source pointer (must fit `u32`,
-  else `BadAddress` 302), reads `TYPES[local.ty].size` bytes (must be in one
-  readable region and in bounds, else `3xx`) through a temporary copy and
+  else `BadAddress` 302), validates both ranges, charges their combined
+  read/write overlay, marks warmth/dirty state, then reads `TYPES[local.ty].size`
+  bytes (must be in one readable region and in bounds, else `3xx`) through a temporary copy and
   copies them to `frame_base + local.offset` (overlap-safe: copying a local
   onto itself, or overlapping aggregates, is safe). Size-0 aggregates write
   nothing.
@@ -128,7 +133,7 @@ frame_base (8-aligned, grows upward from stack_base)
   +0                       aggregate local storage, local_bytes bytes; local i at
                            frame_base + local.offset (8-aligned)
   +local_bytes             temp block, temp_bytes bytes (8-aligned start)
-frame_bytes = align_up(local_bytes + temp_bytes, 8)
+frame_bytes = align_up(local_bytes + temp_bytes + max_stack * 8, 8)
 stack_top   = frame_base + frame_bytes   (<= stack_limit, else StackOverflow)
 ```
 
@@ -172,7 +177,7 @@ On `CALL fn_index` (0x0700, **`todo!("SPEC: ...")` in the skeleton**):
 
 1. Look up `param_count` from `FUNCTIONS[fn_index]`.
 2. Check `frames.len() < max_frames` and that the callee frame
-   (`align_up(local_bytes + temp_bytes, 8)` bytes at `stack_top`) fits
+   (`align_up(local_bytes + temp_bytes + max_stack * 8, 8)` bytes at `stack_top`) fits
    `stack_limit`; otherwise trap `StackOverflow` (200).
 3. Pop `param_count` argument slots (top = last argument). Allocate the callee
    frame: zero its locals, `frame_base = stack_top`, `heap_mark = state.heap_top`,
@@ -197,9 +202,10 @@ On `RETURN` (0x0000):
    **caller's** temp block, push the caller temp address (bytecode-v1 §4.5).
 3. If `frames` is empty: set `state.halted = Some(ExitReason::Return(value))`.
 
-Implemented now: `RETURN` already handles the frame-restore path (popping
-`frames`), so once `CALL` is implemented the protocol is complete. `CALL` itself
-is `todo!("SPEC: docs/design/interpreter.md §CALL protocol ...")`.
+Implemented now: `RETURN` restores caller fields and pushes a raw slot.
+`CALL` remains a stub; aggregate-return copying, `stack_top` reclamation and
+arena restoration on return are also unfinished. Aggregate-return and repeated-
+call reclamation tests are required before claiming the protocol complete.
 
 ## 5. `WithStorage`: `ALLOC_STORAGE` / `FREE_STORAGE` (arena blocks)
 
@@ -218,8 +224,8 @@ is `todo!("SPEC: docs/design/interpreter.md §CALL protocol ...")`.
    Stack: 0→0.
 
 `FREE_STORAGE` (0x0305, todo): pop the most recent mark and restore `heap_top`
-to it (LIFO; restoring past other allocations is the lowerer's validated
-balance — bytecode-v1 §8.4). On `RETURN`/trap the frame `heap_mark` restores the
+to it (LIFO; the lowerer must preserve balance — bytecode-v1 §8.4;
+validator balance checking is still pending). On `RETURN`/trap the frame `heap_mark` restores the
 arena to its state at frame entry, releasing all remaining blocks of the frame.
 
 The arena is the `Heap` region `[heap_base, heap_limit)`; `VmState::heap_mark`
@@ -315,16 +321,21 @@ tested):
    aligned container bytes + aligned static extent + heap cap + stack cap
    against `max_memory_bytes` with checked arithmetic. Failure (including zero
    page size or overflow) → `MalformedContainer` (100).
-   Deterministic fixed region layout, page-aligned to the 64 KiB wasm page:
+   Deterministic fixed region layout (`memory-model.md` §2.1), also using
+   checked alignment, sums and subtraction:
    - `Executable`: `[0, align_up(bytecode.len(), 65536))`;
    - `ReadOnly`: next, sized `align_up(statics_data_bytes, 65536)` (0 if no
      statics);
    - `Stack`: `min(ResourceLimits.max_stack_bytes, remaining)`;
    - `Heap`: `min(ResourceLimits.max_heap_bytes, remaining_after_stack)`;
-   - any leftover memory beyond the caps is unused.
+   - any leftover capacity beyond `stack_limit` is unmapped: backing storage
+     is allocated only through `stack_limit`.
+   Heap precedes Stack in address order, despite reserving stack capacity first.
+   Only Executable/ReadOnly are rounded; arbitrary totals can leave Stack's
+   base non-page-aligned (boundary isolation remains pending).
    `memory_size` smaller than `Executable + ReadOnly` → `InternalError` (602).
    Bytecode is copied to address 0; static bytes are copied to
-   `readonly_base + STATICS[i].offset`. Regions are installed with
+   `readonly_base + STATICS[i].offset` before ReadOnly permissions. Regions use
    `LinearMemory::set_region` (`Executable`, `ReadOnly`, `Heap`, `Stack`).
 3. `VmState::new(program, entry_fn, layout)` allocates the entry frame at
    `stack_base` (zeroed locals); `StackOverflow` if it does not fit.
@@ -353,7 +364,11 @@ Halt conditions (`Interpreter::run`):
   `local_count`, `local_bytes`, `temp_bytes`, `max_stack`, `max_storage_depth`,
   `return_ty`, `locals`), `types` (`TypeInfo` with kind/flags/size/align/fields/
   enum tag/variants/array info), `consts` (slot values), `statics` and `code`.
-  Zero runtime parsing of JSON; no `alloc` beyond these containers.
+  Zero runtime parsing of JSON. Additional allocations include guest backing
+  memory/page metadata, frame/slot Vecs, aggregate `SET_LOCAL`'s temporary
+  `size`-byte copy, and per-decode projection/arm/key Vecs bounded by encoded
+  instruction length. Peak wasm memory must account for these, not only the
+  guest region sum.
 - `SYSCALL` (0x0800, **implemented**): `id = syscall_id as u32`; arity from
   `vm_spec::syscalls::v1::arity(id)` (unassigned/reserved → `IllegalSyscall` 500);
   pop `arity` slots into `args` (a0 deepest … a{arity-1} top); call
@@ -384,13 +399,20 @@ requires 0).
 
 `crates/vm-exec-core/src/kani.rs` (`#[cfg(kani)] mod kani;`) holds
 **supplemental** harnesses: decode on arbitrary bytes never panics; error
-classification preserves the code; slot-width masking is total. They mirror
-`ashen: crates/vm-exec-core/src/kani.rs` in CI only. They are **not** the
+classification preserves the code; slot-width masking is total. They borrow
+the style of
+`ashen: crates/vm-exec-core/src/kani.rs`; CI integration and demonstrated Kani
+runs remain pending (the decoder harness uses eight arbitrary bytes). They
+are **not** the
 refinement guarantee: `IsRunByVm` is an AnTT theorem about a whole run against
 MIR; Kani cannot prove the lowering, the MIR correspondence, or the compiled
 wasm artifact. Any Kani prose in this repo must say "supplemental".
 
 ## 12. wasm32 build notes
+
+`cargo build -p vm-interp --target wasm32-unknown-unknown --release` currently
+produces `libvm_interp.rlib`: a `no_std` library compilation for wasm32, not a
+`.wasm`/cdylib contract. The deployable NEAR wrapper crate remains Phase 0 work.
 
 - `#![no_std]`, `#![forbid(unsafe_code)]`, deny `clippy::panic`/`unwrap_used`/
   `expect_used` outside tests, `#[cfg(test)] extern crate std;` in every crate.
@@ -411,9 +433,31 @@ wasm artifact. Any Kani prose in this repo must say "supplemental".
 - **No floats** (no f32/f64 instructions generated), no `unsafe`, no wasm
   recursion for guest calls (Q9); interpreter-host calls are bounded wasm
   frames (the step loop is iterative).
-- The bytecode loader (`Program::parse`) runs once per call in state mode
-  (bytecode read from NEAR storage) or once at build time in data-section mode;
-  either way it is the same `Interpreter::new`.
+- `Program::parse` runs at every `Interpreter::new`/`new_with_entry`
+  construction, even for an embedded byte slice. State/data-section host
+  wrappers and any build-time prepared-program optimization are unimplemented.
+
+### Optimization boundaries (candidates, not implemented)
+
+- Keep T1 at the decoded-instruction/step level. No runtime quickening, inline
+  caches, deoptimization or self-modifying bytecode; static specialization
+  belongs in the lowerer. No full register ISA, JIT/AOT tier or partial
+  evaluation in v1. AOT would still need explicit deterministic gas/overlay
+  accounting; eliminating dispatch does not solve gas determinism.
+- Phase 1 candidates: no-allocation decode and per-frame cached function
+  metadata, preserving decode/step semantics and all dynamic checks. Current
+  decoder allocates projection/arm/key Vecs (`vm-exec-core/src/decode.rs`);
+  stack helpers re-fetch function metadata (`vm-exec-core/src/lib.rs`). Do not
+  remove bounds/stack checks or arbitrary-input robustness for speed.
+- Consider a predecode cache only if Phase 0 shows decode dominates; any cache
+  would additionally need deterministic load-time accounting and a T4
+  refinement lemma to decode+step. Load-time work is already charged as
+  `mem_init` before guest-memory copy in `vm-interp::Interpreter::new_with_entry`
+  (`gas-v1` §3.4); no decode cache is implemented in v1.
+- Phase 0 measures dispatch lowering, decode allocations and actual wrapper
+  wasm size (roadmap). Storage-heavy schedule costs dwarf cheap loop opcodes;
+  measure both workloads and gate ISA/encoding proposals on compute-loop data,
+  not presumed syscall speedups. No performance improvement is yet measured.
 
 ## 13. API summary
 

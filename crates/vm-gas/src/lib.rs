@@ -1,6 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 #![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
 
 //! Compiled-in `gas-v1` schedule, gas meter and pricing primitives for
@@ -10,8 +13,8 @@
 //! What is trusted here: the schedule is a *definition* of cost. This crate
 //! holds the canonical numbers as `const` tables compiled into the
 //! interpreter (`no_std`, no runtime JSON parsing), charges them through
-//! [`GasMeter`], and offers lookups for opcodes, named memory events and
-//! syscalls. It does **not** decide when a cost is charged — that happens at
+//! [`GasMeter`], and offers lookups for opcodes, named memory events (including
+//! the load-time `mem_init` rate) and syscalls. It does **not** decide when a cost is charged — that happens at
 //! the call sites in `vm-exec-core` and `vm-syscalls`. There is no wall-clock
 //! or wasm-gas input here; gas is deterministic abstract cycles.
 //!
@@ -28,6 +31,9 @@
 //! opcode** (`vm_spec::opcodes::Opcode`), not per RV64 instruction; which
 //! numbers were carried from ashen and which are new/divergent is recorded in
 //! `docs/design/gas-v1.md` §9.
+//!
+//! `GasMeter::refund` is retained only for API parity. V1 execution/charging
+//! never calls it; no execution path may add refunds (CONVENTIONS §15).
 //!
 //! Syscall note: [`GasSchedule::syscall`] returns `&'static SyscallCost` for a
 //! v1 syscall ID. `STORAGE_READ` (ID 3) has two schedule entries
@@ -105,6 +111,9 @@ impl GasMeter {
     }
 
     /// Refund `amount` cycles, capped at `limit` (never exceeds the limit).
+    ///
+    /// API parity only: v1 execution/charging must never call this method or
+    /// otherwise add refunds (CONVENTIONS §15).
     pub fn refund(&mut self, amount: Gas) {
         let room = self.limit - self.remaining;
         if amount >= room {
@@ -161,6 +170,7 @@ pub enum GasCategory {
     PageFaultFirstTouch,
     DirtyPageFirstWrite,
     PredecodePerByte,
+    MemInit,
 }
 
 impl GasCategory {
@@ -200,6 +210,7 @@ impl GasCategory {
             GasCategory::PageFaultFirstTouch => "page_fault_first_touch",
             GasCategory::DirtyPageFirstWrite => "dirty_page_first_write",
             GasCategory::PredecodePerByte => "predecode_per_byte",
+            GasCategory::MemInit => "mem_init",
         }
     }
 
@@ -239,6 +250,7 @@ impl GasCategory {
             "page_fault_first_touch" => Some(GasCategory::PageFaultFirstTouch),
             "dirty_page_first_write" => Some(GasCategory::DirtyPageFirstWrite),
             "predecode_per_byte" => Some(GasCategory::PredecodePerByte),
+            "mem_init" => Some(GasCategory::MemInit),
             _ => None,
         }
     }
@@ -367,6 +379,7 @@ const MEM_PAGE_BOUNDARY_CROSS_PENALTY: Gas = 4;
 const MEM_PAGE_FAULT_FIRST_TOUCH: Gas = 50;
 const MEM_DIRTY_PAGE_FIRST_WRITE: Gas = 10;
 const MEM_PREDECODE_PER_BYTE: Gas = 1;
+const MEM_MEM_INIT: Gas = 1;
 
 // Syscall dispatch base and entry costs (abstract cycles; transferred from
 // ashen gas-v1 and mapped onto per_32b_input/per_32b_output as documented).
@@ -609,9 +622,10 @@ pub const OPCODE_COST_TABLE_V1: [OpcodeCostEntry; 22] = [
     },
 ];
 
-/// Compiled `gas-v1` `tables.memory_costs` (11 entries; numbers carried from
-/// ashen gas-v1, with pricing-overlay wording on the page notes).
-pub const MEMORY_COST_TABLE_V1: [MemoryCostEntry; 11] = [
+/// Compiled `gas-v1` `tables.memory_costs` (12 entries: 11 numbers carried from
+/// ashen gas-v1, with pricing-overlay wording on the page notes, plus the
+/// rattle-vm load-time `mem_init` rate).
+pub const MEMORY_COST_TABLE_V1: [MemoryCostEntry; 12] = [
     MemoryCostEntry {
         name: "load_warm_stack_rodata_aligned",
         cost: MEM_LOAD_WARM_STACK_RODATA_ALIGNED,
@@ -667,6 +681,11 @@ pub const MEMORY_COST_TABLE_V1: [MemoryCostEntry; 11] = [
         cost: MEM_PREDECODE_PER_BYTE,
         notes: "charged per byte when decoding/predecoding an instruction (prevents free CPU work)",
     },
+    MemoryCostEntry {
+        name: "mem_init",
+        cost: MEM_MEM_INIT,
+        notes: "per byte initialized/copied at program load: Executable copy, STATICS copy and entry-frame zeroing",
+    },
 ];
 
 /// Compiled `gas-v1` `tables.syscall_costs` (dispatch base + six v1 syscalls;
@@ -698,14 +717,14 @@ pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 8] = [
         base: SC_STORAGE_READ_WARM.base,
         per_32b_input: SC_STORAGE_READ_WARM.per_32b_input,
         per_32b_output: SC_STORAGE_READ_WARM.per_32b_output,
-        notes: "warm read; charged on returned value length (per 32B output word)",
+        notes: "warm read; charged on declared out_len (per 32B output word); no refunds",
     },
     SyscallCostEntry {
         name: "storage_read_cold",
         base: SC_STORAGE_READ_COLD.base,
         per_32b_input: SC_STORAGE_READ_COLD.per_32b_input,
         per_32b_output: SC_STORAGE_READ_COLD.per_32b_output,
-        notes: "cold read; charged on returned value length (per 32B output word)",
+        notes: "cold read; charged on declared out_len (per 32B output word); no refunds",
     },
     SyscallCostEntry {
         name: "storage_write",
@@ -719,7 +738,7 @@ pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 8] = [
         base: SC_STORAGE_SCAN_RANGE.base,
         per_32b_input: SC_STORAGE_SCAN_RANGE.per_32b_input,
         per_32b_output: SC_STORAGE_SCAN_RANGE.per_32b_output,
-        notes: "range scan; charged on query bytes (input) + returned entries bytes (output)",
+        notes: "range scan; charged on declared prefix_len (input) + out_len (output); no refunds",
     },
     SyscallCostEntry {
         name: "emit_log",
@@ -802,6 +821,7 @@ impl GasSchedule {
             GasCategory::PageFaultFirstTouch => MEM_PAGE_FAULT_FIRST_TOUCH,
             GasCategory::DirtyPageFirstWrite => MEM_DIRTY_PAGE_FIRST_WRITE,
             GasCategory::PredecodePerByte => MEM_PREDECODE_PER_BYTE,
+            GasCategory::MemInit => MEM_MEM_INIT,
         }
     }
 
@@ -819,8 +839,17 @@ impl GasSchedule {
             "page_fault_first_touch" => Some(MEM_PAGE_FAULT_FIRST_TOUCH),
             "dirty_page_first_write" => Some(MEM_DIRTY_PAGE_FIRST_WRITE),
             "predecode_per_byte" => Some(MEM_PREDECODE_PER_BYTE),
+            "mem_init" => Some(MEM_MEM_INIT),
             _ => None,
         }
+    }
+
+    /// Checked load-time `mem_init` charge for `bytes` initialized at program
+    /// load (`bytes * mem_init`). Overflow returns `GasOverflow` (402).
+    pub fn mem_init_cost(&self, bytes: u64) -> Result<Gas, ErrorCode> {
+        bytes
+            .checked_mul(self.category(GasCategory::MemInit))
+            .ok_or(ErrorCode::GasOverflow)
     }
 
     /// Syscall-specific cost entry for a v1 syscall ID (1..=6), else `None`.
@@ -996,6 +1025,10 @@ mod tests {
         assert_eq!(schedule.memory("page_fault_first_touch"), Some(50));
         assert_eq!(schedule.memory("dirty_page_first_write"), Some(10));
         assert_eq!(schedule.memory("predecode_per_byte"), Some(1));
+        assert_eq!(schedule.memory("mem_init"), Some(1));
+        assert_eq!(schedule.mem_init_cost(0), Ok(0));
+        assert_eq!(schedule.mem_init_cost(4096), Ok(4096));
+        assert_eq!(schedule.mem_init_cost(u64::MAX), Ok(u64::MAX));
         assert_eq!(schedule.memory("not_a_cost"), None);
     }
 
@@ -1021,7 +1054,7 @@ mod tests {
             assert_eq!(schedule.opcode_cost_by_name(entry.name), Some(entry.cost));
         }
 
-        assert_eq!(schedule.memory_costs().len(), 11);
+        assert_eq!(schedule.memory_costs().len(), 12);
         for entry in schedule.memory_costs() {
             let category = GasCategory::from_name(entry.name).expect("category name");
             assert_eq!(category.as_str(), entry.name);
@@ -1048,32 +1081,41 @@ mod tests {
 
         assert_eq!(schedule.syscall(ids::GAS_LEFT).expect("gas_left").base, 5);
         assert_eq!(schedule.syscall(ids::READ_CONTEXT).expect("ctx").base, 20);
+        assert_eq!(schedule.syscall(ids::STORAGE_READ).expect("read").base, 200);
         assert_eq!(
-            schedule.syscall(ids::STORAGE_READ).expect("read").base,
-            200
-        );
-        assert_eq!(
-            schedule.syscall(ids::STORAGE_READ)
+            schedule
+                .syscall(ids::STORAGE_READ)
                 .expect("read")
                 .per_32b_output,
             4
         );
-        assert_eq!(schedule.syscall(ids::STORAGE_WRITE).expect("write").base, 400);
         assert_eq!(
-            schedule.syscall(ids::STORAGE_WRITE)
+            schedule.syscall(ids::STORAGE_WRITE).expect("write").base,
+            400
+        );
+        assert_eq!(
+            schedule
+                .syscall(ids::STORAGE_WRITE)
                 .expect("write")
                 .per_32b_input,
             8
         );
         assert_eq!(
-            schedule.syscall(ids::STORAGE_SCAN_RANGE)
+            schedule
+                .syscall(ids::STORAGE_SCAN_RANGE)
                 .expect("scan")
                 .base,
             800
         );
         assert_eq!(schedule.syscall(ids::EMIT_LOG).expect("log").base, 150);
-        assert_eq!(schedule.syscall(ids::EMIT_LOG).expect("log").per_32b_input, 20);
-        assert_eq!(schedule.syscall(ids::EMIT_LOG).expect("log").per_32b_output, 4);
+        assert_eq!(
+            schedule.syscall(ids::EMIT_LOG).expect("log").per_32b_input,
+            20
+        );
+        assert_eq!(
+            schedule.syscall(ids::EMIT_LOG).expect("log").per_32b_output,
+            4
+        );
 
         // Cold storage read is the second entry for ID 3.
         let cold = schedule.storage_read(false);

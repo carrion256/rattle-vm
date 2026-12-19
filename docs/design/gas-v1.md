@@ -33,17 +33,18 @@ tables compiled into the `no_std` interpreter, and a `vm-conformance` test
 diffs `gas-v1.json` against `OPCODE_COST_TABLE_V1`,
 `MEMORY_COST_TABLE_V1` and `SYSCALL_COST_TABLE_V1` (names, numbers, notes).
 
-Gas is charged by `vm-exec-core` (instruction and memory charges) and
-`vm-syscalls` (syscall charges) through `vm_gas::GasMeter`; `vm-gas` itself
-only holds the schedule and the meter arithmetic. `words32(bytes) =
+Gas is charged by `vm-exec-core` (instruction and memory charges),
+`vm-syscalls` (syscall charges) and the `vm-interp` program loader (load-time
+`mem_init`) through `vm_gas::GasMeter`; `vm-gas` itself only holds the schedule
+and the meter arithmetic. `words32(bytes) =
 ceil(bytes / 32)` (0 → 0) matches `ashen: crates/vm-gas/src/lib.rs`.
 
 ---
 
-## 2. Rationale: why per MIR operation, not per RV64 opcode
+## 2. Rationale: price lowered instruction sequences, not RV64 opcodes
 
-- **The ISA is MIR-shaped, not RISC-V.** One `.rvm` instruction maps to one
-  MIR statement or one rvalue primitive (`CONVENTIONS.md` §6;
+- **The ISA is MIR-shaped, not RISC-V.** An MIR operation lowers to an
+  instruction sequence (`CONVENTIONS.md` §6;
   `bytecode-v1.md` §5/§7), e.g. `LOAD` carries a full `PlaceEnc` (pointer
   operand plus projections) and `CONSTRUCT` copies a whole aggregate block.
   Pricing per RV64 opcode would have no correspondence to what the VM
@@ -51,8 +52,15 @@ ceil(bytes / 32)` (0 → 0) matches `ashen: crates/vm-gas/src/lib.rs`.
 - **The proof obligation mentions MIR operations.** `IsRunByVm` states that a
   VM run corresponds to a MIR run and that `gas-v1` is the schedule of both
   sides; `MirCompletesWithin` is defined under the same schedule lifted to
-  MIR operations (`docs/design/trust-model.md` §4.1/§4.2). A per-MIR-op
-  schedule makes the lifting direct.
+  MIR operations (`docs/design/trust-model.md` §4.1/§4.2). The lift must bound the
+  whole lowered sequence, including opcode, predecode and applicable memory/
+  syscall charges; it is not a one-opcode charge per MIR operation. It also
+  includes the one-time per-call `mem_init` load charge (§3.4) computed from
+  the program bytecode, statics and entry frame.
+- **Worked scalar example:** `Assign(L, Binary(Add, a, b))` lowers to
+  `GET_LOCAL a; GET_LOCAL b; BINARY_ADD; SET_LOCAL L`: 6 + 6 + 4 + 6 = 22
+  bytes (`bytecode-v1.md` §8.5), costing 4 opcode + 22 predecode = **26 cycles**
+  before any surrounding instructions. Frozen numeric costs are unchanged.
 - **Abstract cycles, not nanoseconds.** Costs are deterministic constants; no
   wall-clock, no wasm-instruction dependence, no host-dependent timing. A
   cost change is a schedule change (new schedule id/version), never a
@@ -66,16 +74,18 @@ The full cost tables are in `docs/gas-schedules/gas-v1.md`; summarized:
 | Group | Categories and costs (abstract cycles) |
 | --- | --- |
 | Opcode base | `assign` 1, `stack` 1, `arith` 1, `shift_bitmanip` 2, `mul` 5, `div_rem` 20, `compare` 1, `load` 2, `store` 2, `address_of` 1, `alloc_storage` 50, `free_storage` 2, `cast` 2, `aggregate` 4, `layout_query` 1, `branch` 2, `switch` 2, `label` 1, `call` 10, `return` 5, `abort` 1, `syscall` 1 |
-| Memory/page overlay | `load_warm_stack_rodata_aligned` 2, `load_cold_stack_rodata` 6, `load_warm_heap_data` 4, `load_cold_heap_data` 10, `store_warm_stack` 2, `store_warm_heap_data` 6, `store_cold_heap_data` 12, `page_boundary_cross_penalty` 4, `page_fault_first_touch` 50, `dirty_page_first_write` 10, `predecode_per_byte` 1 |
+| Memory/page overlay | `load_warm_stack_rodata_aligned` 2, `load_cold_stack_rodata` 6, `load_warm_heap_data` 4, `load_cold_heap_data` 10, `store_warm_stack` 2, `store_warm_heap_data` 6, `store_cold_heap_data` 12, `page_boundary_cross_penalty` 4, `page_fault_first_touch` 50, `dirty_page_first_write` 10, `predecode_per_byte` 1, `mem_init` 1 |
 | Syscalls | dispatch base 30 + `gas_left` 5; `read_context` 20; `storage_read_warm` 200 + 4/32B out; `storage_read_cold` 600 + 8/32B out; `storage_write` 400 + 8/32B in; `storage_scan_range` 800 + 4/32B in + 8/32B out; `emit_log` 150 + 20/topic + 4/32B data |
 
 ---
 
 ## 3. Charging points
 
-All charging happens at call sites in `vm-exec-core` and `vm-syscalls`; the
-reference order is deterministic and charges **before** the guest-visible
-effect of the step so an out-of-gas step never leaves partial state.
+All charging happens at call sites in `vm-exec-core`, `vm-syscalls` and the
+program loader in `vm-interp`; the reference order is deterministic and
+charges **before** the guest-visible effect of the step so an out-of-gas step
+never leaves partial state. Program load charges `mem_init` once before any
+guest-memory allocation/copy and before the first instruction (§3.4).
 
 ### 3.1 Before an instruction
 
@@ -83,14 +93,14 @@ For each `step` (one `.rvm` instruction):
 
 1. **Decode/fetch.** Charge `predecode_per_byte × encoded_instruction_len`
    (1 cycle per code byte, `bytecode-v1.md` §2/§5 encoding lengths) and the
-   instruction's opcode base cost `schedule.opcode(op)`. v1 has no decode
+   instruction's opcode base cost `schedule.opcode(op)` in one charge, after
+   checked multiplication/addition (`GasOverflow` on overflow). v1 has no decode
    cache, so every dispatch pays these (a loop pays per iteration); this
    prevents free CPU work for long instructions / `SWITCH` key tables.
 2. **Preconditions.** Resolve operands/place (32-bit address overflow →
    `BadAddress` 302; alignment/region/permission/type faults 3xx; arithmetic
    strict-mode faults 2xx). A trap ends the call; the host reverts atomically
-   (§7), so base charges on a trapping instruction are not observable in any
-   final gas result.
+   (§7), but successful charges remain visible in `gas_remaining` on traps.
 3. **Memory overlay.** For every guest memory range the instruction actually
    reads/writes (`LOAD`/`STORE`, aggregate copies, `VARIANT_AT`, marshalling
    reads of aggregate call arguments/returns, local aggregate stores), compute
@@ -99,18 +109,20 @@ For each `step` (one `.rvm` instruction):
 4. **Effect.** Mark warm/dirty bits (`vm_memory`), perform the read/write or
    stack/frame update.
 
-`GasMeter::charge` is called for each component; if any charge returns
-`Err(ErrorCode::OutOfGas)` (400) the step does not execute and the call
-terminates with `OutOfGas`. (An implementation may compute the whole step
-cost first and charge once; a successful step's total must be identical, and
-no effect may precede a failed charge.) A failed charge leaves the meter
-unchanged; because the host reverts the call, partial charges inside a
-failing step are not observable.
+Charge grouping is observable and fixed: opcode + predecode is one charge;
+a later memory overlay is separate. Aggregate `SET_LOCAL` computes source and
+destination overlay together (including shared-page warmth/dirty transitions)
+and charges once before marking pages or copying. A failed charge leaves the
+meter unchanged; earlier successful charges are retained, including on traps.
+For example, `PUSH_CONST` with budget 1 cannot pay 7 and retains 1.
+Unimplemented memory/call opcodes still owe their overlay integration.
 
 ### 3.2 Syscalls: dispatch base + entry cost
 
 For `SYSCALL id` the interpreter charges the `SYSCALL` opcode base (1) and
-predecode bytes (as above), then before calling `SyscallHandler::ecall`:
+predecode bytes (as above). Inside `SyscallHandler::ecall`, after validating
+arity, arguments and the full declared buffer capacities, the handler charges
+one checked total before host lookup/effects (not in the executor):
 
 ```text
 total = syscall_dispatch_base()                    // 30
@@ -124,23 +136,27 @@ total = syscall_dispatch_base()                    // 30
   warm/cold deterministically within a call. `GasSchedule::syscall(3)`
   returns the warm entry; the cold entry is
   `syscall_by_name("storage_read_cold")` / `storage_read(false)`. The
-  charged byte count is the returned value length (output words).
+  charged byte count is declared `out_len` (output capacity), even for absent
+  or shorter values; no refunds in v1.
 - `STORAGE_WRITE` (ID 4): 400 + `words32(value_bytes) × 8` on the written
   value (input words).
 - `STORAGE_SCAN_RANGE` (ID 5): 800 + `words32(input_bytes) × 4` (query) +
-  `words32(output_bytes) × 8` (returned entries).
+  `words32(output_bytes) × 8` (declared `out_len`, not returned entries).
 - `EMIT_LOG` (ID 6): 150 + `topics × 20` + `words32(data_bytes) × 4`. Topics
   are 32-byte words, so the table encodes topics as `per_32b_input = 20`
   over topic bytes and data as `per_32b_output = 4`; the JSON/formula form
-  `30 + 150 + topics*20 + words32(data)*4` is equivalent.
+  `30 + 150 + topics*20 + words32(data)*4` is equivalent for that representation.
+  The length-prefixed topic blob in syscalls-v1 §4.6 still needs reconciliation
+  with this 32-byte-topic charge mapping before a handler can be implemented.
 - `GAS_LEFT` (ID 1): 5. `READ_CONTEXT` (ID 2): 20. Both after dispatch
   base 30 (`docs/design/CONVENTIONS.md` §7).
 - Syscall guest-memory buffer reads/writes are validated by `vm-syscalls`
   (bad pointers/lengths → `BadSyscallArgument` 501); they are priced by the
   per-32B input/output terms above and do **not** additionally pay `load`/
-  `store` opcode costs or the page overlay. The handler still records the
+  `store` opcode costs or the page overlay. Handlers must also record
   touched pages warm (and dirty for output writes) via `vm-memory` so later
-  instruction accesses see them warm.
+  instruction accesses see them warm. This integration remains pending in
+  current test handlers; buffer access helpers alone do not mark pages.
 - If the charge fails, the host function is not called (`OutOfGas`). A
   non-zero host status traps with its `5xx`/`6xx` `ErrorCode`
   (`docs/design/bytecode-v1.md` §6.7).
@@ -189,6 +205,37 @@ All warm/dirty state derives only from the deterministic execution trace and
 fixed layout; two runs with the same bytecode, input and host trace consume
 identical gas.
 
+### 3.4 Load-time memory initialization (`mem_init`)
+
+Loading a program into the interpreter is charged before any guest-memory
+allocation/copy and before the first instruction
+(`Interpreter::new_with_entry`, `docs/design/abi-and-lifecycle.md` §6.2). The
+charge is one checked total:
+
+```text
+load_bytes = bytecode_len + statics_bytes + entry_frame_bytes
+load_cost  = load_bytes * schedule.memory("mem_init")   // 1 cycle per byte
+```
+
+- `bytecode_len` is the full `.rvm` container length copied into `Executable`.
+- `statics_bytes` is the sum of `STATICS` entry byte lengths copied into
+  `ReadOnly` (canonical packing gaps are not copied and are not charged).
+- `entry_frame_bytes` is `frame_bytes_for(entry function)`
+  (`local_bytes + temp_bytes + max_stack * 8`, 8-aligned).
+- Every addition and the multiplication are checked (`u64`); overflow is
+  `GasOverflow` (402). The load is charged from the call's `GasMeter` before any
+  instruction, so the remaining meter is the execution budget. If the charge
+  fails, the load returns `OutOfGas` (400) with the meter unchanged and no
+  interpreter exists to execute. There are no refunds; optional call-time
+  re-hash is not enabled in v1, so it adds no charge.
+
+The MIR lift (`MIRCharge(schedule, mirRun)`,
+`docs/design/verification-plan.md` G4/G7) includes this one-time per-call
+`mem_init` term in addition to the per-statement/rvalue lifted costs, using the
+same exact program/entry byte counts. That keeps `VMCost(vmRun) ≤
+MIRCharge(mirRun)` for the call's initialization as well as its execution
+(T6 G7).
+
 ---
 
 ## 4. Relation to NEAR gas (Tgas)
@@ -208,8 +255,20 @@ This mapping is **documentation/deployment policy, not part of `vm-gas`**.
 - There are **two meters**: the outer wasm gas is the hard, host-enforced
   ceiling; the inner `vm-gas` (`gas-v1` abstract cycles) is the deterministic
   contract-visible budget (`docs/design/architecture.md` §5). The interpreter
-  converts the NEAR prepaid/used gas budget into a VM gas limit
-  conservatively, and must guarantee that an inner `OutOfGas` cannot be
+  uses `vm_budget = floor((prepaid_gas - pinned overhead) / k)`, with
+  `k > 0` outer-gas units per VM cycle and `outer(s) <= k * vm(s)` for
+  successful charged steps/syscalls. A terminal attempt can consume zero inner
+  gas: `PUSH_CONST` with 1 cycle left decodes, fails its charge and returns
+  `OutOfGas` with the meter unchanged. Pinned overhead must additionally bound
+  terminal decode/validation/error-return work, including failure at later
+  memory/syscall charges (prior successful charges remain spent). Thus the
+  call-level obligation is `outer(call) <= pinned overhead + k * vm_spent(call)`.
+  Reserve for one terminal attempt per call under enforced input/resource caps;
+  the wrapper must stop on the first trap, not retry under the same reservation.
+  do not divide a zero-charge terminal cost by zero.
+  Reject prepaid below overhead before subtraction; overhead is deterministic/
+  prepaid-based and excludes observed `used_gas` (diagnostics only). It must
+  guarantee that an inner `OutOfGas` cannot be
   reached *after* the outer wasm budget is exhausted in a way that depends on
   wasm instrumentation (outer remains the ceiling; deployment policy pins the
   conversion).
@@ -218,6 +277,10 @@ This mapping is **documentation/deployment policy, not part of `vm-gas`**.
   CONVENTIONS §9). Abstract cycles are not wasm gas instructions; the
   conversion factor is a deployment parameter chosen with headroom so that
   `gas-v1` exhaustion occurs before the outer budget dies for the same run.
+  Phase 0 must measure min/median/max outer gas per VM cycle by opcode,
+  including cheap ops and syscalls, and absolute outer cost of failed-charge
+  terminal attempts. Pin `k` from the worst case with headroom, not the average,
+  and bound terminal work in overhead; re-pin per build/protocol.
   Benchmarks in a NEAR sandbox (Phase 0) are the place to calibrate it
   (`docs/roadmap.md`); the schedule itself carries no Tgas numbers.
 - NEAR's outer wasm gas is *not* part of the deterministic contract-visible
@@ -225,6 +288,12 @@ This mapping is **documentation/deployment policy, not part of `vm-gas`**.
   exactly on VM result and VM gas (`docs/design/architecture.md` §7).
 
 ---
+
+Compact operands/LEB are bytecode-v2 candidates only: v1's fixed-width operands
+and no-LEB rule simplify decoding/proofs. No full register ISA or JIT/AOT change
+is planned for v1; AOT would still require deterministic metering. Storage-heavy
+schedule costs dwarf cheap loop opcodes, so any encoding/ISA proposal needs
+compute-loop measurements as well as storage-heavy benchmarks (roadmap Phase 0).
 
 ## 5. Versioning, determinism, and the manifest
 
@@ -301,7 +370,8 @@ This mapping is **documentation/deployment policy, not part of `vm-gas`**.
 ## 8. Opcode → category mapping (summary)
 
 Full mapping is `opcode_category` in `crates/vm-gas/src/lib.rs`; every
-`Opcode` variant is covered:
+`Opcode` variant is covered. Each cost below applies per bytecode instruction,
+not once per MIR statement; add predecode and any memory/syscall charges (§2):
 
 | Category (cost) | Opcodes |
 | --- | --- |
@@ -342,7 +412,8 @@ From `ashen: docs/gas-schedules/gas-v1.json` and
   the same anchor); `shift_bitmanip` 2 → our `shift_bitmanip` 2;
   `branch_jump` 2 → our `branch` 2; `mul` 5 → our `mul` 5; `div_rem` 20 →
   our `div_rem` 20.
-- **Memory/page costs (all 11, names and numbers):**
+- **Memory/page costs (the 11 ashen numbers, names and numbers; `mem_init` is
+  new below):**
   `load_warm_stack_rodata_aligned` 2, `load_cold_stack_rodata` 6,
   `load_warm_heap_data` 4, `load_cold_heap_data` 10,
   `store_warm_stack` 2, `store_warm_heap_data` 6,
@@ -353,7 +424,7 @@ From `ashen: docs/gas-schedules/gas-v1.json` and
   decode dispatch; numbers identical.
 - **Syscall costs (all six v1 IDs + dispatch base):** dispatch base 30;
   `gas_left` base 5; `read_context` base 20; `storage_read_warm` base 200,
-  per 32B returned-value word 4; `storage_read_cold` base 600, per 32B word
+  per 32B declared-output-capacity word 4; `storage_read_cold` base 600, per 32B word
   8; `storage_write` base 400, per 32B written-value word 8;
   `storage_scan_range` base 800, input 4 / output 8 per 32B;
   `emit_log` base 150, topics 20 each, data 4 per 32B.
@@ -363,7 +434,7 @@ From `ashen: docs/gas-schedules/gas-v1.json` and
 
 ### 9.2 Divergences / new choices
 
-- **Per-MIR-op pricing** instead of per-RV64-opcode; the five ashen opcode
+- **Lowered-instruction-sequence pricing** instead of per-RV64-opcode; the five ashen opcode
   categories are replaced by 22 MIR/bytecode categories (§8).
 - **New opcode categories and chosen numbers** (no ashen counterpart unless
   noted): `cast` 2, `aggregate` 4, `layout_query` 1, `load` 2, `store` 2,
@@ -380,11 +451,17 @@ From `ashen: docs/gas-schedules/gas-v1.json` and
   50 is charged for `WithStorage` allocation (block first-touch), and the
   interpreter marks the block's pages warm to avoid double charging the
   page first-touch.
+- **Load-time memory init:** `mem_init` 1 is the only new memory cost: it
+  charges checked `bytecode_len + sum(static bytes) + frame_bytes_for(entry)`
+  per byte once at program load, before guest-memory allocation/copy and
+  before the first instruction; failure is `OutOfGas` and leaves the meter
+  unchanged. It is included in the MIR lift's one-time per-call term (§3.4).
 - **Syscall schema:** ashen's `per_32b` and `per_topic` fields become
   `per_32b_input` and `per_32b_output` in `gas-v1.json` and the fixed
   `SyscallCost { base, per_32b_input, per_32b_output }`. Mapping:
-  `storage_read_*` returned value → output; `storage_write` written value →
-  input; `storage_scan_range` query → input, result → output; `emit_log`
+  `storage_read_*` declared `out_len` → output; `storage_write` declared
+  `val_len` → input; `storage_scan_range` declared `prefix_len` → input,
+  declared `out_len` → output; `emit_log`
   topics (32-byte words) → input 20, data → output 4. `emit_log` formula
   `30 + 150 + topics*20 + words32(data)*4` is unchanged numerically.
 - **Syscall IDs renumbered** 1..=6 for rattle-vm (`vm_spec::syscalls::v1`,
@@ -399,7 +476,9 @@ From `ashen: docs/gas-schedules/gas-v1.json` and
   conformance artifact, not read at runtime.
 - **`GasMeter::refund`** caps `remaining` at `limit` (ashen's
   `saturating_add` can exceed `limit`, making `consumed() = limit - remaining`
-  underflow); our invariant `remaining <= limit` always holds.
+  underflow); our invariant `remaining <= limit` always holds. This method is
+  retained only for API parity, not v1 execution: execution/charging never
+  calls it and no execution path may add refunds (CONVENTIONS §15).
 - **Charging point details fixed here:** predecode charged per instruction
   dispatch (no decode cache); memory overlay rules (single boundary penalty
   per access range, first-touch 50 per cold page, dirty 10 per first write,

@@ -5,10 +5,12 @@
 //! What is trusted here: nothing at runtime. This crate is test-only and is not
 //! linked into the deployed interpreter. It holds three independent checks:
 //!
-//! 1. **Deterministic vectors** ([`corpus`]) executed by `vm-interp`: expected
-//!    exit plus, once `gas-v1` is pinned, exact remaining gas. The `expected_*`
-//!    fields are spelled out literally so any consensus-critical change to
-//!    decoding, semantics or gas fails the test.
+//! 1. **Deterministic vectors** ([`corpus`]) executed by `vm-interp`: exact
+//!    exit classification and remaining gas under the pinned `gas-v1` schedule
+//!    are spelled out literally and checked. Return values are discarded by
+//!    `classify_run`, so this is exit/gas coverage, not complete semantic
+//!    regression coverage; return-value assertions are required before claiming
+//!    full semantic coverage.
 //! 2. **Gas snapshot test** (`gas_tests`, `cfg(test)`): parses
 //!    `docs/gas-schedules/gas-v1.json` and asserts every category/cost matches
 //!    the compiled-in `vm-gas` tables (`docs/design/CONVENTIONS.md` §9).
@@ -58,10 +60,13 @@ pub enum SyscallStrategy {
 
 /// One deterministic conformance vector.
 ///
-/// Every field is spelled out (no derivation from `gas-v1.json`) so that any
-/// change in decoding, semantics, limits or cost is detected. `expected_gas_remaining`
-/// stays `None` until the `gas-v1` schedule numbers are pinned in
-/// `docs/gas-schedules/gas-v1.json` and `vm-gas`; the test asserts it when `Some`.
+/// Fields are spelled out literally (no derivation from `gas-v1.json`), so this
+/// catches exit-classification and gas changes. The returned `Word` is not
+/// captured or compared yet, so semantic changes that preserve exit
+/// classification and gas are not detected; return-value assertions are required
+/// before claiming full semantic coverage. `expected_gas_remaining` is `Some`
+/// for every v1 corpus vector (including the load-time `mem_init` charge), checked
+/// against the pinned schedule in `docs/gas-schedules/gas-v1.json` and `vm-gas`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConformanceVector {
     /// Stable vector name (appears in failure messages and docs).
@@ -79,7 +84,7 @@ pub struct ConformanceVector {
     pub syscall_strategy: SyscallStrategy,
     /// Expected terminal outcome.
     pub expected_exit: ExpectedExit,
-    /// Expected remaining gas (`Some` once `gas-v1` numbers are pinned).
+    /// Expected remaining gas (`Some` for every v1 corpus vector).
     pub expected_gas_remaining: Option<Gas>,
 }
 
@@ -109,6 +114,7 @@ pub struct SyscallCall {
 pub struct TestSyscallHost {
     strategy: SyscallStrategy,
     calls: Vec<SyscallCall>,
+    warm_keys: Vec<Vec<u8>>,
 }
 
 impl TestSyscallHost {
@@ -117,6 +123,7 @@ impl TestSyscallHost {
         Self {
             strategy,
             calls: Vec::new(),
+            warm_keys: Vec::new(),
         }
     }
 
@@ -131,9 +138,9 @@ impl SyscallHandler for TestSyscallHost {
         &mut self,
         id: SyscallId,
         args: &[u64],
-        _memory: &mut LinearMemory,
+        memory: &mut LinearMemory,
         gas: &mut GasMeter,
-        _schedule: &GasSchedule,
+        schedule: &GasSchedule,
     ) -> Result<u64, ErrorCode> {
         self.calls.push(SyscallCall {
             id,
@@ -142,14 +149,44 @@ impl SyscallHandler for TestSyscallHost {
         if self.strategy == SyscallStrategy::RejectAll {
             return Err(ErrorCode::IllegalSyscall);
         }
-        match id {
-            v1::GAS_LEFT => Ok(gas.remaining()),
-            v1::READ_CONTEXT => Ok(0),
-            v1::STORAGE_READ => Ok(0),
-            v1::STORAGE_WRITE => Ok(0),
-            v1::STORAGE_SCAN_RANGE => Ok(0),
-            v1::EMIT_LOG => Ok(0),
-            _ => Err(ErrorCode::IllegalSyscall),
+        let arity = vm_syscalls::arity(id).ok_or(ErrorCode::IllegalSyscall)?;
+        if args.len() != usize::from(arity) {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        // Declared capacities, not the empty mock result's length, are priced.
+        let (input, output) = match id {
+            v1::GAS_LEFT => (0, 0),
+            v1::READ_CONTEXT => (0, args[1]),
+            v1::STORAGE_WRITE => (args[3], 0),
+            _ => (args[1], args[3]),
+        };
+        let key = if matches!(id, v1::STORAGE_READ | v1::STORAGE_WRITE) {
+            Some(vm_syscalls::read_guest_bytes(memory, args[0], args[1])?)
+        } else {
+            None
+        };
+        let warm = key.is_some_and(|key| self.warm_keys.iter().any(|seen| seen.as_slice() == key));
+        if id == v1::STORAGE_READ {
+            vm_syscalls::charge_syscall_cost(
+                gas,
+                schedule,
+                schedule.storage_read(warm),
+                input,
+                output,
+            )?;
+        } else {
+            vm_syscalls::charge_syscall(gas, schedule, id, input, output)?;
+        }
+        // Successful reads and writes warm their key; empty scans touch none.
+        if let Some(key) = key {
+            if !warm {
+                self.warm_keys.push(key.to_vec());
+            }
+        }
+        if id == v1::GAS_LEFT {
+            Ok(gas.remaining())
+        } else {
+            Ok(0)
         }
     }
 }
@@ -205,7 +242,70 @@ pub fn run_vector(vector: &ConformanceVector) -> Result<RunResult, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{corpus, run_vector, ExpectedExit};
+    use super::*;
+
+    #[test]
+    fn host_charges_declared_lengths_and_gas_left_before_return() {
+        let schedule = GasSchedule::v1();
+        let mut memory = LinearMemory::new(256);
+        memory.write_u8(1, 1).unwrap(); // a distinct key for the write
+        let mut host = TestSyscallHost::new(SyscallStrategy::DeterministicTestHost);
+        let mut gas = GasMeter::new(1000);
+        assert_eq!(
+            host.ecall(v1::GAS_LEFT, &[], &mut memory, &mut gas, schedule),
+            Ok(965)
+        );
+        let mut gas = GasMeter::new(34);
+        assert_eq!(
+            host.ecall(v1::GAS_LEFT, &[], &mut memory, &mut gas, schedule),
+            Err(ErrorCode::OutOfGas)
+        );
+        assert_eq!(gas.remaining(), 34);
+        for (id, args, cost) in [
+            (v1::READ_CONTEXT, [0, 64, 0, 0], 50),
+            (v1::STORAGE_WRITE, [1, 1, 32, 33], 446),
+            (v1::STORAGE_SCAN_RANGE, [0, 33, 64, 65], 862),
+            (v1::EMIT_LOG, [0, 32, 64, 33], 208),
+            (v1::STORAGE_READ, [0, 1, 64, 33], 646),
+            (v1::STORAGE_READ, [0, 1, 64, 33], 238),
+            (v1::STORAGE_READ, [1, 1, 64, 33], 238), // prior write warmed this key
+        ] {
+            let mut gas = GasMeter::new(1000);
+            let arity = vm_syscalls::arity(id).unwrap() as usize;
+            assert_eq!(
+                host.ecall(id, &args[..arity], &mut memory, &mut gas, schedule),
+                Ok(0)
+            );
+            assert_eq!(gas.consumed(), cost);
+        }
+    }
+
+    #[test]
+    fn failed_storage_read_does_not_warm_key() {
+        let mut host = TestSyscallHost::new(SyscallStrategy::DeterministicTestHost);
+        let mut memory = LinearMemory::new(256);
+        let mut gas = GasMeter::new(629);
+        assert_eq!(
+            host.ecall(
+                v1::STORAGE_READ,
+                &[0, 1, 0, 0],
+                &mut memory,
+                &mut gas,
+                GasSchedule::v1()
+            ),
+            Err(ErrorCode::OutOfGas)
+        );
+        let mut gas = GasMeter::new(1000);
+        host.ecall(
+            v1::STORAGE_READ,
+            &[0, 1, 0, 0],
+            &mut memory,
+            &mut gas,
+            GasSchedule::v1(),
+        )
+        .unwrap();
+        assert_eq!(gas.consumed(), 630);
+    }
 
     #[test]
     fn vectors_v1_match_expected_exit_and_gas() {
@@ -228,13 +328,18 @@ mod tests {
     }
 
     #[test]
-    fn out_of_gas_vector_has_zero_budget() {
+    fn out_of_gas_vector_has_zero_execution_budget() {
         let vectors = corpus::vectors_v1();
         let out_of_gas = vectors
             .iter()
             .find(|v| v.name == "out_of_gas_zero_budget")
             .expect("out-of-gas vector present");
-        assert_eq!(out_of_gas.gas_limit, 0);
-        assert_eq!(out_of_gas.expected_exit, ExpectedExit::Trap(vm_spec::ErrorCode::OutOfGas));
+        // The budget pays exact load `mem_init` and leaves zero for execution.
+        assert!(out_of_gas.gas_limit > 0);
+        assert_eq!(out_of_gas.expected_gas_remaining, Some(0));
+        assert_eq!(
+            out_of_gas.expected_exit,
+            ExpectedExit::Trap(vm_spec::ErrorCode::OutOfGas)
+        );
     }
 }

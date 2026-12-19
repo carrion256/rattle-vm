@@ -12,8 +12,9 @@
 Rattle proves **contracts about MIR** and proves its **x86-64/Linux backend**
 carries them to an executable; rattle-vm replaces the backend, so **everything
 Rattle proves today stops at the MIR** until a new refinement theorem for this
-VM exists. Until then the only honest label for a deployed program is **verified
-source, unverified runtime**.
+VM exists. An attested `VerifiedSource` program is **verified source,
+unverified runtime**; the default `Unproven` program is **unverified source,
+unverified runtime**.
 
 ---
 
@@ -135,8 +136,9 @@ charge exceeds the remainder, terminating with `OutOfGas`. A run that finishes
 inside `G` must satisfy clause 1. A run that dies with `OutOfGas` satisfies
 clause 2. Separately (and not implied by clause 2), a **progress lemma** is owed
 so the theorem says something about bounded executions: if the MIR run of `P` on
-`I` with host trace `H` completes within budget `G` (using the same schedule
-mapped onto MIR operations), then the VM run on `B` with `I`, `H`, `G` completes
+`I` with host trace `H` returns successfully with feasible resources and
+successful host replies within budget `G` (using the same schedule mapped onto
+MIR operations), then the VM run on `B` with `I`, `H`, `G` completes
 with the same result and does not take the escape. Without that lemma, "unless
 out of gas" could hide every finite run.
 
@@ -174,10 +176,10 @@ pub record IsRunByVm (config : VmConfig) (program : Program) (main : FunctionId)
     × (schedule.id ≡ "gas-v1")
     × (manifest.profile_id ≡ "rattle-vm-v1")
     × (manifest.gas_schedule_id ≡ schedule.id)
-  -- Same entry shape as Rattle's backend theorem (main returns u8, no args).
-  pub has_signature : (f : Function)
-      → program.functions main ≡ some f
-      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  -- main is the selected manifest entry, with typed ABI args and return.
+  pub has_signature : SelectedEntrySignature program main bytecode manifest
+  -- Includes monomorphic signature, entry-index mapping, and canonical
+  -- argument/return encoding correspondence (abi-and-lifecycle §5).
   -- B was produced from P by the (trusted, checked-by-this-theorem) lowerer.
   pub is_lowered_from : LoweredTo program main bytecode
   -- The VM accepts B and the manifest is well-formed and matches B's profile.
@@ -185,6 +187,7 @@ pub record IsRunByVm (config : VmConfig) (program : Program) (main : FunctionId)
   -- Every gas-bounded VM run corresponds to a MIR run or is an allowed escape.
   pub refines :
       ∀ (input : Input) (host : HostTrace) (budget : Gas) (vmRun : VmRun) →
+        SelectsEntry input manifest program main bytecode →
         IsVmRun vmRun bytecode input host schedule budget →
         (∃ (mirRun : MirRun).
               IsMirRun mirRun program main input host
@@ -204,18 +207,23 @@ pub record IsRunByVm (config : VmConfig) (program : Program) (main : FunctionId)
         (vmRun : VmRun) →
         IsMirRun mirRun program main input host →
         MirCompletesWithin mirRun budget →
+        SelectsEntry input manifest program main bytecode →
         IsVmRun vmRun bytecode input host schedule budget →
         ¬ AllowedVmEscape vmRun host
 ```
 
 Notes on the shape:
-- **Host calls are `Platform` rows.** MIR's semantics abstract the environment
-  by system calls (`rattle: logic/semantics/denotation`); the VM's syscalls
-  (`CONVENTIONS.md` §7) are instantiated as those rows for the `wasm32_vm`
-  target, with a one-to-one mapping between VM syscall IDs and the host-trace
-  events. The theorem therefore talks about *observable calls and replies*, not
-  about what NEAR storage ends up containing — the same limit Rattle's theorem
-  has for system calls.
+- `SelectsEntry input manifest program main bytecode` binds the selector through
+  `manifest.entry_points` to the lowered MIR `main`; both `refines` and
+  `progress` require it. A static entry signature alone does not bind an input.
+- **Host bridge scope: report only.** The accepted MIR target has
+  `has_system_calls = false`; the gate permits only `report`, planned to lower
+  to `EMIT_LOG` (mir-subset-v1 §6.9). The MIR refinement theorem is restricted
+  to that reachability. T5 may model all six VM syscalls as host `Platform`
+  rows, but rows alone do not create a MIR bridge for `GAS_LEFT`,
+  `READ_CONTEXT`, or `STORAGE_*`. Extending source reachability requires an
+  approved target/gate/lowering extension and its proof obligations.
+  Observations are calls/replies, not a claim about NEAR's final state.
 - **The target is in today's MIR semantics** (`wasm32_vm`: `pointer_size = bits32`,
   `endianness = little_endian`, `has_threads = false`, `has_thread_locals = false`,
   `has_mapping = false`, `has_system_calls = false`), so the right-hand side is
@@ -223,9 +231,13 @@ Notes on the shape:
 - **`HasNoMirFault`** (a proved program's MIR does not fault) is the precondition
   Rattle's theorem also relies on; a program that is not verified does not get
   the theorem.
-- **`MirCompletesWithin`** is defined under the same `gas-v1` schedule lifted to
-  MIR operations. This lifting — the exact cost of each MIR statement/rvalue in
-  `gas-v1` — is part of the theorem, not an afterthought.
+- **`MirCompletesWithin`** requires successful MIR return, resource-feasible
+  execution (including stack/heap and successful host replies), and cost within
+  budget under the same `gas-v1` schedule lifted to MIR operations. Matching
+  MIR aborts are covered by `refines`/`SameEnding`, not excluded by progress. This lifting — the exact cost of each MIR statement/rvalue in
+  `gas-v1`, plus the one-time per-call `mem_init` charge for program load
+  (`bytecode_len + statics_bytes + entry_frame_bytes`, `gas-v1` §3.4) — is part
+  of the theorem, not an afterthought.
 
 ### 4.3 Gas exhaustion = kill
 
@@ -302,13 +314,16 @@ From `CONVENTIONS.md` §10, the manifest carries:
   with an explicit, published TCB for the remaining artifact/WASM path. **Not
   achievable in v1**; no Phase 1/2 artifact may claim it.
 
-The honest label used in all documentation and UI until then:
+For attested `VerifiedSource` programs only, documentation and UI may use:
 
 > **Verified source, unverified runtime.** Rattle's frontend checked proofs
 > about this program's MIR; the MIR-to-bytecode lowering and the VM/NEAR
 > execution are not formally verified, so a bug in the lowerer, VM, interpreter
 > port, gas schedule, or NEAR's WASM runtime could make the deployed contract
 > behave differently from the MIR the proofs describe.
+
+For default `Unproven` programs use **unverified source, unverified runtime**;
+no claim that proofs were checked is warranted without attestation.
 
 Three things this forbids: (1) calling a deployed contract "verified" without the
 qualifier; (2) emitting `VerifiedRuntime` before `IsRunByVm` + `progress` +

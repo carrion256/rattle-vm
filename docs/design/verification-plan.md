@@ -49,11 +49,13 @@ are where the residual trust lives.
 **Two different claims, do not conflate them:**
 
 - `IsRunByVm` (T3) is a statement about **VM semantics** (`IsVmRun`), proved from
-  T1, T2, T5, T6, with T7 as the premise that bytecode came from MIR. It says
+  T1, T2, T5, T6, with `LoweredTo`/T2 supplying MIR provenance and T7
+  supplying gate/structural-validity premises. It says
   nothing about the Rust code, rustc, wasm, Wasmtime or NEAR.
 - "the deployed contract behaves as `IsRunByVm` says" needs **T4** (Rust step =
-  T1) and **T8** (wasm artifact = Rust, executed by NEAR). `VerifiedRuntime`
-  requires these plus the published TCB (trust-model §6).
+  T1) and **T8** (wasm artifact = Rust, executed by NEAR), either proved or
+  explicitly accepted as TCB assumptions under T8(c). Future `VerifiedRuntime`
+  requires this policy decision plus the published TCB (trust-model §6).
 
 | # | Obligation | Statement-level artefact | Depends on | Unlocks |
 |---|---|---|---|---|
@@ -64,7 +66,7 @@ are where the residual trust lives.
 | T5 | Host/platform abstraction | `wasm32_vm_platform : Platform` rows + footprint/validation lemmas | T1 | `H` is a trace of allowed exchanges, not an oracle |
 | T6 | Gas schedule soundness | charge monotonicity, ≥1 cost, no overcharge vs MIR lift, escape exactness | T1 | non-vacuity of T3 (progress) |
 | T7 | Subset gate soundness | `GateAccept(P) → P ∈ S_proved`; `vm-validate` soundness | — | T2's hypothesis is what the gate actually accepts |
-| T8 | WASM last mile (3 options) | decision record + (a/b) wasm model & compiler proof, or (c) TCB list | T4 | `VerifiedRuntime` (or its exact TCB) |
+| T8 | WASM last mile (3 options) | decision record + (a/b) wasm model & compiler proof, or (c) TCB list | T4 proof or explicit TCB assumption | `VerifiedRuntime` (or its exact TCB) |
 
 ---
 
@@ -75,8 +77,8 @@ are where the residual trust lives.
   `s0` the initial state for `(bytecode, entry_selector, args, input trace,
   budget)` (abi-and-lifecycle §5.3, §6.2). A run is gas-bounded by `s0.gas =
   budget`. `IsVmRun vmRun bytecode input host schedule budget` is the predicate
-  that says "this is such a run and its host events are the prefix of `host` it
-  consumed".
+  that says "this is such a run with `config.host_env = host`, and its host
+  events are the prefix of `host` it consumed".
 - **MIR run** (`MirRun`): a run of the MIR denotation (`rattle: logic/semantics`,
   "A function means a tree… each run is one path through the choices"),
   including the addresses the machine may choose. `IsMirRun mirRun program main
@@ -117,6 +119,7 @@ pub record VmConfig : Type 0 where
   pub bytecode : Bytecode      -- a container accepted by ValidBytecode (T7)
   pub limits   : ResourceLimits
   pub schedule : GasSchedule   -- id ≡ "gas-v1"
+  pub host_env : HostTrace     -- fixed complete response stream/environment
 
 pub record Frame : Type 0 where
   pub fn_index  : ℕ            -- FUNCTIONS index
@@ -150,9 +153,9 @@ VmStep config s s' = (s'.outcome ≡ None → step-progress s s')
 
 | Lemma | Content | Why |
 |---|---|---|
-| Determinism | `VmStep config s s'` and `VmStep config s s''` imply `s' ≡ s''` | `IsRunByVm` quantifies over VM runs; a nondeterministic VM would make "every VM run" a stronger statement than intended, and the equality of observables meaningless |
+| Determinism | for the same `config.host_env` (remaining replies indexed by `s.host`), `VmStep config s s'` and `VmStep config s s''` imply `s' ≡ s''` | `IsRunByVm` quantifies over VM runs; a nondeterministic VM would make "every VM run" a stronger statement than intended, and the equality of observables meaningless |
 | Totality on running states | every `s` with `outcome ≡ None` has a successor | no stuck states other than the named outcomes; needed for progress |
-| Step progress | a non-terminal step consumes `charge ≥ 1` and (changes `pc` or `frames` or memory) | steps ≤ budget; with T6's min-cost rule → no livelock inside the budget; terminal outcome within budget or `OutOfGas` |
+| Step progress | a successful non-terminal step consumes `charge ≥ 1`, strictly decreasing remaining gas (a self-jump need not change pc, frames or memory) | steps ≤ budget; with T6's min-cost rule → no livelock inside the budget; terminal outcome within budget or `OutOfGas` |
 | Charge monotonicity | `s'.gas ≤ s.gas`; `OutOfGas` iff the step's charge exceeds `s.gas`; a step with `charge ≤ s.gas` sets `s'.gas = s.gas - charge` | maps exactly onto trust-model §4.3 |
 | Charge-before-effect | if the step ends `OutOfGas`, `mem`, `frames`, `host` are unchanged from `s` | "killed at any point" is a clean transition, not a half-written step |
 | Slot invariant | every slot in locals/stack is canonical (bool 0/1; int zero-extended to width; pointer in low 32 bits; bytecode-v1 §1) | makes `SWITCH` key equality, `SET_LOCAL`, `RETURN` encoding exact; shared with T2 |
@@ -209,9 +212,11 @@ abbrev pub LoweredTo : (program : Program) (main : FunctionId) (bytecode : Bytec
 -- lower(P) = B, the subset gate accepted P, TRANSLATOR_VERSION agrees.
 -- The simulation is stated over the subset S_proved (T7).
 
-abbrev pub Simulates : (program : Program) (bytecode : Bytecode) → Type 0
-Simulates program bytecode =
+abbrev pub Simulates : (program : Program) (main : FunctionId)
+    (bytecode : Bytecode) (manifest : Manifest) → Type 0
+Simulates program main bytecode manifest =
     (input : Input) (host : HostTrace) (budget : Gas) (vmRun : VmRun)
+    → SelectsEntry input manifest program main bytecode
     → IsVmRun vmRun bytecode input host schedule budget
     → (vmRun.outcome ≡ returned … ∨ vmRun.outcome ≡ aborted …)   -- no gas escape here
     → ∃ (mirRun : MirRun).
@@ -220,10 +225,11 @@ Simulates program bytecode =
        × (SameEnding vmRun mirRun)
 ```
 
-(T3 adds the gas-bounded / escape clause on top; T2 is the completed-run case.
-Equivalently one may state `B ⊑ P` once and let T3 discharge the escape case by
-construction — either decomposition is acceptable, but the obligation list below
-must be discharged in full.)
+This completed-run direction alone is insufficient for T3 progress. T2 must
+also establish a budget-independent, well-founded forward simulation from each
+completing MIR run to a finite VM execution, with prefix-cost bounds and the
+same selected entry/host stream. A valid VM self-loop must not satisfy that
+completion obligation vacuously. T6 then proves the paired prefixes affordable.
 
 **Proof structure: structural induction over the kept statements** (13 of the
 17 in `rattle: compiler/mir/src/body.rt`, CONVENTIONS §5) plus per-rvalue and
@@ -302,9 +308,9 @@ pub record IsRunByVm (config : VmConfig) (program : Program) (main : FunctionId)
                   (config.profile ≡ "rattle-vm-v1") × (config.bytecode_version ≡ 1) ×
                   (schedule.id ≡ "gas-v1") × (manifest.profile_id ≡ "rattle-vm-v1") ×
                   (manifest.gas_schedule_id ≡ schedule.id)
-  -- signature as in rattle: compiler/backend/refinement/linux/specs/Executable.antt:370
-  pub has_signature : (f : Function) → program.functions main ≡ some f →
-      (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  -- Selected manifest entry, not Linux's parameterless u8 main.
+  pub has_signature : SelectedEntrySignature program main bytecode manifest
+  -- Monomorphic signature, entry mapping, ABI argument/return correspondence (§5).
   -- T2
   pub is_lowered_from : LoweredTo program main bytecode
   -- T7
@@ -312,6 +318,7 @@ pub record IsRunByVm (config : VmConfig) (program : Program) (main : FunctionId)
   -- T1 + T2 + T5 + T6
   pub refines :
       ∀ (input : Input) (host : HostTrace) (budget : Gas) (vmRun : VmRun) →
+        SelectsEntry input manifest program main bytecode →
         IsVmRun vmRun bytecode input host schedule budget →
         (∃ (mirRun : MirRun). IsMirRun mirRun program main input host
             × (Observable vmRun ≡ Observable mirRun) × (SameEnding vmRun mirRun))
@@ -328,12 +335,16 @@ pub record IsRunByVm (config : VmConfig) (program : Program) (main : FunctionId)
       ∀ (input : Input) (host : HostTrace) (budget : Gas) (mirRun : MirRun) (vmRun : VmRun) →
         IsMirRun mirRun program main input host →
         MirCompletesWithin mirRun budget →
+        SelectsEntry input manifest program main bytecode →
         IsVmRun vmRun bytecode input host schedule budget →
         ¬ AllowedVmEscape vmRun host
 ```
 
 **Hypotheses to state explicitly** (so the theorem is not vacuous):
 
+- `SelectsEntry input manifest program main bytecode` binds `input.entry_selector`
+  through the manifest entry mapping to the lowered MIR `main`; it is required
+  in both `refines` and `progress`, not merely a static signature condition.
 - `HasNoMirFault` for `P` (what verifying establishes; Rattle's theorem has the
   same precondition, `rattle: compiler/backend/refinement/README.md`).
 - `P ∈ S_proved` (T7 plus the current proof fragment).
@@ -408,12 +419,20 @@ VM semantics, trusted interpreter port + WASM runtime" (roadmap Phase 3 option
 
 **Effort (to the T4 decision):** 2–4 weeks of option analysis and harness work;
 the chosen proof path 2–9 months. **Depends on:** T1 frozen. **Unlocks:**
-artifact-level claim for the Rust binary; without T4, `VerifiedRuntime` is
-impossible regardless of T8.
+artifact-level claim for the Rust binary. Without proved T4, only T8(c)'s
+explicitly accepted and published interpreter-correspondence assumption can
+support a future conditional `VerifiedRuntime` claim (trust-model §6).
+No Phase 1/2 artifact may claim it.
 
 ---
 
 ## 7. **T5 — Host/platform abstraction**
+
+**Scope.** All six rows below describe the VM host boundary, not six reachable
+MIR constructs. The current target/gate admits only `report` → `EMIT_LOG`;
+T3's MIR correspondence is restricted to report-only reachability. The other
+five syscalls require a separately approved target/gate/lowering bridge before
+stateful MIR/VM trace correspondence can be claimed (trust-model §4.2).
 
 **Statement.** Give the six v1 syscalls (`vm_spec::syscalls::v1`: `GAS_LEFT` 1,
 `READ_CONTEXT` 2, `STORAGE_READ` 3, `STORAGE_WRITE` 4, `STORAGE_SCAN_RANGE` 5,
@@ -454,10 +473,11 @@ a reply that fills no buffer, such as an error"). Prove that:
 **Additional obligations:**
 
 - **Warm/cold is host-supplied.** Memory-page warm/cold is the VM's own (T1/T6);
-  storage-key warm/cold (NEAR's host warm set) is part of `H`/the exchange
-  metadata, deterministic within a call and an input at call entry. Prove: the
-  VM never derives storage warmness itself, and the classified price depends only
-  on `H`.
+  storage-key warm/cold is classified from the adapter's per-call warm set, which
+  starts empty at call entry, is warmed only by this call's own accesses, and is
+  independent of NEAR caches/state (`syscalls-v1` §6). That classification is part
+  of `H`/the exchange metadata, deterministic within a call. Prove: the VM never
+  derives storage warmness itself, and the classified price depends only on `H`.
 - **Storage namespacing.** The adapter maps guest keys to `g/<hash>/`‖key; the
   proof obligation is that host key construction is injective on guest keys and
   disjoint from system prefixes (abi-and-lifecycle §9; security-review §E.1).
@@ -491,10 +511,10 @@ progress lemma that bounds it (trust-model §4.3).
 | G1 | **Every step priced, ≥ 1, no free path** | for every opcode in `vm_spec::opcodes::Opcode`, `schedule.opcode_cost > 0`; every syscall cost > 0; every memory access has a defined price; the cost function is total on decoded instructions | steps ≤ budget; no livelock outside the meter; "no free path" conformance audit (roadmap Phase 1 exit criteria) |
 | G2 | **Charge monotonicity / no wrap** | `s'.gas ≤ s.gas`; gas arithmetic is on `Nat` in T1 (checked `u64` in Rust); `GasOverflow` (402) unreachable for budgets ≤ `u64::MAX` and the step count bound | `OutOfGas` must be the only gas outcome; a wrap would let a run continue for free |
 | G3 | **Charge-before-effect** | (with T1) a step that ends `OutOfGas` has no effect on `mem`, `frames`, `host`; a syscall's charge is taken before the host is invoked | killed-run escape is a clean transition; no "spent gas after the write" |
-| G4 | **The MIR lift is a real upper bound** | define `MIRCharge(schedule, mirRun)` (per-statement/rvalue cost from the lifted table + memory costs for the VM's fixed allocator); prove `VMCost(vmRun) ≤ MIRCharge(mirRun)` for the run the simulation in T2 pairs | **This is what makes `progress` provable.** Direction matters: if the VM charged *more* than the lifted MIR accounting, a MIR run that fits budget `G` could be killed by the VM at `G`. Define the lifted table from the VM's charges per MIR op (the schedule is "priced per MIR operation", CONVENTIONS §9), and prove the VM never exceeds it. |
+| G4 | **The MIR lift is a real upper bound** | define `MIRCharge(schedule, mirRun)` (per-statement/rvalue cost bounding its whole lowered instruction sequence, including predecode, + memory costs for the VM's fixed allocator, + the one-time per-call `mem_init` load term for `bytecode_len + statics_bytes + entry_frame_bytes`, `gas-v1` §3.4); prove prefix-cost bounds and `VMCost(vmRun) ≤ MIRCharge(mirRun)` for the finite run constructed by T2's budget-independent well-founded simulation | **This is what makes `progress` provable.** Direction matters: if the VM charged *more* than the lifted MIR accounting, a MIR run that fits budget `G` could be killed by the VM at `G`. Define the lifted table from the VM's charges per MIR op (the schedule is "priced per MIR operation", CONVENTIONS §9), and prove the VM never exceeds it. |
 | G5 | **Pricing overlay is observability-neutral** | page-table updates (warm, dirty), block first-touch and dirty-first-write costs change only `gas`, never memory contents, region rights, frames or pc | CONVENTIONS §4: "must not change observable program behavior (no faults introduced by pricing)"; MIR has blocks, not pages (`rattle: logic/semantics/README.md`: "A pointer reaches only the allocation, or block, that it came from") |
-| G6 | **Schedule is pinned and total** | manifest `gas_schedule_id ≡ "gas-v1"` checked against the interpreter's compiled-in id (else `401`); every opcode/syscall/memory/load charge has exactly one table entry; the JSON table and the compiled `const` tables are the same numbers (conformance test) | determinism and reproducibility (abi-and-lifecycle §12 item 7) |
-| G7 | **Load-time cost is charged** | `load`/`mem_init` work (copy to `Executable`, `STATICS` copy, frame zeroing, optional re-hash) has a gas charge and is ≤ the budget accounting | otherwise the outer meter can cut off load work the inner budget says is affordable (abi-and-lifecycle §14 item 5; T8's two-meter invariant) |
+| G6 | **Schedule is pinned and total** | manifest `gas_schedule_id ≡ "gas-v1"` checked against the interpreter's compiled-in id (else `401`); every opcode/syscall/memory/load charge has exactly one table entry (load-time `mem_init` is the `memory_costs.mem_init` entry); the JSON table and the compiled `const` tables are the same numbers (conformance test) | determinism and reproducibility (abi-and-lifecycle §12 item 7) |
+| G7 | **Load-time cost is charged** | `mem_init` per-byte load charge (`bytecode_len + statics_bytes + entry_frame_bytes`, checked, 1 cycle/byte) is taken from the call's `GasMeter` in `vm-interp::Interpreter::new_with_entry` before guest-memory allocation/copy and before the first instruction (`gas-v1` §3.4); charge failure is `OutOfGas` and leaves the meter unchanged; optional re-hash is charged only if enabled (not in v1); `MIRCharge` includes the same one-time term | otherwise the outer meter can cut off load work the inner budget says is affordable (abi-and-lifecycle §14 item 5; T8's two-meter invariant) |
 | G8 | **Declared-size charging** | syscall byte charges use declared `in_len`/`out_len`, not actual bytes; no refunds in v1; a declared size larger than the cap is a `501` before any host call | makes G4 possible (worst-case charge is a pure function of the request) and removes refund-abuse surface |
 
 **The escape, stated exactly** (ties to T3's `allowed_escape`):
@@ -506,11 +526,17 @@ VmEndsOutOfGas vmRun schedule budget
    ×  all earlier steps took charge ≤ gas          -- monotone, deterministic
 ```
 
-and `MirCompletesWithin mirRun budget ≡ MIRCharge(schedule, mirRun) ≤ budget`.
-The progress lemma is then: if `MirCompletesWithin mirRun G` and `vmRun` is the
-VM run paired with `mirRun` by T2, then G3+G4 give `VMCost(vmRun) ≤ G`, so no
-step's charge exceeds the remainder, so `vmRun.outcome ≠ out_of_gas`, and the
-pairing holds. (The rest of the proof is T2's completed-run case.)
+and `MirCompletesWithin mirRun budget` requires **successful MIR return**,
+resource feasibility (stack/heap limits and successful host replies), and
+`MIRCharge(schedule, mirRun) ≤ budget`. Matching MIR aborts are handled by
+`refines`/`SameEnding`, not by the no-escape progress clause.
+The progress proof must first use T2's budget-independent well-founded
+simulation to construct a finite VM execution for the completing MIR run,
+without assuming a non-OutOfGas VM outcome. Establish cost bounds on every
+prefix (including intermediate charges); G3/G4 and `MirCompletesWithin mirRun G`
+then make each prefix affordable. Determinism under the same host environment
+identifies this execution with the quantified run. A bound only on already
+paired completed runs cannot establish completion and is not sufficient.
 
 **Effort.** 2–4 weeks for the charge function's properties and G4; the numbers
 are data. **Depends on:** T1. **Unlocks:** a non-vacuous T3; a meaningful
@@ -552,7 +578,7 @@ ValidBytecode B M ≡
   (every mandatory section present once; MANIFEST at most once, last) ×
   (SUBSET flags = 0, pointer_bits = 32, page_size = 65536) ×
   (TYPES well-formed: kinds, sizes, alignments, offsets, tags, discriminants,
-     no overflow; layouts = Rattle's Layout on the corresponding MIR types) ×
+     no overflow) ×
   (CONSTS canonical for their types) ×
   (STATICS canonical packing, within ReadOnly) ×
   (FUNCTIONS: header/local invariants, code slices contiguous, temp_bytes and
@@ -561,11 +587,17 @@ ValidBytecode B M ≡
      discipline and typing; branch/switch/exit targets on instruction
      boundaries in range; every function ends in a terminator) ×
   (entry_points strictly increasing, < function_count) ×
-  (M bytecode_hash = blake3(canonical container without MANIFEST); ids match;
+  (M bytecode_hash = blake3(vm_validate::canonical_hash_bytes(B)); ids match;
      entry_points match the manifest)
 ```
 
-T7(b) proves the Rust `vm-validate` implements exactly this predicate and never
+Source-layout equality is an obligation of `LoweredTo`/T2, with an explicit
+MIR-type-to-`TYPES` mapping, not structural validation: the validator has no MIR
+input. Hash equality additionally requires deploy tooling to supply the digest
+of `vm_validate::canonical_hash_bytes(B)` to `validate_manifest_for_program`;
+`validate(B)` alone checks embedded-manifest structure, not the hash.
+
+T7(b) must prove this combined validation pipeline implements the predicate and never
 panics on any byte string (fuzzing as evidence, the theorem as proof). It is the
 premise of T3's `is_valid_bytecode`. Two useful derived lemmas:
 
@@ -641,7 +673,7 @@ shows interpreter cost unacceptable *and* the gas-determinism trade is acceptabl
 
 ### (c) Explicit TCB: interpreter port + Wasmtime + NEAR finite-wasm
 
-Accept as stated trust (roadmap Phase 3 option 3): T1–T7 cover the VM semantics;
+Accept as stated trust (roadmap Phase 3 option 3): T1–T3 and T5–T7 cover the VM semantics;
 the Rust `step`/loop (T4 gap), rustc/LLVM, Wasmtime's wasm execution, NEAR's
 `finite-wasm` instrumentation and stack metering, NEAR host functions, and the
 adapter are TCB. Deliverable: a published TCB list, the honest label "verified
@@ -654,17 +686,26 @@ justification**:
   would make NEAR's outer meter cut off runs the VM says are affordable — a
   result that varies with the protocol version (Q4).
 - **Justification obligations** (documented, measured, re-pinned):
-  1. the inner charge of every step/syscall is an upper bound on the outer cost
+  1. the inner charge of successful charged steps/syscalls is an upper bound on the outer cost
      (wasm + host) divided by the scaling constant `k`: `outer(s) ≤ k · vm(s)`
-     for all reachable steps — this is why charges use declared buffer sizes
+     for those steps — this is why charges use declared buffer sizes
      (T6 G8) and every opcode costs ≥ 1 (G1);
   2. `vm_budget` is derived only from deterministic consensus inputs
-     (`prepaid_gas` − pinned overhead) × k; `env::used_gas()` never branches;
+     `vm_budget = floor((prepaid_gas - pinned overhead) / k)`, with `k > 0`
+     **outer-gas units per VM cycle**; reject prepaid below overhead before
+     subtraction. Pinned overhead is deterministic/prepaid-based, excluding
+     observed `env::used_gas()` (diagnostics only). It must also bound terminal
+     decode/validation/error-return work, including zero-inner-gas failed-charge
+     attempts and failures after prior successful charges. The call obligation
+     is `outer(call) ≤ pinned overhead + k · vm_spent(call)`;
   3. the constants `(k, overhead, floor)` are pinned per (interpreter build,
      NEAR protocol release) and re-measured on each protocol change (Phase 0
      benchmark; roadmap risk table);
-  4. a table of worst-case outer cost per opcode/syscall (measured), kept in
-     the repo and checked by CI the way the gas JSON is.
+  4. Phase 0 records min/median/max outer gas per VM cycle per opcode/syscall
+     (including cheap ops), plus absolute outer costs for failed-charge terminal
+     cases (zero inner charge has no finite ratio). Pin `k` from the worst case
+     with headroom and terminal overhead separately; keep the measured table
+     in the repo and check it in CI the way the gas JSON is.
 - **What it unlocks / what it admits:** the smallest work (1–3 weeks of
   documentation + TCB audit after Phase 2, roadmap), the weakest claim.
   `VerifiedRuntime` may be claimed only if policy accepts the published TCB
@@ -684,7 +725,8 @@ justification**:
 
 T8 is a **decision obligation**: write the decision record, the TCB list, and
 the two-meter justification before claiming anything stronger than
-"verified source, unverified runtime".
+"verified source, unverified runtime" (and that label itself requires source
+attestation; otherwise use "unverified source, unverified runtime").
 
 ---
 
@@ -693,12 +735,12 @@ the two-meter justification before claiming anything stronger than
 | `IsRunByVm` field | Discharged by | Notes |
 |---|---|---|
 | `is_for_vm` | definition of `wasm32_vm` target (T1) + `T7` gate/validator constants | no new proof |
-| `has_signature` | Rattle's frontend/typechecker + the manifest's entry point (T7 validates the index) | copied from `rattle: compiler/backend/refinement/linux/specs/Executable.antt:370` |
+| `has_signature` | Rattle's frontend/typechecker + the manifest's entry point (T7 validates the index) | selected manifest entry's typed arguments and return obey abi-and-lifecycle §5 (not Linux's main signature) |
 | `is_lowered_from` | T2 (`LoweredTo`) | deterministic lowerer, translator version pinned |
 | `is_valid_bytecode` | T7(b) | **premise**: only bytecode that passed the validator; see security-review §J on-chain gap |
 | `refines` | T2 (completed cases) + T5 (host events are Platform exchanges) + T1 (outcome classes) | quantifies over gas-bounded runs |
 | `allowed_escape` | T6 (gas) + T1 (traps/aborts) + T5 (host failure) | list, not "something failed" |
-| `progress` | T6 G3/G4 + T1 step progress + T2 pairing | the non-vacuity clause |
+| `progress` | T2 well-founded completion/prefix simulation + T6 G3/G4 + T1 determinism | the non-vacuity clause |
 | preconditions | `HasNoMirFault`, `P ∈ S_proved` | honest hypotheses, as in Rattle's theorem ("only applies to programs whose MIR can't fault", `rattle: compiler/backend/refinement/README.md`) |
 
 Sequence: T7 + T1 (statements) → T6 (charge properties) → T5 (platform rows) →

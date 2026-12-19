@@ -10,7 +10,7 @@ Design and full strategy: `docs/design/conformance.md`.
 | Module | Contents |
 |---|---|
 | `lib.rs` | `ConformanceVector`, `ExpectedExit`, `SyscallStrategy`, `TestSyscallHost` (reference `SyscallHandler`), `run_vector` (the single call path into `vm-interp`) |
-| `corpus.rs` | Deterministic v1 vectors with bytecode assembled from `vm-spec` encodings (`RETURN const`, add, abort, out-of-gas, div-by-zero) |
+| `corpus.rs` | Deterministic v1 vectors with bytecode assembled from `vm-spec` encodings (`RETURN const`, add, abort, out-of-gas, div-by-zero, GAS_LEFT success/boundary) |
 | `gas_tests.rs` (`cfg(test)`) | Parses `docs/gas-schedules/gas-v1.json` via `serde_json` and asserts every category/cost matches `vm-gas` compiled tables |
 | `differential.rs` | Design + oracle contract for vs-`rattle interpret --seed N` sweeps: `SweepConfig`, `OracleRun`, `VmReport`, `Divergence`, `build_interpret_command`, `parse_oracle_output`, `map_rattle_fault`, `normalize_stdout`, `compare_oracle_and_vm`; the actual runner and lowering are documented `todo!("SPEC: conformance.md ...")` until the Rattle toolchain (Phase 0) and `rattle-mir-lower` exist |
 
@@ -24,15 +24,21 @@ Design and full strategy: `docs/design/conformance.md`.
    (single reconciliation point: `classify_run` in `src/lib.rs`);
 4. compare `exit` (and `expected_gas_remaining` when `Some`) against the vector.
 
-`expected_gas_remaining` is `Option<Gas>` and currently `None` in the corpus:
-`gas-v1` numbers are pinned by `docs/gas-schedules/gas-v1.json` + `vm-gas`, not
-yet present. Fill the numbers and flip them to `Some` when the schedule lands.
+`expected_gas_remaining` is `Some` for all seven corpus vectors, with literal
+values derived from the load-time `mem_init` charge, opcode bases, predecode
+bytes and handler syscall charges (including trapping instructions, excluding
+instructions after a trap). Boundary vectors set `gas_limit` to exact load cost
+(zero execution budget) or load cost + 30. `gas-v1` is pinned by
+`docs/gas-schedules/gas-v1.json` + `vm-gas`; the snapshot test checks their agreement.
 
 ## Differential test
 
 Set `RATTLE_BIN` to a built `rattle` binary (x86-64 Linux, Phase 0); the
 reference interpreter is an oracle, **not** proved to agree with the MIR
-semantics (`rattle: compiler/interpreter/README.md`). See the design doc.
+semantics (`rattle: compiler/interpreter/README.md`). The runner remains a
+stub; current normalization can hide integer/storage-byte differences, and
+log/post-state comparison is pending. Vectors pin exit/gas, not return values.
+See the design doc.
 
 ## Reconciliation notes (concurrent crates)
 
@@ -43,6 +49,10 @@ Reconciled against the landed crates (`vm-interp`, `vm-exec-core`, `vm-gas`,
   `Decode`); a normal `RETURN` is `Ok(ExitReason::Return(Word))`.
 - `Interpreter::new(bytecode, memory_size, gas_limit)` and
   `run(&mut host, max_steps: u64)` / `gas_remaining()` match the context API.
+- `TestSyscallHost` charges dispatch + entry + declared-byte costs, tracks
+  per-call key warmth and returns post-charge gas for `GAS_LEFT`; budget 30
+  retains 25 when its handler charge fails. Other calls are zero-result mocks,
+  not a full buffer-validation or storage/context/log reference.
 - `TestSyscallHost::ecall` matches `vm_syscalls::SyscallHandler` exactly
   (`ecall(&mut self, id, args: &[u64], memory, gas, schedule) -> Result<u64, ErrorCode>`).
 - `gas_tests.rs` uses the landed `vm-gas` API: `GasSchedule::v1() ->

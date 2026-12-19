@@ -1,6 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 #![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
 
 //! Reference interpreter for **rattle-vm v1** (`docs/design/interpreter.md`).
@@ -12,13 +15,16 @@
 //! to execute. Dynamic traps (gas, stack/heap limits, memory faults,
 //! arithmetic faults, syscall statuses) are enforced by `vm-exec-core::step`.
 //! The host boundary is a `vm_syscalls::SyscallHandler`; this crate only owns
-//! the fixed region layout, program loading, the entry frame and the step loop.
+//! the fixed region layout, program loading, the entry frame, the step loop,
+//! and the host-ABI error definitions in [`abi`] (not yet wired to callers).
 //!
 //! Entry model (`docs/design/CONVENTIONS.md` §14): there is no one wasm export
 //! per MIR function; the host adapter picks an entry index from the manifest's
 //! `entry_points` and calls [`Interpreter::new_with_entry`] (or [`Interpreter::new`]
 //! for function 0) — [`Interpreter::enter`] restarts execution at an arbitrary
 //! entry with scalar argument slots placed in its parameter locals.
+
+pub mod abi;
 
 use vm_exec_core::{
     step as core_step, ExitReason, MemoryLayout, Program, StepOutcome, VmError, VmState,
@@ -59,6 +65,21 @@ fn round_up(value: u64, page: u64) -> Option<u64> {
     } else {
         value.checked_add(page - remainder)
     }
+}
+
+/// Checked load-time `mem_init` charge for `bytecode_bytes + statics_bytes +
+/// frame_bytes` initialized at program load (`docs/design/gas-v1.md` §3.4).
+/// Returns `GasOverflow` (402) on checked-add/multiplication overflow.
+pub fn load_mem_init_cost(
+    bytecode_bytes: u64,
+    statics_bytes: u64,
+    frame_bytes: u64,
+) -> Result<Gas, ErrorCode> {
+    let total = bytecode_bytes
+        .checked_add(statics_bytes)
+        .and_then(|bytes| bytes.checked_add(frame_bytes))
+        .ok_or(ErrorCode::GasOverflow)?;
+    GasSchedule::v1().mem_init_cost(total)
 }
 
 /// Deterministic fixed region layout (`docs/design/CONVENTIONS.md` §4):
@@ -141,6 +162,12 @@ impl Interpreter {
     /// `ResourceLimits` defaults (`vm_exec_core::Program::parse`), code slices
     /// within `CODE`, local/return type indices in `TYPES`, statics within the
     /// `ReadOnly` region, and function 0 being a valid entry.
+    ///
+    /// Program load is metered before any guest-memory copy or first
+    /// instruction: one checked `mem_init` charge for the bytes initialized at
+    /// load (`bytecode_len + statics_bytes + entry_frame_bytes`; `gas-v1` §3.4).
+    /// A budget below that charge fails with `OutOfGas` (400) and no
+    /// interpreter is returned.
     pub fn new(bytecode: &[u8], memory_size: GuestAddr, gas_limit: Gas) -> Result<Self, VmError> {
         Self::new_with_entry(bytecode, memory_size, gas_limit, 0)
     }
@@ -153,9 +180,10 @@ impl Interpreter {
         entry_fn: u32,
     ) -> Result<Self, VmError> {
         let program = Program::parse(bytecode)?;
-        if program.function(entry_fn).is_none() {
-            return Err(ErrorCode::BadFunctionTable.into());
-        }
+        let entry_function = program
+            .function(entry_fn)
+            .ok_or(ErrorCode::BadFunctionTable)?;
+        let entry_frame_bytes = vm_exec_core::frame_bytes_for(entry_function);
         let limits = ResourceLimits::default();
         let readonly_data = program.statics_data_bytes();
         let (layout, exec_size, ro_size, heap_size, stack_size) = compute_layout(
@@ -174,12 +202,24 @@ impl Interpreter {
             }
         }
 
-        let mut memory = LinearMemory::new_with_limits(memory_size, limits);
+        let mut statics_bytes: u64 = 0;
+        for s in &program.statics {
+            statics_bytes = statics_bytes
+                .checked_add(s.bytes.len() as u64)
+                .ok_or(ErrorCode::GasOverflow)?;
+        }
+        let load_cost = load_mem_init_cost(
+            bytecode.len() as u64,
+            statics_bytes,
+            u64::from(entry_frame_bytes),
+        )?;
+        let mut gas = GasMeter::new(gas_limit);
+        gas.charge(load_cost)?;
+
+        // Do not expose unused capacity beyond the four mapped regions.
+        let mut memory = LinearMemory::new_with_limits(layout.stack_limit, limits);
         memory.copy_into(0, bytecode)?;
         memory.set_region(0, exec_size as usize, PageRegion::Executable)?;
-        if ro_size > 0 {
-            memory.set_region(layout.readonly_base, ro_size as usize, PageRegion::ReadOnly)?;
-        }
         if heap_size > 0 {
             memory.set_region(layout.heap_base, heap_size as usize, PageRegion::Heap)?;
         }
@@ -199,11 +239,16 @@ impl Interpreter {
             }
         }
 
+        // Initializers must be copied while these pages are still writable.
+        if ro_size > 0 {
+            memory.set_region(layout.readonly_base, ro_size as usize, PageRegion::ReadOnly)?;
+        }
+
         let state = VmState::new(program, entry_fn, layout)?;
         Ok(Self {
             state,
             memory,
-            gas: GasMeter::new(gas_limit),
+            gas,
             schedule: GasSchedule::v1(),
         })
     }
@@ -229,7 +274,11 @@ impl Interpreter {
         let layout = self.state.layout;
         let mut state = VmState::new(program, fn_index, layout)?;
         for (i, arg) in args.iter().enumerate() {
-            let local = match state.program.function(fn_index).and_then(|f| f.locals.get(i)) {
+            let local = match state
+                .program
+                .function(fn_index)
+                .and_then(|f| f.locals.get(i))
+            {
                 Some(l) => *l,
                 None => return Err(ErrorCode::InvalidOperand.into()),
             };
@@ -307,8 +356,8 @@ mod tests {
     extern crate alloc;
     extern crate std;
 
-    use alloc::vec::Vec;
     use super::*;
+    use alloc::vec::Vec;
     use vm_syscalls::TestSyscallHandler;
 
     #[test]
@@ -352,6 +401,10 @@ mod tests {
     /// Build a canonical v1 container whose function 0 is
     /// `PUSH_CONST 0; RETURN` (const 0 = 42, return type `Int` u64).
     fn build_container(const_value: u64) -> Vec<u8> {
+        build_container_with_static(const_value, &[])
+    }
+
+    fn build_container_with_static(const_value: u64, data: &[u8]) -> Vec<u8> {
         let mut functions = Vec::new();
         put_u32(&mut functions, 1); // function_count
         put_u32(&mut functions, 0); // code_offset
@@ -377,7 +430,13 @@ mod tests {
         put_u64(&mut consts, const_value);
 
         let mut statics = Vec::new();
-        put_u32(&mut statics, 0); // static_count
+        put_u32(&mut statics, u32::from(!data.is_empty()));
+        if !data.is_empty() {
+            put_u32(&mut statics, 1); // align
+            put_u32(&mut statics, 0); // offset
+            put_u32(&mut statics, data.len() as u32);
+            statics.extend_from_slice(data);
+        }
 
         let mut code = Vec::new();
         put_u16(&mut code, 0x0100); // PUSH_CONST
@@ -437,6 +496,19 @@ mod tests {
         }
     }
 
+    fn expected_load_cost(bytes: &[u8]) -> Gas {
+        let program = Program::parse(bytes).expect("parse container");
+        let statics_bytes: u64 = program
+            .statics
+            .iter()
+            .map(|s| s.bytes.len() as u64)
+            .sum();
+        let frame_bytes = vm_exec_core::frame_bytes_for(
+            program.function(0).expect("entry function"),
+        ) as u64;
+        load_mem_init_cost(bytes.len() as u64, statics_bytes, frame_bytes).expect("load cost")
+    }
+
     #[test]
     fn runs_push_const_return() {
         let bytes = build_container(42);
@@ -481,10 +553,61 @@ mod tests {
     #[test]
     fn out_of_gas_returns_error() {
         let bytes = build_container(1);
-        let mut interp = Interpreter::new(&bytes, 131_072, 0).expect("load");
+        let expected_load = expected_load_cost(&bytes);
+        let mut interp = Interpreter::new(&bytes, 131_072, expected_load).expect("load");
         let mut syscalls = TestSyscallHandler::new();
         let err = interp.run(&mut syscalls, 100).expect_err("out of gas");
         assert_eq!(err.code(), ErrorCode::OutOfGas);
+    }
+
+    #[test]
+    fn load_charges_mem_init_before_first_instruction() {
+        let bytes = build_container(42);
+        let expected_load = expected_load_cost(&bytes);
+        assert!(expected_load > 0);
+        let mut interp = Interpreter::new(&bytes, 131_072, expected_load + 100).expect("load");
+        assert_eq!(interp.gas.consumed(), expected_load);
+        assert_eq!(interp.gas_remaining(), 100);
+        let mut syscalls = TestSyscallHandler::new();
+        let reason = interp.run(&mut syscalls, 100).expect("run");
+        assert_eq!(reason, ExitReason::Return(42));
+        // PUSH_CONST (base 1 + 6 bytes) + RETURN (base 5 + 2 bytes) = 14.
+        assert_eq!(interp.gas_remaining(), 86);
+    }
+
+    #[test]
+    fn load_mem_init_boundary_is_exact() {
+        let bytes = build_container(1);
+        let expected_load = expected_load_cost(&bytes);
+        let mut exact = Interpreter::new(&bytes, 131_072, expected_load).expect("exact load");
+        assert_eq!(exact.gas.consumed(), expected_load);
+        assert_eq!(exact.gas_remaining(), 0);
+        let mut syscalls = TestSyscallHandler::new();
+        let err = exact.run(&mut syscalls, 100).expect_err("zero execution budget");
+        assert_eq!(err.code(), ErrorCode::OutOfGas);
+        assert_eq!(exact.gas_remaining(), 0);
+        let short = expect_new_err(Interpreter::new(&bytes, 131_072, expected_load - 1));
+        assert_eq!(short.code(), ErrorCode::OutOfGas);
+    }
+
+    #[test]
+    fn load_charges_statics_and_entry_frame_bytes() {
+        let plain = build_container(1);
+        let with_static = build_container_with_static(1, &[1, 2, 3]);
+        let plain_cost = expected_load_cost(&plain);
+        let static_cost = expected_load_cost(&with_static);
+        let added_bytes = (with_static.len() - plain.len()) as u64 + 3;
+        let rate = GasSchedule::v1().memory("mem_init").expect("mem_init rate");
+        assert_eq!(static_cost, plain_cost + added_bytes * rate);
+    }
+
+    #[test]
+    fn load_mem_init_pricing_is_checked() {
+        assert_eq!(load_mem_init_cost(1, 2, 3), Ok(6));
+        assert_eq!(
+            load_mem_init_cost(u64::MAX, 1, 0),
+            Err(ErrorCode::GasOverflow)
+        );
     }
 
     #[test]
@@ -515,13 +638,45 @@ mod tests {
     }
 
     #[test]
+    fn unmapped_tail_is_inaccessible() {
+        let bytes = build_container(1);
+        let mut interp = Interpreter::new(&bytes, DEFAULT_MEMORY_SIZE_BYTES_V1, 1_000).unwrap();
+        let end = interp.state.layout.stack_limit;
+        assert!(end < DEFAULT_MEMORY_SIZE_BYTES_V1);
+        assert_eq!(interp.memory.len(), end as usize);
+        assert_eq!(interp.memory.read_u8(end), Err(ErrorCode::OutOfRegion));
+        assert_eq!(interp.memory.write_u8(end, 1), Err(ErrorCode::OutOfRegion));
+        assert_eq!(interp.memory.read_u8(end - 1), Ok(0));
+    }
+
+    #[test]
+    fn operand_stack_reservation_enforces_frame_boundary() {
+        let bytes = build_container(1); // max_stack = 4: 32 logical bytes
+        for capacity in [0, 31] {
+            let err = expect_new_err(Interpreter::new(&bytes, 65_536 + capacity, 1_000));
+            assert_eq!(err.code(), ErrorCode::StackOverflow);
+        }
+        let interp = Interpreter::new(&bytes, 65_536 + 32, 1_000).unwrap();
+        assert_eq!(interp.state.stack_top, interp.state.layout.stack_limit);
+    }
+
+    #[test]
     fn statics_copied_to_readonly() {
         assert_eq!(DEFAULT_MEMORY_SIZE_BYTES_V1, 134_217_728);
-        let bytes = build_container(1);
-        let mut interp = Interpreter::new(&bytes, 131_072, 1_000_000).expect("load");
-        assert_eq!(interp.state.layout.stack_limit, 131_072);
+        let bytes = build_container_with_static(1, &[1, 2, 3]);
+        let mut interp = Interpreter::new(&bytes, 196_608, 1_000_000).expect("load");
+        assert_eq!(interp.state.layout.stack_limit, 196_608);
+        assert_eq!(interp.memory.slice(65_536, 3).unwrap(), &[1, 2, 3]);
+        assert_eq!(
+            interp.memory.page_region(65_536),
+            Some(PageRegion::ReadOnly)
+        );
+        assert_eq!(
+            interp.memory.write_u8(65_536, 9),
+            Err(ErrorCode::AccessViolation)
+        );
         assert_eq!(interp.state.layout.readonly_base, 65_536);
-        assert_eq!(interp.memory.len(), 131_072);
+        assert_eq!(interp.memory.len(), 196_608);
         let mut syscalls = TestSyscallHandler::new();
         let _ = interp.run(&mut syscalls, 100).expect("run");
     }

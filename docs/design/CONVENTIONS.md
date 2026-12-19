@@ -118,9 +118,9 @@ and **~28 rvalue forms** (`compiler/mir/src/rvalue.rt`); operator enums are in
 ## 6. Bytecode ISA shape
 
 - **Stack machine with a locals frame**: instructions operate on a value stack and
-  on typed locals (slot-indexed), not on a register file. One instruction maps to
-  one MIR statement or one rvalue primitive; the ISA is deliberately
-  **MIR-shaped**, not a general-purpose ISA.
+  on typed locals (slot-indexed), not on a register file. An MIR operation lowers
+  to an instruction sequence; the ISA is deliberately **MIR-shaped**, not a
+  one-to-one encoding of MIR statements/rvalues or a general-purpose ISA.
 - Value slots are 64-bit (`Word = u64`); pointers are `u32` stored zero-extended;
   little-endian encoding.
 - Container sections (order fixed): header (magic, version, profile/ABI ids,
@@ -138,15 +138,16 @@ and **~28 rvalue forms** (`compiler/mir/src/rvalue.rt`); operator enums are in
   The exact table is owned by `crates/vm-spec` and documented in
   `docs/design/bytecode-v1.md` (single source of truth: the enum + its `to_u16`
   table). Unassigned numbers are invalid.
-- Instruction encoding: `u16` opcode + inline operands (LEB128 or fixed-width as
-  documented); no relocations; function references are 32-bit indices; branch
+- Instruction encoding: `u16` opcode + inline fixed-width operands (no LEB128
+  in v1); no relocations; function references are 32-bit indices; branch
   targets are byte offsets into the function's code slice.
 - Reserved for later: `Bulk`, `Vector`, coroutine instructions. Never reuse numbers.
 
 ## 7. Syscall ABI v1 (host boundary)
 
-`SyscallHandler::ecall(id, regs, memory, gas, schedule)` continuation style,
-mirroring ashen `crates/vm-syscalls/src/lib.rs`. Stable numeric IDs in
+`SyscallHandler::ecall(id, args: &[u64], memory, gas, schedule) -> Result<u64, ErrorCode>`
+is synchronous, borrowing ashen's host-boundary pattern, not its register ABI.
+Stable numeric IDs in
 `vm_spec::syscalls::v1`:
 
 | ID | Name | Cost name (`gas-v1`) | Notes |
@@ -161,11 +162,14 @@ mirroring ashen `crates/vm-syscalls/src/lib.rs`. Stable numeric IDs in
 IDs 0 and `>= 64` reserved. No `call`/`static_call`/`return`/`promise` syscalls in
 v1. Precompiles are **not** syscalls in v1 (post-v1; ashen has `keccak256`,
 `sha2_256`, `blake3`, `verify_sig`, …). The concrete host (NEAR) adapter maps
-`STORAGE_*` onto `storage_read`/`storage_write`/`storage_remove`/`storage_get_range`
+`STORAGE_*` onto `storage_read`/`storage_write` and a bounded prefix-scan strategy
+(no `storage_remove` in v1, §15); see syscalls-v1 §7 for available NEAR
 host functions — the ABI is host-agnostic, the adapter is not.
 
-Every syscall charges a fixed `syscall_dispatch_base` plus its schedule entry;
-syscall error statuses are in the `ErrorCode` 5xx range.
+The executor charges opcode + predecode once. Inside `ecall`, the handler
+validates arity/arguments/full declared buffer capacity, then charges dispatch +
+entry + declared-byte costs once before host effects (syscalls-v1 §3).
+Syscall error statuses are in the `ErrorCode` 5xx range.
 
 ## 8. Error/status codes (`vm-spec::ErrorCode`, `u32`)
 
@@ -182,8 +186,9 @@ Codes are frozen once assigned; follow ashen's `vm_spec::ErrorCode` naming style
 
 ## 9. Gas (`gas-v1`)
 
-Copied shape from ashen's `gas-v1`, but priced **per MIR operation**, not per
-RISC-V opcode. Denominations are **abstract cycles** (ashen parity).
+Copied shape from ashen's `gas-v1`, but priced **per bytecode instruction**,
+summed over the lowered sequence for an MIR operation, not one charge per MIR
+operation or per RISC-V opcode. Denominations are **abstract cycles** (ashen parity).
 
 - `docs/gas-schedules/gas-v1.json` is the canonical machine-readable schedule
   (schema: `id, version, schema_version, notes, tables{opcode_costs, memory_costs,
@@ -192,13 +197,15 @@ RISC-V opcode. Denominations are **abstract cycles** (ashen parity).
 - `vm-gas` compiles the same numbers in as `const` tables (no runtime JSON parsing,
   `no_std`), and `vm-conformance` has a test that `gas-v1.json` == compiled tables.
 - Categories (names are the schema keys):
-  - **opcode costs** per MIR-op group: e.g. `assign`, `load`, `store`, `address_of`,
+  - **opcode costs** per bytecode category: e.g. `assign`, `load`, `store`, `address_of`,
     `arith`, `cast`, `compare`, `branch`, `call`, `with_storage`, `abort` …
   - **memory costs**: per-page warm/cold pricing (4096-byte logical pages) and
     per-32B bulk costs (`words32` rounding: `ceil(bytes/32)`), block first-touch
-    (allocation/stack-open analogue of ashen's page fault), dirty-first-write.
-    *Not* literal page faults on Rattle blocks; page accounting is an overlay on the
-    block/arena layout.
+    (allocation/stack-open analogue of ashen's page fault), dirty-first-write,
+    and the per-byte load-time `mem_init` (bytecode copy + STATICS copy +
+    entry-frame zeroing, charged before guest-memory copy). *Not* literal page
+    faults on Rattle blocks; page accounting is an overlay on the block/arena
+    layout.
   - **syscall costs**: dispatch base + per-syscall base + per-32B input/output.
 - Gas exhaustion traps `OutOfGas`; host reverts state; this maps to the refinement
   theorem's killed-run escape hatch (proof subject, not assumption).
@@ -221,7 +228,7 @@ Mirrors ashen `crates/vm-elf-validate/src/manifest.rs` but for `.rvm`:
 | `gas_schedule_id` | `String` | `"gas-v1"` |
 | `translator_version` | `u16` | `TRANSLATOR_VERSION_V1` |
 | `proof_status` | enum | `Unproven` (default), `VerifiedSource`, `VerifiedRuntime` |
-| `bytecode_hash` | `[u8; 32]` | blake3 over canonical bytecode bytes |
+| `bytecode_hash` | `[u8; 32]` | `blake3(vm_validate::canonical_hash_bytes(bytecode))`, the reconstructed manifest-less canonical container |
 | `entry_points` | `Vec<u32>` | function indices callable from host |
 
 `proof_status` semantics:
@@ -335,7 +342,19 @@ input file and can shell out only in tools/tests).
   `MAX_CALL_REQUEST_BYTES_V1`, `MAX_MANIFEST_BYTES_V1`, `MAX_GUEST_KEY_BYTES_V1`,
   `MAX_GUEST_VALUE_BYTES_V1`, `MAX_SCAN_OUT_BYTES_V1`,
   `MAX_PROJECTIONS_PER_PLACE_V1`, `MAX_SWITCH_ARMS_V1`,
-  `MAX_SWITCH_KEYS_PER_ARM_V1`; a `load`/`mem_init` gas category; every opcode
-  costs at least 1; no refunds in v1; `storage_remove` is absent (empty value is
-  not delete); zero-size-access and `ADDRESS_OF` rules are stated there.
+  `MAX_SWITCH_KEYS_PER_ARM_V1`; load-time `mem_init` (1 cycle/byte memory cost;
+   checked `bytecode_len + statics_bytes + entry_frame_bytes`, charged at program
+   load before guest-memory copy, `gas-v1` §3.4; security-review J.6); every opcode
+  costs at least 1; syscall byte charging uses declared input/output lengths
+  (worst case), never returned byte counts; no refunds in v1;
+  `storage_remove` is absent (empty value is not delete); zero-size-access and `ADDRESS_OF` rules are stated there.
+- **Charge grouping:** checked opcode + predecode arithmetic precedes one charge;
+  precondition checks follow. Aggregate `SET_LOCAL` combines source/destination
+  memory overlay in a second charge before marking/copying. Failed charges leave
+  the meter unchanged; prior successful charges remain visible on traps.
+- **Logical frame size:** `align_up(local_bytes + temp_bytes + max_stack * 8, 8)`
+  is reserved in guest Stack even when operand slots physically live in Vecs.
+- **Registry metadata policy (pending host wrappers):** for an existing program
+  ID, reject any non-identical manifest. The canonical bytecode hash excludes
+  MANIFEST and does not authenticate its entry mapping or proof metadata.
 - **Doc location:** the open-questions doc is `docs/open-questions.md`.

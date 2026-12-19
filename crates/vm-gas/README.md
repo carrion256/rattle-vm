@@ -18,8 +18,14 @@ artifact: `docs/gas-schedules/gas-v1.json`; decisions:
   (`opcode_category` is an exhaustive match; a new opcode fails to compile
   until priced).
 - `GasMeter::charge` returns `ErrorCode::OutOfGas` (400) and leaves the meter
-  unchanged; `refund` is capped at `limit`.
+  unchanged on failure; `refund` is capped at `limit` and retained only for
+  API parity. V1 execution/charging never calls `refund`; no execution path
+  may add refunds (CONVENTIONS §15).
 - `words32(bytes) = ceil(bytes / 32)` (0 → 0), ashen parity.
+- Load-time program initialization is priced by the `mem_init` memory-cost
+  entry (1 cycle/byte); `GasSchedule::mem_init_cost(bytes)` applies the checked
+  multiply and returns `GasOverflow` (402) on overflow. The charge is taken at
+  program load in `vm-interp` before guest-memory copy.
 
 ## API (fixed surface)
 
@@ -32,6 +38,7 @@ GasSchedule::v1() -> &'static GasSchedule
   opcode(Opcode) -> Gas
   category(GasCategory) -> Gas
   memory(name: &str) -> Option<Gas>
+  mem_init_cost(bytes: u64) -> Result<Gas, ErrorCode>
   syscall(SyscallId) -> Option<&'static SyscallCost>
   syscall_dispatch_base() -> Gas
 SyscallCost { base, per_32b_input, per_32b_output }
@@ -61,7 +68,8 @@ Optional extras beyond the fixed API (convenience / conformance):
 
 `cargo test -p vm-gas` covers `words32` rounding, charge/refund/out-of-gas
 semantics, per-category and per-opcode spot costs, exhaustive opcode pricing,
-table-vs-lookup agreement, and syscall warm/cold/ID mappings.
+table-vs-lookup agreement, `mem_init` spot/checked pricing, and syscall
+warm/cold/ID mappings.
 
 References: `ashen: crates/vm-gas/src/lib.rs`,
 `ashen: docs/gas-schedules/gas-v1.json` (reference checkout, not vendored).

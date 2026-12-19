@@ -2,7 +2,7 @@
   "id": "gas-v1",
   "version": 1,
   "schema_version": 1,
-  "notes": "Canonical gas schedule for rattle-vm v1 (abstract cycles). Opcode costs are per MIR-shaped bytecode instruction; memory costs are a 4 KiB logical-page pricing overlay on Rattle block/arena memory; syscall costs add dispatch_base 30 plus the syscall entry. Numbers carried from ashen gas-v1 and every divergence are recorded in docs/design/gas-v1.md.",
+  "notes": "Canonical gas schedule for rattle-vm v1 (abstract cycles). Opcode costs are per MIR-shaped bytecode instruction; memory costs are a 4 KiB logical-page pricing overlay on Rattle block/arena memory plus the per-byte load-time mem_init charge; syscall costs add dispatch_base 30 plus the syscall entry. Numbers carried from ashen gas-v1 and every divergence are recorded in docs/design/gas-v1.md.",
   "tables": {
     "opcode_costs": [
       {
@@ -171,6 +171,11 @@
         "name": "predecode_per_byte",
         "cost": 1,
         "notes": "charged per byte when decoding/predecoding an instruction (prevents free CPU work)"
+      },
+      {
+        "name": "mem_init",
+        "cost": 1,
+        "notes": "per byte initialized/copied at program load: Executable copy, STATICS copy and entry-frame zeroing"
       }
     ],
     "syscall_costs": [
@@ -200,14 +205,14 @@
         "base": 200,
         "per_32b_input": 0,
         "per_32b_output": 4,
-        "notes": "warm read; charged on returned value length (per 32B output word)"
+        "notes": "warm read; charged on declared out_len (per 32B output word); no refunds"
       },
       {
         "name": "storage_read_cold",
         "base": 600,
         "per_32b_input": 0,
         "per_32b_output": 8,
-        "notes": "cold read; charged on returned value length (per 32B output word)"
+        "notes": "cold read; charged on declared out_len (per 32B output word); no refunds"
       },
       {
         "name": "storage_write",
@@ -221,7 +226,7 @@
         "base": 800,
         "per_32b_input": 4,
         "per_32b_output": 8,
-        "notes": "range scan; charged on query bytes (input) + returned entries bytes (output)"
+        "notes": "range scan; charged on declared prefix_len (input) + out_len (output); no refunds"
       },
       {
         "name": "emit_log",
