@@ -1,6 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 #![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
 
 //! Primitive shared types for **rattle-vm** (a contract VM executing a subset
@@ -270,6 +273,10 @@ impl ReadContextV1 {
     /// Encode this context into `out` in the Borsh-compatible layout documented
     /// on the type. Returns the number of bytes written (`self.borsh_len()`).
     ///
+    /// Rejects a wrong version, an empty predecessor or sender account
+    /// ([`ContextError::AccountIdEmpty`]), or an undersized buffer without
+    /// writing to `out`.
+    ///
     /// Allocation-free: callers provide a buffer of at least
     /// [`READ_CONTEXT_BORSH_MAX_LEN`] bytes (or [`Self::borsh_len`]).
     pub fn encode_borsh(&self, out: &mut [u8]) -> Result<usize, ContextError> {
@@ -277,6 +284,9 @@ impl ReadContextV1 {
             return Err(ContextError::UnsupportedVersion {
                 version: self.version,
             });
+        }
+        if self.predecessor_account_id.is_empty() || self.sender_account_id.is_empty() {
+            return Err(ContextError::AccountIdEmpty);
         }
         let needed = self.borsh_len();
         if out.len() < needed {
@@ -387,7 +397,11 @@ mod tests {
 
     #[test]
     fn read_context_encode_rejects_small_buffer_and_bad_version() {
-        let ctx = ReadContextV1::default();
+        let ctx = ReadContextV1 {
+            predecessor_account_id: AccountIdV1::from_bytes(b"bob").expect("valid"),
+            sender_account_id: AccountIdV1::from_bytes(b"alice").expect("valid"),
+            ..ReadContextV1::default()
+        };
         let mut small = [0u8; 8];
         let err = ctx.encode_borsh(&mut small);
         assert_eq!(
@@ -406,5 +420,33 @@ mod tests {
             bad.encode_borsh(&mut buf),
             Err(ContextError::UnsupportedVersion { version: 2 })
         );
+    }
+
+    #[test]
+    fn read_context_encode_rejects_empty_predecessor() {
+        let ctx = ReadContextV1 {
+            sender_account_id: AccountIdV1::from_bytes(b"alice").expect("valid"),
+            ..ReadContextV1::default()
+        };
+        let mut buf = [0xA5u8; READ_CONTEXT_BORSH_MAX_LEN];
+        assert_eq!(
+            ctx.encode_borsh(&mut buf),
+            Err(ContextError::AccountIdEmpty)
+        );
+        assert!(buf.iter().all(|&b| b == 0xA5));
+    }
+
+    #[test]
+    fn read_context_encode_rejects_empty_sender() {
+        let ctx = ReadContextV1 {
+            predecessor_account_id: AccountIdV1::from_bytes(b"bob").expect("valid"),
+            ..ReadContextV1::default()
+        };
+        let mut buf = [0xA5u8; READ_CONTEXT_BORSH_MAX_LEN];
+        assert_eq!(
+            ctx.encode_borsh(&mut buf),
+            Err(ContextError::AccountIdEmpty)
+        );
+        assert!(buf.iter().all(|&b| b == 0xA5));
     }
 }
