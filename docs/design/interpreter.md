@@ -392,7 +392,7 @@ Halt conditions (`Interpreter::run`):
 | `RETURN`, `JUMP`, `JUMP_IF_ZERO`, `EXIT` (= `JUMP`), `LABEL`, `ABORT`, `UNREACHABLE` | implemented, tested |
 | `PUSH_CONST`, `PUSH_STATIC`, `POP`, `DUP`, `SWAP` | implemented, tested |
 | `GET_LOCAL`, `SET_LOCAL` (scalar + aggregate) | implemented, tested |
-| `0x04xx` unary/binary integer ops | implemented, tested — except `BIT_DEPOSIT`, `BIT_EXTRACT`, `CARRYLESS_MUL` (`todo!`, need `rattle: compiler/interpreter/src/language/bits.rt` `deposited`/`extracted`/`carryless_product`) |
+| `0x04xx` unary/binary integer ops | implemented, tested (including `BIT_DEPOSIT`, `BIT_EXTRACT`, `CARRYLESS_MUL`) |
 | `SIZE_OF`, `ALIGN_OF` | implemented, tested |
 | `SYSCALL` wiring | implemented, tested (`TestSyscallHandler` / `NullSyscallHandler`) |
 | `LOAD`, `STORE`, `ADDRESS_OF` | implemented, tested (place projections/errors, alignment → region/bounds → permission order, zero-size and address-0 rules, scalar/aggregate copy; `VARIANT_AT` still `todo!`) |

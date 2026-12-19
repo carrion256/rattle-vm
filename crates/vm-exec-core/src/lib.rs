@@ -652,13 +652,41 @@ fn binary_result(
             Ok(rotated)
         }
         Opcode::BinaryBitDeposit => {
-            todo!("SPEC: docs/design/bytecode-v1.md §6.4 BIT_DEPOSIT (rattle: compiler/interpreter/src/language/bits.rt deposited)")
+            let mut out = 0;
+            let mut source = 0;
+            let mut bit = 0;
+            while bit < width {
+                if (b >> bit) & 1 != 0 {
+                    out |= ((a >> source) & 1) << bit;
+                    source += 1;
+                }
+                bit += 1;
+            }
+            Ok(out)
         }
         Opcode::BinaryBitExtract => {
-            todo!("SPEC: docs/design/bytecode-v1.md §6.4 BIT_EXTRACT (rattle: compiler/interpreter/src/language/bits.rt extracted)")
+            let mut out = 0;
+            let mut target = 0;
+            let mut bit = 0;
+            while bit < width {
+                if (b >> bit) & 1 != 0 {
+                    out |= ((a >> bit) & 1) << target;
+                    target += 1;
+                }
+                bit += 1;
+            }
+            Ok(out)
         }
         Opcode::BinaryCarrylessMul => {
-            todo!("SPEC: docs/design/bytecode-v1.md §6.4 CARRYLESS_MUL (rattle: compiler/interpreter/src/language/bits.rt carryless_product)")
+            let mut out = 0u128;
+            let mut bit = 0;
+            while bit < width {
+                if (b >> bit) & 1 != 0 {
+                    out ^= (a as u128) << bit;
+                }
+                bit += 1;
+            }
+            Ok((out as u64) & mask)
         }
         Opcode::BinaryEq
         | Opcode::BinaryNe
@@ -3078,6 +3106,34 @@ mod tests {
                 0x03
             ),
             Ok(0xFC)
+        );
+    }
+
+    #[test]
+    fn bit_deposit_extract_and_carryless_mul() {
+        assert_eq!(
+            binary_result(Opcode::BinaryBitDeposit, ArithType::U8, ArithMode::Strict, 0x0B, 0x55),
+            Ok(0x45)
+        );
+        assert_eq!(
+            binary_result(Opcode::BinaryBitExtract, ArithType::U8, ArithMode::Strict, 0x45, 0x55),
+            Ok(0x0B)
+        );
+        assert_eq!(
+            binary_result(Opcode::BinaryBitDeposit, ArithType::U8, ArithMode::Strict, 0xFF, 0),
+            Ok(0)
+        );
+        assert_eq!(
+            binary_result(Opcode::BinaryBitExtract, ArithType::U8, ArithMode::Strict, 0xFF, 0),
+            Ok(0)
+        );
+        assert_eq!(
+            binary_result(Opcode::BinaryCarrylessMul, ArithType::U8, ArithMode::Strict, 3, 3),
+            Ok(5)
+        );
+        assert_eq!(
+            binary_result(Opcode::BinaryCarrylessMul, ArithType::U8, ArithMode::Strict, 0x80, 2),
+            Ok(0)
         );
     }
 
