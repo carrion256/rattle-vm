@@ -137,7 +137,12 @@ Arithmetic checks (all exact):
   `128 - 35 = 93 MiB = 97,517,568 bytes = 1,488 wasm pages` headroom.
   `ResourceLimits::fits_near_v1()` additionally checks `max_memory_bytes <=
   128 MiB`, `max_wasm_code_bytes <= 4 MiB`, each of bytecode/stack/heap ≤
-  `max_memory_bytes`, and non-zero frames/widths.
+  `max_memory_bytes`, and non-zero frames/widths. Its `layout_fits()` checks
+  the complete four-region sum with checked arithmetic, including ReadOnly
+  (conservatively bounded by the container cap) and wasm-page alignment of
+  Executable/ReadOnly; alignment or sum overflow rejects. Validation and load
+  use `layout_fits_for` with actual container/static extents before guest
+  allocation (`MalformedContainer` 100).
 - Interpreter wasm code budget: NEAR caps contract code at 4 MiB
   (`4,194,304` bytes) and instrumented code at 16 MiB; the project target is
   `< ~300 KB wasm` (CONVENTIONS §14, `docs/research/near-constraints.md`).

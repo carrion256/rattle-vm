@@ -109,6 +109,19 @@ pub struct ResourceLimits {
     pub max_log_bytes_per_call: u64,
 }
 
+/// Checked alignment; zero remains zero for any nonzero alignment.
+const fn align_up_checked(value: u64, alignment: u64) -> Option<u64> {
+    if alignment == 0 {
+        return None;
+    }
+    let remainder = value % alignment;
+    if remainder == 0 {
+        Some(value)
+    } else {
+        value.checked_add(alignment - remainder)
+    }
+}
+
 impl ResourceLimits {
     /// Const constructor with the v1 defaults (usable in `const` contexts).
     pub const fn default_limits() -> Self {
@@ -150,14 +163,39 @@ impl ResourceLimits {
         }
     }
 
-    /// True when the four guest regions (`Executable` = bytecode image,
-    /// `ReadOnly` = statics, `Heap`, `Stack`) fit inside `max_memory_bytes`
-    /// when summed — each region individually fitting is not enough.
+    /// Complete worst-case capacity check for all four regions.
+    /// Executable and ReadOnly each use the wasm-page-aligned container cap:
+    /// statics live inside the container, so its cap also bounds ReadOnly data.
+    /// Zero page size or any alignment/addition overflow fails the check.
     pub const fn layout_fits(&self) -> bool {
-        let sum: u128 = (self.max_bytecode_bytes as u128)
-            + (self.max_heap_bytes as u128)
-            + (self.max_stack_bytes as u128);
-        sum <= self.max_memory_bytes as u128
+        self.layout_fits_for(self.max_bytecode_bytes, self.max_bytecode_bytes)
+    }
+
+    /// Check aligned Executable + aligned ReadOnly + heap cap + stack cap
+    /// against max_memory_bytes for a particular container and static extent.
+    /// This checks layout capacity, not the separate max_bytecode_bytes cap.
+    /// Zero page size or any alignment/addition overflow fails the check.
+    pub const fn layout_fits_for(&self, bytecode_len: u64, readonly_bytes: u64) -> bool {
+        let executable = match align_up_checked(bytecode_len, self.wasm_page_bytes) {
+            Some(size) => size,
+            None => return false,
+        };
+        let readonly = match align_up_checked(readonly_bytes, self.wasm_page_bytes) {
+            Some(size) => size,
+            None => return false,
+        };
+        let fixed = match executable.checked_add(readonly) {
+            Some(size) => size,
+            None => return false,
+        };
+        let with_heap = match fixed.checked_add(self.max_heap_bytes) {
+            Some(size) => size,
+            None => return false,
+        };
+        match with_heap.checked_add(self.max_stack_bytes) {
+            Some(size) => size <= self.max_memory_bytes,
+            None => false,
+        }
     }
 
     /// True when limits fit inside NEAR's hard ceilings and are internally sane.
@@ -188,6 +226,58 @@ pub type Slot = Word;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_rejects_three_region_sum() {
+        let limits = ResourceLimits {
+            max_bytecode_bytes: 65_536,
+            max_heap_bytes: 65_536,
+            max_stack_bytes: 65_536,
+            max_memory_bytes: 131_072,
+            ..ResourceLimits::default_limits()
+        };
+        assert!(!limits.fits_near_v1());
+    }
+
+    #[test]
+    fn layout_includes_aligned_readonly_bound() {
+        let limits = ResourceLimits {
+            max_memory_bytes: 131_071,
+            max_bytecode_bytes: 65_536,
+            max_heap_bytes: 0,
+            max_stack_bytes: 0,
+            ..ResourceLimits::default_limits()
+        };
+        assert!(!limits.layout_fits());
+        assert!(!limits.fits_near_v1());
+    }
+
+    #[test]
+    fn layout_for_alignment_boundaries_and_overflow() {
+        let mut limits = ResourceLimits {
+            max_memory_bytes: 65_535,
+            max_heap_bytes: 0,
+            max_stack_bytes: 0,
+            ..ResourceLimits::default_limits()
+        };
+        assert!(!limits.layout_fits_for(1, 0));
+        limits.max_memory_bytes = 65_536;
+        assert!(limits.layout_fits_for(1, 0));
+        assert!(!limits.layout_fits_for(1, 1));
+        assert!(!limits.layout_fits_for(u64::MAX, 0));
+        assert!(!limits.layout_fits_for(0, u64::MAX));
+        limits.max_memory_bytes = u64::MAX;
+        limits.wasm_page_bytes = 1;
+        assert!(limits.layout_fits_for(u64::MAX, 0));
+        assert!(!limits.layout_fits_for(u64::MAX, 1));
+        limits.max_heap_bytes = u64::MAX;
+        assert!(!limits.layout_fits_for(1, 0));
+        limits.max_stack_bytes = 1;
+        assert!(!limits.layout_fits_for(0, 0));
+        limits.wasm_page_bytes = 0;
+        assert!(!limits.layout_fits_for(0, 0));
+        assert!(!limits.layout_fits());
+    }
 
     #[test]
     fn shape_caps_match_v1() {

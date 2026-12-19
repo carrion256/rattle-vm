@@ -15,6 +15,62 @@ use vm_spec::{
 };
 
 #[test]
+fn layout_rejects_aligned_readonly_over_capacity() {
+    let bytes = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[(1, 0, vec![42])],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    let mut limits = vm_spec::limits::ResourceLimits {
+        max_memory_bytes: 65_536,
+        max_bytecode_bytes: 65_536,
+        max_heap_bytes: 0,
+        max_stack_bytes: 8,
+        ..vm_spec::limits::ResourceLimits::default_limits()
+    };
+    assert_eq!(
+        crate::validate_with_limits(&bytes, &limits).unwrap_err(),
+        ErrorCode::MalformedContainer
+    );
+    limits.max_memory_bytes = 131_071;
+    assert_eq!(
+        crate::validate_with_limits(&bytes, &limits).unwrap_err(),
+        ErrorCode::MalformedContainer
+    );
+    // RETURN CONST needs one operand slot, so reserve eight stack bytes.
+    limits.max_memory_bytes = 131_080;
+    assert!(crate::validate_with_limits(&bytes, &limits).is_ok());
+}
+
+#[test]
+fn layout_rejects_aligned_executable_over_capacity() {
+    let bytes = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    let mut limits = vm_spec::limits::ResourceLimits {
+        max_memory_bytes: 65_535,
+        max_bytecode_bytes: 65_535,
+        max_heap_bytes: 0,
+        max_stack_bytes: 8,
+        ..vm_spec::limits::ResourceLimits::default_limits()
+    };
+    assert_eq!(
+        crate::validate_with_limits(&bytes, &limits).unwrap_err(),
+        ErrorCode::MalformedContainer
+    );
+    limits.max_memory_bytes = 65_544;
+    assert!(crate::validate_with_limits(&bytes, &limits).is_ok());
+}
+
+#[test]
 fn shape_caps_record_and_enum_fields() {
     use vm_spec::limits::MAX_FIELDS_PER_TYPE_V1;
     for count in [MAX_FIELDS_PER_TYPE_V1, MAX_FIELDS_PER_TYPE_V1 + 1] {

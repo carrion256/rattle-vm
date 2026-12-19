@@ -68,6 +68,7 @@ these checks in this order, returning the first `1xx` code that fails:
 | 6 | `TYPES` (`crates/vm-validate/src/types.rs`): kind byte known, flags valid (`Int` bit0 signed only; others zero), sizes/alignments per kind (`Unit` 0/1, `Bool` 1/1, `Ref` 4/4, `Int` size ∈ {1,2,4,8} and align == size), records: field offsets in `[0,size)`, aligned to the field's alignment, non-overlapping, no self-reference; enums: `tag_size ∈ {1,2,4}`, `tag_offset + tag_size <= size`, unique discriminants fitting `tag_size`, variant fields in bounds/non-overlapping/clear of the tag; arrays: `size == count * elem_stride` (u64, no overflow), stride `>=` element size and multiple of element align; `size % align == 0` for aggregates; `type_count <= limits.max_types`; no trailing bytes | `BadLayout` 109 |
 | 7 | `CONSTS` (`tables.rs`): `const_count <= limits.max_constants`, type index valid and scalar (`Unit`/`Bool`/`Int`/`Ref`), value canonical (`Unit` 0, `Bool` 0/1, `Int` N bits `< 2^N`, `Ref <= u32::MAX`), no trailing bytes | `BadConstPool` 111 |
 | 8 | `STATICS` (`tables.rs`): `static_count <= limits.max_statics`, align ∈ {1,2,4,8}, offset aligned to `align` and equal to `align_up(prev_end, align)` (canonical packing), `offset + size` no overflow and total area `<= limits.max_memory_bytes` (coarse ReadOnly budget; exact region placement is `vm-memory`'s), no trailing bytes | `BadStaticTable` 115 |
+| 8a | Full four-region capacity (`lib.rs`): `layout_fits_for(container_len, max(static.offset + static.size))`, static extent 0 when empty; checked wasm-page-aligned Executable + ReadOnly + heap cap + stack cap ≤ `max_memory_bytes`; zero page size or overflow rejects, before layout-based allocation | `MalformedContainer` 100 |
 | 9 | `FUNCTIONS` (`tables.rs`): `1 <= function_count <= limits.max_functions`, 36-byte headers, `code_len > 0`, contiguous code slices starting at 0 summing to `CODE` length, `param_count <= local_count`, `local_count <= limits.max_locals_per_function`, `max_stack <= limits.max_stack_slots_per_frame`, `max_storage_depth <= limits.max_storage_depth_per_frame`, `local_bytes`/`temp_bytes` multiples of 8, locales canonically packed (offset == running offset, size 8 for scalar/Unit or `align_up(TYPES[ty].size,8)` for aggregates, sum == `local_bytes`), `return_ty` valid, frame bytes `local_bytes + temp_bytes + 8*max_stack <= limits.max_stack_bytes`, no trailing bytes | `BadFunctionTable` 110 |
 | 10 | `CODE` (`crates/vm-validate/src/code.rs`), each function slice fully decoded: every opcode assigned by `Opcode::from_u16`; every inline operand decoded (operand tags, local/const/static/type/function/syscall IDs in range, `ABORT` kind 0..=4, arithmetic `ty`/`mode` valid, modes for ops without MIR `Mode` must be `Strict`, `UNARY_ABS` signed, casts both `Int`, `BIT_CAST` equal size, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`/`VARIANT_AT` layout-valid, `ALLOC_STORAGE` local pointer-compatible, place pointer operand `Ref`/`u32`-compatible); all branch/switch/exit targets lie in `[0, code_len)` and at instruction starts; final instruction is a terminator (`RETURN`, `JUMP`, `EXIT`, `SWITCH`, `ABORT`, `UNREACHABLE`); operand-stack dataflow holds (no underflow, joins agree in depth) and observed depth `<= max_stack`; `temp_bytes` covers the largest aggregate producer (`CONSTRUCT`, aggregate `EXTRACT`/`LOAD`, aggregate-returning `CALL`) | `BadOpcode` 107 / `BadCode` 116 / `BadBranchTarget` 112 / `BadFunctionTable` 110 |
 | 11 | Optional embedded `MANIFEST`: `ContractDeployManifestV1::decode_valid` (canonical LE layout, no trailing bytes), then manifest field rules (§5 below) and every `entry_points` index `< function_count` | `BadManifest` 113 |
@@ -328,6 +329,11 @@ escape; a separate `progress` lemma is owed (`trust-model.md` §4.3).
 
 ## 9. Limits
 
+Every validated container passes `ResourceLimits::layout_fits_for` after
+bounded static parsing (§2): aligned Executable + aligned ReadOnly + maximum
+Heap + maximum Stack must fit `max_memory_bytes`, else `MalformedContainer`
+(100). The separate `max_bytecode_bytes` check remains in force.
+
 Fixed shape caps in `crates/vm-spec/src/limits.rs` (security-review J.5)
 are enforced by both validator and runtime decoders **before the associated
 allocation or count-driven loop**, including before remaining-byte checks:
@@ -402,9 +408,8 @@ takes limits as a parameter so a host adapter can tighten them; the default
   deliberately has no hash dependency.
 - `max_stack` / `temp_bytes` canonical minimality is not enforced (coverage
   only; see §2 notes).
-- The `STATICS` ReadOnly bound is `<= limits.max_memory_bytes`; exact region
-  layout/capacity belongs to `vm-memory` and should be tightened when its
-  region plan is frozen.
+- After the coarse `STATICS` bound, the complete aligned four-region capacity
+  check is enforced by `layout_fits_for` (§2, §9; security-review J.4).
 - Fuzzing the validator against mutated valid bytecode (no panics, no
   acceptance of out-of-subset bytecode) is planned in `vm-conformance`/
   tooling per `docs/roadmap.md` Phase 1; the unit tests here cover hand-built

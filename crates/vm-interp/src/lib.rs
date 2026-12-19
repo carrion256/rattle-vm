@@ -47,18 +47,18 @@ pub struct Interpreter {
     pub schedule: &'static GasSchedule,
 }
 
-const WASM_PAGE_BYTES_V1: u64 = 65_536;
-
 /// Round `value` up to a multiple of `page` (0 stays 0).
-fn round_up(value: u64, page: u64) -> u64 {
-    if value == 0 || page == 0 {
-        return 0;
+/// Zero page size and alignment overflow are rejected.
+fn round_up(value: u64, page: u64) -> Option<u64> {
+    if page == 0 {
+        return None;
     }
-    let mut q = value / page;
-    if value % page != 0 {
-        q += 1;
+    let remainder = value % page;
+    if remainder == 0 {
+        Some(value)
+    } else {
+        value.checked_add(page - remainder)
     }
-    q.saturating_mul(page)
 }
 
 /// Deterministic fixed region layout (`docs/design/CONVENTIONS.md` §4):
@@ -71,14 +71,23 @@ fn compute_layout(
     memory_size: u64,
     limits: ResourceLimits,
 ) -> Result<(MemoryLayout, u64, u64, u64, u64), ErrorCode> {
-    let exec_size = round_up(bytecode_len, WASM_PAGE_BYTES_V1);
-    let ro_size = round_up(readonly_data, WASM_PAGE_BYTES_V1);
-    let fixed = exec_size.saturating_add(ro_size);
+    if !limits.layout_fits_for(bytecode_len, readonly_data) {
+        return Err(ErrorCode::MalformedContainer);
+    }
+    let exec_size =
+        round_up(bytecode_len, limits.wasm_page_bytes).ok_or(ErrorCode::MalformedContainer)?;
+    let ro_size =
+        round_up(readonly_data, limits.wasm_page_bytes).ok_or(ErrorCode::MalformedContainer)?;
+    let fixed = exec_size
+        .checked_add(ro_size)
+        .ok_or(ErrorCode::MalformedContainer)?;
     if fixed > memory_size {
         // The caller-provided memory_size cannot host the bytecode image.
         return Err(ErrorCode::InternalError);
     }
-    let remaining = memory_size - fixed;
+    let remaining = memory_size
+        .checked_sub(fixed)
+        .ok_or(ErrorCode::InternalError)?;
     // Stack gets its cap first (it hosts frames and aggregate locals); heap
     // takes the remainder up to its cap.
     let stack_size = if limits.max_stack_bytes < remaining {
@@ -86,17 +95,25 @@ fn compute_layout(
     } else {
         remaining
     };
-    let after_stack = remaining - stack_size;
+    let after_stack = remaining
+        .checked_sub(stack_size)
+        .ok_or(ErrorCode::InternalError)?;
     let heap_size = if limits.max_heap_bytes < after_stack {
         limits.max_heap_bytes
     } else {
         after_stack
     };
     let readonly_base = exec_size;
-    let heap_base = readonly_base + ro_size;
-    let heap_limit = heap_base + heap_size;
+    let heap_base = readonly_base
+        .checked_add(ro_size)
+        .ok_or(ErrorCode::InternalError)?;
+    let heap_limit = heap_base
+        .checked_add(heap_size)
+        .ok_or(ErrorCode::InternalError)?;
     let stack_base = heap_limit;
-    let stack_limit = stack_base + stack_size;
+    let stack_limit = stack_base
+        .checked_add(stack_size)
+        .ok_or(ErrorCode::InternalError)?;
     if stack_limit > u32::MAX as u64 {
         return Err(ErrorCode::InternalError);
     }
@@ -149,7 +166,9 @@ impl Interpreter {
         )?;
         // Statics must fit the ReadOnly region computed for them.
         for s in &program.statics {
-            let end = (s.offset as u64).saturating_add(s.size as u64);
+            let end = u64::from(s.offset)
+                .checked_add(u64::from(s.size))
+                .ok_or(ErrorCode::BadStaticTable)?;
             if end > ro_size {
                 return Err(ErrorCode::BadStaticTable.into());
             }
@@ -291,6 +310,32 @@ mod tests {
     use alloc::vec::Vec;
     use super::*;
     use vm_syscalls::TestSyscallHandler;
+
+    #[test]
+    fn layout_rejects_full_capacity_and_alignment_overflow() {
+        let limits = ResourceLimits {
+            max_memory_bytes: 65_536,
+            max_heap_bytes: 0,
+            max_stack_bytes: 0,
+            ..ResourceLimits::default_limits()
+        };
+        assert_eq!(
+            compute_layout(1, 1, 131_072, limits).unwrap_err(),
+            ErrorCode::MalformedContainer
+        );
+        assert_eq!(
+            compute_layout(u64::MAX, 0, 131_072, limits).unwrap_err(),
+            ErrorCode::MalformedContainer
+        );
+        assert_eq!(round_up(u64::MAX, 65_536), None);
+        assert_eq!(round_up(0, 65_536), Some(0));
+        assert_eq!(round_up(0, 0), None);
+        assert_eq!(
+            compute_layout(1, 0, 65_535, limits).unwrap_err(),
+            ErrorCode::InternalError
+        );
+        assert!(compute_layout(1, 0, 65_536, limits).is_ok());
+    }
 
     fn put_u16(out: &mut Vec<u8>, v: u16) {
         out.extend_from_slice(&v.to_le_bytes());

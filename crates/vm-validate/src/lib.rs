@@ -1,6 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 #![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
 
 //! Deploy-time structural validation for **rattle-vm v1**: `.rvm` containers
@@ -42,7 +45,7 @@ use alloc::vec::Vec;
 
 use vm_spec::bytecode::{
     find_section, parse_directory, parse_header, read_u16_le, read_u32_le, section_slice,
-    SectionEntry, SectionTag, SubsetInfoV1, DIRECTORY_ENTRY_LEN, DIRECTORY_ENTRIES_OFFSET,
+    SectionEntry, SectionTag, SubsetInfoV1, DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN,
     HEADER_LEN, MAX_SECTIONS_V1,
 };
 use vm_spec::error::ErrorCode;
@@ -63,8 +66,8 @@ pub use crate::manifest_check::{
     validate_manifest, validate_manifest_fields, validate_manifest_for_program,
 };
 pub use crate::view::{
-    ConstMeta, FieldMeta, FunctionMeta, LocalMeta, StaticMeta, TypeLayout, TypeMeta, ValidatedProgram,
-    VariantMeta,
+    ConstMeta, FieldMeta, FunctionMeta, LocalMeta, StaticMeta, TypeLayout, TypeMeta,
+    ValidatedProgram, VariantMeta,
 };
 
 /// Mandatory v1 sections in canonical directory order.
@@ -126,6 +129,16 @@ pub fn validate_with_limits<'a>(
     let type_table = types::parse_types(types_bytes, limits)?;
     let constants = tables::parse_consts(consts_bytes, &type_table, limits)?;
     let statics = tables::parse_statics(statics_bytes, limits)?;
+    let mut readonly_bytes = 0;
+    for entry in &statics {
+        let end = u64::from(entry.offset)
+            .checked_add(u64::from(entry.size))
+            .ok_or(ErrorCode::MalformedContainer)?;
+        readonly_bytes = readonly_bytes.max(end);
+    }
+    if !limits.layout_fits_for(bytes.len() as u64, readonly_bytes) {
+        return Err(ErrorCode::MalformedContainer);
+    }
     let functions = tables::parse_functions(
         functions_bytes,
         &type_table,

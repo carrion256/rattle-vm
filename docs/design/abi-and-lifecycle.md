@@ -432,8 +432,10 @@ All of these are terminal for the call; none can leave state behind (§11).
 
 1. Decode request, select and load program bytes (§4), decode manifest, check
    header/`SUBSET` (§4), compute the region layout (above); if any layout size
-   would exceed `limits.max_memory_bytes` → `MalformedContainer` (100) — cannot
-   happen for bytecode that passed `vm-validate` with the same limits.
+   would exceed `limits.max_memory_bytes` → `MalformedContainer` (100).
+   Implemented in validation and interpreter load via `layout_fits_for`:
+   checked aligned Executable + aligned ReadOnly + heap cap + stack cap,
+   before guest memory allocation (zero page size or overflow also rejects).
 2. Copy bytecode to `Executable`, statics to `ReadOnly`.
 3. Build the entry frame (§5.3): zero locals/temp/stack area, decode and place
    arguments.

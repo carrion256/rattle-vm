@@ -311,7 +311,11 @@ tested):
    (`FUNCTIONS`, `TYPES`, `CONSTS`, `STATICS`, `CODE`), counts checked against
    `ResourceLimits` defaults, code slices inside `CODE`, local/return type
    indices valid, statics within `ReadOnly`. Errors map to `1xx` `VmError::Decode`.
-2. Deterministic fixed region layout, page-aligned to the 64 KiB wasm page:
+2. Before guest memory allocation, `ResourceLimits::layout_fits_for` checks
+   aligned container bytes + aligned static extent + heap cap + stack cap
+   against `max_memory_bytes` with checked arithmetic. Failure (including zero
+   page size or overflow) → `MalformedContainer` (100).
+   Deterministic fixed region layout, page-aligned to the 64 KiB wasm page:
    - `Executable`: `[0, align_up(bytecode.len(), 65536))`;
    - `ReadOnly`: next, sized `align_up(statics_data_bytes, 65536)` (0 if no
      statics);

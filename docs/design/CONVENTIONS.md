@@ -308,9 +308,13 @@ input file and can shell out only in tools/tests).
   and equality is required only for `VerifiedRuntime`. (Fixes
   `manifest::validate` pinning, which would otherwise invalidate every old
   manifest on a translator bump.)
-- **Layout fits NEAR:** `ResourceLimits::fits_near_v1` must check the **sum**
-  `Executable + ReadOnly + Heap + Stack <= max_memory_bytes` (add a
-  `layout_fits` helper), not each region individually.
+- **Layout fits NEAR:** `ResourceLimits::fits_near_v1` calls `layout_fits()`:
+  checked `align_wasm(max_bytecode_bytes) * 2 + max_heap_bytes + max_stack_bytes
+  <= max_memory_bytes`. The container cap conservatively bounds ReadOnly too.
+  `layout_fits_for(bytecode_len, readonly_bytes)` uses actual Executable and
+  ReadOnly extents, each wasm-page-aligned; zero page size or any overflow fails.
+  Validation and interpreter load enforce this complete four-region check before
+  layout-based allocation → `MalformedContainer` (100) (security-review J.4).
 - **Call envelope:** the wasm call takes `(program_id, selector, args)` where
   `selector` is an **index into `manifest.entry_points`** (never a raw function
   index) and `program_id` is all-zero for an embedded (data-section) program,
