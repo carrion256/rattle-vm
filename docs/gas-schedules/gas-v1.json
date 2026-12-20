@@ -245,6 +245,276 @@
         "per_32b_output": 160,
         "notes": "topics (topic_count * 32 input bytes; per 32B word) + declared data_len (output); no refunds"
       }
+    ],
+    "opcode_category_map": [
+      {
+        "opcode": "Return",
+        "category": "return"
+      },
+      {
+        "opcode": "Jump",
+        "category": "branch"
+      },
+      {
+        "opcode": "JumpIfZero",
+        "category": "branch"
+      },
+      {
+        "opcode": "Switch",
+        "category": "switch"
+      },
+      {
+        "opcode": "Exit",
+        "category": "branch"
+      },
+      {
+        "opcode": "Label",
+        "category": "label"
+      },
+      {
+        "opcode": "Abort",
+        "category": "abort"
+      },
+      {
+        "opcode": "Unreachable",
+        "category": "abort"
+      },
+      {
+        "opcode": "PushConst",
+        "category": "assign"
+      },
+      {
+        "opcode": "PushStatic",
+        "category": "assign"
+      },
+      {
+        "opcode": "Pop",
+        "category": "stack"
+      },
+      {
+        "opcode": "Dup",
+        "category": "stack"
+      },
+      {
+        "opcode": "Swap",
+        "category": "stack"
+      },
+      {
+        "opcode": "GetLocal",
+        "category": "assign"
+      },
+      {
+        "opcode": "SetLocal",
+        "category": "assign"
+      },
+      {
+        "opcode": "Load",
+        "category": "load"
+      },
+      {
+        "opcode": "Store",
+        "category": "store"
+      },
+      {
+        "opcode": "AddressOf",
+        "category": "address_of"
+      },
+      {
+        "opcode": "VariantAt",
+        "category": "aggregate"
+      },
+      {
+        "opcode": "AllocStorage",
+        "category": "alloc_storage"
+      },
+      {
+        "opcode": "FreeStorage",
+        "category": "free_storage"
+      },
+      {
+        "opcode": "UnaryNeg",
+        "category": "arith"
+      },
+      {
+        "opcode": "UnaryNot",
+        "category": "arith"
+      },
+      {
+        "opcode": "UnaryAbs",
+        "category": "arith"
+      },
+      {
+        "opcode": "UnaryLeadingZeros",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "UnaryTrailingZeros",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "UnaryCountOnes",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "UnarySwapBytes",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "UnaryReverseBits",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "BinaryAdd",
+        "category": "arith"
+      },
+      {
+        "opcode": "BinarySub",
+        "category": "arith"
+      },
+      {
+        "opcode": "BinaryMul",
+        "category": "mul"
+      },
+      {
+        "opcode": "BinaryDiv",
+        "category": "div_rem"
+      },
+      {
+        "opcode": "BinaryRem",
+        "category": "div_rem"
+      },
+      {
+        "opcode": "BinaryMin",
+        "category": "arith"
+      },
+      {
+        "opcode": "BinaryMax",
+        "category": "arith"
+      },
+      {
+        "opcode": "BinaryBitAnd",
+        "category": "arith"
+      },
+      {
+        "opcode": "BinaryBitOr",
+        "category": "arith"
+      },
+      {
+        "opcode": "BinaryBitXor",
+        "category": "arith"
+      },
+      {
+        "opcode": "BinaryBitNand",
+        "category": "arith"
+      },
+      {
+        "opcode": "BinaryShl",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "BinaryShr",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "BinaryRotateLeft",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "BinaryRotateRight",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "BinaryBitDeposit",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "BinaryBitExtract",
+        "category": "shift_bitmanip"
+      },
+      {
+        "opcode": "BinaryCarrylessMul",
+        "category": "mul"
+      },
+      {
+        "opcode": "BinaryEq",
+        "category": "compare"
+      },
+      {
+        "opcode": "BinaryNe",
+        "category": "compare"
+      },
+      {
+        "opcode": "BinaryLt",
+        "category": "compare"
+      },
+      {
+        "opcode": "BinaryLe",
+        "category": "compare"
+      },
+      {
+        "opcode": "BinaryGt",
+        "category": "compare"
+      },
+      {
+        "opcode": "BinaryGe",
+        "category": "compare"
+      },
+      {
+        "opcode": "BinaryThreeWay",
+        "category": "compare"
+      },
+      {
+        "opcode": "PtrEq",
+        "category": "compare"
+      },
+      {
+        "opcode": "PtrNe",
+        "category": "compare"
+      },
+      {
+        "opcode": "Cast",
+        "category": "cast"
+      },
+      {
+        "opcode": "TruncatingCast",
+        "category": "cast"
+      },
+      {
+        "opcode": "SaturatingCast",
+        "category": "cast"
+      },
+      {
+        "opcode": "BitCast",
+        "category": "cast"
+      },
+      {
+        "opcode": "Construct",
+        "category": "aggregate"
+      },
+      {
+        "opcode": "Extract",
+        "category": "aggregate"
+      },
+      {
+        "opcode": "VariantOf",
+        "category": "aggregate"
+      },
+      {
+        "opcode": "SizeOf",
+        "category": "layout_query"
+      },
+      {
+        "opcode": "AlignOf",
+        "category": "layout_query"
+      },
+      {
+        "opcode": "Call",
+        "category": "call"
+      },
+      {
+        "opcode": "Syscall",
+        "category": "syscall"
+      }
     ]
   }
 }

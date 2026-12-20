@@ -20,7 +20,7 @@ denomination is **abstract cycles**, copied from
 `ashen: crates/vm-gas/src/lib.rs` (`GasMeter`, `words32`). Its shape is
 deliberately the same: a JSON schedule with `id`, `version`,
 `schema_version`, `notes` and `tables { opcode_costs, memory_costs,
-syscall_costs }`, a human `.md` beside it, and a `GasSchedule` type exposing
+syscall_costs, opcode_category_map }`, a human `.md` beside it, and a `GasSchedule` type exposing
 lookups and `syscall_dispatch_base()`.
 
 The substantive difference from ashen is the **pricing unit**: ashen prices
@@ -475,9 +475,11 @@ compute-loop measurements as well as storage-heavy benchmarks (roadmap Phase 0).
 
 ## 8. Opcode → category mapping (summary)
 
-Full mapping is `opcode_category` in `crates/vm-gas/src/lib.rs`; every
-`Opcode` variant is covered. Each cost below applies per bytecode instruction,
-not once per MIR statement; add predecode and any memory/syscall charges (§2):
+Full mapping is `opcode_category` in `crates/vm-gas/src/lib.rs`; the
+exhaustive machine-readable copy lives in `gas-v1.json`
+(`tables.opcode_category_map`) and is diffed against it by `vm-conformance`.
+Each cost below applies per bytecode instruction, not once per MIR statement;
+add predecode and any memory/syscall charges (§2):
 
 | Category (cost) | Opcodes |
 | --- | --- |

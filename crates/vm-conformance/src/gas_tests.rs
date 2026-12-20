@@ -8,7 +8,8 @@
 //!   "tables": {
 //!     "opcode_costs":  [ { "name": "...", "cost": N, "notes": "..." }, ... ],
 //!     "memory_costs":  [ { "name": "...", "cost": N, "notes": "..." }, ... ],
-//!     "syscall_costs": [ { "name": "...", "base": N, "per_32b_input": N?, "per_32b_output": N?, "notes": "..." }, ... ]
+//!     "syscall_costs": [ { "name": "...", "base": N, "per_32b_input": N?, "per_32b_output": N?, "notes": "..." }, ... ],
+//!     "opcode_category_map": [ { "opcode": "...", "category": "..." }, ... ]
 //!   } }
 //! ```
 //!
@@ -181,6 +182,54 @@ fn gas_v1_json_has_canonical_shape() {
                 "tables.{key} entry missing name"
             );
         }
+    }
+    let entries = json_table(tables, "opcode_category_map");
+    assert!(
+        !entries.is_empty(),
+        "tables.opcode_category_map must not be empty"
+    );
+    for item in entries {
+        assert!(
+            item.get("opcode").and_then(Value::as_str).is_some(),
+            "opcode_category_map entry missing opcode"
+        );
+        assert!(
+            item.get("category").and_then(Value::as_str).is_some(),
+            "opcode_category_map entry missing category"
+        );
+    }
+}
+
+/// Every opcode's compiled category must match the canonical JSON mapping.
+#[test]
+fn gas_v1_opcode_category_map_matches_compiled() {
+    let json = load_json();
+    let tables = json
+        .get("tables")
+        .and_then(Value::as_object)
+        .expect("tables object");
+    let entries = json_table(tables, "opcode_category_map");
+    let opcodes = vm_spec::opcodes::ALL_OPCODES;
+    assert_eq!(
+        entries.len(),
+        opcodes.len(),
+        "opcode category map row count"
+    );
+    for &op in &opcodes {
+        let name = format!("{op:?}");
+        let item = entries
+            .iter()
+            .find(|item| item.get("opcode").and_then(Value::as_str) == Some(name.as_str()))
+            .unwrap_or_else(|| panic!("gas-v1.json missing opcode category for `{name}`"));
+        let expected = item
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("opcode category `{name}` missing category"));
+        assert_eq!(
+            vm_gas::opcode_category(op).as_str(),
+            expected,
+            "opcode category for `{name}`"
+        );
     }
 }
 
