@@ -45,13 +45,14 @@ The **same allowlist is enforced twice** (defense in depth, `CONVENTIONS.md` §5
 2. **At deploy** (`vm-validate`): the emitted `.rvm` container's declared
    metadata and sections are re-checked against the same closed set: `SUBSET`
    flags all zero, `TYPES` kinds only the seven `TypeKind`s with allowed
-   sizes/alignments, only assigned opcodes (`0x00xx`–`0x08xx`; `0x09xx`
-   invalid), direct `CALL` only, `SYSCALL` only IDs 1..=6, scalar-only constants,
+   sizes/alignments (including `Enum` tags `0/1/2/4/8` with `u64`
+   discriminants), only assigned opcodes (`0x00xx`–`0x08xx`; `0x09xx`
+   invalid), direct `CALL` only, `SYSCALL` only IDs 1..=7, scalar-only constants,
    local/type/function/constant/static counts within `ResourceLimits`. The
    validator cannot see Rattle provenance; it only sees the container.
 
 The rejection categories below are the variants of
-`rattle_mir_lower::RejectionReason` (29). Each row gives the reason variant.
+`rattle_mir_lower::RejectionReason` (30). Each row gives the reason variant.
 
 ---
 
@@ -71,20 +72,26 @@ today's `Target` record (`rattle: logic/semantics/language/src/Target.antt`):
 | `max_atomic_size` | `4` | field is present; atomics are rejected by the gate anyway |
 | `has_fetch` | `λ _ _. false` | same as `x86_64` in `Target.antt`; `fetch` rejected |
 | `page_size` | `65536` | wasm page, `SUBSET_PAGE_SIZE_V1`; pricing page 4096 is separate (CONVENTIONS §4) |
-| `has_system_calls` | `false` | only `report` is expressible via `is_report` |
+| `has_system_calls` | `true` | the closed host-ABI allowlist of §6.9 lowers selected `Intrinsic::SystemCall` names to `SYSCALL` 1..=7; the gate rejects every other name |
 | `has_mapping` | `false` | `map_pages`/`unmap_pages`/`remap_pages` rejected |
 | `has_threads` | `false` | single-threaded (CONVENTIONS §3) |
 | `has_thread_locals` | `false` | thread-locals rejected |
 
 `has_intrinsic` from `Target.antt`: `has_intrinsic (system_call name) =
 target.has_system_calls || is_report name`; `is_report name` is
-`compare "report" name == eq`. With `has_system_calls = false`, **only**
-`system_call "report"` is a legal intrinsic. The other `has_intrinsic` rows
-(wide, funnel shifts, select, repeat, black_box, transmute, prefetch,
-spin_loop, offset, distance, addr, with_addr, expose_provenance,
-with_exposed_provenance, atomics, fence) are target-independent in the
-semantics; the v1 subset still rejects them (§6) because the bytecode ISA has
-no encodings for them.
+`compare "report" name == eq`. With `has_system_calls = true`, any
+`Intrinsic::SystemCall(name)` is syntactically expressible in Rattle MIR; the
+v1 gate does **not** admit arbitrary names: `check.rs::gate_intrinsic` enforces
+the fixed host-ABI allowlist in §6.9 (and `report` remains recognized by
+`is_report` on every target). `SUBSET` flag bit7
+(`SUBSET_FLAG_SYSTEM_CALL_INTRINSICS`) stays 0: it flags non-ABI target
+system-call intrinsics; v1's host-ABI `SystemCall` names lower to allowed
+`SYSCALL` opcodes and are re-checked by `vm-validate` as IDs 1..=7. The other
+`has_intrinsic` rows (wide, funnel
+shifts, select, repeat, black_box, transmute, prefetch, spin_loop, offset,
+distance, addr, with_addr, expose_provenance, with_exposed_provenance, atomics,
+fence) are target-independent in the semantics; the v1 subset still rejects
+them (§6) because the bytecode ISA has no encodings for them.
 
 Consequences of `pointer_size = bits32` (`rattle: Target.antt` module `_`):
 `unsigned_word = u32`, `signed_word = i32`, `word_bytes = 4`; `Ty::Usize` and
@@ -101,24 +108,32 @@ Consequences of `pointer_size = bits32` (`rattle: Target.antt` module `_`):
 | 2 | `Store(Place, Operand)` | KEEP | push operand; `STORE place_enc`. |
 | 3 | `Vector(Local, VectorOp)` | REJECT | `Vectors` — NEAR wasm has no SIMD; no `TYPES` Vector kind. |
 | 4 | `Bulk(Local, BulkOp, List<Operand>)` | REJECT | `Bulk` — post-v1 reserved `0x09xx`, gas not settled. |
-| 5 | `Call(Local, FunctionRef, List<Operand>)` | KEEP | direct `FunctionRef::Function` only (`CALL fn_index`); `Method`/`Indirect`/`IndirectC` rejected at the `FunctionRef` table. |
+| 5 | `Call(Local, FunctionRef, List<Operand>)` | KEEP | direct `FunctionRef::Function` only (`CALL fn_index`); `Method`/`Indirect`/`IndirectC` rejected at the `FunctionRef` table. Host syscalls enter through the `Intrinsic::SystemCall` allowlist (§6.9), not bodyless imports. |
 | 6 | `ReadConstant(Local, GenericArg, ItemId, u32)` | REJECT | `WitnessConstant` — trait-constant read through a witness; no table. |
 | 7 | `WithStorage(Local, Ty, Body)` | KEEP | `ALLOC_STORAGE ty, local`; body; `FREE_STORAGE` (frees also before any `Exit` leaving the body). |
 | 8 | `WithWitness(Operand, ItemId, List<Term>, List<Ty>, Body)` | REJECT | `Witness` — witness table opening; specializer must remove it. |
 | 9 | `Cond(Operand, Body, Body)` | KEEP | push test; `JUMP_IF_ZERO L_else`; then; `JUMP L_end`; else. |
-| 10 | `Switch(Operand, List<Arm>, Body)` | KEEP | `SWITCH` with canonical `u64` keys; keys with high 128-bit parts rejected (`switch_key_bits` 64). |
+| 10 | `Switch(Operand, List<Arm>, Body)` | KEEP | `SWITCH` with canonical `u64` keys narrowed to the scrutinee type's width; signed keys accept zero- or sign-extended Rattle encodings, invalid high parts rejected (`switch_key_bits`). |
 | 11 | `Block(Body)` | KEEP | body inline; `Exit` targets offset just after it. |
 | 12 | `Loop(Body)` | KEEP | `L_loop: body; JUMP L_loop` (fallthrough repeats, `frame.rt finish_body`). |
 | 13 | `Exit(u32)` | KEEP | resolve depth-th enclosing `Block`/`Loop`; free crossed `WithStorage`s; `EXIT target`. `depth` must be < enclosing block/loop scope count (`frame.rt exit_target`). |
 | 14 | `Return(Operand)` | KEEP | push operand; `RETURN`. |
-| 15 | `Label(u32)` | KEEP | `LABEL id` (no-op marker; id informational). |
+| 15 | `Label(u32)` | KEEP | label point only; lowerer resolves to raw offsets and emits no `LABEL` instruction. |
 | 16 | `Abort(AbortKind)` | KEEP | `ABORT kind` byte; all five `AbortKind`s kept (§11). |
 | 17 | `Unreachable` | KEEP | `UNREACHABLE` → trap 205. |
 
-`Arm { keys: List<u128>, body: Body }` (`body.rt`): kept as part of `Switch`;
-`keys` canonicalised to `u64`; a key with `key > u64::MAX` is rejected
+`Arm { keys: List<u128>, body: Body }` (`body.rt`): kept as part of `Switch`.
+The gate resolves the scrutinee type from the test operand (a local's declared
+`Ty`, or a scalar constant's `Ty`) and canonicalises each key to one 64-bit slot:
+for an unsigned type of width `N`, accept `key < 2^N`; for a signed type of
+width `N`, accept the low-`N`-bit value zero-extended, sign-extended to 64 bits
+(Rattle's `u64::MAX` encoding), or sign-extended to 128 bits (`u128::MAX` for
+`-1`), and emit its canonical zero-extended `u64` slot (e.g. `-1i32` becomes
+`0x0000_0000_FFFF_FFFF`). Any other value (for example `1u128 << 64`, or a
+narrow key with garbage high bits) is rejected
 (`LowerError::LimitExceeded { what: "switch_key_bits", found: 128, max: 64 }`,
-matching `bytecode-v1.md` §5.1).
+matching `bytecode-v1.md` §5.1); raw 64-bit `SWITCH` equality then matches the
+canonical scrutinee slot.
 
 ---
 
@@ -127,13 +142,13 @@ matching `bytecode-v1.md` §5.1).
 | # | Rvalue | v1 | Reason |
 |---|---|---|---|
 | 1 | `Operand(Operand)` | KEEP | `GET_LOCAL` or `PUSH_CONST` (§5). |
-| 2 | `Unary(UnaryOp, Ty, Operand)` | KEEP | integer unary only (§7); float `UnaryOp`s rejected. |
-| 3 | `Binary(BinaryOp, Ty, Operand, Operand)` | KEEP | integer binary only (§8); non-mode ops require `Mode::Strict`. |
+| 2 | `Unary(UnaryOp, Ty, Operand)` | KEEP | integer unary plus `Not` on `Bool` (§6.3); float `UnaryOp`s rejected. |
+| 3 | `Binary(BinaryOp, Ty, Operand, Operand)` | KEEP | integer binary, boolean bitwise/Eq/Ne and reference Eq/Ne (§6.4); non-mode ops require `Mode::Strict`. |
 | 4 | `MulAdd(Mode, Ty, Operand, Operand, Operand)` | REJECT | `Floats` — float-only fused multiply-add; no encoding. |
-| 5 | `Cast(Ty, Ty, Operand)` | KEEP | `CAST from_ty, to_ty`; both types `Int`-like (`Int`/`Usize`/`Isize`), else `NonIntCast`. |
-| 6 | `TruncatingCast(Ty, Ty, Operand)` | KEEP | `TRUNCATING_CAST`; int-like only. |
-| 7 | `SaturatingCast(Ty, Ty, Operand)` | KEEP | `SATURATING_CAST`; int-like only. |
-| 8 | `BitCast(Ty, Ty, Operand)` | KEEP | `BIT_CAST`; int-like and equal size, else `NonIntCast`. |
+| 5 | `Cast(Ty, Ty, Operand)` | KEEP | `CAST from_ty, to_ty`; int-like→int-like or `Bool`→int-like; ref-like↔ref-like is a no-op lowered to `BIT_CAST`; else `NonIntCast`. |
+| 6 | `TruncatingCast(Ty, Ty, Operand)` | KEEP | `TRUNCATING_CAST`; int-like→int-like or `Bool`→int-like; ref-like↔ref-like no-op `BIT_CAST`. |
+| 7 | `SaturatingCast(Ty, Ty, Operand)` | KEEP | `SATURATING_CAST`; int-like→int-like or `Bool`→int-like; ref-like↔ref-like no-op `BIT_CAST`. |
+| 8 | `BitCast(Ty, Ty, Operand)` | KEEP | `BIT_CAST`; int-like with equal size or ref-like↔ref-like no-op (`RawPointer`/`NonNull` both `Ref`, 4 bytes); else `NonIntCast`. |
 | 9 | `RoundingCast(Mode, Ty, Ty, Operand)` | REJECT | `Floats` — float rounding cast. |
 | 10 | `ChooseBits(Format, Operand)` | REJECT | `Floats` — `Format` is `Binary32`/`Binary64`. |
 | 11 | `Construct(Ty, u32 variant, List<Operand> fields)` | KEEP | push fields in order; `CONSTRUCT ty, variant`. |
@@ -153,7 +168,7 @@ matching `bytecode-v1.md` §5.1).
 | 25 | `TablePointer(TermIndex)` | REJECT | `TablePointer` — witness table pointer. |
 | 26 | `StaticPointer(ItemId)` | KEEP | `PUSH_STATIC static_index` (ItemId → `STATICS` entry). |
 | 27 | `ThreadLocalPointer(ItemId)` | REJECT | `ThreadLocal` — `has_thread_locals = false`. |
-| 28 | `Intrinsic(Intrinsic, List<Operand>)` | KEEP | only `Intrinsic::SystemCall(b"report")` (§9); every other intrinsic rejects. |
+| 28 | `Intrinsic(Intrinsic, List<Operand>)` | KEEP | only `Intrinsic::SystemCall(name)` for a name in the §6.9 allowlist (with the documented operand arity); every other intrinsic rejects. |
 
 Kept rvalues: **18**. Rejected: **10** (4, 9, 10, 19, 20, 22, 23, 24, 25, 27).
 
@@ -166,7 +181,7 @@ Kept rvalues: **18**. Rejected: **10** (4, 9, 10, 19, 20, 22, 23, 24, 25, 27).
 | Variant | v1 | Reason |
 |---|---|---|
 | `Copy(Local)` | KEEP | `OperandRef` tag 0, `u32` local; index < `local_count` (else `Malformed`). |
-| `Constant(Ty, u64)` | KEEP | `OperandRef` tag 1 → scalar `CONSTS` entry `(TYPES index, value)`; type must be scalar (`Unit`/`Bool`/`Int`/`Ref`). |
+| `Constant(Ty, u64)` | KEEP | `OperandRef` tag 1 → scalar `CONSTS` entry `(TYPES index, value)`; type must be scalar (`Unit`/`Bool`/`Int`/`Ref`) with canonical bits (§8). A quick-specialized non-scalar constant (small aggregate/enum literal) is first spilled by the lowerer into an anonymous `STATICS` entry or synthetic local because `OperandRef` has no aggregate-constant encoding; an unnormalised non-scalar `Constant` rejects `InvalidConstant`. |
 | `WideConstant(Ty, u128)` | REJECT | `Int128` — no encoding (`bytecode-v1.md` §2). |
 
 ### 5.2 `Place` (`rvalue.rt`) — one form
@@ -189,7 +204,7 @@ resolves `Field`/`Element`/`Further` from `TYPES` (`bytecode-v1.md` §6.1).
 
 | Variant | v1 | Reason |
 |---|---|---|
-| `Known(TermIndex)` | KEEP | the only allowed form; must resolve to a concrete term (§10). |
+| `Known(TermIndex)` | KEEP | the only allowed form; the gate resolves it contextually through the enclosing `Generics` to a concrete non-witness v1 term; an unresolved/parameter/out-of-range index rejects `GenericNotEliminated` (§10). |
 | `FromTable(Operand)` | REJECT | `TableGenericArg` — witness-table derived. |
 | `TablePart(Operand, u32)` | REJECT | `TableGenericArg` — as above. |
 
@@ -224,8 +239,8 @@ REJECT `Floats` (appear only in `UnaryOp::ToWhole`, which is rejected).
 
 | Variant | v1 | Reason / bytecode |
 |---|---|---|
-| `Neg` | KEEP | `UNARY_NEG ty`; strict, `MIN` traps 207. |
-| `Not` | KEEP | `UNARY_NOT ty`; `!(bits)` masked to width. |
+| `Neg` | KEEP | `UNARY_NEG ty`; strict. **Unsigned is accepted**: `-0 == 0`, any `x > 0` traps `Overflow` 207. Signed `MIN` traps 207. `Neg` carries no MIR `Mode`; lowering emits mode byte 0 (`Strict`). |
+| `Not` | KEEP | `UNARY_NOT ty`; `!(bits)` masked to width; on `Bool`, `1 - b`. |
 | `Abs(Mode)` | KEEP | `UNARY_ABS ty, mode`; **signed** types only (unsigned → `OperatorOnUnsupportedTy`); mode 0..=2. |
 | `LeadingZeros` | KEEP | `UNARY_LEADING_ZEROS ty`. |
 | `TrailingZeros` | KEEP | `UNARY_TRAILING_ZEROS ty`. |
@@ -257,8 +272,8 @@ Kept: **8**; rejected: **4**.
 | `BitOr` | KEEP | `BINARY_BIT_OR`; mode byte 0. |
 | `BitXor` | KEEP | `BINARY_BIT_XOR`; mode byte 0. |
 | `BitNand` | KEEP | `BINARY_BIT_NAND`; `!(a & b)` masked; mode byte 0. |
-| `Shl(Mode)` | KEEP | `BINARY_SHL`; strict out-of-range → 208. |
-| `Shr(Mode)` | KEEP | `BINARY_SHR`; arithmetic if signed, logical if unsigned. |
+| `Shl(Mode)` | KEEP | `BINARY_SHL`; `Strict`/`Wrapping` only (**`Saturating` rejects `OperatorModeNotAllowed`**); strict out-of-range → 208. |
+| `Shr(Mode)` | KEEP | `BINARY_SHR`; `Strict`/`Wrapping` only (**`Saturating` rejects `OperatorModeNotAllowed`**); arithmetic if signed, logical if unsigned. |
 | `RotateLeft` | KEEP | `BINARY_ROTATE_LEFT`; amount `(b & (N-1))`; mode byte 0. |
 | `RotateRight` | KEEP | `BINARY_ROTATE_RIGHT`; mode byte 0. |
 | `BitDeposit` | KEEP | `BINARY_BIT_DEPOSIT`; `deposited` (`bits.rt`); mode byte 0. |
@@ -272,11 +287,18 @@ Kept: **8**; rejected: **4**.
 | `Ge` | KEEP | `BINARY_GE` → bool. |
 | `ThreeWay` | KEEP | `BINARY_THREE_WAY` → `i8` slot 0xFF/0x00/0x01 (`operators.rt three_way`). |
 
-Kept: **25**; rejected: **3**. All kept binary operators are **integer-only**:
-the operand type must be `Ty::Int`(≤64), `Ty::Usize` or `Ty::Isize`; `Bool`,
-`RawPointer`, `NonNull` and `Ty::Term` operands reject
-(`OperatorOnUnsupportedTy`). `bool_binary` forms of `operators.rt` are
-therefore out of v1, as bytecode-v1 §7 already records.
+Kept: **25**; rejected: **3**. All arithmetic, bitwise, shift, rotate,
+bit-deposit/extract, carryless and `ThreeWay` operators require an integer-like
+operand type (`Ty::Int` ≤ 64, `Ty::Usize`, `Ty::Isize`), after contextual
+resolution of a `Ty::Term`. `Bool` operands are accepted only for `BitAnd`,
+`BitOr`, `BitXor`, `BitNand`, `Eq`, `Ne` (mode `Strict`, results canonical
+`bool`), covering the eager `bool_binary` forms of `operators.rt`; other
+`Bool` operators reject `OperatorOnUnsupportedTy`. `RawPointer`/`NonNull`
+operands are accepted only for `Eq`/`Ne` (lowered to `PTR_EQ`/`PTR_NE`, raw
+`u32` pointer-slot equality without provenance); other reference operators
+reject `OperatorOnUnsupportedTy`. `Shl`/`Shr` reject `Mode::Saturating` with
+`OperatorModeNotAllowed`; bytecode-v1 defines only `Strict` and `Wrapping`
+shift semantics.
 
 ### 6.5 `WideOp` — 5 variants
 
@@ -326,23 +348,54 @@ atomic intrinsic is on the allowlist.
 | `Spawn` | REJECT | `Threads`. |
 | `Wait` | REJECT | `Threads`. |
 | `Wake` | REJECT | `Threads`. |
-| `SystemCall(SystemCall)` | KEEP iff `name == b"report"` | `SystemCallIntrinsic` for any other name; see §6.9. |
+| `SystemCall(SystemCall)` | KEEP iff `name` is in the §6.9 host-ABI allowlist | `SystemCallIntrinsic` for any other name; see §6.9. |
 | `RemapPages` | REJECT | `MemoryMapping`. |
 
-### 6.9 `SystemCall` — the only kept intrinsic
+### 6.9 `SystemCall` — the closed host-ABI allowlist
 
 `SystemCall` carries an ASCII name (`rattle: operator.rt SystemCall::name`;
-`SystemCall::write` writes it as counted bytes). The name allowlist is exactly
-`b"report"` (`Target.antt`: `is_report name = elim (compare "report" name) [...]`;
-`has_intrinsic (system_call name) = target.has_system_calls || is_report name`,
-and `has_system_calls = false`). `report` is a two-operand system call
-`(text pointer, size)` in the reference interpreter
-(`rattle: compiler/interpreter/src/machine/platform.rt`: `(b"report", [text, size])`).
+`SystemCall::write` writes it as counted bytes). `Target.antt` supplies
+`has_intrinsic (system_call name) = target.has_system_calls || is_report name`;
+the v1 target sets `has_system_calls = true` (§2) and the gate applies a fixed
+allowlist instead of accepting arbitrary target names. The allowlist is exactly:
 
-`Intrinsic::SystemCall(b"report")` is the **only** intrinsic kept; it is the
-only host observation channel in v1. Lowering: `SYSCALL 6` (`EMIT_LOG`, arity 4
-`(topics_ptr, topics_len, data_ptr, data_len)`, `vm_spec::syscalls::v1`) with
-empty topics and `(pointer, size)` as the data pair — see `lowering.md` §7.11.
+| Name | MIR operands | Lowering | Syscall (arity) |
+|---|---|---|---|
+| `report` | `(text_ptr, size)` | `EMIT_LOG` with an empty topics blob (4-byte LE zero `topic_count`) and `(text_ptr, size)` as the data pair | `EMIT_LOG` (6), arity 4 |
+| `rattle_gas_left` | `()` | `SYSCALL GAS_LEFT` | `GAS_LEFT` (1), arity 0 |
+| `rattle_read_context` | `(field_mask, out_ptr, out_len)` | `SYSCALL READ_CONTEXT` | `READ_CONTEXT` (2), arity 3 |
+| `rattle_storage_read` | `(key_ptr, key_len, out_ptr, out_len)` | `SYSCALL STORAGE_READ` | `STORAGE_READ` (3), arity 4 |
+| `rattle_storage_write` | `(key_ptr, key_len, val_ptr, val_len)` | `SYSCALL STORAGE_WRITE` | `STORAGE_WRITE` (4), arity 4 |
+| `rattle_storage_scan_range` | `(prefix_ptr, prefix_len, out_ptr, out_len)` | `SYSCALL STORAGE_SCAN_RANGE` | `STORAGE_SCAN_RANGE` (5), arity 4 |
+| `rattle_emit_log` | `(topics_ptr, topics_len, data_ptr, data_len)` | `SYSCALL EMIT_LOG` | `EMIT_LOG` (6), arity 4 |
+| `rattle_storage_remove` | `(key_ptr, key_len)` | `SYSCALL STORAGE_REMOVE` | `STORAGE_REMOVE` (7), arity 2 |
+
+`report` is the legacy Rattle two-operand log call (`is_report` on every
+target); `rattle_emit_log` is the v1 form that makes `EMIT_LOG`'s priced topic
+channel reachable from MIR. `rattle_gas_left` is a pure read of `GasMeter`;
+`READ_CONTEXT` and `STORAGE_READ`/`STORAGE_SCAN_RANGE` fill their declared
+output buffers; `STORAGE_WRITE`/`STORAGE_REMOVE` read their input buffers. The
+operand list must have exactly the arity in the table (wrong arity is rejected
+`Malformed`); every operand must pass the ordinary `Operand` gate, and lowering
+emits the corresponding `SYSCALL` with the VM stack arity from
+`vm_spec::syscalls::v1`.
+
+**Raw-pointer outputs and provenance.** This choice relies on Rattle's
+operational semantics for `Intrinsic::SystemCall`: the system-call exchange
+fills the guest buffers named by its pointer operands as part of the host-call
+transition. The VM does the same through `vm-syscalls` after validating every
+buffer's region/permission/bounds. The pointers are passed to the host syscall
+only — never cast to integers or re-derived — so the v1 ban on
+`ExposeProvenance`/`Addr`/`WithAddr` (§6.8) is preserved. Confirming this against
+the pinned Rattle checkout is a Q6 obligation (§10) before enabling lowering.
+
+**Host-limit traps.** Rattle MIR's `report` on a valid readable slice does not
+itself fault for a length above `max_log_bytes_per_call` (64 KiB) and makes no
+UTF-8 promise on the bytes. The VM adapter frames arbitrary bytes as canonical
+UTF-8-safe text and returns `BadSyscallArgument` (501) when the log cap is
+exceeded, while host failures return 5xx/6xx. Those host-limit statuses are
+explicit `AllowedVmEscape` entries (`trust-model.md` §4.1,
+`verification-plan.md` T5), not MIR faults.
 
 ### 6.10 Vector-only enums (rejected wholesale)
 
@@ -390,11 +443,11 @@ Kept: **8**; rejected: **2**. `MAX_INT_WIDTH_BITS_V1 = 64`. `ArithType` in
 | `Usize` | KEEP | | `Int`, unsigned, size 4, align 4 (`pointer_size = bits32`) |
 | `Isize` | KEEP | | `Int`, signed, size 4, align 4 |
 | `RawPointer` | KEEP | | `Ref`, size 4, align 4 |
-| `NonNull` | KEEP | | `Ref`, size 4, align 4 (zero scalar constants currently pass the gate; NonNull validity remains a typing/validation obligation) |
+| `NonNull` | KEEP | | `Ref`, size 4, align 4. Scalar constants are rejected: zero is `InvalidConstant`, non-zero is `RelocatableStatic`. Validity (non-null) is a MIR typing/proof obligation at runtime (`Ref` cannot distinguish `NonNull`). |
 | `Int(IntTy)` | KEEP iff `IntTy` kept | `Int128` for `U128`/`I128`; rest kept | `Int` |
 | `Float(Format)` | REJECT | `Floats` | — |
 | `MaybeNan(Format)` | REJECT | `Floats` | — |
-| `Term(TermIndex)` | REJECT | `GenericNotEliminated` | must be resolved by the specializer (concrete `Ty`) |
+| `Term(TermIndex)` | KEEP iff it resolves contextually | `GenericNotEliminated` if unresolved/parameter/out-of-range/witness | resolved through the enclosing `Generics` to a concrete term before `gate_ty` (§10) |
 
 Kept: **7** of 10 variants, and 8 of 10 `IntTy` values.
 
@@ -406,9 +459,9 @@ Kept: **7** of 10 variants, and 8 of 10 `IntTy` values.
 | `FixedArray(Ty, u64)` | KEEP | concrete array type; gate the element `Ty`. |
 | `FixedSimd(Ty, u32)` | REJECT | `Vectors`. |
 | `MaybeUninit(Ty)` | REJECT | `UnsupportedType` — `TYPES` has no MaybeUninit kind; layout is the inner layout but validity/any-bytes semantics are not modelled in v1. |
-| `Named(ItemId, List<TermIndex>)` | KEEP | concrete nominal type; its `TypeDefinition` provides the layout; arguments must resolve to concrete terms. |
-| `Const(u64)` | KEEP | used by `ConstValue` and `FixedArray` lengths. |
-| `Array(TermIndex, TermIndex)` | KEEP | array type with term element/length; both indices must resolve to concrete terms. |
+| `Named(ItemId, List<TermIndex>)` | KEEP | concrete nominal type; its `TypeDefinition` provides the layout; each argument resolves contextually to a concrete v1 term. |
+| `Const(u64)` | KEEP | used by `ConstValue` and `FixedArray`/`Array` lengths. |
+| `Array(TermIndex, TermIndex)` | KEEP | array type with term element/length; the element index resolves to a concrete type term and the length index to `Term::Const`; otherwise `GenericNotEliminated`. |
 | `Simd(TermIndex, TermIndex)` | REJECT | `Vectors`. |
 | `Impl(ItemId, List<TermIndex>)` | REJECT | `Witness` — trait witness as a type. |
 | `Part(TermIndex, u32)` | REJECT | `Witness` — associated type of a witness. |
@@ -418,29 +471,39 @@ Kept: **5**; rejected: **6**.
 
 ### 7.5 Layout-representability gate (Rattle layout → `TYPES`)
 
-`TYPES` (frozen in `bytecode-v1.md` §3.4, `vm-spec::bytecode::TypeKind`) can
-express: `Unit`, `Bool`, `Int` (1/2/4/8 bytes), `Ref`, `Record`, `Enum`
-(`tag_offset`, `tag_size ∈ {1,2,4}`, per-variant `discriminant` + fields) and
-fixed `Array`. Rattle's layout rules
+`TYPES` (bytecode-v1 §3.4, `vm-spec::bytecode::TypeKind`) can express:
+`Unit`, `Bool`, `Int` (1/2/4/8 bytes), `Ref`, `Record`, `Enum` (`tag_offset`,
+`tag_size ∈ {0,1,2,4,8}`, per-variant `u64 discriminant` + fields) and fixed
+`Array`. Rattle's layout rules
 (`rattle: logic/semantics/language/src/Layout/Rules.antt`) additionally produce:
 
-- enum tags wider than 4 bytes — the default `tag_size` widens a narrow tag to
-  the first field's alignment up to 8
-  (`tag_size = max(narrowest, min(room, 8))`, `Rules.antt`), and `repr.tag`
-  can force `width ty / 8` up to 8; and
+- enum tags up to 8 bytes — the default `tag_size` widens a narrow tag to the
+  first field's alignment up to 8 (`tag_size = max(narrowest, min(room, 8))`,
+  `Rules.antt`), and `repr.tag` can force `width ty / 8` up to 8. **Supported:**
+  `tag_size = 8` with a 64-bit discriminant (e.g. `Option<u64>`,
+  `Result<u64, E>` under default rules);
+- zero-byte tags — a single-inhabited enum (`present(cases).len() <= 1`,
+  `with_no_tag`) has no tag bytes. The lowerer encodes a one-variant no-tag
+  enum as a `Record` (variant 0), and a zero-variant uninhabited type as an
+  `Enum` with `tag_size = 0`, `variant_count = 0`, `size = 0`, `align = 1`.
+  `TYPES` `Enum` also permits `tag_size = 0` with one variant and discriminant
+  `0` as the canonical tagless representation;
 - **niche-tagged enums** — `with_tag_in_niche` leaves the host variant
   **untagged** (`untagged = some host.index`, `tag_of host = none`); `TYPES`
-  `Enum` has no untagged flag or way to derive the host variant from the tag
-  bytes; and
+  `Enum` has no untagged flag or niche range, so multi-variant niche plans
+  (e.g. `Option<&T>`, `Option<NonNull<T>>`, `Option<bool>`) remain rejected
+  `LayoutNotRepresentable` until a future version adds niche encoding; and
 - alignments other than 1/2/4/8 (`repr.align` is arbitrary in `is_supported`).
 
 The lowerer therefore rejects (`RejectionReason::LayoutNotRepresentable`, see
-`lowering.md` §5.5) any type whose Rattle arrangement has `untagged != none`,
-`tag_size ∉ {1,2,4}`, or `align ∉ {1,2,4,8}`. A multi-variant type where
-`present(cases)` leaves at most one variant (`with_no_tag`) is rejected as an
-enum too unless it has exactly one declared variant (then it is a `Record`).
-Sizes and alignments are still taken from Rattle's layout, so `SizeOf`/`AlignOf`
-remain faithful.
+`lowering.md` §5.5) any enum whose chosen plan is `with_tag_in_niche`
+(`untagged != none`), whose `tag_size ∉ {0,1,2,4,8}`, or whose
+`align ∉ {1,2,4,8}`. A multi-variant type where `present(cases)` leaves at most
+one variant is rejected unless it has exactly one declared variant (then it is
+a `Record`). Sizes and alignments are still taken from Rattle's layout, so
+`SizeOf`/`AlignOf` remain faithful. The `TYPES` encoder/validator implement
+`tag_size = 0/8` and `u64` discriminants; the Rattle plan resolver is stage S4
+of `lowering.md` and still `todo!`.
 
 ---
 
@@ -451,17 +514,28 @@ remain faithful.
 
 | Variant | v1 | Reason |
 |---|---|---|
-| `Scalar(Ty, u128)` | KEEP iff bits ≤ 64 and Ty is scalar | wider bits → `Int128`; non-zero `RawPointer`/`NonNull` bits → `RelocatableStatic` (a target address, not a guest address); `Float`/`MaybeNan` → `Floats`. |
-| `Aggregate(Ty, u32 variant, Constants fields)` | KEEP | encode recursively into the static's bytes using the layout (`CONSTRUCT`-like placement, tag written for enums). |
+| `Scalar(Ty, u128)` | KEEP iff Ty is scalar and bits are canonical | `Unit`→0, `Bool`→0/1, `Int`/`Usize`/`Isize` width `N` → `bits < 2^N`; `RawPointer`→0 only; non-zero pointer → `RelocatableStatic`; zero `NonNull` or any non-scalar `Ty` or non-canonical upper bits → `InvalidConstant`; `Float`/`MaybeNan` → `Floats`; wider than 64 bits → `Int128`. |
+| `Aggregate(Ty, u32 variant, Constants fields)` | KEEP | encode recursively into the static's bytes using the layout (`CONSTRUCT`-like placement, tag written for enums); recursive encoded size ≤ `max_bytecode_bytes`. |
 | `Function(ItemId, List<TermIndex>)` | REJECT | `FunctionPointer`. |
 | `Table(TermIndex)` | REJECT | `TablePointer`. |
 | `Static(ItemId, u64 offset)` | REJECT | `RelocatableStatic` — a pointer into another static needs a relocation; `STATICS` has none in v1. |
-| `Repeat(Ty, u64 count, Repeated element)` | KEEP | repeat the element's encoded bytes `count` times (arrays). |
+| `Repeat(Ty, u64 count, Repeated element)` | KEEP iff size fits | repeat the element's encoded bytes `count` times; `elem_bytes.checked_mul(count) ≤ max_bytecode_bytes` recursively (nested `Repeat`/`Aggregate` included), else `LimitExceeded`. |
 
 `writable: bool` on `Static`: `true` → REJECT `WritableStatic` (v1 statics are
 read-only; `STATICS` is copied into `ReadOnly`, writes trap `AccessViolation`
 304, `bytecode-v1.md` §3.6). `Static.terms` must be concrete terms (gate as
 `Term`).
+
+`Constant::Scalar` enforces canonical bit bounds of the scalar's width rather
+than only `bits <= u64::MAX`; non-canonical upper bits, `Bool > 1`, `Unit != 0`
+and zero `NonNull` reject `InvalidConstant`. `ConstValue` resolves a
+`Term::Const(n)` and canonicalises it for the destination local's `Ty`: a
+narrow signed const carrying sign-extension bits is narrowed to its width
+before entering `CONSTS` (so `vm-validate` does not see `BadConstPool` 111 for
+valid specialized MIR); an impossible value rejects `InvalidConstant`.
+`Constant::Repeat`/`Aggregate` check their encoded byte size recursively with
+checked arithmetic against `max_bytecode_bytes` before materialisation so a
+malicious `.rtb` cannot OOM the lowering host.
 
 ---
 
@@ -471,7 +545,7 @@ read-only; `STATICS` is copied into `ReadOnly`, writes trap `AccessViolation`
 
 | Variant | v1 | Reason |
 |---|---|---|
-| `Type(TypeDefinition)` | KEEP | layout source; gate variant `Ty`s, `generics.terms`, representability (§7.5). `repr.valid` is tolerated and ignored (no VM-constructible invalid values; no untrusted bytes enter aggregates). |
+| `Type(TypeDefinition)` | KEEP | layout source; gate variant `Ty`s, `generics.terms`, representability (§7.5). `repr.valid` is tolerated and ignored by the VM encoding: it is a proof-side invariant for attested `VerifiedSource` MIR, not a runtime check. For `Unproven` bytecode the VM provides memory-region isolation only; host syscalls (`STORAGE_READ`/`READ_CONTEXT`/`STORAGE_SCAN_RANGE`) can write arbitrary bytes into guest buffers, so a raw-pointer read interpreted as `Bool`/`NonNull`/a `repr.valid`-restricted type is not validated by the VM. The gate rejects invalid scalar constants (`Bool > 1`, zero `NonNull`) and `LOAD` of `Bool` traps `InvalidOperand` (209) on a byte `> 1`; other high-level validity invariants remain MIR proof obligations. |
 | `Impl(Impl)` | IGNORED | witness tables have no runtime data in v1; the declaration itself is not lowered, and any *use* of a witness (`WithWitness`, `Method`, `ReadConstant`, `TablePointer`, `GenericArg::FromTable/TablePart`, `Term::{Impl,Part,Apply}`) is rejected where it occurs. |
 | `ThreadLocal(ThreadLocal)` | REJECT | `ThreadLocal` — `has_thread_locals = false`. |
 | `Static(Static)` | KEEP iff read-only and initializer allowed | see §8. |
@@ -496,14 +570,20 @@ everything that *creates* tables.
 
 ### 9.4 Function shape (`item.rt`)
 
-`Function { generics, parameters, result, variables, entry, body }`:
-parameters and variables are all gated `Ty`; `local_count = parameters.len() +
+`Function { generics, parameters, result, variables, entry, body }`: every
+lowered `Function` has a body and `Entry::Start`; v1 has no bodyless extern
+host imports because host syscalls enter through the `Intrinsic::SystemCall`
+allowlist (§6.9). Parameters, result and variables are gated `Ty` after
+contextual generic resolution. `local_count = parameters.len() +
 variables.len()` must be ≤ `MAX_LOCALS_V1` (4096,
-`ResourceLimits::max_locals_per_function`). Generics must be eliminated or
-resolvable: every `generics.terms` entry is gated (§7.4), every generic
-argument is `Known`. `ConstValue` resolves through the function's terms (§10);
-`Ty::Term` currently always rejects. Concrete-type resolution before the gate
-is planned, not implemented.
+`ResourceLimits::max_locals_per_function`). Generics must be concrete: every
+`generics.terms` entry is gated/resolved (§7.4, §10), every
+`GenericArg::Known(index)` resolves through the enclosing `Generics` to a
+concrete non-witness v1 term, and `Ty::Term(index)` resolves to a concrete term
+before `gate_ty` (an index below `parameter_count`, an out-of-range index, or a
+witness/`Impl`/`Part`/`Apply` term rejects `GenericNotEliminated`).
+`ConstValue(index)` resolves through `Generics::constant_of` to `Term::Const(n)`
+and is canonicalised for the destination local's `Ty` (§8).
 
 ---
 
@@ -521,23 +601,44 @@ before lowering costs no soundness.
 The gate requires:
 
 - every `GenericArg` is `Known(TermIndex)` (`FromTable`/`TablePart` rejected
-  `TableGenericArg`);
+  `TableGenericArg`), and the index resolves contextually through the enclosing
+  `Generics` to a concrete non-witness v1 term; a parameter index, out-of-range
+  index or unresolved reference rejects `GenericNotEliminated`;
 - no `WithWitness`, `ReadConstant`, `Method`, `Indirect`, `IndirectC`,
   `TablePointer`, `FunctionPointer`, `CFunctionPointer`, `ThreadLocalPointer`,
   `SizeFrom`, `AlignFrom`, `IsSame`;
-- every `Ty::Term(i)` currently rejects `GenericNotEliminated`, even when
-  the function's `Generics` contains a concrete `Term::Type`. A planned
-  resolution pass must replace it with a concrete type **before** `gate_ty`;
-  conditional acceptance is not implemented (`check.rs::gate_function`,
-  `mir.rs::tests`);
+- every `Ty::Term(i)` is resolved contextually through the function's
+  `Generics` before `gate_ty`: `Term::Type(ty)` yields that concrete scalar type
+  (recursively), `Term::Named`/`FixedArray`/`Array` must resolve to concrete v1
+  terms, and a parameter index, out-of-range reference, cycle or witness term
+  rejects `GenericNotEliminated`. Resolution is bounded (`MAX_TERM_DEPTH`) and
+  checked in `check.rs::gate_function` / `gate_term_at`;
 - every `ConstValue(i)` resolves through `Generics::constant_of`
   (`rattle: compiler/mir/src/generics.rt`) to `Term::Const(n)` — otherwise
-  reject `GenericNotEliminated`;
+  reject `GenericNotEliminated` — and `n` is canonicalised for the destination
+  local's type (§8);
 - a generic function that the specializer left shared (the README names
   "a function with [an unaligned load naming a part] stays shared", `dyn`/
   function-pointer code, and fuel-exhausted functions) still has its concrete
-  terms in its own `Generics` if specialized; unresolved `Known` terms must
-  be rejected, but contextual resolution is still pending in the current gate. A post-v1 runtime-generic interpreter is out of scope.
+  terms in its own `Generics` if specialized; unresolved `Known`/`Ty::Term`
+  entries are rejected by the contextual resolution above. A post-v1
+  runtime-generic interpreter is out of scope.
+
+**Driver wiring.** `quick-specialize` lives in
+`rattle: compiler/backend/passes/quick-specialize/`, not in the frontend
+`rattle bodies` dump path. The lowering driver must invoke it explicitly under
+`BuildTarget::RattleVmV1` (32-bit layout) and write the specialized `.rtb`
+bodies for `rattle-mir-lower`; fuel-exhausted generic functions may remain
+shared and are rejected by the gate above rather than silently lowered.
+
+**To verify against the pinned Rattle commit (Q6).** The "proved specializer"
+claim is Rattle's README statement, not independently checked here. Confirm that
+`quick-specialize` exhaustively monomorphizes closed non-recursive generic call
+graphs (rather than bailing out heuristically), and whether AnTT checks MIR
+contract obligations on pre- or post-specialization MIR. The gate itself fails
+closed: leftover `WithWitness`/`ReadConstant`/`Method`/`TablePointer` and
+unresolved terms are rejected, so an incomplete specializer blocks lowering
+instead of lowering unverified generic MIR.
 
 Functions with zero generic arguments and zero generic terms trivially pass.
 
@@ -548,7 +649,9 @@ Functions with zero generic arguments and zero generic terms trivially pass.
 | Check | Value | Where |
 |---|---|---|
 | max integer width | 64 bits (`MAX_INT_WIDTH_BITS_V1`) | gate: `Operand::WideConstant`, `IntTy::{U128,I128}`, static scalar bits > `u64::MAX` → `Int128` |
-| `SWITCH` keys | ≤ `u64::MAX`; MIR `u128` keys with high parts rejected | gate: `LowerError::LimitExceeded { what: "switch_key_bits", found: 128, max: 64 }` |
+| `SWITCH` keys | canonicalised to scrutinee width; signed keys accept zero/sign-extended Rattle encodings; invalid high parts rejected | gate: `LowerError::LimitExceeded { what: "switch_key_bits", found: 128, max: 64 }` |
+| `Constant::Scalar` | canonical: `Unit` 0, `Bool` 0/1, `Int`/`Usize`/`Isize` `< 2^width`; zero `NonNull`/non-scalar rejected | gate (`InvalidConstant`); non-zero pointer `RelocatableStatic` |
+| `Constant::Repeat`/`Aggregate` | recursive encoded bytes ≤ `max_bytecode_bytes` (checked) | gate (`LimitExceeded`, `what: "static_bytes"`) |
 | locals per function | ≤ 4096 (`MAX_LOCALS_V1` = `ResourceLimits::max_locals_per_function`) | `validate_limits` |
 | functions | ≤ 4096 (`max_functions`) | `validate_limits` |
 | types (declared) | ≤ 65536 (`max_types`) | `validate_limits` |
@@ -557,9 +660,11 @@ Functions with zero generic arguments and zero generic terms trivially pass.
 | local index | `< local_count` | gate walk (`LowerError::Malformed`) |
 | `Exit(depth)` | `depth <` number of enclosing `Block`/`Loop` scopes | gate walk (`LowerError::Malformed`); `frame.rt exit_target` |
 | `Abs` | signed types only | gate walk (`OperatorOnUnsupportedTy`) |
+| `Neg` | integer-like, including unsigned (strict: only 0 negates) | gate walk; `Overflow` 207 otherwise |
+| shifts | `Shl`/`Shr` allow `Strict`/`Wrapping` only; `Saturating` rejected | gate walk & validator (`OperatorModeNotAllowed` / `BadOpcode`) |
 | non-mode operators | `Mode::Strict` only (mode byte 0) | gate walk (`OperatorModeNotAllowed`) |
-| casts | both sides `Int`/`Usize`/`Isize`; `BitCast` same size | gate walk (`NonIntCast`) |
-| binary/unary operand types | `Int`/`Usize`/`Isize` only | gate walk (`OperatorOnUnsupportedTy`) |
+| casts | int-like→int-like or `Bool`→int-like; ref-like↔ref-like no-op `BIT_CAST`; `BitCast` same size | gate walk (`NonIntCast`) |
+| binary/unary operand types | int-like for arithmetic; `Bool` bitwise/Eq/Ne; `RawPointer`/`NonNull` Eq/Ne only | gate walk (`OperatorOnUnsupportedTy`) |
 
 ---
 
@@ -572,12 +677,13 @@ do not establish every lowerer promise:
   (`SubsetInfoV1::validate`) — all nine extension flags zero.
 - `TYPES` entries use only the seven `TypeKind`s (no float/vector/128-bit kinds
   exist in the format); `Int` size ∈ {1,2,4,8} (so ≤ 64-bit);
-  `Record`/`Enum`/`Array` layouts well-formed; `Enum` `tag_size` ∈ {1,2,4}.
+  `Record`/`Enum`/`Array` layouts well-formed; `Enum` `tag_size` ∈ {0,1,2,4,8}
+  with `u64` discriminants (tagless single-variant/zero-variant rules enforced).
 - Every opcode is assigned (`0x00xx`–`0x08xx`; `0x09xx` and unassigned numbers
   invalid) — no vector/bulk/coroutine instruction can appear.
 - `CALL` takes a `u32` function index only: there is no encoding for
   `Method`/`Indirect`/`IndirectC`, no function-pointer or table-pointer operand.
-- `SYSCALL` IDs only 1..=6 (unassigned IDs reject `BadOpcode` 107 at
+- `SYSCALL` IDs only 1..=7 (unassigned IDs reject `BadOpcode` 107 at
   validation; `IllegalSyscall` 500 belongs to the runtime boundary).
 - `CONSTS` scalar-only and canonical (`Unit`→0, `Bool`→0/1, `Int` < 2^N,
   `Ref` ≤ `u32::MAX`).
@@ -604,8 +710,9 @@ The validator **cannot** re-check that the lowering preserved MIR semantics
 
 ## 13. Counts (from the enum bodies; kind-enum counts asserted in `gate.rs`)
 
-`Constant` is checked by `check.rs::gate_constant`; its count is not currently
-asserted by `gate.rs::source_counts_match_rattle`.
+`Constant` is checked by `check.rs::gate_constant`; its 6-variant count (and
+`Declaration`/`Entry` counts) are asserted by
+`gate.rs::source_counts_match_rattle`.
 
 | Enum | Variants | Kept in v1 |
 |---|---|---|
@@ -618,7 +725,7 @@ asserted by `gate.rs::source_counts_match_rattle`.
 | `Mode` | 4 | 3 |
 | `Rounding` | 5 | 0 |
 | `Ordering` | 2 | (type only; no atomic intrinsic kept) |
-| `Intrinsic` | 28 | 1 form (`SystemCall`), 1 name (`report`) |
+| `Intrinsic` | 28 | 1 form (`SystemCall`), §6.9 host-ABI name allowlist |
 | `IntTy` | 10 | 8 |
 | `Format` | 2 | 0 |
 | `Ty` | 10 | 7 (and 8/10 `IntTy`) |
@@ -638,45 +745,46 @@ asserted by `gate.rs::source_counts_match_rattle`.
 
 ## 14. Mismatches and decisions vs `CONVENTIONS.md` §5
 
-1. **`report` is not an `Intrinsic` variant.** There is no dedicated
-   `Intrinsic::Report` in `operator.rt`. It is `Intrinsic::SystemCall(name)`
-   with `name == b"report"` (`Target.antt is_report`). The allowlist therefore
-   has the form-check `IntrinsicKind::SystemCall` plus the name check
-   `accepts_system_call_name(name) == Ok` only for `b"report"`.
-2. **`Intrinsic` is missing from the §5 keep list but `report` is kept.** The
-   resolved rule: of `Rvalue::Intrinsic`, only `SystemCall("report")` is kept
-   (`RvalueKind::Intrinsic` is in `SUBSET_V1.rvalues`, its payload checked by
-   the intrinsic table and name check). `BlackBox` is rejected, per §5's
-   "default reject unless listed".
+1. **Host syscalls are `Intrinsic::SystemCall(name)`.** There is no dedicated
+   `Intrinsic::Report` in `operator.rt`. The v1 target sets
+   `has_system_calls = true`; the gate admits the closed §6.9 host-ABI
+   allowlist (`report` plus the host syscall intrinsics) and rejects every
+   other name with `SystemCallIntrinsic`.
+2. **`Intrinsic` is missing from the §5 keep list but the allowlist is kept.**
+   Of `Rvalue::Intrinsic`, only `IntrinsicKind::SystemCall` is kept; its payload
+   must be one of the §6.9 names and its operand count must match. `BlackBox` is
+   rejected, per §5's "default reject unless listed".
 3. **`WideOp` / `Intrinsic::Wide` / `Int128`.** §5 rejects 128-bit ints but does
    not name `WideOp`; all five `WideOp` variants and `Intrinsic::Wide` are
    rejected (`WideArithmetic`) because the bytecode has no two-result op and
    only 64-bit slots.
-4. **Casts are `Int`-only.** §5 keeps `Cast, TruncatingCast, SaturatingCast,
-   BitCast(int only)`; bytecode-v1 §7 says "casts are `Int`-only; Cast on
-   bool/pointer rejected". Implemented as `NonIntCast`; `Usize`/`Isize` count as
-   32-bit `Int`. `BitCast` additionally requires equal sizes.
-5. **Bool operators.** §5 keeps "ints i8..i64, u8..u64, bool" as types, but the
-   note in bytecode-v1 §7 makes `0x04xx` integer-only, so `BinaryOp` on `Bool`
-   is rejected `OperatorOnUnsupportedTy` (matches §5's "int only" qualifier on
-   `Unary`/`Binary`/`BitCast`). Comparisons that *produce* bool from ints are
-   kept.
+4. **Casts.** §5 keeps `Cast, TruncatingCast, SaturatingCast, BitCast`; v1
+   permits int-like↔int-like, `Bool`→int-like widening, and ref-like↔ref-like
+   no-op `BIT_CAST` (`RawPointer`/`NonNull`), rejecting any pointer↔int cast
+   `NonIntCast`. `Usize`/`Isize` count as 32-bit `Int`; `BitCast` requires equal
+   sizes.
+5. **Bool and reference operators.** §5 keeps `bool` and references; v1 keeps
+   `Not` on `Bool`, `BitAnd`/`BitOr`/`BitXor`/`BitNand`/`Eq`/`Ne` on `Bool`, and
+   `Eq`/`Ne` on `RawPointer`/`NonNull` (`PTR_EQ`/`PTR_NE`). Other operators on
+   `Bool`/references reject `OperatorOnUnsupportedTy`; comparisons producing
+   `bool` from ints remain kept.
 6. **Additionally rejected, not named in §5:** `OperatorModeNotAllowed` (a
    non-`Strict` `Mode` on `Min`/`Max`/`BitAnd`/`Or`/`Xor`/`Nand`/`Rotate*`/
-   `BitDeposit`/`BitExtract`/`CarrylessMul`/comparisons/`ThreeWay`),
-   `OperatorOnUnsupportedTy`, `UnsupportedType` (`Term::MaybeUninit`, aggregate
-   `Extract`/`VariantOf` operand that is not a local), `LayoutNotRepresentable`,
-   `WritableStatic`, `RelocatableStatic`. All are "when unsure, reject" outcomes.
+   `BitDeposit`/`BitExtract`/`CarrylessMul`/comparisons/`ThreeWay`, and
+   `Mode::Saturating` on `Shl`/`Shr`), `OperatorOnUnsupportedTy`,
+   `UnsupportedType` (`Term::MaybeUninit`, aggregate `Extract`/`VariantOf`
+   operand that is not a local), `InvalidConstant` (non-canonical scalar,
+   zero `NonNull`, unspilled non-scalar `Operand::Constant`),
+   `LayoutNotRepresentable`, `WritableStatic`, `RelocatableStatic`. All are
+   "when unsure, reject" outcomes.
 7. **Types not spelled out in §5:** `Unit`, `Usize`, `Isize`, `RawPointer`,
-   `NonNull` are kept and mapped as in §7.3; `Ty::Term` always rejects
-   `GenericNotEliminated` in the current gate. Planned concrete-type
-   resolution must run before the gate (§10).
-8. **`GenericArg::Known` still needs resolution.** §5 only says reject
-   `FromTable`/`TablePart`; v1 also requires `Known(term)` to resolve through
-   the callee's `Generics` and reject unresolved terms (`GenericNotEliminated`).
-   **Pending:** current `gate_generic_arg` checks only the `Known` form, not
-   contextual term lookup; acceptance does not establish resolution.
-9. **`Label` kept** per §5; it lowers to a no-op `LABEL` marker.
+   `NonNull` are kept and mapped as in §7.3; `Ty::Term` is resolved
+   contextually through the enclosing `Generics` before `gate_ty` (§10) and
+   unresolved/witness/parameter terms reject `GenericNotEliminated`.
+8. **`GenericArg::Known` is resolved contextually.** `Known(term)` must resolve
+   through the enclosing `Generics` to a concrete v1 term; unresolved terms
+   reject `GenericNotEliminated` (`check.rs::gate_generic_arg_in`).
+9. **`Label` kept** per §5 as a label point; the lowerer resolves it to a raw byte offset and emits no 7-cycle `LABEL` marker.
 
 ---
 
@@ -696,12 +804,8 @@ flag bit, and a refinement argument.
 | **Threads / atomics / fences / `SpinLoop`** | Structurally blocked: a NEAR contract runs one wasm thread (CONVENTIONS §3); `SUBSET_FLAG_THREADS`/`ATOMICS`; would need a cooperative scheduler in the interpreter. |
 | **Coroutines** (`Entry::Resume`, async intrinsics) | `SUBSET_FLAG_COROUTINES`; lowering tables for resume labels; semantic model of coroutine denotation (`rattle: logic/semantics/denotation/Coroutine`). |
 | **Mapping** (`MapPages`/`UnmapPages`/`RemapPages`) | Host allocator interface, `SUBSET_FLAG_MAPPING`; Rattle's heap allocator is built on `map_pages` (`rattle: library/heap/src/alloc.rt`), so a bump/arena `with_storage`-based runtime is the v1 alternative. |
-| **System-call intrinsics by name** (other than `report`) | Name→syscall table, gas per name, `SUBSET_FLAG_SYSTEM_CALL_INTRINSICS`, ABI doc; `has_system_calls` becomes `true`. |
+| **More host-ABI syscall intrinsics** (beyond the §6.9 allowlist) | Add the name and operand signature to the closed allowlist, map it to an existing or new `SYSCALL` ID, document its gas/buffer contract and fail-closed proof obligations; `has_system_calls` is already `true`. Non-ABI target system calls still need `SUBSET_FLAG_SYSTEM_CALL_INTRINSICS` and a new ISA encoding. |
 | **Witness tables / runtime generics** (`WithWitness`, `ReadConstant`, `TablePointer`, `GenericArg::{FromTable,TablePart}`, `Term::{Impl,Part,Apply}`, `SizeFrom`/`AlignFrom`/`IsSame`, `Method`) | Huge: `TYPES` table descriptors, witness/table memory region (the old `tables` ABI), `TABLE` ops, `ReadConstant` from tables, interpreter type metadata, `Method` dispatch. The proved specializer removes most of this; only a runtime-generic interpreter would need it. |
 | **Function pointers / indirect calls** (`FunctionPointer`, `CFunctionPointer`, `Indirect`, `IndirectC`, `Constant::Function`) | Descriptor layout in `ReadOnly`, `INDIRECT_CALL` opcode, signature checking (or proof of well-typedness), `TYPES` descriptor entries, gas. |
-| **Pointer provenance** (`Addr`, `WithAddr`, `ExposeProvenance`, `WithExposedProvenance`, `Offset`, `Distance`) | Provenance representation in the memory model; `TYPES`/slot changes; v1 treats pointers as plain `u32` (CONVENTIONS §4). |
-| **`Transmute`, `Select`, `Repeat`, `Prefetch`** | `Select`/`Repeat` can lower to branches/loops (work: lowering only, no new opcodes); `Transmute` needs arbitrary-size reinterpretation; `Prefetch` needs a target effect (can become a no-op with a proof that no observable behavior changes). |
-| **Niche/8-byte-tag enums** (`LayoutNotRepresentable`) | Extend `TYPES` `Enum` encoding with `tag_size == 8` and/or an `untagged` variant + niche rule (validator accepts; interpreter's `VARIANT_OF`/`VARIANT_AT` derive the host variant from the tag bytes) — a `bytecode_version` bump and `vm-spec` change; then remove the layout gate. |
-| **`Term::MaybeUninit`** | Decide whether to map it to the inner type (validity ignored) or add a `TYPES` kind; proof obligation about uninitialised bytes. |
-| **Writable statics** (`WritableStatic`) | A writable data region or heap-allocated statics, `STATICS` writable flag, permission checks, gas. |
-| **Static relocations** (`RelocatableStatic`, `Constant::Static`) | Relocation table in the container resolved at load against `ReadOnly.base` (or `STATIC_PTR` fixups); loader change. |
+
+[Showing lines 1-809 of 816 (50.0KB limit). Use offset=810 to continue.]

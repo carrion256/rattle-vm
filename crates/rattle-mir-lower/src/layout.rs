@@ -57,8 +57,9 @@ pub struct FieldLayout {
 /// One `TYPES` enum variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantLayout {
-    /// Discriminant written at `tag_offset` (`tag_size` bytes LE).
-    pub discriminant: u32,
+    /// Discriminant written at `tag_offset` (`tag_size` bytes LE, low bytes of
+    /// this `u64`); fits in `tag_size` bytes (0 when tagless).
+    pub discriminant: u64,
     /// Fields of this variant, in field-number order.
     pub fields: Vec<FieldLayout>,
 }
@@ -67,9 +68,9 @@ pub struct VariantLayout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumLayout {
     pub tag_offset: u32,
-    /// Tag width in bytes: 1, 2 or 4 in v1 (validator rule); a Rattle layout
-    /// with an 8-byte tag or an untagged variant is rejected
-    /// (`RejectionReason::LayoutNotRepresentable`).
+    /// Tag width in bytes: 0, 1, 2, 4 or 8 (`bytecode-v1.md` §3.4). A Rattle
+    /// `with_tag_in_niche` plan (`untagged != none`) has no encoding and is
+    /// rejected (`RejectionReason::LayoutNotRepresentable`).
     pub tag_size: u8,
     pub variants: Vec<VariantLayout>,
 }
@@ -158,7 +159,7 @@ impl TypeLayout {
             TypeDetail::Enum(e) => {
                 len += 4 + 1 + 4;
                 for variant in &e.variants {
-                    len += 4 + 4 + 8 * variant.fields.len();
+                    len += 8 + 4 + 8 * variant.fields.len();
                 }
             }
             TypeDetail::Array(_) => len += 12,
@@ -187,7 +188,7 @@ impl TypeLayout {
                 write_u8(out, enum_layout.tag_size);
                 write_u32_le(out, enum_layout.variants.len() as u32);
                 for variant in &enum_layout.variants {
-                    write_u32_le(out, variant.discriminant);
+                    write_u64_le(out, variant.discriminant);
                     write_u32_le(out, variant.fields.len() as u32);
                     for field in &variant.fields {
                         write_u32_le(out, field.offset);
@@ -447,9 +448,7 @@ pub fn canonical_section_align(value: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::{
-        ins_get_local, ins_return, ins_set_local, ins_ty_mode,
-    };
+    use crate::encode::{ins_get_local, ins_return, ins_set_local, ins_ty_mode};
     use crate::mir::AbortKind;
     use vm_spec::bytecode::{parse_container, section_slice, SubsetInfoV1};
     use vm_spec::opcodes::{ArithMode, ArithType, Opcode};
@@ -458,7 +457,12 @@ mod tests {
         let mut code = Vec::new();
         ins_get_local(&mut code, 0);
         ins_get_local(&mut code, 1);
-        ins_ty_mode(&mut code, Opcode::BinaryAdd, ArithType::U32, ArithMode::Strict);
+        ins_ty_mode(
+            &mut code,
+            Opcode::BinaryAdd,
+            ArithType::U32,
+            ArithMode::Strict,
+        );
         ins_set_local(&mut code, 2);
         ins_get_local(&mut code, 2);
         ins_return(&mut code);
@@ -481,8 +485,16 @@ mod tests {
                 return_ty: 0,
                 locals: vec![
                     local,
-                    LocalLayout { offset: 8, size: 8, ty: 0 },
-                    LocalLayout { offset: 16, size: 8, ty: 0 },
+                    LocalLayout {
+                        offset: 8,
+                        size: 8,
+                        ty: 0,
+                    },
+                    LocalLayout {
+                        offset: 16,
+                        size: 8,
+                        ty: 0,
+                    },
                 ],
             }],
             types: vec![TypeLayout::int(32, false)],
@@ -548,13 +560,53 @@ mod tests {
                 ],
             }),
         };
-        assert_eq!(enum_ty.encoded_len(), 10 + 9 + 16 + 8);
+        assert_eq!(enum_ty.encoded_len(), 10 + 9 + 20 + 12);
         let mut out = Vec::new();
         enum_ty.encode_into(&mut out);
         assert_eq!(out.len(), enum_ty.encoded_len());
         assert_eq!(&out[10..14], &[0, 0, 0, 0]); // tag_offset 0
         assert_eq!(out[14], 4); // tag_size
         assert_eq!(&out[15..19], &[2, 0, 0, 0]); // variant_count
+        assert_eq!(&out[19..27], &[0; 8]); // u64 discriminant 0
+        assert_eq!(&out[27..31], &[1, 0, 0, 0]); // field_count 1
+
+        // tag_size 8 with a u64 discriminant beyond u32::MAX, and tag_size 0.
+        let wide_tag = TypeLayout {
+            kind: TypeKind::Enum,
+            flags: 0,
+            size: 16,
+            align: 8,
+            detail: TypeDetail::Enum(EnumLayout {
+                tag_offset: 0,
+                tag_size: 8,
+                variants: vec![VariantLayout {
+                    discriminant: (1u64 << 32) + 7,
+                    fields: Vec::new(),
+                }],
+            }),
+        };
+        let mut out = Vec::new();
+        wide_tag.encode_into(&mut out);
+        assert_eq!(out[14], 8);
+        let mut disc = [0u8; 8];
+        disc.copy_from_slice(&out[19..27]);
+        assert_eq!(u64::from_le_bytes(disc), (1u64 << 32) + 7);
+
+        let tagless = TypeLayout {
+            kind: TypeKind::Enum,
+            flags: 0,
+            size: 0,
+            align: 1,
+            detail: TypeDetail::Enum(EnumLayout {
+                tag_offset: 0,
+                tag_size: 0,
+                variants: Vec::new(),
+            }),
+        };
+        let mut out = Vec::new();
+        tagless.encode_into(&mut out);
+        assert_eq!(out[14], 0);
+        assert_eq!(&out[15..19], &[0, 0, 0, 0]);
 
         let arr = TypeLayout::array(1, 4, 8, 8);
         assert_eq!(arr.size, 32);
@@ -580,9 +632,21 @@ mod tests {
             max_storage_depth: 0,
             return_ty: 0,
             locals: vec![
-                LocalLayout { offset: 0, size: 8, ty: 0 },
-                LocalLayout { offset: 8, size: 8, ty: 0 },
-                LocalLayout { offset: 16, size: 8, ty: 0 },
+                LocalLayout {
+                    offset: 0,
+                    size: 8,
+                    ty: 0,
+                },
+                LocalLayout {
+                    offset: 8,
+                    size: 8,
+                    ty: 0,
+                },
+                LocalLayout {
+                    offset: 16,
+                    size: 8,
+                    ty: 0,
+                },
             ],
         };
         assert_eq!(meta.encoded_len(), 36 + 36);
@@ -602,7 +666,11 @@ mod tests {
     #[test]
     fn const_and_static_entries_encode() {
         let mut out = Vec::new();
-        ConstEntry { ty: 1, value: 0x0102_0304_0506_0708 }.encode_into(&mut out);
+        ConstEntry {
+            ty: 1,
+            value: 0x0102_0304_0506_0708,
+        }
+        .encode_into(&mut out);
         assert_eq!(out.len(), 12);
         assert_eq!(&out[0..4], &[1, 0, 0, 0]);
         assert_eq!(&out[4..12], &0x0102_0304_0506_0708u64.to_le_bytes());
@@ -651,7 +719,10 @@ mod tests {
         assert_eq!(entries[5].tag, SectionTag::Subset);
         assert_eq!(entries[5].offset, 224);
         assert_eq!(entries[5].len, 16);
-        assert_eq!(entries[5].offset as usize + entries[5].len as usize, bytes.len());
+        assert_eq!(
+            entries[5].offset as usize + entries[5].len as usize,
+            bytes.len()
+        );
 
         let code = section_slice(&bytes, &entries, SectionTag::Code).expect("code");
         assert_eq!(code.len(), 30);
@@ -688,17 +759,25 @@ mod tests {
             crate::MIR_ENCODING_V1,
             vec![0],
             vm_spec::manifest::ProofStatus::VerifiedSource,
+            vm_spec::manifest::AxiomProfile::Empty,
+            vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1,
         )
         .expect("manifest");
         crate::deploy::set_bytecode_hash(&mut manifest, [7u8; 32]);
-        let bytes = image.encode_with_manifest(&manifest).expect("manifest container");
+        let bytes = image
+            .encode_with_manifest(&manifest)
+            .expect("manifest container");
         let (header, entries) = parse_container(&bytes).expect("parses");
         assert_eq!(header.bytecode_version, 1);
         assert_eq!(entries.len(), 7);
         assert_eq!(entries[6].tag, SectionTag::Manifest);
-        let manifest_bytes = section_slice(&bytes, &entries, SectionTag::Manifest).expect("manifest");
+        let manifest_bytes =
+            section_slice(&bytes, &entries, SectionTag::Manifest).expect("manifest");
         let decoded = ContractDeployManifestV1::decode_valid(manifest_bytes).expect("decodes");
-        assert_eq!(decoded.proof_status, vm_spec::manifest::ProofStatus::VerifiedSource);
+        assert_eq!(
+            decoded.proof_status,
+            vm_spec::manifest::ProofStatus::VerifiedSource
+        );
         assert_eq!(decoded.bytecode_hash, [7u8; 32]);
         assert_eq!(decoded.entry_points, vec![0]);
         assert_eq!(decoded.translator_version, vm_spec::TRANSLATOR_VERSION_V1);
@@ -714,7 +793,10 @@ mod tests {
         assert!(bytes.len() > plain.len());
         let (_, plain_entries) = parse_container(&plain).expect("plain parses");
         assert_eq!(plain_entries.len(), 6);
-        assert_eq!(manifest_bytes.len(), manifest.encode().expect("manifest bytes").len());
+        assert_eq!(
+            manifest_bytes.len(),
+            manifest.encode().expect("manifest bytes").len()
+        );
         assert_eq!(canonical_section_align(182), 184);
     }
 }

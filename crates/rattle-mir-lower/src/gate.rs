@@ -27,6 +27,7 @@
 //!   the `report` system call)
 
 use vm_spec::limits::ResourceLimits;
+use vm_spec::syscalls::v1::Syscall;
 
 /// Largest integer width kept in v1, in bits (`IntTy` `U128`/`I128` and
 /// `Operand::WideConstant` are rejected).
@@ -140,8 +141,9 @@ pub enum RejectionReason {
     /// Page mapping intrinsics: `MapPages`, `UnmapPages`, `RemapPages`
     /// (`SUBSET_FLAG_MAPPING`).
     MemoryMapping,
-    /// System calls by name other than `report` (`has_system_calls = false`;
-    /// only `is_report "report"` is expressible, `Target.antt`).
+    /// System-call intrinsics whose name is outside the closed host-ABI
+    /// allowlist (`has_system_calls = true`; the gate still admits only
+    /// `HOST_SYSCALL_ALLOWLIST`, §6.9).
     SystemCallIntrinsic,
     /// An intrinsic that is not on the v1 allowlist and not in another
     /// category: `FunnelShl`, `FunnelShr`, `Select`, `Repeat`, `BlackBox`,
@@ -149,20 +151,23 @@ pub enum RejectionReason {
     UnlistedIntrinsic,
     /// A type form with no v1 `TYPES` mapping (`Term::MaybeUninit`).
     UnsupportedType,
-    /// An integer operator applied to a non-integer operand type (bool,
-    /// reference, aggregate); 0x04xx is integer-only (bytecode-v1.md §7).
+    /// An operator applied to an unsupported operand type (e.g. arithmetic
+    /// on `Bool`/references, order comparison on `Bool`, `Abs` on unsigned).
+    /// `Bool` is allowed for `Not`, bitwise, `Eq`/`Ne`; references for `Eq`/`Ne`.
     OperatorOnUnsupportedTy,
-    /// A cast whose source/result is not a v1 integer, or a `BitCast` of
+    /// A cast whose source/result pair is not allowed (int-like↔int-like,
+    /// `Bool`→int-like, or ref-like↔ref-like no-op), or a `BitCast` of
     /// unequal sizes.
     NonIntCast,
     /// A non-`Strict` mode on an operator whose bytecode encoding has no mode
-    /// (the mode byte must be 0) or on an unsigned `Abs`.
+    /// (the mode byte must be 0), `Saturating` on `Shl`/`Shr`, or `Abs` on
+    /// unsigned.
     OperatorModeNotAllowed,
     /// Wide (two-result) integer arithmetic: every `WideOp`.
     WideArithmetic,
-    /// A Rattle layout that the frozen `TYPES` encoding cannot represent:
-    /// niche-tagged enums (`untagged != none`), enum tags wider than 4 bytes,
-    /// or alignments outside {1,2,4,8}.
+    /// A Rattle layout that the v1 `TYPES` encoding cannot represent:
+    /// niche-tagged enums (`untagged != none`) or alignments outside
+    /// {1,2,4,8}. Tag sizes 0/1/2/4/8 with `u64` discriminants are representable.
     LayoutNotRepresentable,
     /// `Declaration::Static` with `writable = true`: v1 statics are read-only
     /// (bytecode-v1.md §3.6).
@@ -171,6 +176,10 @@ pub enum RejectionReason {
     /// another static, or a non-zero pointer-typed scalar): `STATICS` has no
     /// relocations in v1 (bytecode-v1.md §3.6).
     RelocatableStatic,
+    /// A scalar constant with non-canonical bits for its type (upper bits set,
+    /// `Bool > 1`, `Unit != 0`), a zero `NonNull` scalar, or an unspilled
+    /// non-scalar `Constant(Scalar)`/`Operand::Constant`.
+    InvalidConstant,
     /// Catch-all: the item is not on the profile's allowlist and the specific
     /// reason function had not classified it (keep it as a reject).
     NotInAllowlist,
@@ -208,6 +217,7 @@ impl RejectionReason {
             RejectionReason::LayoutNotRepresentable => "layout_not_representable",
             RejectionReason::WritableStatic => "writable_static",
             RejectionReason::RelocatableStatic => "relocatable_static",
+            RejectionReason::InvalidConstant => "invalid_constant",
             RejectionReason::NotInAllowlist => "not_in_allowlist",
         }
     }
@@ -768,6 +778,55 @@ pub const ALL_GENERIC_ARG_KINDS: [GenericArgKind; 3] = [
     GenericArgKind::TablePart,
 ];
 
+/// `Constant` variants (`rattle: compiler/mir/src/constant.rt`, 6).
+/// `Scalar`, `Aggregate` and `Repeat` are the kept forms (§8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConstantKind {
+    Scalar,
+    Aggregate,
+    Function,
+    Table,
+    Static,
+    Repeat,
+}
+
+/// Every `Constant` variant, in source order.
+pub const ALL_CONSTANT_KINDS: [ConstantKind; 6] = [
+    ConstantKind::Scalar,
+    ConstantKind::Aggregate,
+    ConstantKind::Function,
+    ConstantKind::Table,
+    ConstantKind::Static,
+    ConstantKind::Repeat,
+];
+
+/// `Declaration` variants (`rattle: compiler/mir/src/item.rt`, 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeclarationKind {
+    Type,
+    Impl,
+    ThreadLocal,
+    Static,
+}
+
+/// Every `Declaration` variant, in source order.
+pub const ALL_DECLARATION_KINDS: [DeclarationKind; 4] = [
+    DeclarationKind::Type,
+    DeclarationKind::Impl,
+    DeclarationKind::ThreadLocal,
+    DeclarationKind::Static,
+];
+
+/// `Entry` variants (`rattle: compiler/mir/src/item.rt`, 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntryKind {
+    Start,
+    Resume,
+}
+
+/// Every `Entry` variant, in source order.
+pub const ALL_ENTRY_KINDS: [EntryKind; 2] = [EntryKind::Start, EntryKind::Resume];
+
 /// The descriptor that [`MirKind::accepts`] classifies. Each variant carries the
 /// kind of a MIR item; see `crate::mir` for the data-carrying mirror enums whose
 /// `.kind()` methods produce these descriptors.
@@ -808,7 +867,8 @@ pub struct SubsetProfile {
     pub binary_ops: &'static [BinaryOpKind],
     /// Kept `Mode` variants (3 of 4; `AnyNan` is float-only).
     pub modes: &'static [ModeKind],
-    /// Kept intrinsic *forms* (only `SystemCall`, and only its `report` name).
+    /// Kept intrinsic *forms* (only `SystemCall`; its name is checked against
+    /// [`HOST_SYSCALL_ALLOWLIST`]).
     pub intrinsics: &'static [IntrinsicKind],
     /// Kept `AbortKind` variants (all 5).
     pub abort_kinds: &'static [AbortKind],
@@ -1229,13 +1289,77 @@ pub fn accepts_v1(kind: MirKind) -> Result<(), RejectionReason> {
     kind.accepts_v1()
 }
 
-/// The `Intrinsic::SystemCall` name check: `report` is the only system call
-/// name kept (every MIR target has `report`, `rattle: logic/semantics/language/
-/// src/Target.antt` `is_report`, `has_intrinsic (system_call name) =
-/// target.has_system_calls || is_report name`). Any other name is rejected with
+/// One allowlisted `Intrinsic::SystemCall` name and its host-ABI lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostSyscallBinding {
+    /// Exact ASCII MIR system-call name.
+    pub name: &'static str,
+    /// Number of `List<Operand>` entries on the MIR intrinsic.
+    pub mir_arity: usize,
+    /// Target `SYSCALL` ID the lowerer emits.
+    pub syscall: Syscall,
+}
+
+/// Closed v1 host-ABI allowlist (`docs/design/mir-subset-v1.md` §6.9).
+/// `report` is the legacy two-operand Rattle log call; the `rattle_*` names
+/// cover every host syscall in `vm_spec::syscalls::v1` and make the priced
+/// `EMIT_LOG` topics channel reachable from MIR.
+pub const HOST_SYSCALL_ALLOWLIST: [HostSyscallBinding; 8] = [
+    HostSyscallBinding {
+        name: "report",
+        mir_arity: 2,
+        syscall: Syscall::EmitLog,
+    },
+    HostSyscallBinding {
+        name: "rattle_gas_left",
+        mir_arity: 0,
+        syscall: Syscall::GasLeft,
+    },
+    HostSyscallBinding {
+        name: "rattle_read_context",
+        mir_arity: 3,
+        syscall: Syscall::ReadContext,
+    },
+    HostSyscallBinding {
+        name: "rattle_storage_read",
+        mir_arity: 4,
+        syscall: Syscall::StorageRead,
+    },
+    HostSyscallBinding {
+        name: "rattle_storage_write",
+        mir_arity: 4,
+        syscall: Syscall::StorageWrite,
+    },
+    HostSyscallBinding {
+        name: "rattle_storage_scan_range",
+        mir_arity: 4,
+        syscall: Syscall::StorageScanRange,
+    },
+    HostSyscallBinding {
+        name: "rattle_emit_log",
+        mir_arity: 4,
+        syscall: Syscall::EmitLog,
+    },
+    HostSyscallBinding {
+        name: "rattle_storage_remove",
+        mir_arity: 2,
+        syscall: Syscall::StorageRemove,
+    },
+];
+
+/// Look up an allowlisted host-ABI system-call name.
+pub fn host_syscall_binding(name: &[u8]) -> Option<HostSyscallBinding> {
+    HOST_SYSCALL_ALLOWLIST
+        .iter()
+        .copied()
+        .find(|binding| binding.name.as_bytes() == name)
+}
+
+/// The `Intrinsic::SystemCall` name check against the closed host-ABI
+/// allowlist. Any other name is rejected with
 /// [`RejectionReason::SystemCallIntrinsic`].
 pub fn accepts_system_call_name(name: &[u8]) -> Result<(), RejectionReason> {
-    if name == b"report" {
+    if host_syscall_binding(name).is_some() {
         Ok(())
     } else {
         Err(RejectionReason::SystemCallIntrinsic)
@@ -1260,9 +1384,11 @@ pub fn binary_takes_mode(kind: BinaryOpKind) -> bool {
     )
 }
 
-/// True when the unary operator carries a `Mode` in MIR (`Abs` only).
+/// True when the unary operator's bytecode encoding carries a meaningful
+/// mode (`Abs` in MIR; `Neg` accepts the uniform mode operand but its MIR
+/// semantics is strict).
 pub fn unary_takes_mode(kind: UnaryOpKind) -> bool {
-    matches!(kind, UnaryOpKind::Abs)
+    matches!(kind, UnaryOpKind::Neg | UnaryOpKind::Abs)
 }
 
 /// True when an integer width in bits fits the v1 profile's maximum (64).
@@ -1282,7 +1408,10 @@ mod tests {
     fn limits_come_from_vm_spec() {
         assert_eq!(MAX_INT_WIDTH_BITS_V1, 64);
         assert_eq!(MAX_LOCALS_V1, 4096);
-        assert_eq!(MAX_LOCALS_V1, ResourceLimits::default_limits().max_locals_per_function);
+        assert_eq!(
+            MAX_LOCALS_V1,
+            ResourceLimits::default_limits().max_locals_per_function
+        );
         assert_eq!(MAX_FUNCTIONS_V1, 4096);
         assert_eq!(MAX_TYPES_V1, 65_536);
         assert_eq!(MAX_CONSTANTS_V1, 65_536);
@@ -1310,6 +1439,9 @@ mod tests {
         assert_eq!(ALL_OPERAND_KINDS.len(), 3);
         assert_eq!(ALL_FUNCTION_REF_KINDS.len(), 4);
         assert_eq!(ALL_GENERIC_ARG_KINDS.len(), 3);
+        assert_eq!(ALL_CONSTANT_KINDS.len(), 6);
+        assert_eq!(ALL_DECLARATION_KINDS.len(), 4);
+        assert_eq!(ALL_ENTRY_KINDS.len(), 2);
     }
 
     #[test]
@@ -1394,11 +1526,21 @@ mod tests {
     fn operators_classified() {
         for &k in &ALL_UNARY_OP_KINDS {
             let allowed = SUBSET_V1.unary_ops.contains(&k);
-            assert_eq!(MirKind::Unary(k).accepts_v1().is_ok(), allowed, "unary {:?}", k);
+            assert_eq!(
+                MirKind::Unary(k).accepts_v1().is_ok(),
+                allowed,
+                "unary {:?}",
+                k
+            );
         }
         for &k in &ALL_BINARY_OP_KINDS {
             let allowed = SUBSET_V1.binary_ops.contains(&k);
-            assert_eq!(MirKind::Binary(k).accepts_v1().is_ok(), allowed, "binary {:?}", k);
+            assert_eq!(
+                MirKind::Binary(k).accepts_v1().is_ok(),
+                allowed,
+                "binary {:?}",
+                k
+            );
         }
         for &k in &ALL_WIDE_OP_KINDS {
             assert_eq!(
@@ -1411,7 +1553,12 @@ mod tests {
         }
         for &k in &ALL_MODE_KINDS {
             let allowed = SUBSET_V1.modes.contains(&k);
-            assert_eq!(MirKind::Mode(k).accepts_v1().is_ok(), allowed, "mode {:?}", k);
+            assert_eq!(
+                MirKind::Mode(k).accepts_v1().is_ok(),
+                allowed,
+                "mode {:?}",
+                k
+            );
         }
         assert_eq!(
             MirKind::Binary(BinaryOpKind::Minimum).accepts_v1(),
@@ -1435,7 +1582,12 @@ mod tests {
     fn intrinsics_classified() {
         for &k in &ALL_INTRINSIC_KINDS {
             let allowed = SUBSET_V1.intrinsics.contains(&k);
-            assert_eq!(MirKind::Intrinsic(k).accepts_v1().is_ok(), allowed, "intrinsic {:?}", k);
+            assert_eq!(
+                MirKind::Intrinsic(k).accepts_v1().is_ok(),
+                allowed,
+                "intrinsic {:?}",
+                k
+            );
             if !allowed {
                 assert_eq!(
                     MirKind::Intrinsic(k).accepts_v1(),
@@ -1500,24 +1652,39 @@ mod tests {
     }
 
     #[test]
-    fn system_call_only_report() {
+    fn host_syscall_allowlist_is_closed() {
         assert_eq!(
             MirKind::Intrinsic(IntrinsicKind::SystemCall).accepts_v1(),
             Ok(())
         );
-        assert_eq!(accepts_system_call_name(b"report"), Ok(()));
+        assert_eq!(HOST_SYSCALL_ALLOWLIST.len(), 8);
+        for binding in HOST_SYSCALL_ALLOWLIST {
+            assert_eq!(
+                accepts_system_call_name(binding.name.as_bytes()),
+                Ok(()),
+                "{binding:?}"
+            );
+            assert_eq!(host_syscall_binding(binding.name.as_bytes()), Some(binding));
+            if binding.name != "report" {
+                assert_eq!(binding.mir_arity, binding.syscall.arity() as usize);
+            }
+        }
+        // `report` is the legacy two-operand call that lowers to arity-4 EMIT_LOG.
         assert_eq!(
-            accepts_system_call_name(b"write"),
-            Err(RejectionReason::SystemCallIntrinsic)
+            host_syscall_binding(b"report"),
+            Some(HostSyscallBinding {
+                name: "report",
+                mir_arity: 2,
+                syscall: Syscall::EmitLog,
+            })
         );
-        assert_eq!(
-            accepts_system_call_name(b""),
-            Err(RejectionReason::SystemCallIntrinsic)
-        );
-        assert_eq!(
-            accepts_system_call_name(b"report "),
-            Err(RejectionReason::SystemCallIntrinsic)
-        );
+        for bad in [b"write".as_slice(), b"", b"report ", b"rattle_gas_left\0"] {
+            assert_eq!(
+                accepts_system_call_name(bad),
+                Err(RejectionReason::SystemCallIntrinsic)
+            );
+            assert_eq!(host_syscall_binding(bad), None);
+        }
     }
 
     #[test]
@@ -1528,21 +1695,36 @@ mod tests {
         }
         for &k in &ALL_INT_TY_KINDS {
             let allowed = SUBSET_V1.int_ty_kinds.contains(&k);
-            assert_eq!(MirKind::IntTy(k).accepts_v1().is_ok(), allowed, "int {:?}", k);
+            assert_eq!(
+                MirKind::IntTy(k).accepts_v1().is_ok(),
+                allowed,
+                "int {:?}",
+                k
+            );
         }
         for &k in &ALL_ABORT_KINDS {
             assert_eq!(MirKind::Abort(k).accepts_v1(), Ok(()));
         }
         for &k in &ALL_TERM_KINDS {
             let allowed = SUBSET_V1.term_kinds.contains(&k);
-            assert_eq!(MirKind::Term(k).accepts_v1().is_ok(), allowed, "term {:?}", k);
+            assert_eq!(
+                MirKind::Term(k).accepts_v1().is_ok(),
+                allowed,
+                "term {:?}",
+                k
+            );
         }
         for &k in &ALL_PROJECTION_KINDS {
             assert_eq!(MirKind::Projection(k).accepts_v1(), Ok(()));
         }
         for &k in &ALL_OPERAND_KINDS {
             let allowed = SUBSET_V1.operand_kinds.contains(&k);
-            assert_eq!(MirKind::Operand(k).accepts_v1().is_ok(), allowed, "operand {:?}", k);
+            assert_eq!(
+                MirKind::Operand(k).accepts_v1().is_ok(),
+                allowed,
+                "operand {:?}",
+                k
+            );
         }
         for &k in &ALL_FUNCTION_REF_KINDS {
             let allowed = SUBSET_V1.function_ref_kinds.contains(&k);
@@ -1563,7 +1745,10 @@ mod tests {
             );
         }
         for &k in &ALL_VECTOR_OP_KINDS {
-            assert_eq!(MirKind::Vector(k).accepts_v1(), Err(RejectionReason::Vectors));
+            assert_eq!(
+                MirKind::Vector(k).accepts_v1(),
+                Err(RejectionReason::Vectors)
+            );
         }
     }
 
@@ -1571,7 +1756,10 @@ mod tests {
     fn numeric_checks() {
         assert_eq!(accepts_int_width(64, &SUBSET_V1), Ok(()));
         assert_eq!(accepts_int_width(8, &SUBSET_V1), Ok(()));
-        assert_eq!(accepts_int_width(128, &SUBSET_V1), Err(RejectionReason::Int128));
+        assert_eq!(
+            accepts_int_width(128, &SUBSET_V1),
+            Err(RejectionReason::Int128)
+        );
         assert_eq!(accepts_int_width(0, &SUBSET_V1), Ok(()));
     }
 
@@ -1582,7 +1770,7 @@ mod tests {
         assert!(!binary_takes_mode(BinaryOpKind::Min));
         assert!(!binary_takes_mode(BinaryOpKind::Eq));
         assert!(unary_takes_mode(UnaryOpKind::Abs));
-        assert!(!unary_takes_mode(UnaryOpKind::Neg));
+        assert!(unary_takes_mode(UnaryOpKind::Neg));
     }
 
     #[test]
@@ -1638,6 +1826,7 @@ mod tests {
             RejectionReason::LayoutNotRepresentable,
             RejectionReason::WritableStatic,
             RejectionReason::RelocatableStatic,
+            RejectionReason::InvalidConstant,
             RejectionReason::NotInAllowlist,
         ];
         let mut seen: Vec<&str> = Vec::new();

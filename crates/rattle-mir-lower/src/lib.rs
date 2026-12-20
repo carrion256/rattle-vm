@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 #![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
 
 //! `rattle-mir-lower` — the MIR-subset gate, the layout/metadata structures and
@@ -66,7 +69,7 @@ pub use crate::layout::{
     ConstEntry, FunctionMeta, LocalLayout, ProgramImage, StaticEntry, TypeDetail, TypeLayout,
 };
 pub use crate::mir::MirProgram;
-pub use vm_spec::manifest::{ContractDeployManifestV1, ProofStatus};
+pub use vm_spec::manifest::{AxiomProfile, ContractDeployManifestV1, ProofStatus};
 
 /// Rattle MIR encoding version this lowerer understands: the `mir_encoding`
 /// manifest field (`CONVENTIONS.md` §10). Bump when the MIR pack format (the
@@ -132,10 +135,7 @@ mod tests {
         program.functions[0].variables = vec![crate::mir::Ty::Bool; 4096];
         let err = lower(&program).expect_err("limit rejects");
         assert!(matches!(err, LowerError::LimitExceeded(_)));
-        assert_eq!(
-            example::add_program().functions[0].local_count(),
-            3
-        );
+        assert_eq!(example::add_program().functions[0].local_count(), 3);
     }
 
     #[test]
@@ -148,7 +148,10 @@ mod tests {
     fn identity_constants_re_exported() {
         assert_eq!(MIR_ENCODING_V1, 1);
         assert_eq!(SUBSET_V1.id, vm_spec::PROFILE_ID_V1);
-        assert_eq!(MAX_LOCALS_V1, vm_spec::ResourceLimits::default_limits().max_locals_per_function);
+        assert_eq!(
+            MAX_LOCALS_V1,
+            vm_spec::ResourceLimits::default_limits().max_locals_per_function
+        );
         assert_eq!(MAX_INT_WIDTH_BITS_V1, 64);
         let decision = GateDecision::Keep;
         assert!(decision.is_keep());

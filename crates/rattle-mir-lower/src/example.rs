@@ -7,9 +7,7 @@
 //! pin the encoding (240-byte container, 30-byte `CODE`, offsets in
 //! `docs/design/lowering.md` §10) against `vm-spec`'s parser.
 
-use crate::encode::{
-    ins_get_local, ins_return, ins_set_local, ins_ty_mode,
-};
+use crate::encode::{ins_get_local, ins_return, ins_set_local, ins_ty_mode};
 use crate::layout::{subset_v1, FunctionMeta, LocalLayout, ProgramImage, TypeLayout};
 use crate::mir::{
     BinaryOp, Entry, Function, Generics, IntTy, MirProgram, Mode, Operand, Rvalue, Statement, Ty,
@@ -62,7 +60,12 @@ pub fn add_code() -> Vec<u8> {
     let mut code = Vec::new();
     ins_get_local(&mut code, 0);
     ins_get_local(&mut code, 1);
-    ins_ty_mode(&mut code, Opcode::BinaryAdd, ArithType::U32, ArithMode::Strict);
+    ins_ty_mode(
+        &mut code,
+        Opcode::BinaryAdd,
+        ArithType::U32,
+        ArithMode::Strict,
+    );
     ins_set_local(&mut code, 2);
     ins_get_local(&mut code, 2);
     ins_return(&mut code);
@@ -144,11 +147,8 @@ mod tests {
         assert_eq!(
             code,
             vec![
-                0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x02, 0x01, 0x00, 0x00, 0x00,
-                0x10, 0x04, 0x02, 0x00,
-                0x01, 0x02, 0x02, 0x00, 0x00, 0x00,
-                0x00, 0x02, 0x02, 0x00, 0x00, 0x00,
+                0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00, 0x10, 0x04,
+                0x02, 0x00, 0x01, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00,
                 0x00, 0x00,
             ]
         );
@@ -217,6 +217,8 @@ mod tests {
             crate::MIR_ENCODING_V1,
             vec![0],
             crate::deploy::proof_status_for_verdict(true),
+            vm_spec::manifest::AxiomProfile::Empty,
+            vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1,
         )
         .expect("manifest");
         crate::deploy::set_bytecode_hash(&mut manifest, hash);

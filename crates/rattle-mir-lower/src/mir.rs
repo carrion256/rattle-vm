@@ -13,7 +13,7 @@
 
 use crate::gate::{
     accepts as gate_accepts, AbortKind as AbortKindTag, BinaryOpKind, BulkOpKind, FunctionRefKind,
-    GenericArgKind, IntrinsicKind, IntTyKind, MirKind, ModeKind, OperandKind, ProjectionKind,
+    GenericArgKind, IntTyKind, IntrinsicKind, MirKind, ModeKind, OperandKind, ProjectionKind,
     RejectionReason, RvalueKind, StatementKind, TermKind, TyKind, UnaryOpKind, VectorOpKind,
     WideOpKind,
 };
@@ -478,7 +478,10 @@ impl IntTy {
 
     /// Signedness (`rattle: compiler/mir/src/ty.rt` `IntTy::is_signed`).
     pub fn is_signed(&self) -> bool {
-        matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::I128)
+        matches!(
+            self,
+            IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::I128
+        )
     }
 }
 
@@ -818,15 +821,18 @@ pub struct Generics {
 }
 
 impl Generics {
+    /// The concrete term at `term`, if it is past the generic parameters and
+    /// in range. Indices below `parameter_count` are unresolved parameters.
+    pub fn term_at(&self, term: TermIndex) -> Option<&Term> {
+        let position = term.checked_sub(self.parameter_count)? as usize;
+        self.terms.get(position)
+    }
+
     /// The constant value of `term`, mirroring `rattle: compiler/mir/src/
     /// generics.rt` `constant_of`: a parameter has no constant; a term past the
     /// parameters is `Term::Const(n)` or nothing.
     pub fn constant_of(&self, term: TermIndex) -> Option<u64> {
-        if term < self.parameter_count {
-            return None;
-        }
-        let position = (term - self.parameter_count) as usize;
-        match self.terms.get(position) {
+        match self.term_at(term) {
             Some(Term::Const(n)) => Some(*n),
             _ => None,
         }
@@ -982,6 +988,56 @@ pub fn canonical_switch_key(key: u128) -> Option<u64> {
     u64::try_from(key).ok()
 }
 
+/// Canonical `SWITCH` key for a scrutinee type: narrow to the type's width and
+/// accept Rattle's zero-extended or sign-extended `u128` encodings of signed
+/// keys (the low-`N`-bit value, sign-extended to 64 bits, or sign-extended to
+/// 128 bits). Returns the zero-extended canonical `u64` slot, or `None` if the
+/// key has non-canonical high bits or the type is not switchable.
+pub fn canonical_switch_key_for(key: u128, ty: &Ty) -> Option<u64> {
+    let (width, signed) = match ty {
+        Ty::Bool => (1u32, false),
+        Ty::Int(int_ty) => (int_ty.width_bits(), int_ty.is_signed()),
+        Ty::Usize | Ty::RawPointer | Ty::NonNull => (32, false),
+        Ty::Isize => (32, true),
+        _ => return None,
+    };
+    if width == 0 || width > 64 {
+        return None;
+    }
+    let mask: u128 = if width == 64 {
+        u64::MAX as u128
+    } else {
+        (1u128 << width) - 1
+    };
+    let low = key & mask;
+    if !signed {
+        return if key == low { Some(low as u64) } else { None };
+    }
+    if key == low {
+        return Some(low as u64);
+    }
+    let negative = (low & (1u128 << (width - 1))) != 0;
+    let ext128 = if negative {
+        low | (!0u128 << width)
+    } else {
+        low
+    };
+    if key == ext128 {
+        return Some(low as u64);
+    }
+    if width < 64 && key <= u64::MAX as u128 {
+        let ext64 = if negative {
+            low | (u64::MAX as u128 & !mask)
+        } else {
+            low
+        };
+        if key == ext64 {
+            return Some(low as u64);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1036,9 +1092,18 @@ mod tests {
         assert_eq!(Ty::Int(IntTy::I64).gate(), Ok(()));
         assert_eq!(Ty::Int(IntTy::U64).gate(), Ok(()));
         assert_eq!(Ty::Int(IntTy::U8).gate(), Ok(()));
-        assert_eq!(Ty::Float(Format::Binary32).gate(), Err(RejectionReason::Floats));
-        assert_eq!(Ty::MaybeNan(Format::Binary64).gate(), Err(RejectionReason::Floats));
-        assert_eq!(Ty::Term(0).gate(), Err(RejectionReason::GenericNotEliminated));
+        assert_eq!(
+            Ty::Float(Format::Binary32).gate(),
+            Err(RejectionReason::Floats)
+        );
+        assert_eq!(
+            Ty::MaybeNan(Format::Binary64).gate(),
+            Err(RejectionReason::Floats)
+        );
+        assert_eq!(
+            Ty::Term(0).gate(),
+            Err(RejectionReason::GenericNotEliminated)
+        );
         assert_eq!(Ty::Int(IntTy::U128).gate(), Err(RejectionReason::Int128));
         assert_eq!(Ty::Int(IntTy::I128).gate(), Err(RejectionReason::Int128));
     }
@@ -1101,6 +1166,41 @@ mod tests {
         assert_eq!(canonical_switch_key(u64::MAX as u128), Some(u64::MAX));
         assert_eq!(canonical_switch_key((u64::MAX as u128) + 1), None);
         assert_eq!(canonical_switch_key(u128::MAX), None);
+
+        let u32_ty = Ty::Int(IntTy::U32);
+        assert_eq!(canonical_switch_key_for(7, &u32_ty), Some(7));
+        assert_eq!(canonical_switch_key_for(1u128 << 32, &u32_ty), None);
+        assert_eq!(
+            canonical_switch_key_for(0xFFFF_FFFF, &u32_ty),
+            Some(0xFFFF_FFFF)
+        );
+
+        let i32_ty = Ty::Int(IntTy::I32);
+        assert_eq!(
+            canonical_switch_key_for(u128::MAX, &i32_ty),
+            Some(0xFFFF_FFFF)
+        );
+        assert_eq!(
+            canonical_switch_key_for(u64::MAX as u128, &i32_ty),
+            Some(0xFFFF_FFFF)
+        );
+        assert_eq!(
+            canonical_switch_key_for(0xFFFF_FFFF, &i32_ty),
+            Some(0xFFFF_FFFF)
+        );
+        assert_eq!(canonical_switch_key_for(1u128 << 32, &i32_ty), None);
+
+        let i64_ty = Ty::Int(IntTy::I64);
+        assert_eq!(canonical_switch_key_for(u128::MAX, &i64_ty), Some(u64::MAX));
+        assert_eq!(
+            canonical_switch_key_for(u64::MAX as u128, &i64_ty),
+            Some(u64::MAX)
+        );
+        assert_eq!(canonical_switch_key_for(1u128 << 64, &i64_ty), None);
+
+        let bool_ty = Ty::Bool;
+        assert_eq!(canonical_switch_key_for(1, &bool_ty), Some(1));
+        assert_eq!(canonical_switch_key_for(2, &bool_ty), None);
     }
 
     #[test]
@@ -1123,7 +1223,10 @@ mod tests {
         assert_eq!(f.local_ty(1), Some(Ty::Bool));
         assert_eq!(f.local_ty(2), Some(Ty::Int(IntTy::U8)));
         assert_eq!(f.local_ty(3), None);
-        assert_eq!(Mode::Strict.arith_mode(), Some(vm_spec::opcodes::ArithMode::Strict));
+        assert_eq!(
+            Mode::Strict.arith_mode(),
+            Some(vm_spec::opcodes::ArithMode::Strict)
+        );
         assert_eq!(Mode::AnyNan.arith_mode(), None);
         assert_eq!(Mode::Wrapping.kind(), ModeKind::Wrapping);
         assert_eq!(BinaryOp::Min(Mode::Strict).mode(), Mode::Strict);
@@ -1131,7 +1234,10 @@ mod tests {
         assert_eq!(BinaryOp::BitAnd.mode(), Mode::Strict);
         assert_eq!(UnaryOp::Abs(Mode::Strict).mode(), Some(Mode::Strict));
         assert_eq!(UnaryOp::Neg.mode(), None);
-        assert_eq!(UnaryOp::ToWhole(Mode::Strict, Rounding::TiesEven).mode(), Some(Mode::Strict));
+        assert_eq!(
+            UnaryOp::ToWhole(Mode::Strict, Rounding::TiesEven).mode(),
+            Some(Mode::Strict)
+        );
         // Every mirrored unary/binary kind is on the descriptor list.
         assert_eq!(SUBSET_V1.intrinsics.len(), 1);
         assert_eq!(

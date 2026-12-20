@@ -1,53 +1,244 @@
-//! The concrete gate walk over a [`MirProgram`] and the trivial numeric
-//! validations (`docs/design/mir-subset-v1.md` §9, `docs/design/lowering.md`
-//! §3–§4).
+//! The concrete gate walk over a MirProgram and the trivial numeric
+//! validations (docs/design/mir-subset-v1.md §9, docs/design/lowering.md §3-§4).
 //!
-//! What is trusted here: the `MirProgram` mirror is untrusted input; this walk
-//! returns the first [`LowerError::Gate`] or [`LowerError::LimitExceeded`] it
-//! finds and never panics. `vm-validate` re-checks the emitted bytecode at
-//! deploy (CONVENTIONS §5), so this is defense in depth, not the only check.
+//! What is trusted here: the MirProgram mirror is untrusted input; this walk
+//! returns the first LowerError::Gate or LowerError::LimitExceeded it finds
+//! and never panics. vm-validate re-checks the emitted bytecode at deploy
+//! (CONVENTIONS §5), so this is defense in depth, not the only check.
 
 use crate::error::LowerError;
 use crate::gate::{
-    accepts_system_call_name, binary_takes_mode, MirKind, RejectionReason, UnaryOpKind,
-    MAX_FUNCTIONS_V1, MAX_LOCALS_V1, MAX_STATICS_V1, MAX_TYPES_V1,
+    accepts_system_call_name, binary_takes_mode, host_syscall_binding, unary_takes_mode,
+    BinaryOpKind, MirKind, RejectionReason, UnaryOpKind, MAX_FUNCTIONS_V1, MAX_LOCALS_V1,
+    MAX_STATICS_V1, MAX_TYPES_V1,
 };
 use crate::mir::{
-    canonical_switch_key, Body, Constant, DeclarationKind, Entry, Function, FunctionRef,
-    GenericArg, Generics, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Rvalue,
-    Statement, Term, Ty,
+    canonical_switch_key, canonical_switch_key_for, Body, Constant, DeclarationKind, Entry,
+    Function, FunctionRef, GenericArg, Generics, IntTy, Intrinsic, MirProgram, Mode, Operand,
+    Place, Projection, Rvalue, Statement, Term, Ty,
 };
+use vm_spec::limits::MAX_BYTECODE_BYTES_V1;
+
+const MAX_TERM_DEPTH: usize = 64;
+const MAX_CONSTANT_DEPTH: usize = 64;
 
 fn reject(reason: RejectionReason, context: impl Into<String>) -> LowerError {
     LowerError::gate(reason, context)
 }
 
-/// Gate one type (its `Ty` kind and its inner `IntTy`).
+fn empty_generics() -> Generics {
+    Generics {
+        parameter_count: 0,
+        terms: Vec::new(),
+    }
+}
+
 pub fn gate_ty(ty: &Ty, context: &str) -> Result<(), LowerError> {
     ty.gate()
         .map_err(|reason| reject(reason, format!("{context}: type {ty:?}")))
 }
 
-/// Gate one generic term.
-pub fn gate_term(term: &Term, context: &str) -> Result<(), LowerError> {
+fn gate_type_term_at(
+    index: crate::mir::TermIndex,
+    generics: &Generics,
+    depth: usize,
+    context: &str,
+) -> Result<(), LowerError> {
+    if depth > MAX_TERM_DEPTH {
+        return Err(reject(
+            RejectionReason::GenericNotEliminated,
+            format!("{context}: generic term {index} exceeds resolution depth"),
+        ));
+    }
+    let term = generics.term_at(index).ok_or_else(|| {
+        reject(
+            RejectionReason::GenericNotEliminated,
+            format!("{context}: generic term {index} is unresolved (parameter or out of range)"),
+        )
+    })?;
+    match term {
+        Term::Type(ty) => gate_ty_ctx(ty, generics, depth + 1, context),
+        Term::FixedArray(ty, count) => {
+            gate_ty_ctx(ty, generics, depth + 1, context)?;
+            if *count > u32::MAX as u64 {
+                return Err(LowerError::limit(
+                    "fixed_array_len",
+                    *count,
+                    u32::MAX as u64,
+                ));
+            }
+            Ok(())
+        }
+        Term::Named(_id, args) => {
+            for arg in args {
+                gate_term_at(*arg, generics, depth + 1, context)?;
+            }
+            Ok(())
+        }
+        Term::Array(elem, len) => {
+            gate_type_term_at(*elem, generics, depth + 1, context)?;
+            gate_const_term_at(*len, generics, depth + 1, context)?;
+            Ok(())
+        }
+        _ => Err(reject(
+            RejectionReason::GenericNotEliminated,
+            format!("{context}: generic term {index} is not a concrete type term ({term:?})"),
+        )),
+    }
+}
+
+fn gate_const_term_at(
+    index: crate::mir::TermIndex,
+    generics: &Generics,
+    depth: usize,
+    context: &str,
+) -> Result<(), LowerError> {
+    if depth > MAX_TERM_DEPTH {
+        return Err(reject(
+            RejectionReason::GenericNotEliminated,
+            format!("{context}: generic term {index} exceeds resolution depth"),
+        ));
+    }
+    match generics.term_at(index) {
+        Some(Term::Const(_)) => Ok(()),
+        _ => Err(reject(
+            RejectionReason::GenericNotEliminated,
+            format!("{context}: generic term {index} does not resolve to Term::Const"),
+        )),
+    }
+}
+
+fn gate_term_at(
+    index: crate::mir::TermIndex,
+    generics: &Generics,
+    depth: usize,
+    context: &str,
+) -> Result<(), LowerError> {
+    if depth > MAX_TERM_DEPTH {
+        return Err(reject(
+            RejectionReason::GenericNotEliminated,
+            format!("{context}: generic term {index} exceeds resolution depth"),
+        ));
+    }
+    let term = generics.term_at(index).ok_or_else(|| {
+        reject(
+            RejectionReason::GenericNotEliminated,
+            format!("{context}: generic term {index} is unresolved (parameter or out of range)"),
+        )
+    })?;
+    gate_term_in(term, generics, depth + 1, context)
+}
+
+fn gate_term_in(
+    term: &Term,
+    generics: &Generics,
+    depth: usize,
+    context: &str,
+) -> Result<(), LowerError> {
     MirKind::Term(term.kind())
         .accepts_v1()
-        .map_err(|reason| reject(reason, format!("{context}: term")))?;
+        .map_err(|reason| reject(reason, format!("{context}: term {term:?}")))?;
     match term {
-        Term::Type(ty) => gate_ty(ty, context),
-        Term::FixedArray(ty, _) => gate_ty(ty, context),
-        // FixedSimd, Simd, MaybeUninit, Impl, Part, Apply are rejected by the
-        // kind check; Named/Array/Const need resolution during lowering.
+        Term::Type(ty) => gate_ty_ctx(ty, generics, depth, context),
+        Term::FixedArray(ty, count) => {
+            gate_ty_ctx(ty, generics, depth, context)?;
+            if *count > u32::MAX as u64 {
+                return Err(LowerError::limit(
+                    "fixed_array_len",
+                    *count,
+                    u32::MAX as u64,
+                ));
+            }
+            Ok(())
+        }
+        Term::Named(_id, args) => {
+            for arg in args {
+                gate_term_at(*arg, generics, depth + 1, context)?;
+            }
+            Ok(())
+        }
+        Term::Const(_) => Ok(()),
+        Term::Array(elem, len) => {
+            gate_type_term_at(*elem, generics, depth + 1, context)?;
+            gate_const_term_at(*len, generics, depth + 1, context)?;
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
 
-/// Gate one generic argument: v1 requires every argument to be `Known` (the
-/// proved specializer eliminated table-derived arguments).
+fn gate_ty_ctx(
+    ty: &Ty,
+    generics: &Generics,
+    depth: usize,
+    context: &str,
+) -> Result<(), LowerError> {
+    match ty {
+        Ty::Term(index) => gate_type_term_at(*index, generics, depth, context),
+        _ => gate_ty(ty, context),
+    }
+}
+
+fn resolve_scalar_ty(
+    ty: Ty,
+    generics: &Generics,
+    depth: usize,
+    context: &str,
+) -> Result<Ty, LowerError> {
+    if depth > MAX_TERM_DEPTH {
+        return Err(reject(
+            RejectionReason::GenericNotEliminated,
+            format!("{context}: generic type resolution exceeded depth"),
+        ));
+    }
+    match ty {
+        Ty::Term(index) => {
+            let term = generics.term_at(index).ok_or_else(|| {
+                reject(
+                    RejectionReason::GenericNotEliminated,
+                    format!("{context}: generic term {index} is unresolved"),
+                )
+            })?;
+            match term {
+                Term::Type(inner) => resolve_scalar_ty(*inner, generics, depth + 1, context),
+                _ => Err(reject(
+                    RejectionReason::UnsupportedType,
+                    format!("{context}: generic type {index} resolves to a non-scalar term"),
+                )),
+            }
+        }
+        Ty::Int(IntTy::U128) | Ty::Int(IntTy::I128) => Err(reject(
+            RejectionReason::Int128,
+            format!("{context}: 128-bit integer type"),
+        )),
+        Ty::Float(_) | Ty::MaybeNan(_) => Err(reject(
+            RejectionReason::Floats,
+            format!("{context}: float type {ty:?}"),
+        )),
+        _ => Ok(ty),
+    }
+}
+
+pub fn gate_term(term: &Term, context: &str) -> Result<(), LowerError> {
+    gate_term_in(term, &empty_generics(), 0, context)
+}
+
 pub fn gate_generic_arg(arg: &GenericArg, context: &str) -> Result<(), LowerError> {
+    gate_generic_arg_in(arg, &empty_generics(), context)
+}
+
+pub fn gate_generic_arg_in(
+    arg: &GenericArg,
+    generics: &Generics,
+    context: &str,
+) -> Result<(), LowerError> {
     MirKind::GenericArg(arg.kind())
         .accepts_v1()
-        .map_err(|reason| reject(reason, format!("{context}: generic argument {arg:?}")))
+        .map_err(|reason| reject(reason, format!("{context}: generic argument {arg:?}")))?;
+    match arg {
+        GenericArg::Known(index) => gate_term_at(*index, generics, 0, context),
+        _ => Ok(()),
+    }
 }
 
 fn check_local(local: u32, local_count: u32, context: &str) -> Result<(), LowerError> {
@@ -60,31 +251,191 @@ fn check_local(local: u32, local_count: u32, context: &str) -> Result<(), LowerE
     }
 }
 
-/// Gate one `Operand`; `Copy` checks the local index.
+fn canonical_scalar_bits(
+    ty: &Ty,
+    bits: u128,
+    allow_sign_extension: bool,
+    context: &str,
+) -> Result<u64, LowerError> {
+    match ty {
+        Ty::Unit => {
+            if bits == 0 {
+                Ok(0)
+            } else {
+                Err(reject(
+                    RejectionReason::InvalidConstant,
+                    format!("{context}: Unit constant must be 0"),
+                ))
+            }
+        }
+        Ty::Bool => {
+            if bits <= 1 {
+                Ok(bits as u64)
+            } else {
+                Err(reject(
+                    RejectionReason::InvalidConstant,
+                    format!("{context}: Bool constant {bits} is not 0 or 1"),
+                ))
+            }
+        }
+        Ty::Int(int_ty) => canonical_width(
+            bits,
+            int_ty.width_bits(),
+            int_ty.is_signed(),
+            allow_sign_extension,
+            context,
+        ),
+        Ty::Usize => canonical_width(bits, 32, false, allow_sign_extension, context),
+        Ty::Isize => canonical_width(bits, 32, true, allow_sign_extension, context),
+        Ty::RawPointer => {
+            if bits == 0 {
+                Ok(0)
+            } else {
+                Err(reject(
+                    RejectionReason::RelocatableStatic,
+                    format!("{context}: non-zero pointer scalar constant"),
+                ))
+            }
+        }
+        Ty::NonNull => {
+            if bits == 0 {
+                Err(reject(
+                    RejectionReason::InvalidConstant,
+                    format!("{context}: zero NonNull scalar constant"),
+                ))
+            } else {
+                Err(reject(
+                    RejectionReason::RelocatableStatic,
+                    format!("{context}: non-zero pointer scalar constant"),
+                ))
+            }
+        }
+        _ => Err(reject(
+            RejectionReason::InvalidConstant,
+            format!("{context}: scalar constant type {ty:?} is not scalar"),
+        )),
+    }
+}
+
+fn canonical_width(
+    bits: u128,
+    width: u32,
+    signed: bool,
+    allow_sign_extension: bool,
+    context: &str,
+) -> Result<u64, LowerError> {
+    if width == 0 || width > 64 {
+        return Err(reject(
+            RejectionReason::Int128,
+            format!("{context}: unsupported scalar width {width}"),
+        ));
+    }
+    let mask: u128 = if width == 64 {
+        u64::MAX as u128
+    } else {
+        (1u128 << width) - 1
+    };
+    let low = bits & mask;
+    if bits == low {
+        return Ok(low as u64);
+    }
+    if allow_sign_extension && signed {
+        let negative = (low & (1u128 << (width - 1))) != 0;
+        if negative {
+            let ext128 = low | (!0u128 << width);
+            if bits == ext128 {
+                return Ok(low as u64);
+            }
+            if width < 64 {
+                let ext64 = low | (u64::MAX as u128 & !mask);
+                if bits == ext64 {
+                    return Ok(low as u64);
+                }
+            }
+        }
+    }
+    Err(reject(
+        RejectionReason::InvalidConstant,
+        format!("{context}: non-canonical scalar constant bits for {width}-bit type"),
+    ))
+}
+
+fn scalar_bytes(ty: &Ty) -> u64 {
+    match ty {
+        Ty::Unit => 0,
+        Ty::Bool => 1,
+        Ty::Int(int_ty) => (int_ty.width_bits() / 8) as u64,
+        Ty::Usize | Ty::Isize | Ty::RawPointer | Ty::NonNull => 4,
+        _ => 0,
+    }
+}
+
+fn round_up_8(value: u64) -> u64 {
+    value + ((8 - value % 8) % 8)
+}
+
+fn gate_scalar_value(
+    ty: Ty,
+    bits: u128,
+    allow_sign_extension: bool,
+    generics: &Generics,
+    context: &str,
+) -> Result<u64, LowerError> {
+    let resolved = match resolve_scalar_ty(ty, generics, 0, context) {
+        Ok(ty) => ty,
+        Err(LowerError::Gate(failure)) if failure.reason == RejectionReason::UnsupportedType => {
+            return Err(reject(
+                RejectionReason::InvalidConstant,
+                format!("{context}: non-scalar constant type {ty:?}"),
+            ));
+        }
+        Err(other) => return Err(other),
+    };
+    canonical_scalar_bits(&resolved, bits, allow_sign_extension, context)
+}
+
 pub fn gate_operand(operand: &Operand, local_count: u32, context: &str) -> Result<(), LowerError> {
+    gate_operand_in(operand, &empty_generics(), local_count, context)
+}
+
+fn gate_operand_in(
+    operand: &Operand,
+    generics: &Generics,
+    local_count: u32,
+    context: &str,
+) -> Result<(), LowerError> {
     MirKind::Operand(operand.kind())
         .accepts_v1()
         .map_err(|reason| reject(reason, format!("{context}: operand")))?;
     match operand {
         Operand::Copy(local) => check_local(*local, local_count, context),
         Operand::Constant(ty, bits) => {
-            gate_constant(&Constant::Scalar(*ty, u128::from(*bits)), context)
+            let _ = gate_scalar_value(*ty, u128::from(*bits), false, generics, context)?;
+            Ok(())
         }
-        Operand::WideConstant(_, _) => Ok(()), // rejected above (Int128)
+        Operand::WideConstant(_, _) => Ok(()),
     }
 }
 
-/// Gate one `Place`: pointer operand, pointed-to type, projections.
 pub fn gate_place(place: &Place, local_count: u32, context: &str) -> Result<(), LowerError> {
-    gate_operand(&place.pointer, local_count, context)?;
-    gate_ty(&place.ty, context)?;
+    gate_place_in(place, &empty_generics(), local_count, context)
+}
+
+fn gate_place_in(
+    place: &Place,
+    generics: &Generics,
+    local_count: u32,
+    context: &str,
+) -> Result<(), LowerError> {
+    gate_operand_in(&place.pointer, generics, local_count, context)?;
+    gate_ty_ctx(&place.ty, generics, 0, context)?;
     for projection in &place.projections {
         MirKind::Projection(projection.kind())
             .accepts_v1()
             .map_err(|reason| reject(reason, format!("{context}: projection")))?;
         match projection {
             Projection::Element(operand) | Projection::Further(operand) => {
-                gate_operand(operand, local_count, context)?;
+                gate_operand_in(operand, generics, local_count, context)?;
             }
             Projection::Field(_, _) | Projection::Unaligned => {}
         }
@@ -96,6 +447,10 @@ fn is_int_like(ty: &Ty) -> bool {
     matches!(ty, Ty::Int(_) | Ty::Usize | Ty::Isize)
 }
 
+fn is_ref_like(ty: &Ty) -> bool {
+    matches!(ty, Ty::RawPointer | Ty::NonNull)
+}
+
 fn is_signed_int_like(ty: &Ty) -> bool {
     match ty {
         Ty::Int(int_ty) => int_ty.is_signed(),
@@ -104,28 +459,42 @@ fn is_signed_int_like(ty: &Ty) -> bool {
     }
 }
 
-fn gate_int_like(ty: &Ty, context: &str) -> Result<(), LowerError> {
-    gate_ty(ty, context)?;
-    if is_int_like(ty) {
-        Ok(())
+fn gate_int_like(ty: &Ty, generics: &Generics, context: &str) -> Result<Ty, LowerError> {
+    let resolved = resolve_scalar_ty(*ty, generics, 0, context).map_err(|err| match err {
+        LowerError::Gate(failure) if failure.reason == RejectionReason::UnsupportedType => reject(
+            RejectionReason::OperatorOnUnsupportedTy,
+            format!("{context}: integer operator on non-scalar type {ty:?}"),
+        ),
+        other => other,
+    })?;
+    if is_int_like(&resolved) {
+        Ok(resolved)
     } else {
         Err(reject(
             RejectionReason::OperatorOnUnsupportedTy,
-            format!("{context}: integer operator on type {ty:?}"),
+            format!("{context}: integer operator on type {resolved:?}"),
         ))
     }
 }
 
-fn gate_int_cast(from: &Ty, to: &Ty, context: &str) -> Result<(), LowerError> {
-    gate_ty(from, context)?;
-    gate_ty(to, context)?;
-    if !is_int_like(from) || !is_int_like(to) {
-        return Err(reject(
+fn resolve_cast_ty(ty: Ty, generics: &Generics, context: &str) -> Result<Ty, LowerError> {
+    resolve_scalar_ty(ty, generics, 0, context).map_err(|err| match err {
+        LowerError::Gate(failure) if failure.reason == RejectionReason::UnsupportedType => reject(
             RejectionReason::NonIntCast,
-            format!("{context}: cast from {from:?} to {to:?} is not an integer cast"),
-        ));
-    }
-    Ok(())
+            format!("{context}: cast on non-scalar type {ty:?}"),
+        ),
+        other => other,
+    })
+}
+
+fn resolve_operand_ty(ty: Ty, generics: &Generics, context: &str) -> Result<Ty, LowerError> {
+    resolve_scalar_ty(ty, generics, 0, context).map_err(|err| match err {
+        LowerError::Gate(failure) if failure.reason == RejectionReason::UnsupportedType => reject(
+            RejectionReason::OperatorOnUnsupportedTy,
+            format!("{context}: operator on non-scalar type {ty:?}"),
+        ),
+        other => other,
+    })
 }
 
 fn gate_intrinsic(intrinsic: &Intrinsic, context: &str) -> Result<(), LowerError> {
@@ -137,7 +506,7 @@ fn gate_intrinsic(intrinsic: &Intrinsic, context: &str) -> Result<(), LowerError
             reject(
                 reason,
                 format!(
-                    "{context}: system call `{}` (only `report` is kept)",
+                    "{context}: system call was rejected by the v1 host-ABI allowlist ({})",
                     String::from_utf8_lossy(name)
                 ),
             )
@@ -146,19 +515,18 @@ fn gate_intrinsic(intrinsic: &Intrinsic, context: &str) -> Result<(), LowerError
     Ok(())
 }
 
-/// Gate one `Rvalue`. `g` is the enclosing function's `Generics`, used to
-/// resolve `ConstValue(term)`.
-pub fn gate_rvalue(
+fn gate_rvalue_in(
     rvalue: &Rvalue,
     generics: &Generics,
     local_count: u32,
+    dest_ty: Option<Ty>,
     context: &str,
 ) -> Result<(), LowerError> {
     MirKind::Rvalue(rvalue.kind())
         .accepts_v1()
         .map_err(|reason| reject(reason, format!("{context}: rvalue {:?}", rvalue.kind())))?;
     match rvalue {
-        Rvalue::Operand(operand) => gate_operand(operand, local_count, context),
+        Rvalue::Operand(operand) => gate_operand_in(operand, generics, local_count, context),
         Rvalue::Unary(op, ty, operand) => {
             MirKind::Unary(op.kind())
                 .accepts_v1()
@@ -167,15 +535,39 @@ pub fn gate_rvalue(
                 MirKind::Mode(mode.kind())
                     .accepts_v1()
                     .map_err(|reason| reject(reason, format!("{context}: mode {mode:?}")))?;
+                if !unary_takes_mode(op.kind()) && mode != Mode::Strict {
+                    return Err(reject(
+                        RejectionReason::OperatorModeNotAllowed,
+                        format!(
+                            "{context}: unary operator {:?} has no mode operand; mode must be Strict",
+                            op.kind()
+                        ),
+                    ));
+                }
             }
-            gate_int_like(ty, context)?;
-            if matches!(op.kind(), UnaryOpKind::Abs) && !is_signed_int_like(ty) {
-                return Err(reject(
-                    RejectionReason::OperatorOnUnsupportedTy,
-                    format!("{context}: Abs on unsigned type {ty:?}"),
-                ));
+            let resolved = resolve_operand_ty(*ty, generics, context)?;
+            if matches!(resolved, Ty::Bool) {
+                if op.kind() != UnaryOpKind::Not {
+                    return Err(reject(
+                        RejectionReason::OperatorOnUnsupportedTy,
+                        format!("{context}: unary operator on Bool is limited to Not"),
+                    ));
+                }
+            } else {
+                if !is_int_like(&resolved) {
+                    return Err(reject(
+                        RejectionReason::OperatorOnUnsupportedTy,
+                        format!("{context}: unary operator on unsupported type {resolved:?}"),
+                    ));
+                }
+                if matches!(op.kind(), UnaryOpKind::Abs) && !is_signed_int_like(&resolved) {
+                    return Err(reject(
+                        RejectionReason::OperatorOnUnsupportedTy,
+                        format!("{context}: Abs on unsigned type {resolved:?}"),
+                    ));
+                }
             }
-            gate_operand(operand, local_count, context)
+            gate_operand_in(operand, generics, local_count, context)
         }
         Rvalue::Binary(op, ty, left, right) => {
             MirKind::Binary(op.kind())
@@ -193,45 +585,122 @@ pub fn gate_rvalue(
                     ),
                 ));
             }
-            gate_int_like(ty, context)?;
-            gate_operand(left, local_count, context)?;
-            gate_operand(right, local_count, context)
+            if matches!(op.kind(), BinaryOpKind::Shl | BinaryOpKind::Shr)
+                && op.mode() == Mode::Saturating
+            {
+                return Err(reject(
+                    RejectionReason::OperatorModeNotAllowed,
+                    format!("{context}: Saturating mode is not defined for shifts"),
+                ));
+            }
+            let resolved = resolve_operand_ty(*ty, generics, context)?;
+            match resolved {
+                Ty::Bool => {
+                    let bool_op = matches!(
+                        op.kind(),
+                        BinaryOpKind::BitAnd
+                            | BinaryOpKind::BitOr
+                            | BinaryOpKind::BitXor
+                            | BinaryOpKind::BitNand
+                            | BinaryOpKind::Eq
+                            | BinaryOpKind::Ne
+                    );
+                    if !bool_op {
+                        return Err(reject(
+                            RejectionReason::OperatorOnUnsupportedTy,
+                            format!("{context}: unsupported boolean operator {:?}", op.kind()),
+                        ));
+                    }
+                }
+                Ty::RawPointer | Ty::NonNull => {
+                    if !matches!(op.kind(), BinaryOpKind::Eq | BinaryOpKind::Ne) {
+                        return Err(reject(
+                            RejectionReason::OperatorOnUnsupportedTy,
+                            format!("{context}: reference operator must be Eq/Ne"),
+                        ));
+                    }
+                }
+                _ => {
+                    let _ = gate_int_like(&resolved, generics, context)?;
+                }
+            }
+            gate_operand_in(left, generics, local_count, context)?;
+            gate_operand_in(right, generics, local_count, context)
         }
         Rvalue::Cast(from, to, operand)
         | Rvalue::TruncatingCast(from, to, operand)
         | Rvalue::SaturatingCast(from, to, operand) => {
-            gate_int_cast(from, to, context)?;
-            gate_operand(operand, local_count, context)
-        }
-        Rvalue::BitCast(from, to, operand) => {
-            gate_int_cast(from, to, context)?;
-            let from_bits = from.int_width_bits().unwrap_or(0);
-            let to_bits = to.int_width_bits().unwrap_or(0);
-            if from_bits != to_bits {
+            let from = resolve_cast_ty(*from, generics, context)?;
+            let to = resolve_cast_ty(*to, generics, context)?;
+            let ok = (is_int_like(&from) && is_int_like(&to))
+                || (matches!(from, Ty::Bool) && is_int_like(&to))
+                || (is_ref_like(&from) && is_ref_like(&to));
+            if !ok {
                 return Err(reject(
                     RejectionReason::NonIntCast,
-                    format!("{context}: BitCast from {from:?} to {to:?} changes size"),
+                    format!("{context}: cast from {from:?} to {to:?} is not allowed"),
                 ));
             }
-            gate_operand(operand, local_count, context)
+            gate_operand_in(operand, generics, local_count, context)
+        }
+        Rvalue::BitCast(from, to, operand) => {
+            let from = resolve_cast_ty(*from, generics, context)?;
+            let to = resolve_cast_ty(*to, generics, context)?;
+            if is_ref_like(&from) && is_ref_like(&to) {
+                // Ref-like no-op on the u32 address; no provenance.
+            } else if is_int_like(&from) && is_int_like(&to) {
+                let from_bits = from.int_width_bits().unwrap_or(0);
+                let to_bits = to.int_width_bits().unwrap_or(0);
+                if from_bits != to_bits {
+                    return Err(reject(
+                        RejectionReason::NonIntCast,
+                        format!("{context}: BitCast from {from:?} to {to:?} changes size"),
+                    ));
+                }
+            } else {
+                return Err(reject(
+                    RejectionReason::NonIntCast,
+                    format!("{context}: BitCast from {from:?} to {to:?} is not allowed"),
+                ));
+            }
+            gate_operand_in(operand, generics, local_count, context)
         }
         Rvalue::Construct(ty, _variant, fields) => {
-            gate_ty(ty, context)?;
+            gate_ty_ctx(ty, generics, 0, context)?;
             for field in fields {
-                gate_operand(field, local_count, context)?;
+                gate_operand_in(field, generics, local_count, context)?;
             }
             Ok(())
         }
         Rvalue::Extract(operand, _variant, _field) => {
-            gate_aggregate_operand(operand, local_count, context)
+            gate_aggregate_operand(operand, generics, local_count, context)
         }
-        Rvalue::VariantOf(operand) => gate_aggregate_operand(operand, local_count, context),
+        Rvalue::VariantOf(operand) => {
+            gate_aggregate_operand(operand, generics, local_count, context)
+        }
         Rvalue::Load(place) | Rvalue::AddressOf(place) | Rvalue::VariantAt(place) => {
-            gate_place(place, local_count, context)
+            gate_place_in(place, generics, local_count, context)
         }
-        Rvalue::SizeOf(ty) | Rvalue::AlignOf(ty) => gate_ty(ty, context),
+        Rvalue::SizeOf(ty) | Rvalue::AlignOf(ty) => gate_ty_ctx(ty, generics, 0, context),
         Rvalue::ConstValue(term) => match generics.constant_of(*term) {
-            Some(_) => Ok(()),
+            Some(value) => {
+                if let Some(dest) = dest_ty {
+                    let resolved = match resolve_scalar_ty(dest, generics, 0, context) {
+                        Ok(ty) => ty,
+                        Err(LowerError::Gate(failure))
+                            if failure.reason == RejectionReason::UnsupportedType =>
+                        {
+                            return Err(reject(
+                                RejectionReason::InvalidConstant,
+                                format!("{context}: ConstValue destination is non-scalar"),
+                            ));
+                        }
+                        Err(other) => return Err(other),
+                    };
+                    let _ = canonical_scalar_bits(&resolved, u128::from(value), true, context)?;
+                }
+                Ok(())
+            }
             None => Err(reject(
                 RejectionReason::GenericNotEliminated,
                 format!("{context}: ConstValue({term}) does not resolve to a Term::Const"),
@@ -240,12 +709,27 @@ pub fn gate_rvalue(
         Rvalue::StaticPointer(_) => Ok(()),
         Rvalue::Intrinsic(intrinsic, operands) => {
             gate_intrinsic(intrinsic, context)?;
+            if let Some(name) = intrinsic.system_call_name() {
+                let binding = host_syscall_binding(name).ok_or_else(|| {
+                    reject(
+                        RejectionReason::SystemCallIntrinsic,
+                        format!("{context}: system call is not allowlisted"),
+                    )
+                })?;
+                if operands.len() != binding.mir_arity {
+                    return Err(LowerError::malformed(format!(
+                        "{context}: system call expects {} operands, found {} ({})",
+                        binding.mir_arity,
+                        operands.len(),
+                        binding.name
+                    )));
+                }
+            }
             for operand in operands {
-                gate_operand(operand, local_count, context)?;
+                gate_operand_in(operand, generics, local_count, context)?;
             }
             Ok(())
         }
-        // Wholesale-rejected forms were refused by the `Rvalue` kind check.
         Rvalue::MulAdd(_, _, _, _, _)
         | Rvalue::RoundingCast(_, _, _, _)
         | Rvalue::ChooseBits(_, _)
@@ -259,14 +743,22 @@ pub fn gate_rvalue(
     }
 }
 
-/// `Extract` and `VariantOf` read an aggregate from an operand; in v1 the
-/// operand must name a local (there are no aggregate constants in the pool).
-fn gate_aggregate_operand(
-    operand: &Operand,
+pub fn gate_rvalue(
+    rvalue: &Rvalue,
+    generics: &Generics,
     local_count: u32,
     context: &str,
 ) -> Result<(), LowerError> {
-    gate_operand(operand, local_count, context)?;
+    gate_rvalue_in(rvalue, generics, local_count, None, context)
+}
+
+fn gate_aggregate_operand(
+    operand: &Operand,
+    generics: &Generics,
+    local_count: u32,
+    context: &str,
+) -> Result<(), LowerError> {
+    gate_operand_in(operand, generics, local_count, context)?;
     match operand {
         Operand::Copy(_) => Ok(()),
         _ => Err(reject(
@@ -276,25 +768,62 @@ fn gate_aggregate_operand(
     }
 }
 
-fn gate_function_ref(fref: &FunctionRef, context: &str) -> Result<(), LowerError> {
+fn gate_function_ref(
+    fref: &FunctionRef,
+    generics: &Generics,
+    context: &str,
+) -> Result<(), LowerError> {
     MirKind::FunctionRef(fref.kind())
         .accepts_v1()
         .map_err(|reason| reject(reason, format!("{context}: callee reference {fref:?}")))?;
     if let FunctionRef::Function(_id, arguments) = fref {
         for argument in arguments {
-            gate_generic_arg(argument, context)?;
+            gate_generic_arg_in(argument, generics, context)?;
         }
     }
     Ok(())
 }
 
-/// Gate one statement; `scope_depth` is the number of enclosing `Block`/`Loop`
-/// bodies (0 at function top level). `Exit(depth)` must name one of them
-/// (`rattle: compiler/interpreter/src/denotation/frame.rt` `exit_target`).
+fn switch_test_ty(
+    test: &Operand,
+    function: Option<&Function>,
+    generics: &Generics,
+    context: &str,
+) -> Result<Option<Ty>, LowerError> {
+    match test {
+        Operand::Copy(local) => match function.and_then(|f| f.local_ty(*local)) {
+            Some(ty) => Ok(Some(resolve_cast_ty(ty, generics, context)?)),
+            None => Ok(None),
+        },
+        Operand::Constant(ty, _) => Ok(Some(resolve_cast_ty(*ty, generics, context)?)),
+        Operand::WideConstant(_, _) => Ok(None),
+    }
+}
+
 pub fn gate_statement(
     statement: &Statement,
     generics: &Generics,
     local_count: u32,
+    scope_depth: usize,
+    function_name: &str,
+    context: &str,
+) -> Result<(), LowerError> {
+    gate_statement_in(
+        statement,
+        generics,
+        local_count,
+        None,
+        scope_depth,
+        function_name,
+        context,
+    )
+}
+
+fn gate_statement_in(
+    statement: &Statement,
+    generics: &Generics,
+    local_count: u32,
+    function: Option<&Function>,
     scope_depth: usize,
     function_name: &str,
     context: &str,
@@ -310,81 +839,93 @@ pub fn gate_statement(
     match statement {
         Statement::Assign(local, rvalue) => {
             check_local(*local, local_count, context)?;
-            gate_rvalue(rvalue, generics, local_count, context)
+            let dest_ty = function.and_then(|f| f.local_ty(*local));
+            gate_rvalue_in(rvalue, generics, local_count, dest_ty, context)
         }
         Statement::Store(place, operand) => {
-            gate_place(place, local_count, context)?;
-            gate_operand(operand, local_count, context)
+            gate_place_in(place, generics, local_count, context)?;
+            gate_operand_in(operand, generics, local_count, context)
         }
         Statement::Call(destination, callee, arguments) => {
             check_local(*destination, local_count, context)?;
-            gate_function_ref(callee, context)?;
+            gate_function_ref(callee, generics, context)?;
             for argument in arguments {
-                gate_operand(argument, local_count, context)?;
+                gate_operand_in(argument, generics, local_count, context)?;
             }
             Ok(())
         }
         Statement::WithStorage(local, ty, body) => {
             check_local(*local, local_count, context)?;
-            gate_ty(ty, context)?;
-            gate_body(
+            gate_ty_ctx(ty, generics, 0, context)?;
+            gate_body_in(
                 body,
                 generics,
                 local_count,
+                function,
                 scope_depth,
                 function_name,
                 context,
             )
         }
         Statement::Cond(test, on_true, on_false) => {
-            gate_operand(test, local_count, context)?;
-            gate_body(
+            gate_operand_in(test, generics, local_count, context)?;
+            gate_body_in(
                 on_true,
                 generics,
                 local_count,
+                function,
                 scope_depth,
                 function_name,
                 context,
             )?;
-            gate_body(
+            gate_body_in(
                 on_false,
                 generics,
                 local_count,
+                function,
                 scope_depth,
                 function_name,
                 context,
             )
         }
         Statement::Switch(test, arms, otherwise) => {
-            gate_operand(test, local_count, context)?;
+            gate_operand_in(test, generics, local_count, context)?;
+            let test_ty = switch_test_ty(test, function, generics, context)?;
             for arm in arms {
                 for &key in &arm.keys {
-                    if canonical_switch_key(key).is_none() {
+                    let valid = match &test_ty {
+                        Some(ty) => canonical_switch_key_for(key, ty).is_some(),
+                        None => canonical_switch_key(key).is_some(),
+                    };
+                    if !valid {
                         return Err(LowerError::limit("switch_key_bits", 128, 64));
                     }
                 }
-                gate_body(
+                gate_body_in(
                     &arm.body,
                     generics,
                     local_count,
+                    function,
                     scope_depth,
                     function_name,
                     context,
                 )?;
             }
-            gate_body(
+            gate_body_in(
                 otherwise,
                 generics,
                 local_count,
+                function,
                 scope_depth,
                 function_name,
                 context,
             )
         }
-        Statement::Block(body) | Statement::Loop(body) => gate_body(
+        Statement::Block(body) | Statement::Loop(body) => gate_body_in(
             body,
             generics,
             local_count,
+            function,
             scope_depth + 1,
             function_name,
             context,
@@ -397,13 +938,12 @@ pub fn gate_statement(
             }
             Ok(())
         }
-        Statement::Return(operand) => gate_operand(operand, local_count, context),
+        Statement::Return(operand) => gate_operand_in(operand, generics, local_count, context),
         Statement::Label(_) => Ok(()),
         Statement::Abort(kind) => MirKind::Abort(kind.kind())
             .accepts_v1()
             .map_err(|reason| reject(reason, format!("{context}: abort {kind:?}"))),
         Statement::Unreachable => Ok(()),
-        // Rejected by the statement kind check above.
         Statement::Vector(_, _)
         | Statement::Bulk(_, _, _)
         | Statement::ReadConstant(_, _, _, _)
@@ -411,11 +951,30 @@ pub fn gate_statement(
     }
 }
 
-/// Gate a statement body at `scope_depth` enclosing block/loop scopes.
 pub fn gate_body(
     body: &Body,
     generics: &Generics,
     local_count: u32,
+    scope_depth: usize,
+    function_name: &str,
+    prefix: &str,
+) -> Result<(), LowerError> {
+    gate_body_in(
+        body,
+        generics,
+        local_count,
+        None,
+        scope_depth,
+        function_name,
+        prefix,
+    )
+}
+
+fn gate_body_in(
+    body: &Body,
+    generics: &Generics,
+    local_count: u32,
+    function: Option<&Function>,
     scope_depth: usize,
     function_name: &str,
     prefix: &str,
@@ -425,10 +984,11 @@ pub fn gate_body(
             "{prefix}#{index} in fn {function_name}: {:?}",
             statement.kind()
         );
-        gate_statement(
+        gate_statement_in(
             statement,
             generics,
             local_count,
+            function,
             scope_depth,
             function_name,
             &context,
@@ -437,8 +997,6 @@ pub fn gate_body(
     Ok(())
 }
 
-/// Gate one function: entry, generics terms, parameter/result/variable types,
-/// then the body.
 pub fn gate_function(function: &Function) -> Result<(), LowerError> {
     let context = format!("fn {}", function.name);
     if matches!(function.entry, Entry::Resume) {
@@ -448,51 +1006,82 @@ pub fn gate_function(function: &Function) -> Result<(), LowerError> {
         ));
     }
     for term in &function.generics.terms {
-        gate_term(term, &context)?;
+        gate_term_in(term, &function.generics, 0, &context)?;
     }
     for ty in &function.parameters {
-        gate_ty(ty, &context)?;
+        gate_ty_ctx(ty, &function.generics, 0, &context)?;
     }
-    gate_ty(&function.result, &context)?;
+    gate_ty_ctx(&function.result, &function.generics, 0, &context)?;
     for ty in &function.variables {
-        gate_ty(ty, &context)?;
+        gate_ty_ctx(ty, &function.generics, 0, &context)?;
     }
     let local_count = function.local_count();
-    gate_body(
+    gate_body_in(
         &function.body,
         &function.generics,
         local_count,
+        Some(function),
         0,
         &function.name,
         &format!("{context} statement"),
     )
 }
 
-/// Gate a static initializer `Constant`.
-pub fn gate_constant(constant: &Constant, context: &str) -> Result<(), LowerError> {
+fn gate_constant_ctx(
+    constant: &Constant,
+    generics: &Generics,
+    depth: usize,
+    context: &str,
+) -> Result<u64, LowerError> {
+    if depth > MAX_CONSTANT_DEPTH {
+        return Err(LowerError::limit(
+            "constant_depth",
+            depth as u64,
+            MAX_CONSTANT_DEPTH as u64,
+        ));
+    }
     match constant {
         Constant::Scalar(ty, bits) => {
-            gate_ty(ty, context)?;
+            gate_ty_ctx(ty, generics, 0, context)?;
             if *bits > u64::MAX as u128 {
                 return Err(reject(
                     RejectionReason::Int128,
                     format!("{context}: static scalar constant wider than 64 bits"),
                 ));
             }
-            if matches!(ty, Ty::RawPointer | Ty::NonNull) && *bits != 0 {
-                return Err(reject(
-                    RejectionReason::RelocatableStatic,
-                    format!("{context}: non-zero pointer scalar constant"),
-                ));
-            }
-            Ok(())
+            let resolved = match resolve_scalar_ty(*ty, generics, 0, context) {
+                Ok(ty) => ty,
+                Err(LowerError::Gate(failure))
+                    if failure.reason == RejectionReason::UnsupportedType =>
+                {
+                    return Err(reject(
+                        RejectionReason::InvalidConstant,
+                        format!("{context}: non-scalar static scalar type {ty:?}"),
+                    ));
+                }
+                Err(other) => return Err(other),
+            };
+            let _ = canonical_scalar_bits(&resolved, *bits, false, context)?;
+            Ok(scalar_bytes(&resolved))
         }
         Constant::Aggregate(ty, _variant, fields) => {
-            gate_ty(ty, context)?;
+            gate_ty_ctx(ty, generics, 0, context)?;
+            let mut total: u64 = 8;
             for field in fields {
-                gate_constant(field, context)?;
+                let bytes = gate_constant_ctx(field, generics, depth + 1, context)?;
+                let padded = round_up_8(bytes);
+                total = total.checked_add(padded).ok_or_else(|| {
+                    LowerError::limit("static_bytes", u64::MAX, MAX_BYTECODE_BYTES_V1)
+                })?;
+                if total > MAX_BYTECODE_BYTES_V1 {
+                    return Err(LowerError::limit(
+                        "static_bytes",
+                        total,
+                        MAX_BYTECODE_BYTES_V1,
+                    ));
+                }
             }
-            Ok(())
+            Ok(total)
         }
         Constant::Function(_, _) => Err(reject(
             RejectionReason::FunctionPointer,
@@ -506,27 +1095,60 @@ pub fn gate_constant(constant: &Constant, context: &str) -> Result<(), LowerErro
             RejectionReason::RelocatableStatic,
             format!("{context}: pointer to a static in static initializer"),
         )),
-        Constant::Repeat(ty, _count, element) => {
-            gate_ty(ty, context)?;
-            gate_constant(element, context)
+        Constant::Repeat(ty, count, element) => {
+            gate_ty_ctx(ty, generics, 0, context)?;
+            let field_bytes = gate_constant_ctx(element, generics, depth + 1, context)?;
+            let type_bytes = match resolve_scalar_ty(*ty, generics, 0, context) {
+                Ok(resolved) => scalar_bytes(&resolved),
+                Err(LowerError::Gate(failure))
+                    if failure.reason == RejectionReason::UnsupportedType =>
+                {
+                    0
+                }
+                Err(other) => return Err(other),
+            };
+            let elem_bytes = field_bytes.max(type_bytes);
+            if elem_bytes == 0 {
+                if *count > MAX_BYTECODE_BYTES_V1 {
+                    return Err(LowerError::limit(
+                        "static_bytes",
+                        *count,
+                        MAX_BYTECODE_BYTES_V1,
+                    ));
+                }
+                return Ok(0);
+            }
+            let total = elem_bytes.checked_mul(*count).ok_or_else(|| {
+                LowerError::limit("static_bytes", u64::MAX, MAX_BYTECODE_BYTES_V1)
+            })?;
+            if total > MAX_BYTECODE_BYTES_V1 {
+                return Err(LowerError::limit(
+                    "static_bytes",
+                    total,
+                    MAX_BYTECODE_BYTES_V1,
+                ));
+            }
+            Ok(total)
         }
     }
 }
 
-/// Walk a whole program: every declaration (type/static/thread-local) and every
-/// function body. Returns the first rejection. `Impl` declarations are ignored
-/// (they carry no runtime data; uses are rejected where they occur).
+pub fn gate_constant(constant: &Constant, context: &str) -> Result<(), LowerError> {
+    let _ = gate_constant_ctx(constant, &empty_generics(), 0, context)?;
+    Ok(())
+}
+
 pub fn gate_program(program: &MirProgram) -> Result<(), LowerError> {
     for declaration in &program.declarations {
         let context = format!("declaration {}", declaration.name);
         match &declaration.kind {
             DeclarationKind::Type(definition) => {
                 for term in &definition.generics.terms {
-                    gate_term(term, &context)?;
+                    gate_term_in(term, &definition.generics, 0, &context)?;
                 }
                 for variant in &definition.variants {
                     for ty in variant {
-                        gate_ty(ty, &context)?;
+                        gate_ty_ctx(ty, &definition.generics, 0, &context)?;
                     }
                 }
                 if let Some(tag) = definition.repr.tag {
@@ -546,17 +1168,21 @@ pub fn gate_program(program: &MirProgram) -> Result<(), LowerError> {
                 ))
             }
             DeclarationKind::Static(static_decl) => {
+                let generics = Generics {
+                    parameter_count: 0,
+                    terms: static_decl.terms.clone(),
+                };
                 for term in &static_decl.terms {
-                    gate_term(term, &context)?;
+                    gate_term_in(term, &generics, 0, &context)?;
                 }
-                gate_ty(&static_decl.ty, &context)?;
+                gate_ty_ctx(&static_decl.ty, &generics, 0, &context)?;
                 if static_decl.writable {
                     return Err(reject(
                         RejectionReason::WritableStatic,
                         format!("{context}: writable static (v1 statics are read-only)"),
                     ));
                 }
-                gate_constant(&static_decl.initial, &context)?;
+                let _ = gate_constant_ctx(&static_decl.initial, &generics, 0, &context)?;
             }
         }
     }
@@ -566,12 +1192,6 @@ pub fn gate_program(program: &MirProgram) -> Result<(), LowerError> {
     Ok(())
 }
 
-/// Trivial numeric validations (`docs/design/mir-subset-v1.md` §9): per-function
-/// local count against `MAX_LOCALS_V1` (4096, from `vm-spec` limits), program
-/// counts against `MAX_FUNCTIONS_V1` / `MAX_TYPES_V1` / `MAX_STATICS_V1`.
-///
-/// Const width ≤ 64 bits is enforced by the gate (`WideConstant` and scalars
-/// wider than `u64` are rejected as `Int128`).
 pub fn validate_limits(program: &MirProgram) -> Result<(), LowerError> {
     let function_count = program.functions.len() as u64;
     if function_count > MAX_FUNCTIONS_V1 as u64 {
@@ -622,8 +1242,14 @@ mod tests {
                 let operand = super::gate_operand(&super::Operand::Constant(ty, bits), 0, "test");
                 let constant =
                     super::gate_constant(&super::Constant::Scalar(ty, u128::from(bits)), "test");
-                assert_eq!(operand.is_ok(), bits == 0);
-                assert_eq!(operand, constant);
+                if ty == super::Ty::RawPointer && bits == 0 {
+                    assert_eq!(operand, Ok(()));
+                    assert_eq!(constant, Ok(()));
+                } else {
+                    assert!(operand.is_err(), "{ty:?} {bits}");
+                    assert!(constant.is_err(), "{ty:?} {bits}");
+                    assert_eq!(operand, constant);
+                }
             }
         }
     }
@@ -716,13 +1342,18 @@ mod tests {
         let function = Function {
             body: vec![Statement::Assign(
                 1,
-                Rvalue::Binary(BinaryOp::Eq, Ty::Bool, Operand::Copy(0), Operand::Copy(0)),
+                Rvalue::Binary(
+                    BinaryOp::Add(Mode::Strict),
+                    Ty::Bool,
+                    Operand::Copy(0),
+                    Operand::Copy(0),
+                ),
             )],
             parameters: vec![Ty::Bool],
             variables: vec![Ty::Bool],
             ..base_function()
         };
-        let err = gate_program(&program_with(function)).expect_err("bool binary rejected");
+        let err = gate_program(&program_with(function)).expect_err("bool Add rejected");
         if let LowerError::Gate(failure) = err {
             assert_eq!(failure.reason, RejectionReason::OperatorOnUnsupportedTy);
         }
@@ -1079,5 +1710,295 @@ mod tests {
         if let LowerError::Gate(failure) = err {
             assert_eq!(failure.reason, RejectionReason::UnsupportedType);
         }
+    }
+
+    #[test]
+    fn bool_and_pointer_ops_are_allowed() {
+        let mut f = base_function();
+        f.parameters = vec![Ty::Bool, Ty::Bool];
+        f.variables = vec![Ty::Bool, Ty::Bool, Ty::Bool];
+        f.body = vec![
+            Statement::Assign(
+                2,
+                Rvalue::Unary(crate::mir::UnaryOp::Not, Ty::Bool, Operand::Copy(0)),
+            ),
+            Statement::Assign(
+                3,
+                Rvalue::Binary(BinaryOp::Eq, Ty::Bool, Operand::Copy(0), Operand::Copy(1)),
+            ),
+            Statement::Assign(
+                4,
+                Rvalue::Binary(
+                    BinaryOp::BitAnd,
+                    Ty::Bool,
+                    Operand::Copy(2),
+                    Operand::Copy(3),
+                ),
+            ),
+            Statement::Return(Operand::Copy(4)),
+        ];
+        assert_eq!(gate_program(&program_with(f)), Ok(()));
+
+        let mut f = base_function();
+        f.parameters = vec![Ty::RawPointer, Ty::NonNull];
+        f.variables = vec![Ty::Bool, Ty::NonNull];
+        f.body = vec![
+            Statement::Assign(
+                2,
+                Rvalue::Binary(
+                    BinaryOp::Eq,
+                    Ty::RawPointer,
+                    Operand::Copy(0),
+                    Operand::Copy(1),
+                ),
+            ),
+            Statement::Assign(
+                3,
+                Rvalue::BitCast(Ty::NonNull, Ty::RawPointer, Operand::Copy(1)),
+            ),
+            Statement::Return(Operand::Copy(2)),
+        ];
+        assert_eq!(gate_program(&program_with(f)), Ok(()));
+
+        let mut f = base_function();
+        f.body = vec![Statement::Assign(
+            1,
+            Rvalue::Unary(
+                crate::mir::UnaryOp::Neg,
+                Ty::Int(IntTy::U32),
+                Operand::Copy(0),
+            ),
+        )];
+        f.variables = vec![Ty::Int(IntTy::U32)];
+        assert_eq!(gate_program(&program_with(f)), Ok(()));
+    }
+
+    #[test]
+    fn shifts_reject_saturating() {
+        for op in [
+            BinaryOp::Shl(Mode::Saturating),
+            BinaryOp::Shr(Mode::Saturating),
+        ] {
+            let mut f = base_function();
+            f.body = vec![Statement::Assign(
+                1,
+                Rvalue::Binary(op, Ty::Int(IntTy::U32), Operand::Copy(0), Operand::Copy(0)),
+            )];
+            f.variables = vec![Ty::Int(IntTy::U32)];
+            let err = gate_program(&program_with(f)).expect_err("saturating shift rejected");
+            if let LowerError::Gate(failure) = err {
+                assert_eq!(failure.reason, RejectionReason::OperatorModeNotAllowed);
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_constants_are_canonical_and_bounded() {
+        for (ty, bits) in [
+            (Ty::Bool, 2u128),
+            (Ty::Unit, 1),
+            (Ty::NonNull, 0),
+            (Ty::Int(IntTy::U8), 256),
+            (Ty::Int(IntTy::I32), (1u128 << 32) + 1),
+            (Ty::Int(IntTy::U32), 1u128 << 40),
+        ] {
+            let err = gate_constant(&Constant::Scalar(ty, bits), "test")
+                .expect_err("non-canonical scalar rejected");
+            if let LowerError::Gate(failure) = err {
+                assert_eq!(
+                    failure.reason,
+                    RejectionReason::InvalidConstant,
+                    "{ty:?} {bits}"
+                );
+            }
+        }
+        assert_eq!(
+            gate_constant(&Constant::Scalar(Ty::Bool, 1), "test"),
+            Ok(())
+        );
+        assert_eq!(
+            gate_constant(&Constant::Scalar(Ty::Int(IntTy::I8), 255), "test"),
+            Ok(())
+        );
+        assert_eq!(
+            gate_constant(
+                &Constant::Scalar(Ty::Int(IntTy::U64), u128::from(u64::MAX)),
+                "test"
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn repeat_initializers_are_size_bounded() {
+        let element = Constant::Scalar(Ty::Int(IntTy::U8), 0);
+        let repeat = Constant::Repeat(
+            Ty::Int(IntTy::U8),
+            2 * MAX_BYTECODE_BYTES_V1 + 1,
+            Box::new(element.clone()),
+        );
+        let err = gate_constant(&repeat, "test").expect_err("repeat bomb rejected");
+        match err {
+            LowerError::LimitExceeded(violation) => {
+                assert_eq!(violation.what, "static_bytes");
+                assert!(violation.found > violation.max);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let nested = Constant::Repeat(
+            Ty::Int(IntTy::U8),
+            MAX_BYTECODE_BYTES_V1,
+            Box::new(Constant::Repeat(
+                Ty::Int(IntTy::U8),
+                MAX_BYTECODE_BYTES_V1,
+                Box::new(element),
+            )),
+        );
+        assert!(matches!(
+            gate_constant(&nested, "test"),
+            Err(LowerError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn generic_terms_resolve_contextually() {
+        let mut f = base_function();
+        f.generics = Generics {
+            parameter_count: 0,
+            terms: vec![Term::Type(Ty::Int(IntTy::U32))],
+        };
+        f.parameters = vec![Ty::Term(0)];
+        f.body = vec![Statement::Return(Operand::Copy(0))];
+        assert_eq!(gate_program(&program_with(f.clone())), Ok(()));
+
+        f.parameters = vec![Ty::Term(1)];
+        let err = gate_program(&program_with(f)).expect_err("unresolved Ty::Term rejected");
+        if let LowerError::Gate(failure) = err {
+            assert_eq!(failure.reason, RejectionReason::GenericNotEliminated);
+        }
+
+        // A Known generic argument must resolve too.
+        let mut f = base_function();
+        f.generics = Generics {
+            parameter_count: 0,
+            terms: vec![Term::Type(Ty::Int(IntTy::U32))],
+        };
+        f.body = vec![Statement::Call(
+            1,
+            FunctionRef::Function(2, vec![GenericArg::Known(0)]),
+            Vec::new(),
+        )];
+        f.variables = vec![Ty::Int(IntTy::U32)];
+        assert_eq!(gate_program(&program_with(f.clone())), Ok(()));
+
+        f.body = vec![Statement::Call(
+            1,
+            FunctionRef::Function(2, vec![GenericArg::Known(1)]),
+            Vec::new(),
+        )];
+        let err = gate_program(&program_with(f)).expect_err("unresolved Known rejected");
+        if let LowerError::Gate(failure) = err {
+            assert_eq!(failure.reason, RejectionReason::GenericNotEliminated);
+        }
+    }
+
+    #[test]
+    fn switch_keys_narrow_signed_and_constvalue_values() {
+        let mut f = base_function();
+        f.parameters = vec![Ty::Int(IntTy::I32)];
+        f.body = vec![Statement::Switch(
+            Operand::Copy(0),
+            vec![crate::mir::Arm {
+                keys: vec![u128::MAX, 0xFFFF_FFFF],
+                body: Vec::new(),
+            }],
+            Vec::new(),
+        )];
+        assert_eq!(gate_program(&program_with(f)), Ok(()));
+
+        let mut f = base_function();
+        f.parameters = vec![Ty::Int(IntTy::I32)];
+        f.body = vec![Statement::Switch(
+            Operand::Copy(0),
+            vec![crate::mir::Arm {
+                keys: vec![1u128 << 64],
+                body: Vec::new(),
+            }],
+            Vec::new(),
+        )];
+        assert!(matches!(
+            gate_program(&program_with(f)),
+            Err(LowerError::LimitExceeded(_))
+        ));
+
+        // A narrow signed const generic carrying sign-extension bits is
+        // canonicalised for the destination local.
+        let mut f = base_function();
+        f.generics = Generics {
+            parameter_count: 0,
+            terms: vec![Term::Const(u64::MAX)],
+        };
+        f.variables = vec![Ty::Int(IntTy::I8)];
+        f.body = vec![
+            Statement::Assign(1, Rvalue::ConstValue(0)),
+            Statement::Return(Operand::Copy(0)),
+        ];
+        assert_eq!(gate_program(&program_with(f)), Ok(()));
+
+        let mut f = base_function();
+        f.generics = Generics {
+            parameter_count: 0,
+            terms: vec![Term::Const(0x1FF)],
+        };
+        f.variables = vec![Ty::Int(IntTy::I8)];
+        f.body = vec![
+            Statement::Assign(1, Rvalue::ConstValue(0)),
+            Statement::Return(Operand::Copy(0)),
+        ];
+        let err = gate_program(&program_with(f)).expect_err("non-canonical const rejected");
+        if let LowerError::Gate(failure) = err {
+            assert_eq!(failure.reason, RejectionReason::InvalidConstant);
+        }
+    }
+
+    #[test]
+    fn host_syscall_intrinsics_check_arity() {
+        let mut f = base_function();
+        f.variables = vec![Ty::Int(IntTy::U32)];
+        f.body = vec![Statement::Assign(
+            1,
+            Rvalue::Intrinsic(
+                crate::mir::Intrinsic::SystemCall(b"rattle_gas_left".to_vec()),
+                Vec::new(),
+            ),
+        )];
+        assert_eq!(gate_program(&program_with(f.clone())), Ok(()));
+
+        f.body = vec![Statement::Assign(
+            1,
+            Rvalue::Intrinsic(
+                crate::mir::Intrinsic::SystemCall(b"rattle_gas_left".to_vec()),
+                vec![Operand::Copy(0)],
+            ),
+        )];
+        assert!(matches!(
+            gate_program(&program_with(f.clone())),
+            Err(LowerError::Malformed(_))
+        ));
+
+        f.parameters = vec![Ty::Int(IntTy::U32); 4];
+        f.body = vec![Statement::Assign(
+            4,
+            Rvalue::Intrinsic(
+                crate::mir::Intrinsic::SystemCall(b"rattle_storage_write".to_vec()),
+                vec![
+                    Operand::Copy(0),
+                    Operand::Copy(1),
+                    Operand::Copy(2),
+                    Operand::Copy(3),
+                ],
+            ),
+        )];
+        assert_eq!(gate_program(&program_with(f)), Ok(()));
     }
 }

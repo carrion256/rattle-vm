@@ -104,6 +104,24 @@ uses (`WithWitness`, `Method`, `ReadConstant`) and `TablePointer` are still
 there. Running the gate on a bare `bodies` file will reject it whenever it
 contains those (the whole point of the subset gate).
 
+**Driver wiring.** `quick-specialize` lives under
+`rattle: compiler/backend/passes/quick-specialize/`, not in the frontend
+`rattle bodies` dump. The driver must invoke it explicitly under
+`BuildTarget::RattleVmV1` (32-bit layout) before writing `.rtb` bodies for
+`rattle-mir-lower`; fuel-exhausted or otherwise shared generic functions are
+rejected by the gate rather than lowered.
+
+**Caveat to verify against the pinned Rattle checkout (Q6).** The claim that the
+specializer is *proved* and exhaustive comes from Rattle's backend README, not
+from an independent check in this repo. Before treating specialization as a
+guaranteed preprocessing step, confirm (a) whether `quick-specialize`
+monomorphizes every closed non-recursive generic call graph or bails out
+heuristically above a size threshold, and (b) whether AnTT checks MIR contract
+obligations on pre- or post-specialization MIR. If contracts are checked before
+an unproved specializer, that pass is in the TCB; if the specializer is
+incomplete, the gate rejects the leftover witness/generic constructs, so
+soundness fails closed while liveness of generic code depends on it.
+
 There is a second, better interface: a **verdict can write the MIR it
 verified**, which is the program after the proved specializer ran
 (`rattle: compiler/backend/README.md`: "A proved program is compiled whole, by
@@ -162,16 +180,16 @@ hand-written mirror):
    (use `BTreeSet`/sorted vectors). Declarations of `Impl` are ignored (not
    lowered); unreachable types/statics/functions are dropped.
 3. **Require the specializer's output** (`mir-subset-v1.md` §10): every
-   `GenericArg` must be `Known`; every `Ty::Term(i)` and `ConstValue(i)` must
-   resolve through the function's `Generics` to a concrete term
-   (`Generics::constant_of` is `rattle: compiler/mir/src/generics.rt`; the term
-   list is the function's `Generics { parameter_count, terms }`, with
-   parameters 0..`parameter_count` and terms after that). Unresolvable →
-   `RejectionReason::GenericNotEliminated`. Only `Entry::Start`.
-   **Status:** concrete `Ty::Term` resolution is unimplemented; today's
-   `lower()` runs the rejecting gate before the deferred resolution stage.
-   Conditional acceptance requires resolution before that gate. `Known` argument
-   form checks currently do not establish contextual term resolution.
+   `GenericArg` must be `Known` and resolve contextually; every `Ty::Term(i)`,
+   `Term::{Named,Array}` and `ConstValue(i)` must resolve through the function's
+   `Generics` to a concrete term (`Generics::constant_of` is
+   `rattle: compiler/mir/src/generics.rt`; the term list is the function's
+   `Generics { parameter_count, terms }`, with parameters
+   0..`parameter_count` and terms after that). Unresolvable/parameter/cycle/
+   witness → `RejectionReason::GenericNotEliminated`. Only `Entry::Start`; every
+   lowered function has a body. **Status:** contextual resolution is enforced by
+   `check.rs::gate_function`/`gate_term_at` (bounded depth) before `gate_ty`;
+   the Rattle plan/layout resolver remains stage S4.
 4. **Run the subset gate** (`gate_program` in `src/check.rs`): everything in
    the tables of `mir-subset-v1.md` §3–§9; returns
    `LowerError::Gate { reason, context }`. `validate_limits` checks counts and
@@ -186,14 +204,14 @@ hand-written mirror):
 |---|---|---|
 | S0 acquire | `rattle verdict --mir …` (specialized) or `rattle bodies` (non-generic) → file bytes | tooling |
 | S1 decode | outer `encoding` container → `Bodies`/`MirFile`; inner `mir::Pack` `Function`/`Declaration` → `MirProgram` | spec §2; `mir.rs` types exist |
-| S2 prune & monomorphic check | `MirProgram` reachable, terms resolved | spec §3; `Generics::constant_of` real |
-| S3 gate + limits | `validate_limits`, `gate_program` | **real** (`src/check.rs`) |
+| S2 prune & monomorphic check | `MirProgram` reachable, terms resolved | spec §3; prune tooling; contextual term checks in S3 |
+| S3 gate + limits | `validate_limits`, `gate_program` (incl. contextual generics resolution) | **real** (`src/check.rs`) |
 | S4 layout resolution | types → `TypeLayout` table, dependency order | spec §5; encoders real |
 | S5 type/constant/static tables | `TYPES`, `CONSTS`, `STATICS` | spec §5–§6 |
 | S6 function framing | locals, `local_bytes`, `temp_bytes`, `max_stack`, `max_storage_depth`, `code_offset/len` | spec §6 |
 | S7 code emission | statements/rvalues → instruction bytes with label resolution | spec §7 |
 | S8 assemble | sections → `ProgramImage::encode()` (header, directory, canonical padding) | **real** (`src/layout.rs`, `encode.rs`) |
-| S9 manifest | `build_manifest` + `bytecode_hash` by deploy tooling | helpers **real** (`src/deploy.rs`) |
+| S9 manifest | `build_manifest` (incl. axiom pin) + `bytecode_hash` by deploy tooling | helpers **real** (`src/deploy.rs`) |
 
 ---
 
@@ -243,9 +261,12 @@ enum layout (§5.4) and are the source of `LayoutNotRepresentable`.
 - `present` drops variants that have no values and take no room
   (`has_no_values && all takes_no_room`: a field of uninhabited type e.g. an
   enum with no variants, all fields Unit). `with_no_tag` applies when at most
-  one variant is present; a multi-variant type that collapses this way is
-  **rejected** (`LayoutNotRepresentable`) because it cannot be encoded as an
-  `Enum` without a tag nor as a `Record` with `VariantOf` uses.
+  one variant is present: a one-variant no-tag type lowers to `TYPES` **Record**
+  (variant 0); a zero-variant uninhabited type lowers to `TYPES` `Enum` with
+  `tag_size = 0`, `variant_count = 0`, `size = 0`, `align = 1`; a multi-variant
+  type that collapses to one present variant is **rejected**
+  (`LayoutNotRepresentable`) because it cannot be encoded as an `Enum` without
+  a tag nor as a `Record` with `VariantOf` uses.
 
 ### 5.3 Arrays (`Layout/Shapes.antt` `elements`, `array_shape`)
 
@@ -288,32 +309,39 @@ Then:
    - Take the smaller plan; on a tie, the one with the larger remaining niche.
 4. The resulting `Arrangement` gives `extent` (size, align, inhabited, niche),
    `offsets` (per variant, per field number), `tag` (byte range),
-   `tags` (per variant `Option<u32>`), `untagged: Option<variant index>`.
+   `tags` (per variant `Option<u64>`), `untagged: Option<variant index>`.
 
 ### 5.5 Representability gate (`RejectionReason::LayoutNotRepresentable`)
 
-`TYPES` Enum (frozen): `tag_offset`, `tag_size ∈ {1,2,4}`, per-variant
-`discriminant` and field offsets; no `untagged`. Therefore reject an enum type
-when:
+`TYPES` Enum: `tag_offset`, `tag_size ∈ {0,1,2,4,8}`, per-variant `u64`
+`discriminant` and field offsets; no `untagged`/niche encoding. Therefore
+reject an enum type when:
 
 - the chosen plan is `with_tag_in_niche` (`untagged != none`) — the host
-  variant's tag is derived from its own bytes and `VARIANT_OF` cannot know it;
-- `tag_size == 8` (e.g. a variant starting with a `u64` widens the tag to
-  `room = 8`, or `repr.tag` is a 64-bit type);
+  variant's tag is derived from its own bytes and `VARIANT_OF` cannot know it
+  (e.g. `Option<&T>`, `Option<NonNull<T>>`, `Option<bool>`);
+- `tag_size ∉ {0,1,2,4,8}` (the layout rules produce at most 8; a declared
+  `repr.tag` wider than 64 bits is rejected earlier as `Int128`);
 - `align ∉ {1,2,4,8}` (only `repr.align` can force this; the target's
   `int_max_align` is 8).
 
-Otherwise emit `TYPES` Enum: `tag_offset = tag.start`, `tag_size = tag.size`
-(1/2/4), variants in declaration order with `discriminant = tags[i]` and each
-field's `offset = offsets[i][field]`; `size`/`align` from `extent`. Record:
-`fields = [(offsets[0][f], ty_f)]`.
+Otherwise emit `TYPES` Enum for a tagged/inhabited plan:
+`tag_offset = tag.start`, `tag_size = tag.size` (0/1/2/4/8), variants in
+declaration order with `discriminant = tags[i] as u64` and each field's
+`offset = offsets[i][field]`; `size`/`align` from `extent`. A one-variant
+no-tag type is a `Record` with `fields = [(offsets[0][f], ty_f)]`; a zero-variant
+uninhabited type is an empty `Enum` (`tag_size = 0`, `variant_count = 0`,
+`size = 0`, `align = 1`). With `tag_size = 0`, the only valid discriminant is
+0.
 
 Sizes and alignments always come from Rattle's layout so `SizeOf`/`AlignOf`
 (observable MIR values) agree. `repr.valid` (restricted scalar bytes) is
-tolerated: `TYPES` has no validity check and no invalid byte ever enters an
-aggregate in v1 (aggregates are built by `CONSTRUCT` from valid values,
-constants are lowered from valid `Constant`s; pointer-observing intrinsics that
-could forge them are rejected).
+**not** enforced by the VM encoding: it is a proof-side invariant for attested
+`VerifiedSource` MIR. For `Unproven` bytecode the VM gives memory-region
+isolation only; host syscalls can write arbitrary bytes into guest buffers, so
+raw-pointer loads of `Bool`/`NonNull`/`repr.valid`-restricted types rely on
+runtime traps (`LOAD` of `Bool` traps `InvalidOperand` 209 on byte > 1) and
+MIR proofs, not on `repr.valid` metadata.
 
 ### 5.6 `TYPES` table construction
 
@@ -371,15 +399,17 @@ emit callee types before their uses (post-order). Index 0..N-1; count ≤
 
 Scalar only. An `Operand::Constant(Ty, bits)` or a resolved `ConstValue` →
 `(ty_index, value)` where `ty_index` is the resolved type's `TYPES` index
-(Unit/Bool/Int/Ref only; aggregate constants cannot appear: `Constant` on an
-aggregate `Operand` is impossible in MIR, gate rejects non-scalar/aggregate
-operand constants as they cannot be encoded). `value` is the **canonical slot
-bits**: `Unit` → 0; `Bool` b → b; `Int` of N bits → bits masked to N bits,
-zero-extended to 64 (two's-complement pattern for signed); `Ref` → low 32 bits.
-`Constant(Ty, u64)` bits are already the canonical pattern (MIR says "the bits
-are in two's complement"); mask to the type width to be safe and reject values
-that do not fit (MIR from Rattle produces canonical values; a value out of
-range can never be produced by well-typed code, but rejecting is safe).
+(Unit/Bool/Int/Ref only). `value` is the **canonical slot bits**: `Unit` → 0;
+`Bool` 0/1; `Int`/`Usize`/`Isize` of N bits → `value < 2^N` (no upper bits),
+zero-extended to 64 (two's-complement pattern for signed); `Ref` → low 32 bits
+(`RawPointer` only 0; zero `NonNull` rejects). Non-canonical scalars reject
+`InvalidConstant`. A quick-specialized non-scalar `Operand::Constant` (small
+aggregate/enum literal) must be spilled before the const pool (anonymous
+`STATICS` entry or synthetic local); treating it as a scalar is rejected.
+`ConstValue` resolves `Term::Const(n)` and canonicalises for the destination
+local's `Ty`: a narrow signed const carrying sign-extension bits is narrowed to
+its width (so `CONSTS` never gets `BadConstPool`), a non-representable value
+rejects `InvalidConstant`.
 Intern deterministically: first-use order during canonical code emission; equal
 `(ty, value)` reuse the same index. `PUSH_CONST k` pushes `value`.
 
@@ -400,7 +430,10 @@ Encode the initializer to bytes of length `TYPES[ty].size`:
   (`Arrangement.tags[variant]`) at `tag.start` in `tag.size` bytes LE. (This is
   the same placement as `CONSTRUCT`.)
 - `Repeat(ty, count, element)`: encode `element` once (its bytes), repeat
-  `count` times (Rattle arrays are contiguous `count * element.size`).
+  `count` times (Rattle arrays are contiguous `count * element.size`). Before
+  materialising, check `max(elem_type_size, element_bytes).checked_mul(count)
+  <= ResourceLimits::max_bytecode_bytes` recursively (nested `Repeat`/`Aggregate`
+  included); overflow/over-cap rejects `LimitExceeded { what: "static_bytes" }`.
 - `Static`, `Function`, `Table` → rejected (`RelocatableStatic`,
   `FunctionPointer`, `TablePointer`).
 
@@ -458,12 +491,12 @@ written with the helpers in `src/encode.rs` (checked against
 | `Call(dst, Function(id, args), args_operands)` | `push_operand` for each argument in order (arg 0 first) ; `CALL fn_index` (pops `callee.param_count`, pushes 1) ; `SET_LOCAL dst`. All `args` generic arguments are `Known` and dropped (the callee index already names the specialized function). |
 | `WithStorage(L, ty, body)` | `ALLOC_STORAGE ty_index, L` ; body ; `FREE_STORAGE`. For any `Exit(d)` in the body whose target lies outside this body, emit `FREE_STORAGE` (one per crossed `WithStorage`, innermost first) immediately before that `EXIT`. |
 | `Cond(test, then, else)` | `push_operand(test)` ; `JUMP_IF_ZERO L_else` ; then ; `JUMP L_end` ; `L_else:` else ; `L_end:`. `JUMP_IF_ZERO` pops the test (bool 0=false). |
-| `Switch(test, arms, otherwise)` | `push_operand(test)` ; `SWITCH { n_arms = arms.len() }`, each arm `{ keys: arm.keys as canonical u64 in order, target: L_arm_i }`, `otherwise_target = L_otherwise` ; `L_arm_0:` arm0 body ; `JUMP L_end` ; … ; `L_otherwise:` otherwise body ; `L_end:`. `ins_switch(&mut code, &arms, 0)` writes placeholders; patch targets after pass 1. Keys are `u64::try_from(key)` (gate rejected > `u64::MAX`); slot comparison in the interpreter is raw 64-bit equality, which matches MIR's "first arm whose keys include the integer's bits" because slots are canonical (a key that is not a canonical slot value for the test's width can never match and is harmless). Empty arms never match. |
+| `Switch(test, arms, otherwise)` | `push_operand(test)` ; `SWITCH` with flattened fixed 12-byte `(key, target)` entries (stable sort by key, dedup keeping first arm's target; `otherwise_target = L_otherwise`; encoded length `10 + 12*n_entries`, O(1) predecode) ; `L_arm_0:` arm0 body ; `JUMP L_end` ; … ; `L_otherwise:` otherwise body ; `L_end:`. The gate canonicalises each MIR `u128` key to zero-extended u64 (`canonical_switch_key_for`, high parts reject `switch_key_bits`); raw 64-bit equality matches MIR first-arm-wins semantics. Empty arms never match. |
 | `Block(body)` | body inline; the block-end label is the offset just after the body. |
-| `Loop(body)` | `L_loop:` (loop header = first instruction of the body; emit `LABEL 0` only if a non-empty body is needed for a target — the offset of the first body instruction is a valid target; keep a `LABEL` marker if the body is empty: `JUMP` to the loop's own `JUMP` is a valid cycle); body ; `JUMP L_loop`. Fallthrough repeats (`frame.rt finish_body` pops a `Loop` scope and re-enters it). |
+| `Loop(body)` | `L_loop:` (header = first body instruction with any operand instructions present; empty body target is the trailing `JUMP` itself, no `LABEL` needed); body ; `JUMP L_loop`. Fallthrough repeats (`frame.rt finish_body` pops a `Loop` scope and re-enters it). No `LABEL` emission. |
 | `Exit(d)` | Resolve the d-th enclosing `Block`/`Loop` scope (0 = innermost; `Cond` branches, `WithStorage` and `WithWitness` scopes do not count — `frame.rt ScopeKind`/`exit_target`; in our lexical walk, only `Block`/`Loop` increment the depth). Target: `Block` → its end label (offset after its body); `Loop` → its header label. Emit `FREE_STORAGE` for every `WithStorage` body between the `Exit` and the target (innermost first), then `EXIT target` (identical runtime to `JUMP`). `Exit` depth must be `<` enclosing block/loop count (gate). |
 | `Return(operand)` | `push_operand(operand)` ; `RETURN`. Aggregate result → pointer slot; the caller copies. |
-| `Label(id)` | `LABEL id` (no-op marker; `id` = MIR label number, informational). Optional, but emit it for provenance; it must be an instruction so offsets stay consistent. |
+| `Label(id)` | No instruction emitted; `Label(id)` only records a label point resolved to a raw byte offset. Never emit the 7-cycle `LABEL` no-op, so optional markers cannot perturb `MIRCharge`. |
 | `Abort(kind)` | `ABORT kind.as_byte()` (`0 UserAbort → 204`, `1 StackOverflow → 200`, `2 HeapOverflow → 201`, `3 TypeOverflow → 202`, `4 TableOverflow → 203`; `vm_spec::opcodes::AbortKind::trap_code`). |
 | `Unreachable` | `UNREACHABLE` → trap 205. |
 | `Vector`, `Bulk`, `ReadConstant`, `WithWitness` | rejected by the gate. |
@@ -476,12 +509,12 @@ stack; `Assign` then `SET_LOCAL`s it.
 | MIR rvalue | Emission |
 |---|---|
 | `Operand(op)` | `push_operand(op)` (`GET_LOCAL` / `PUSH_CONST`). `WideConstant` rejected. |
-| `Unary(op, ty, a)` | `push_operand(a)` ; `UNARY_NEG ty` / `UNARY_NOT ty` / `UNARY_ABS ty, mode` / `UNARY_LEADING_ZEROS ty` / `UNARY_TRAILING_ZEROS ty` / `UNARY_COUNT_ONES ty` / `UNARY_SWAP_BYTES ty` / `UNARY_REVERSE_BITS ty`. `ty: ArithType` (byte: 0 u8, 1 u16, 2 u32, 3 u64, 4 i8, 5 i16, 6 i32, 7 i64). Mode byte only for `Abs`; `Neg`, `Not` etc. encode only the type byte (bytecode-v1 §5.5). |
-| `Binary(op, ty, a, b)` | `push_operand(a)` ; `push_operand(b)` (left pushed first, right is top) ; `BINARY_* ty, mode`. `BinaryOp::Add(m)` → `BINARY_ADD`, …, `ThreeWay` → `BINARY_THREE_WAY`. Mode byte: `m.arith_mode()` (0/1/2) for `Add/Sub/Mul/Div/Rem/Shl/Shr`; `0` for `Min/Max/BitAnd/BitOr/BitXor/BitNand/RotateLeft/RotateRight/BitDeposit/BitExtract/CarrylessMul/Eq/Ne/Lt/Le/Gt/Ge/ThreeWay` (gate rejected any non-`Strict` mode there). Comparison ops push a bool slot. |
-| `Cast(from, to, x)` | `push_operand(x)` ; `CAST from_ty, to_ty` (`u32` `TYPES` indices; gate requires `Int`-like, `NonIntCast` otherwise). |
-| `TruncatingCast` | `TRUNCATING_CAST from_ty, to_ty`. |
-| `SaturatingCast` | `SATURATING_CAST from_ty, to_ty`. |
-| `BitCast` | `BIT_CAST from_ty, to_ty` (equal sizes; gate). |
+| `Unary(op, ty, a)` | `push_operand(a)` ; `UNARY_NEG ty, mode` / `UNARY_NOT ty, mode` / `UNARY_ABS ty, mode` / `UNARY_LEADING_ZEROS ty, mode` / `UNARY_TRAILING_ZEROS ty, mode` / `UNARY_COUNT_ONES ty, mode` / `UNARY_SWAP_BYTES ty, mode` / `UNARY_REVERSE_BITS ty, mode`. `ty: ArithType` (byte: 0 u8, 1 u16, 2 u32, 3 u64, 4 i8, 5 i16, 6 i32, 7 i64, 8 Bool where permitted). All `0x04xx` encodings carry a mode byte; `Abs` uses `m.arith_mode()` (0/1/2), and operators without a MIR `Mode` (`Neg`, `Not`, etc.) emit `0` (`Strict`). `Not` on `Bool` emits `ty = Bool` and returns `1 - b`. |
+| `Binary(op, ty, a, b)` | `push_operand(a)` ; `push_operand(b)` (left pushed first, right is top) ; `BINARY_* ty, mode`. `BinaryOp::Add(m)` → `BINARY_ADD`, …, `ThreeWay` → `BINARY_THREE_WAY`; `Eq/Ne` on ref-like types → `PTR_EQ`/`PTR_NE`. Mode byte: `m.arith_mode()` (0/1/2) for `Add/Sub/Mul/Div/Rem`; `0` for `Shl`/`Shr`/`Min`/`Max`/`BitAnd`/`BitOr`/`BitXor`/`BitNand`/`RotateLeft`/`RotateRight`/`BitDeposit`/`BitExtract`/`CarrylessMul`/`Eq`/`Ne`/`Lt`/`Le`/`Gt`/`Ge`/`ThreeWay` (gate rejects non-`Strict` there and `Saturating` on shifts). `Bool` is permitted only for `BitAnd`/`BitOr`/`BitXor`/`BitNand`/`Eq`/`Ne`; comparisons produce canonical bool slots. |
+| `Cast(from, to, x)` | `push_operand(x)` ; `CAST from_ty, to_ty` (`u32` `TYPES` indices; int-like→int-like or `Bool`→int-like; a ref-like↔ref-like cast is emitted as `BIT_CAST`, a no-op on the `u32` address; pointer↔int and other pairs reject `NonIntCast`). |
+| `TruncatingCast` | `TRUNCATING_CAST from_ty, to_ty` (same permitted pairs; ref-like no-op via `BIT_CAST`). |
+| `SaturatingCast` | `SATURATING_CAST from_ty, to_ty` (same permitted pairs; ref-like no-op via `BIT_CAST`). |
+| `BitCast` | `BIT_CAST from_ty, to_ty` (equal sizes: int-like or ref-like↔ref-like `RawPointer`/`NonNull` no-op; gate). |
 | `Construct(ty, variant, fields)` | `push_operand` for each field in order (field 0 first, last on top) ; `CONSTRUCT ty_index, variant`. The interpreter pops `field_count` (from `TYPES[ty]` for `variant`), zero-fills a temp block, writes fields, writes the enum tag, pushes the temp address. Record ⇒ `variant = 0`. |
 | `Extract(operand, variant, field)` | The operand must be `Copy(local)` (gate). Let `T = local_ty`. `push_operand(operand)` ; `EXTRACT T_index, variant, field`. `T_index` is the aggregate's `TYPES` index (for a Record, `variant = 0`; for an Enum the variant index). |
 | `VariantOf(operand)` | Operand is `Copy(local)`; `T = local_ty`. For Enum: `push_operand(operand)` ; `VARIANT_OF T_index`. For an untagged single-variant Record: emit the constant variant index 0 (u32 slot), not `VARIANT_OF`, which requires Enum. |
@@ -490,9 +523,9 @@ stack; `Assign` then `SET_LOCAL`s it.
 | `VariantAt(place)` | `VARIANT_AT place_enc` (place's final type must be `Enum`). |
 | `SizeOf(ty)` | `SIZE_OF ty_index` (0→1). |
 | `AlignOf(ty)` | `ALIGN_OF ty_index`. |
-| `ConstValue(term)` | Resolve `Generics::constant_of(term)` → `n: u64` (gate ensures it resolves). In v1 `ConstValue` is accepted only as the whole RHS of `Assign(local, ConstValue(t))`: the destination local's declared type gives the `TYPES` index; intern `(ty_index, canonical n)` in `CONSTS` and emit `PUSH_CONST k`. Any other use (not possible via `Assign`'s shape; `Operand` positions do not take rvalues) is rejected. |
+| `ConstValue(term)` | Resolve `Generics::constant_of(term)` → `n: u64` (gate ensures it resolves). In v1 `ConstValue` is accepted only as the whole RHS of `Assign(local, ConstValue(t))`: the destination local's declared type gives the `TYPES` index and canonicalisation rule (a narrow signed const carrying sign-extension bits is narrowed to its width); intern `(ty_index, canonical n)` in `CONSTS` and emit `PUSH_CONST k`. Non-canonical/impossible values reject `InvalidConstant`. Any other use is rejected. |
 | `StaticPointer(id)` | `PUSH_STATIC static_index` (id → `STATICS` entry index). |
-| `Intrinsic(SystemCall("report"), [text, size])` | Materialize a readable four-byte LE zero `topic_count` blob in STATICS; `PUSH_STATIC topics_index`, `PUSH_CONST k4` (u32 length 4), `push_operand(text)`, `push_operand(size)`, `SYSCALL 6`, then `SET_LOCAL dst`. `EMIT_LOG` takes `(topics_ptr, topics_len, data_ptr, data_len)` and pushes 0. `(0, 0)` is not a valid empty topics encoding (syscalls-v1 §4.6). Emission remains unimplemented. |
+| `Intrinsic(SystemCall(name), operands)` | Gate admits only the §6.9 host-ABI allowlist and checks operand arity. `report(text_ptr, size)` materializes a readable four-byte LE zero `topic_count` blob in `STATICS`, then pushes `topics_ptr`, `PUSH_CONST k4`, `text_ptr`, `size`, `SYSCALL 6` (`(0,0)` is not a valid empty topics encoding, syscalls-v1 §4.6). Each host-ABI name lowers directly: `rattle_gas_left()` → `SYSCALL 1`; `rattle_read_context(field_mask, out_ptr, out_len)` → `SYSCALL 2`; `rattle_storage_read(key_ptr, key_len, out_ptr, out_len)` → `SYSCALL 3`; `rattle_storage_write(key_ptr, key_len, val_ptr, val_len)` → `SYSCALL 4`; `rattle_storage_scan_range(prefix_ptr, prefix_len, out_ptr, out_len)` → `SYSCALL 5`; `rattle_emit_log(topics_ptr, topics_len, data_ptr, data_len)` → `SYSCALL 6`; `rattle_storage_remove(key_ptr, key_len)` → `SYSCALL 7`. Push operands in order, emit `SYSCALL id`, one result slot on status 0. Emission remains unimplemented. |
 | all rejected rvalues | rejected by the gate before emission. |
 
 ### 7.3 `PlaceEnc` from `Place` (`bytecode-v1.md` §2, §6.1)
@@ -518,14 +551,25 @@ projections, as `TYPES` expects (`cur_ty` starts at `ty`).
 
 ### 7.4 Operator/type checks done at lowering
 
-- Binary/unary operand type must be `Ty::Int`(≤64), `Ty::Usize` or `Ty::Isize`
-  (gate: `OperatorOnUnsupportedTy`); `ArithType` byte derived from the `IntTy`
-  (Usize→U32=2 unsigned, Isize→I32=6).
-- `UnaryOp::Abs` on unsigned → rejected.
-- Mode byte rules per §7.2.
-- Casts: `Int`-like both sides; `BitCast` equal sizes.
+- Binary/unary operand type: int-like (`Ty::Int` ≤ 64, `Ty::Usize`, `Ty::Isize`)
+  for arithmetic/bitwise ops; `Bool` for `Not`, `BitAnd`/`BitOr`/`BitXor`/
+  `BitNand`/`Eq`/`Ne`; `RawPointer`/`NonNull` for `Eq`/`Ne` only; gate rejects
+  otherwise (`OperatorOnUnsupportedTy`). `ArithType` byte derived from the
+  `IntTy` (Usize→U32=2 unsigned, Isize→I32=6; Bool→8).
+- `UnaryOp::Abs` on unsigned → rejected; `UnaryOp::Neg` accepts unsigned but is
+  strict (only 0 negates; other inputs trap `Overflow` 207).
+- Mode byte rules per §7.2; `Shl`/`Shr` reject `Mode::Saturating`.
+- Casts: int-like→int-like or `Bool`→int-like; `BitCast` equal sizes; ref-like
+  ↔ref-like no-op; no pointer↔int casts.
 - `Abort` byte per §7.1.
-- `Switch` keys ≤ `u64::MAX`.
+- `Switch` keys canonicalised to the scrutinee type's width (signed keys accept
+  zero/sign-extended Rattle encodings; invalid high parts reject).
+- `Constant::Scalar` canonical width bits; zero `NonNull` and non-canonical
+  bits reject `InvalidConstant`; `ConstValue` canonicalised for destination
+  `Ty`; `Constant::Repeat`/`Aggregate` checked against `max_bytecode_bytes`.
+- Contextual generic resolution: `GenericArg::Known`, `Ty::Term`, `Term::Array`,
+  `Term::Named` resolve through `Generics` before the gates; unresolved/witness
+  reject `GenericNotEliminated`.
 - `Exit` depth < enclosing block/loop count; local indices < `local_count`.
 - `CONSTS` scalar only, canonical values.
 
@@ -621,6 +665,8 @@ them:
 | `gas_schedule_id` | `"gas-v1"` |
 | `translator_version` | `TRANSLATOR_VERSION_V1` = 1 |
 | `proof_status` | `Unproven` by default; `VerifiedSource` **only if** the Rattle verdict says the MIR is proved (`deploy::proof_status_for_verdict(true)`); never `VerifiedRuntime` in v1 (`build_manifest` rejects it) |
+| `allowed_axiom_profile` | `Unspecified` for `Unproven`; for `VerifiedSource`, the allowed `NAME.verdict.axioms` profile (`Empty`, `SyscallsV1Pure`, `SyscallsV1`) from the attestation; validated structurally |
+| `axiom_manifest_hash` | 32-byte blake3 of the canonical sorted `NAME.verdict.axioms` list (all-zero for `Unproven`; `Empty` must equal the pinned empty-list digest); supplied by the deploy tooling, `vm-spec` has no hash dependency |
 | `bytecode_hash` | 32-byte blake3 over `vm_validate::canonical_hash_bytes(bytecode)` (the reconstructed canonical `.rvm` container **without** `MANIFEST`; equivalent to manifest-less `ProgramImage::encode()`), computed by the deploy tooling and set with `deploy::set_bytecode_hash` (this crate has no hash dependency; `vm-spec` has none) |
 | `entry_points` | `Vec<u32>` of `FUNCTIONS` indices callable from the host (sorted, unique, each `< function_count`) |
 
@@ -635,7 +681,10 @@ tooling must separately compute `blake3(vm_validate::canonical_hash_bytes(bytes)
 and supply it to `validate_manifest_for_program` to check digest equality. `ProofStatus` labels:
 `Unproven` = nothing checked; `VerifiedSource` = Rattle checked MIR
 contracts/proofs for this source, the VM refinement theorem does **not** cover
-execution; `VerifiedRuntime` = both (not achievable in v1).
+execution; `VerifiedRuntime` = both (not achievable in v1). A non-`Unproven`
+manifest must also carry the axiom pin (`allowed_axiom_profile` +
+`axiom_manifest_hash`) so a single helper `extern` axiom cannot void the
+verdict's guarantees (`validation-and-manifest.md` §5).
 
 ---
 
@@ -706,7 +755,8 @@ crate emits.)
 - `LowerError::Gate(GateFailure { reason, context })` — first rejection from
   the allowlist walk; `context` names the function, statement index/kind and
   rvalue/operand path. `LowerError::LimitExceeded(LimitViolation { what, found,
-  max })` — counts, locals, `switch_key_bits`. `LowerError::Malformed(String)`
+  max })` — counts, locals, `switch_key_bits`, `fixed_array_len`,
+  `constant_depth`, `static_bytes`. `LowerError::Malformed(String)`
   — bad local index, bad `Exit` depth, header/limits mismatch, manifest field
   error. These are compile-time errors; `vm-validate` `ErrorCode`s on a
   produced container are lowerer bugs.
@@ -716,8 +766,9 @@ crate emits.)
   1. Outer `encoding` decoder for `Bodies` / `MirFile` and inner `mir::Pack`
      `Function`/`Declaration` decoder (spec §2) — the main unimplemented piece;
   2. layout re-implementation (§5) and the representability gate;
-  3. `report` → `SYSCALL 6` argument encoding pending `docs/design/syscalls-v1.md`
-     (`topics_ptr`/`topics_len` for an empty topics list);
+  3. host-ABI `SystemCall` emission (§7.2/§6.9): `report` uses the 4-byte LE
+     zero topics blob; `rattle_*` names map 1:1 to `SYSCALL` 1..=7; the
+     `vm-syscalls` boundary is specified, code emission is stub work;
   4. `ConstValue` type inference restricted to `Assign` RHS (§7.2);
   5. whether the pipeline input is `rattle verdict --mir` (specialized) or
      `bodies` — recommended the former; record in the manifest's

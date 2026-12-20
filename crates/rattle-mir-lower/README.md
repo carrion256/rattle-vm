@@ -14,12 +14,12 @@ Authority: `docs/design/mir-subset-v1.md` (keep/reject table),
 
 | Module | Contents | Status |
 |---|---|---|
-| `gate` | `GateDecision`, `RejectionReason` (29 categories), `SubsetProfile` + `SUBSET_V1` allowlists, descriptor `MirKind::accepts` / `accepts_v1` | real, exhaustive tests |
-| `mir` | hand-written mirror of Rattle MIR (`Statement` 17, `Rvalue` 28, `UnaryOp` 12, `BinaryOp` 28, `WideOp` 5, `BulkOp` 4, `Mode` 4, `Intrinsic` 28, `Ty` 10, `IntTy` 10, `Term` 11, `AbortKind` 5, …), `MirProgram` | real, no Rattle dependency |
-| `check` | `gate_program` walk over a `MirProgram`, `validate_limits` (const width ≤ 64, locals ≤ 4096 from `vm-spec` limits, counts) | real, tested |
+| `gate` | `GateDecision`, `RejectionReason` (30 categories), `SubsetProfile` + `SUBSET_V1` allowlists, descriptor `MirKind::accepts` / `accepts_v1`, closed host-ABI `HOST_SYSCALL_ALLOWLIST` | real, exhaustive tests |
+| `mir` | hand-written mirror of Rattle MIR (`Statement` 17, `Rvalue` 28, `UnaryOp` 12, `BinaryOp` 28, `WideOp` 5, `BulkOp` 4, `Mode` 4, `Intrinsic` 28, `Ty` 10, `IntTy` 10, `Term` 11, `Constant` 6, `Declaration` 4, `Entry` 2, `AbortKind` 5, …), `MirProgram` | real, no Rattle dependency |
+| `check` | `gate_program` walk over a `MirProgram` (contextual generic-term resolution, canonical scalar/signed keys, recursive constant/Repeat bounds), `validate_limits` (locals ≤ 4096, counts) | real, tested |
 | `layout` | `TypeLayout`/`TypeDetail`, `FunctionMeta`, `LocalLayout`, `ConstEntry`, `StaticEntry`, `ProgramImage` + section encoders | real, tested against `vm_spec::bytecode::parse_container` |
 | `encode` | LE writers for header (28 bytes), directory, `OperandRef` (5), `PlaceEnc` (11 + projections), instructions (all `0x00xx`–`0x08xx` encodings) | real, tested |
-| `deploy` | manifest helpers (`CONVENTIONS` §10): `build_manifest`, `proof_status_for_verdict`, `set_bytecode_hash` | real, tested |
+| `deploy` | manifest helpers (`CONVENTIONS` §10): `build_manifest` (incl. axiom pin args), `proof_status_for_verdict`, `set_bytecode_hash` | real, tested |
 | `example` | `fn add(a: u32, b: u32) -> u32 { a + b }`: `MirProgram`, `ProgramImage`, canonical 240-byte container | real, tested |
 
 `lower(program)` runs `validate_limits` and `gate_program` (both real), then
@@ -40,8 +40,9 @@ theorem exists.
 - `rattle: compiler/mir/src/{body,rvalue,operator,ty,item,constant}.rt` — the
   MIR variant sets and counts.
 - `rattle: logic/semantics/language/src/Target.antt` — `is_report`,
-  `has_intrinsic`; `Layout.antt`, `Layout/{Scalars,Shapes,Rules}.antt` — layout
-  rules.
+  `has_intrinsic` (the v1 target sets `has_system_calls = true` and the gate
+  applies the closed §6.9 host-ABI name allowlist);
+  `Layout.antt`, `Layout/{Scalars,Shapes,Rules}.antt` — layout rules.
 - `rattle: compiler/backend/passes/quick-specialize/README.md`,
   `compiler/cli/rattle/src/bodies.rt`, `compiler/cli/src/exports.rt` — what
   `rattle bodies` writes and what the specializer leaves.

@@ -63,7 +63,11 @@ impl core::fmt::Display for LowerError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             LowerError::Gate(failure) => {
-                write!(f, "MIR subset gate rejected {}: {}", failure.context, failure.reason)
+                write!(
+                    f,
+                    "MIR subset gate rejected {}: {}",
+                    failure.context, failure.reason
+                )
             }
             LowerError::LimitExceeded(violation) => write!(
                 f,

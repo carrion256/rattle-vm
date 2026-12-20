@@ -9,16 +9,13 @@
 //! What is trusted here: the caller. `vm-validate` re-checks every container at
 //! deploy time (CONVENTIONS §5).
 
-use vm_spec::bytecode::{
-    DIRECTORY_ENTRY_LEN, HEADER_LEN, MAX_SECTIONS_V1, SectionTag,
-};
+use vm_spec::bytecode::{SectionTag, DIRECTORY_ENTRY_LEN, HEADER_LEN, MAX_SECTIONS_V1};
+use vm_spec::limits::MAX_SWITCH_ENTRIES_V1;
 use vm_spec::opcodes::{
-    AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag,
-    OPERAND_REF_BYTES, PLACE_HEADER_BYTES, PROJECTION_FIELD_PAYLOAD_BYTES,
+    AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag, OPERAND_REF_BYTES,
+    PLACE_HEADER_BYTES, PROJECTION_FIELD_PAYLOAD_BYTES,
 };
-use vm_spec::{
-    BYTECODE_MAGIC, BYTECODE_VERSION_V1, CONTRACT_ABI_VERSION_V1,
-};
+use vm_spec::{BYTECODE_MAGIC, BYTECODE_VERSION_V1, CONTRACT_ABI_VERSION_V1};
 
 /// Byte length of an instruction opcode word (`u16`).
 pub const INSTR_OPCODE_BYTES: usize = 2;
@@ -257,44 +254,50 @@ impl PlaceEnc {
     }
 }
 
-/// One arm of a `SWITCH` instruction: canonical `u64` keys and a byte-offset
-/// target into the function's `CODE` slice.
+/// One MIR arm of a `SWITCH` instruction: canonical `u64` keys and a byte-offset
+/// target into the function's `CODE` slice. Lowering flattens arms into the
+/// sorted key table (duplicate keys keep the first arm's target).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchArm {
     pub keys: Vec<u64>,
     pub target: u32,
 }
 
-/// Byte length of a `SWITCH` instruction with these arms: opcode(2) +
-/// `n_arms`(2) + per arm (`n_keys` 2 + 8 * keys + target 4) + otherwise(4).
-pub fn switch_encoded_len(arms: &[SwitchArm]) -> usize {
-    let mut len = INSTR_OPCODE_BYTES + 2;
+/// Flatten MIR arms to the wire format `(key, target)` entries sorted by
+/// strictly ascending key; the first arm containing a key wins on duplicates.
+pub fn switch_entries(arms: &[SwitchArm]) -> Vec<(u64, u32)> {
+    let mut entries: Vec<(u64, u32)> = Vec::new();
     for arm in arms {
-        len += 2 + 8 * arm.keys.len() + 4;
+        for &key in &arm.keys {
+            entries.push((key, arm.target));
+        }
     }
-    len + 4
+    // Stable sort preserves arm/key encounter order for equal keys; dedup keeps
+    // the first occurrence, implementing MIR's first-arm-wins semantics.
+    entries.sort_by_key(|entry| entry.0);
+    entries.dedup_by_key(|entry| entry.0);
+    entries
 }
 
-/// Append a `SWITCH` instruction (`0x0003`): `n_arms: u16`, then per arm
-/// `n_keys: u16, keys: [u64; n_keys], target: u32`, then `otherwise_target: u32`.
-/// Returns `None` (writing nothing) if a `u16` count would overflow.
+/// Byte length of a `SWITCH` instruction with these arms: opcode(2) +
+/// `n_entries`(2) + 12 * flattened entries + otherwise(4).
+pub fn switch_encoded_len(arms: &[SwitchArm]) -> usize {
+    INSTR_OPCODE_BYTES + 2 + 12 * switch_entries(arms).len() + 4
+}
+
+/// Append a `SWITCH` instruction (`0x0003`): `n_entries: u16`, then sorted
+/// `{ key: u64, target: u32 }` entries, then `otherwise_target: u32`.
+/// Returns `None` (writing nothing) if the flattened table would exceed `u16::MAX`.
 pub fn ins_switch(out: &mut Vec<u8>, arms: &[SwitchArm], otherwise_target: u32) -> Option<()> {
-    if arms.len() > u16::MAX as usize {
+    let entries = switch_entries(arms);
+    if entries.len() > MAX_SWITCH_ENTRIES_V1 as usize {
         return None;
     }
-    for arm in arms {
-        if arm.keys.len() > u16::MAX as usize {
-            return None;
-        }
-    }
     ins_op(out, Opcode::Switch);
-    write_u16_le(out, arms.len() as u16);
-    for arm in arms {
-        write_u16_le(out, arm.keys.len() as u16);
-        for &key in &arm.keys {
-            write_u64_le(out, key);
-        }
-        write_u32_le(out, arm.target);
+    write_u16_le(out, entries.len() as u16);
+    for (key, target) in entries {
+        write_u64_le(out, key);
+        write_u32_le(out, target);
     }
     write_u32_le(out, otherwise_target);
     Some(())
@@ -383,7 +386,11 @@ pub fn ins_exit(out: &mut Vec<u8>, target: u32) {
     ins_op_u32(out, Opcode::Exit, target);
 }
 
-/// `LABEL id` (`0x0005`).
+/// `LABEL id` (`0x0005`) legacy/hand-written encoder.
+///
+/// The lowerer must not emit `LABEL` (branch targets are raw offsets, so a
+/// 7-cycle no-op marker cannot perturb `MIRCharge`); this wrapper remains as
+/// an exported encoder for hand-written conformance/negative bytecode.
 pub fn ins_label(out: &mut Vec<u8>, id: u32) {
     ins_op_u32(out, Opcode::Label, id);
 }
@@ -493,7 +500,7 @@ pub fn ins_call(out: &mut Vec<u8>, fn_index: u32) {
     ins_op_u32(out, Opcode::Call, fn_index);
 }
 
-/// `SYSCALL syscall_id` (`0x0800`), ID 1..=6 (`vm_spec::syscalls::v1`).
+/// `SYSCALL syscall_id` (`0x0800`), ID 1..=7 (`vm_spec::syscalls::v1`).
 pub fn ins_syscall(out: &mut Vec<u8>, syscall_id: u16) {
     ins_op_u16(out, Opcode::Syscall, syscall_id);
 }
@@ -587,7 +594,10 @@ mod tests {
             ptr: OperandRef::local(0),
             ty: 2,
             projections: vec![
-                PlaceProjection::Field { variant: 0, field: 1 },
+                PlaceProjection::Field {
+                    variant: 0,
+                    field: 1,
+                },
                 PlaceProjection::Unaligned,
             ],
         };
@@ -610,7 +620,10 @@ mod tests {
             ty: 3,
             projections: vec![PlaceProjection::Element(OperandRef::local(2))],
         };
-        assert_eq!(element.encoded_len(), PLACE_HEADER_BYTES + 1 + OPERAND_REF_BYTES);
+        assert_eq!(
+            element.encoded_len(),
+            PLACE_HEADER_BYTES + 1 + OPERAND_REF_BYTES
+        );
         let mut out = Vec::new();
         element.encode_into(&mut out);
         assert_eq!(out.len(), element.encoded_len());
@@ -628,7 +641,12 @@ mod tests {
         ins_get_local(&mut code, 1);
         assert_eq!(code, [0x00, 0x02, 0x01, 0x00, 0x00, 0x00]);
         let mut code = Vec::new();
-        ins_ty_mode(&mut code, Opcode::BinaryAdd, ArithType::U32, ArithMode::Strict);
+        ins_ty_mode(
+            &mut code,
+            Opcode::BinaryAdd,
+            ArithType::U32,
+            ArithMode::Strict,
+        );
         assert_eq!(code, [0x10, 0x04, 0x02, 0x00]);
         let mut code = Vec::new();
         ins_set_local(&mut code, 2);
@@ -649,11 +667,19 @@ mod tests {
         ins_push_const(&mut code, 7);
         assert_eq!(code, [0x00, 0x01, 0x07, 0x00, 0x00, 0x00]);
         let mut code = Vec::new();
-        ins_ty_mode(&mut code, Opcode::UnaryAbs, ArithType::I32, ArithMode::Saturating);
+        ins_ty_mode(
+            &mut code,
+            Opcode::UnaryAbs,
+            ArithType::I32,
+            ArithMode::Saturating,
+        );
         assert_eq!(code, [0x02, 0x04, 0x06, 0x02]);
         let mut code = Vec::new();
         ins_construct(&mut code, 4, 1);
-        assert_eq!(code, [0x00, 0x06, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            code,
+            [0x00, 0x06, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
+        );
         let mut code = Vec::new();
         ins_syscall(&mut code, 6);
         assert_eq!(code, [0x00, 0x08, 0x06, 0x00]);
@@ -674,15 +700,14 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(ins_switch(&mut out, &arms, 30), Some(()));
         assert_eq!(out.len(), switch_encoded_len(&arms));
-        assert_eq!(out.len(), 2 + 2 + (2 + 16 + 4) + (2 + 8 + 4) + 4);
+        assert_eq!(out.len(), 2 + 2 + 12 * 3 + 4);
         assert_eq!(&out[0..2], &[0x03, 0x00]); // SWITCH
-        assert_eq!(&out[2..4], &[2, 0]); // n_arms
-        assert_eq!(&out[4..6], &[2, 0]); // arm0 n_keys
-        assert_eq!(&out[6..14], &1u64.to_le_bytes());
-        assert_eq!(&out[14..22], &2u64.to_le_bytes());
-        assert_eq!(&out[22..26], &10u32.to_le_bytes());
-        assert_eq!(&out[26..28], &[1, 0]); // arm1 n_keys
-        assert_eq!(&out[28..36], &3u64.to_le_bytes());
+        assert_eq!(&out[2..4], &[3, 0]); // n_entries
+        assert_eq!(&out[4..12], &1u64.to_le_bytes()); // key 1
+        assert_eq!(&out[12..16], &10u32.to_le_bytes()); // target 10
+        assert_eq!(&out[16..24], &2u64.to_le_bytes()); // key 2
+        assert_eq!(&out[24..28], &10u32.to_le_bytes());
+        assert_eq!(&out[28..36], &3u64.to_le_bytes()); // key 3
         assert_eq!(&out[36..40], &20u32.to_le_bytes());
         assert_eq!(&out[40..44], &30u32.to_le_bytes());
     }
