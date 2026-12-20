@@ -220,7 +220,11 @@ or handed to the entry function as raw bytes so decoding is verified MIR?**
   decoder in verified MIR can rule out malformed discriminants, trailing bytes,
   non-canonical encodings and aliasing
   (`ensures result ≡ twin.decode(bytes)`).
-- *Default:* Keep the CVE host-side decode for the v1 draft, record it as a
-  trusted host-side gap, and prefer a raw-bytes entry mode (the interpreter
-  copies argument bytes into a guest-visible `(ptr, len)` buffer) for
-  proof-preserving predicates when the ABI next changes.
+- *Resolved in v1:* use the raw-bytes entry mode. The host copies
+  `CallRequestV1.args` verbatim into a guest `Heap` slice at `Heap.base` and
+  enters with scalar `(input_ptr, input_len)` locals; the entry function
+  decodes bytes in Rattle MIR. The host performs no typed decode, so no
+  untrusted bytes construct invalid aggregates before instruction 0 and the
+  `repr.valid` assumption (`mir-subset-v1.md` §9.1) holds; variable-length
+  output is the packed `(out_ptr, out_len)` depth-0 return descriptor
+  (`abi-and-lifecycle.md` §5). CVE is retained for future ABI versions.

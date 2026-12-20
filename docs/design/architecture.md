@@ -372,9 +372,14 @@ In `view` mode the adapter derives `vm_budget` from a **pinned view ceiling**
 503`), and uses field-selective `READ_CONTEXT`: the guest passes a field mask
 (`READ_CONTEXT_FIELD_*`) and the adapter calls only the selected NEAR host
 imports, so reading `block_height` or `current_account_id` never touches
-`predecessor_account_id`/`signer_account_id` (both `ProhibitedInView` in view
-calls). Arguments/results are byte slices in guest memory; the calling convention
-is borsh-compatible and documented in the bytecode/syscall docs.
+`predecessor_account_id`/`signer_account_id`/`attached_deposit` (all call-only;
+predecessor/signer panic `ProhibitedInView` and attached_deposit is rejected in
+view mode with `ContextFault` 600). The entry ABI is **raw-bytes** (no host-side
+CVE decode): the host copies `CallRequestV1.args` verbatim into a guest
+`Heap` slice at `Heap.base` and enters the exported function with scalar
+`(input_ptr, input_len)` locals; the depth-0 return slot is a packed
+`(out_ptr, out_len)` descriptor copied to `value_return`
+(`abi-and-lifecycle.md` §5, `bytecode-v1.md` §3.9).
 
 **Host adapter.** `vm-syscalls::SyscallHandler::ecall` is the only door out of the
 VM (`CONVENTIONS.md` §7). The concrete NEAR adapter implements the trait by
@@ -383,16 +388,17 @@ calling NEAR host functions and translating errors:
 | VM syscall (v1 ID) | NEAR host surface (nearcore 2.14.0 / protocol 88) | Notes |
 |---|---|---|
 | `GAS_LEFT` (1) | interpreter's own `vm-gas::GasMeter::remaining()` | VM gas, not NEAR wasm gas; `GAS_LEFT` is a non-deterministic oracle in the MIR refinement (§4). |
-| `READ_CONTEXT` (2) | field-mask selected: `env::current_account_id`, `predecessor_account_id`, `signer_account_id`, `attached_deposit`, `block_height`, `block_timestamp`, `block_index`, `epoch_height`, `random_seed`, `storage_usage`, `account_balance` | Field-selective `u64` mask + `(out_ptr, out_len)`; adapter calls only selected imports. No `block_hash` import exists in nearcore 2.14.0. In view mode predecessor/signer are rejected (ProhibitedInView avoided); attached_deposit is host-derived 0 or rejected per adapter policy. |
-| `STORAGE_READ` (3) | `env::storage_read(key)` (whole value; no `storage_get_range` in protocol 88) | Warm set per call, empty at start. Charge declared `key_len` (per-32B input) + declared `out_len` + worst-case full-value bound (`max_storage_value_bytes`) on top of the re-anchored entry so a large stored value cannot undercharge outer gas; reject key/value above caps (501). |
+| `READ_CONTEXT` (2) | field-mask selected: `env::current_account_id`, `predecessor_account_id`, `signer_account_id`, `attached_deposit`, `block_height`, `block_timestamp`, `block_index`, `epoch_height`, `random_seed`, `storage_usage`, `account_balance` | Field-selective `u64` mask + `(out_ptr, out_len)` capped at 1024; adapter calls only selected imports and never re-runs the legacy account-id charset regex (host-authenticated IDs, length 1..=64). No `block_hash` import exists in nearcore 2.14.0. Predecessor, signer and attached_deposit are call-only: view mode rejects them with `ContextFault` (600) before importing. Only actual encoded bytes warm/dirty output pages. |
+| `STORAGE_READ` (3) | `env::storage_read(key)` (whole value; no `storage_get_range` in protocol 88) | Warm set per call, empty at start; absent reads never insert and remove drops a key. Result is the packed found/actual-length descriptor (no 501 for undersize). Charge declared `key_len` (per-32B input) + declared `out_len` + worst-case full-value bound (`max_storage_value_bytes`) on top of the re-anchored entry; key 1..=1024, `out_len` <= 64 KiB. |
 | `STORAGE_WRITE` (4) | `env::storage_write(key, value)` (`val_len == 0` writes an empty value, not delete) | NEAR charges `storage_write_evicted_byte * old_len` plus trie touches; VM charge is `key_len + val_len + worst-case evicted bound` (per-32B input) with a 40–80× re-anchored base, so outer(s) <= k*vm(s) holds. Hard caps on key/value lengths. |
 | `STORAGE_REMOVE` (7) | `env::storage_remove(key)` | Arity 2 `(key_ptr, key_len) -> 0` (absent key no-op). Prevents key-count bloat that locks storage stake and causes post-execution `LackBalanceForState`; use `READ_CONTEXT` `storage_usage`/`account_balance` to budget rent. |
 | `STORAGE_SCAN_RANGE` (5) | **Unsupported in v1 NEAR** | No native prefix scan and no adapter index shipped; returns `UnsupportedHostOperation` (603) before any charge or host effect. No `gas-v1` schedule entry; future implementation needs `gas-v2`. |
-| `EMIT_LOG` (6) | `env::log_utf8` (UTF-8 checked) | `log_binary` is unavailable and raw binary in `log_utf8` panics `BadUtf8`; adapter emits a canonical UTF-8-safe framing (hex/base64) of `(topics, data)` so arbitrary bytes never trap uncatchably. Events are buffered in wasm memory and flushed only before a successful return (§6). Charged linearly on declared length-prefixed topics-blob bytes (input) + declared data bytes (output) under the cumulative log cap. |
+| `EMIT_LOG` (6) | `env::log_utf8` (UTF-8 checked) | `log_binary` is unavailable and raw binary in `log_utf8` panics `BadUtf8`; adapter emits a canonical UTF-8-safe framing (hex/base64) of `(topics, data)` so arbitrary bytes never trap uncatchably. Events are buffered in wasm memory and flushed only before a successful return (§6). `topics_len == 0` is valid zero topics (`report` lowers to `(0,0)`); gas input is `topic_count * 32` (one 32-byte word per topic) plus declared data bytes under the cumulative log cap. |
 
 No `call`/`static_call`/precompile syscalls in v1 (`CONVENTIONS.md` §7, §13).
 Every syscall charges `syscall_dispatch_base` plus its schedule entry; syscall
-errors are `5xx` statuses. Because the adapter lives behind the trait, the same
+errors may be `4xx` (gas/schedule), `5xx` (syscall faults) or `6xx` (host
+faults). Because the adapter lives behind the trait, the same
 `vm-interp` binary can be compiled against a test host (for conformance) or any
 other WASM chain host without touching `vm-exec-core`.
 
