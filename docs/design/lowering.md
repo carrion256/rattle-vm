@@ -597,7 +597,7 @@ projections, as `TYPES` expects (`cur_ty` starts at `ty`).
   `align_up_4(28 + 4 + 10 * count)`; each next at `align_up_4(prev_end)`;
   padding bytes are zero; no trailing bytes after the last section. Sections:
   `FUNCTIONS` (1), `TYPES` (2), `CONSTS` (3), `STATICS` (4), `CODE` (5),
-  `SUBSET` (6), optional `MANIFEST` (7). `plan_sections`/`encode_directory` in
+  `SUBSET` (6), `EXPORTS` (7), optional `MANIFEST` (8). `plan_sections`/`encode_directory` in
   `src/encode.rs` implement the offset arithmetic; the test pins the offsets for
   the worked example.
 - **Section payloads** (bytecode-v1 §3.3–§3.8; encoders in `src/layout.rs`):
@@ -613,8 +613,10 @@ projections, as `TYPES` expects (`cur_ty` starts at `ty`).
   - `CODE`: concatenation of function streams in `FUNCTIONS` order.
   - `SUBSET`: 16 bytes `{flags 0, pointer_bits 32, page_size 65536, reserved 0}`
     (`subset_v1()`).
-- `ProgramImage::encode()` writes header + directory + the six mandatory
-  sections with canonical padding (`src/layout.rs`).
+  - `EXPORTS`: `u32 count`, then per entry `selector_id u32, func_idx u32, flags
+    u32` (12 bytes each); mandatory, at least one entry.
+- `ProgramImage::encode()` writes header + directory + the seven mandatory
+  sections (`FUNCTIONS..EXPORTS`) with canonical padding (`src/layout.rs`).
 
 ---
 
@@ -672,7 +674,7 @@ them:
 | `entry_points` | `Vec<u32>` of `FUNCTIONS` indices callable from the host (sorted, unique, each `< function_count`) |
 
 Options for the embed: the pipeline may attach the manifest externally or
-embed it as section tag 7 (`ProgramImage::encode_with_manifest(&manifest)`,
+embed it as section tag 8 (`ProgramImage::encode_with_manifest(&manifest)`,
 which validates and encodes via `ContractDeployManifestV1::encode`). The hash
 never covers the `MANIFEST` section (avoids self-reference), and embedding
 shifts the section directory and offsets by one 10-byte entry, so the hash
@@ -730,17 +732,19 @@ aggregates: `temp_bytes = 0`, `max_storage_depth = 0`.
 
 | Section | Tag | Payload | Len | Offset | End |
 |---|---|---|---|---|---|
-| `FUNCTIONS` | 1 | count + header + 3 locals | 4+36+36 = 76 | 92 | 168 |
-| `TYPES` | 2 | count + `Int u32` entry | 4+10 = 14 | 168 | 182 |
-| `CONSTS` | 3 | count 0 | 4 | 184 (182→184 pad 2) | 188 |
-| `STATICS` | 4 | count 0 | 4 | 188 | 192 |
-| `CODE` | 5 | bytes of §11.1 | 30 | 192 | 222 |
-| `SUBSET` | 6 | flags 0, pointer_bits 32, page_size 65536, reserved 0 | 16 | 224 (222→224 pad 2) | 240 |
+| `FUNCTIONS` | 1 | count + header + 3 locals | 4+36+36 = 76 | 104 | 180 |
+| `TYPES` | 2 | count + `Int u32` entry | 4+10 = 14 | 180 | 194 |
+| `CONSTS` | 3 | count 0 | 4 | 196 (194→196 pad 2) | 200 |
+| `STATICS` | 4 | count 0 | 4 | 200 | 204 |
+| `CODE` | 5 | bytes of §11.1 | 30 | 204 | 234 |
+| `SUBSET` | 6 | flags 0, pointer_bits 32, page_size 65536, reserved 0 | 16 | 236 (234→236 pad 2) | 252 |
+| `EXPORTS` | 7 | count 1 + `{selector 0, func 0, flags 0}` | 4+12 = 16 | 252 | 268 |
 
-Header 28 bytes; directory `4 + 6*10 = 64` bytes (28..92). File length **240**
-bytes. `TYPES` entry bytes: `02 00 04 00 00 00 04 00 00 00` (kind 2, flags 0,
-size 4, align 4). `SUBSET` bytes: `00000000 20000000 00000100 00000000` (LE
-`0, 32, 65536, 0`).
+Header 28 bytes; directory `4 + 7*10 = 74` bytes (28..102, padded to 104). File
+length **268** bytes. `TYPES` entry bytes: `02 00 04 00 00 00 04 00 00 00`
+(kind 2, flags 0, size 4, align 4). `SUBSET` bytes: `00000000 20000000
+00000100 00000000` (LE `0, 32, 65536, 0`). `EXPORTS` bytes: `01 00 00 00`
+(count 1) followed by three zero `u32` fields.
 
 These exact numbers are pinned in `crates/rattle-mir-lower/src/example.rs`
 (`example_container_layout`) and `src/layout.rs` tests, which also parse the

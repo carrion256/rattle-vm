@@ -29,7 +29,7 @@
 //!   `PlaceEnc` writers using the numbers in `vm-spec`.
 //! - [`deploy`]: manifest generation helpers (`CONVENTIONS.md` §10).
 //! - [`example`]: the hand-authored `add(a: u32, b: u32) -> u32` example and its
-//!   canonical 240-byte `.rvm` container.
+//!   canonical 268-byte `.rvm` container.
 //!
 //! Deferred: [`lower`] itself is a stub — `todo!("SPEC: lowering.md ...")` —
 //! after performing the real gate and limit checks. Decoding Rattle's packed MIR
@@ -80,7 +80,7 @@ pub const MIR_ENCODING_V1: u16 = 1;
 /// deploy tooling completes (bytecode hash, entry points check).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoweredProgram {
-    /// Canonical `FUNCTIONS..SUBSET` image; [`ProgramImage::encode`] gives the
+    /// Canonical `FUNCTIONS..EXPORTS` image; [`ProgramImage::encode`] gives the
     /// bytes the deploy manifest's `bytecode_hash` covers.
     pub image: ProgramImage,
     /// `FUNCTIONS` indices callable from the host (`entry_points` in the

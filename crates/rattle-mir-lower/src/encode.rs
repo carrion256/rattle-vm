@@ -727,7 +727,7 @@ mod tests {
 
     #[test]
     fn header_and_directory_parse_with_vm_spec() {
-        // Build a minimal 6-section container using the helpers and parse it
+        // Build a minimal 7-section container using the helpers and parse it
         // with vm-spec's parser.
         let payload_lens = [
             (SectionTag::Functions, 0u32),
@@ -736,6 +736,7 @@ mod tests {
             (SectionTag::Statics, 0),
             (SectionTag::Code, 0),
             (SectionTag::Subset, 0),
+            (SectionTag::Exports, 0),
         ];
         let plans = plan_sections(&payload_lens).expect("plans");
         let mut out = Vec::new();
@@ -744,12 +745,13 @@ mod tests {
         for plan in &plans {
             pad_to(&mut out, plan.offset as usize);
         }
-        assert_eq!(out.len(), 92);
+        assert_eq!(out.len(), 104);
         let (header, entries) = parse_container(&out).expect("parses");
         assert_eq!(header.bytecode_version, 1);
         assert_eq!(header.abi_version, 1);
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 7);
         assert_eq!(entries[0].tag, SectionTag::Functions);
         assert_eq!(entries[5].tag, SectionTag::Subset);
+        assert_eq!(entries[6].tag, SectionTag::Exports);
     }
 }
