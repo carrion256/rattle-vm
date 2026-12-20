@@ -170,11 +170,15 @@ total = syscall_dispatch_base()                    // 30
   `UnsupportedHostOperation` (603) before any host effect or charge; the
   `SYSCALL` opcode base and predecode still apply. NEAR has no native prefix
   scan, and an adapter-maintained index would violate `outer(s) <= k * vm(s)`.
-- `EMIT_LOG` (ID 6): 6000 + `words32(topics_bytes) × 800` +
-  `words32(data_bytes) × 160`, where `topics_bytes` is the declared
-  length-prefixed topics blob length (not a topic count) and `data_bytes` is
-  declared `data_len`. This is linear in declared bytes and matches the
-  syscalls-v1 §4.6 blob; no 32-byte-topic conversion is assumed.
+- `EMIT_LOG` (ID 6): 6000 + `words32(topic_count * 32) × 800` +
+  `words32(data_bytes) × 160`. Step 2 validates the length-prefixed topics
+  blob (`topics_len == 0` = zero topics) and extracts `topic_count` (0..=4);
+  the handler passes `input_bytes = topic_count * 32` so
+  `words32(input_bytes) == topic_count` and topic gas is exactly
+  `topic_count × 800` (the 32-byte-topic mapping reconciled with the
+  length-prefixed blob without changing the schedule schema). `data_bytes` is
+  declared `data_len`, priced by `per_32b_output = 160` as a label (not a
+  guest output buffer).
 - `GAS_LEFT` (ID 1): 5. `READ_CONTEXT` (ID 2): 20. Both after dispatch
   base 30 (`docs/design/CONVENTIONS.md` §7). `READ_CONTEXT` caps accepted
   `out_len` at `MAX_READ_CONTEXT_OUT_BYTES_V1` (1024 bytes, rejected 501 above
@@ -188,7 +192,9 @@ total = syscall_dispatch_base()                    // 30
   mark input pages warm over the declared input range and mark output pages
   warm + dirty strictly over `[out_ptr, out_ptr + actual_bytes_written)`
   (zero bytes written marks no pages; permission checks still cover the full
-  declared capacity). Buffer access helpers alone do not mark pages.
+  declared capacity). `write_guest_bytes` marks those actual output pages
+  warm+dirty and `mark_guest_read_pages` marks input pages warm after the
+  charge; a failed charge or 501 flips no bits.
 - Storage warm-set transitions (per call, starts empty): a successful
   `STORAGE_READ` of a **present** value warms its key (then first touch is
   cold and later touches warm); an absent read **never inserts** into the warm
@@ -555,9 +561,11 @@ From `ashen: docs/gas-schedules/gas-v1.json` and
   `storage_read_*` input = declared `key_len`, output = declared `out_len` +
   worst-case full-value bound; `storage_write` input = declared `key_len +
   val_len` + worst-case evicted bound; `storage_remove` input = `key_len`;
-  `emit_log` is linear on declared topics-blob bytes (`words32(topics_len) *
-  800`) + declared data bytes (`words32(data_len) * 160`), no
-  32-byte-topic count conversion. `STORAGE_SCAN_RANGE` (ID 5) is removed from
+  `emit_log` input is `topic_count * 32` (validated count 0..=4, so
+  `words32(input) == topic_count`; `topics_len == 0` is zero topics) and
+  output is declared `data_len` (`words32(data_len) * 160`), reconciling the
+  length-prefixed blob with 32-byte-topic pricing without schema changes.
+  `STORAGE_SCAN_RANGE` (ID 5) is removed from
   gas-v1 and returns `UnsupportedHostOperation` (603) without a charge entry,
   because NEAR has no native prefix scan and an adapter index cannot bound
   `outer(s) <= k * vm(s)`.
