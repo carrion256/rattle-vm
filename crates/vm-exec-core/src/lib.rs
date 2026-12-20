@@ -1271,7 +1271,22 @@ fn execute<H: SyscallHandler>(
 
         // ---- not implemented in the skeleton (see docs/design/interpreter.md) ----
         Opcode::Switch => {
-            todo!("SPEC: docs/design/bytecode-v1.md §5.1/§8.2 SWITCH arm table matching (raw 64-bit slot equality, first arm wins)")
+            let table = match &op.operand {
+                Operand::Switch(table) => table,
+                _ => return Err(ErrorCode::InvalidOperand.into()),
+            };
+            let test = pop_slot(state)?;
+            let mut target = table.otherwise_target;
+            'arms: for arm in &table.arms {
+                for key in &arm.keys {
+                    if *key == test {
+                        target = arm.target;
+                        break 'arms;
+                    }
+                }
+            }
+            state.pc = check_target(state, target)?;
+            return Ok(());
         }
         Opcode::Call => {
             todo!("SPEC: docs/design/interpreter.md §CALL protocol (explicit frame stack, arg/result marshalling, heap_mark restore)")
@@ -1384,6 +1399,94 @@ mod tests {
 
     fn op_none(code: &mut Vec<u8>, opcode: Opcode) {
         enc_u16(code, opcode.to_u16());
+    }
+
+    fn op_switch(code: &mut Vec<u8>, arms: &[(&[u64], u32)], otherwise: u32) {
+        enc_u16(code, Opcode::Switch.to_u16());
+        enc_u16(code, arms.len() as u16);
+        for (keys, target) in arms {
+            enc_u16(code, keys.len() as u16);
+            for key in *keys {
+                code.extend_from_slice(&key.to_le_bytes());
+            }
+            enc_u32(code, *target);
+        }
+        enc_u32(code, otherwise);
+    }
+
+    fn switch_step(arms: &[(&[u64], u32)], otherwise: u32, test: Word) -> (Result<StepOutcome, VmError>, u32, usize) {
+        let mut code = Vec::new();
+        op_switch(&mut code, arms, otherwise);
+        let body_start = code.len() as u32;
+        op_none(&mut code, Opcode::Return);
+        op_none(&mut code, Opcode::Return);
+        op_none(&mut code, Opcode::Return);
+        let adjusted: Vec<(Vec<u64>, u32)> = arms
+            .iter()
+            .map(|(keys, target)| (keys.to_vec(), body_start + *target))
+            .collect();
+        let borrowed: Vec<(&[u64], u32)> = adjusted
+            .iter()
+            .map(|(keys, target)| (keys.as_slice(), *target))
+            .collect();
+        let mut rebuilt = Vec::new();
+        op_switch(&mut rebuilt, &borrowed, body_start + otherwise);
+        rebuilt.extend_from_slice(&code[body_start as usize..]);
+        let program = program_with(rebuilt, Vec::new(), Vec::new(), Vec::new());
+        let mut state = VmState::new(program, 0, test_layout()).expect("state");
+        state.stack.push(test);
+        let mut memory = LinearMemory::new(64);
+        let mut gas = GasMeter::new(1_000_000);
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        let result = step(&mut state, &mut memory, &mut syscalls, &mut gas, GasSchedule::v1());
+        (result, state.pc, state.stack.len())
+    }
+
+    #[test]
+    fn switch_first_arm_wins_for_duplicate_keys() {
+        let (result, pc, depth) = switch_step(&[(&[20], 0), (&[20], 2)], 4, 20);
+        assert!(matches!(result, Ok(StepOutcome::Continue)));
+        assert_eq!(pc, 36);
+        assert_eq!(depth, 0);
+    }
+
+    #[test]
+    fn switch_later_arm_matches() {
+        let (result, pc, depth) = switch_step(&[(&[1], 0), (&[2], 2)], 4, 2);
+        assert!(matches!(result, Ok(StepOutcome::Continue)));
+        assert_eq!(pc, 38);
+        assert_eq!(depth, 0);
+    }
+
+    #[test]
+    fn switch_unmatched_uses_otherwise() {
+        let (result, pc, depth) = switch_step(&[(&[1], 0)], 4, 99);
+        assert!(matches!(result, Ok(StepOutcome::Continue)));
+        assert_eq!(pc, 26);
+        assert_eq!(depth, 0);
+    }
+
+    #[test]
+    fn switch_matches_raw_high_bit_key() {
+        let key = 0x8000_0000_0000_0001u64;
+        let (result, pc, _) = switch_step(&[(&[key], 0)], 4, key);
+        assert!(matches!(result, Ok(StepOutcome::Continue)));
+        assert_eq!(pc, 22);
+    }
+
+    #[test]
+    fn switch_rejects_out_of_range_target() {
+        let mut code = Vec::new();
+        op_switch(&mut code, &[(&[7], 99)], 0);
+        code.extend_from_slice(&[0, 0]);
+        let program = program_with(code, Vec::new(), Vec::new(), Vec::new());
+        let mut state = VmState::new(program, 0, test_layout()).expect("state");
+        state.stack.push(7);
+        let mut memory = LinearMemory::new(64);
+        let mut gas = GasMeter::new(1_000_000);
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        let result = step(&mut state, &mut memory, &mut syscalls, &mut gas, GasSchedule::v1());
+        assert!(matches!(result, Err(VmError::Decode(ErrorCode::BadBranchTarget))));
     }
 
     fn enc_operand_ref(code: &mut Vec<u8>, operand: OperandRef) {
