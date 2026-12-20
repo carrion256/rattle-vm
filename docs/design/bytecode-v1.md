@@ -226,8 +226,10 @@ Canonical/validation invariants (vm-validate):
   aggregate. `temp_bytes == 0` when none.
 - `return_ty` is a valid TYPES index.
 - Every function's code slice ends with a terminator (`RETURN`, `JUMP`, `EXIT`,
-  `SWITCH`, `ABORT`, `UNREACHABLE`); falling off the end is `MissingReturn`
-  (210) defensively at runtime.
+  `SWITCH`, `ABORT`, `UNREACHABLE`). A missing terminator is rejected by the
+  validator as `BadCode` 116; runtime fetch past the slice is also `BadCode`
+  116, and `MissingReturn` 210 remains the frozen defensive code for the MIR
+  `Fault::MissingReturn` mapping.
 
 ### 3.4 `TYPES` section (tag 2)
 

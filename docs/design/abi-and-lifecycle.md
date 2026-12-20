@@ -412,7 +412,8 @@ pack and unpack the descriptor word. Logs buffered by the adapter are flushed vi
 | entry function missing / not terminated / bad layout discovered at load | `1xx` (e.g. `110`, `116`, `109`) |
 | return descriptor pointer out of region/bounds or bad address | `3xx` (`300`/`302`/`303`) |
 | return descriptor length larger than the cap | host `708` |
-| `RETURN` on an empty operand stack / `MissingReturn` | `209 InvalidOperand` / `210 MissingReturn` |
+| `RETURN` on an empty operand stack | `InternalError` 602 (validator rejects stack underflow statically; only reachable by malformed bytes) |
+| missing terminator / falling off end | `BadCode` 116 at validation and runtime fetch; `MissingReturn` 210 stays frozen for the MIR `Fault::MissingReturn` mapping |
 | `OUT_OF_GAS` before completing | `400` |
 
 All of these are terminal for the call; none can leave state behind (§11).
