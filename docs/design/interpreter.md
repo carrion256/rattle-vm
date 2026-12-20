@@ -304,7 +304,7 @@ projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
   leaves uncovered besides host failures and faults unreachable for proved-safe
   MIR; `progress` (trust-model §4.1) must rule it out for runs that fit the
   budget.
-- **Syscall statuses** (`5xx`/`6xx`) trap with the returned code; the host
+- **Syscall statuses** (`4xx`/`5xx`/`6xx`) trap with the returned code; the host
   reverts atomically.
 - **Single terminal event**: one trap/abort ends the call; no partially visible
   state (NEAR reverts storage, logs and state atomically — CONVENTIONS §3).

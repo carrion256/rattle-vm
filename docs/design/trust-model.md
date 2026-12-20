@@ -229,7 +229,7 @@ Notes on the shape:
   `Intrinsic::SystemCall` allowlist, lowering each name to its `SYSCALL` ID
   (1..=7). T5 models all seven VM syscalls as host `Platform` rows, so the MIR
   refinement relation can cover every allowlisted call; `report` lowers to
-  `EMIT_LOG` with an empty topics blob. Host-limit statuses a valid MIR slice
+  `EMIT_LOG` with empty topics `(0, 0)`. Host-limit statuses a valid MIR slice
   can hit (for example `report` above `max_log_bytes_per_call`) are named
   `AllowedVmEscape` entries, not MIR faults, and the progress lemma assumes the
   host trace's replies stay within those caps. Observations are calls/replies,
@@ -298,7 +298,7 @@ deployed rattle-vm contract is:
 | VM spec/validator (`vm-spec`, `vm-validate`) | Bytecode profile/ids/layouts are what the interpreter expects; rejects bad deployments | Validator bugs could let malformed or out-of-subset bytecode run; fuzzing helps, the theorem is the proof |
 | VM semantics + interpreter port (`vm-exec-core`, `vm-interp`, memory/gas/syscalls, allocator) | A Rust step implements the AnTT VM semantics; `no_std`, no `unsafe` | Even after Phase 2's AnTT proof, the compiled Rust/wasm artifact and its runtime dependencies are trusted unless proved or extracted |
 | NEAR Wasmtime + `finite-wasm` instrumentation | Executes wasm32 correctly and meters outer gas | Protocol implementation, not proved; versioned by protocol (88 / nearcore 2.14.0 snapshot) |
-| NEAR host functions + our adapter | `storage_*`, `env::*` behave as the host trace says; errors map to `5xx`/`6xx` codes | Native chain behavior; adapter is a thin, auditable shim |
+| NEAR host functions + our adapter | `storage_*`, `env::*` behave as the host trace says; errors map to `4xx`/`5xx`/`6xx` codes | Native chain behavior; adapter is a thin, auditable shim |
 | Build/artifact pipeline | Compiler, LTO, `opt-level=z`, reproducible bytecode hash, manifest attestation | Standard build trust, same as Rattle's bootstrap/build trust |
 | Gas schedule (`gas-v1`) | The costs in `docs/gas-schedules/gas-v1.json` are the ones the theorem uses | Schedule correctness is a definition; compile-time JSON equality is checked by conformance |
 

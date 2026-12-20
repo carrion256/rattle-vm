@@ -330,7 +330,8 @@ instruction 0 copies the raw bytes verbatim into a zeroed guest `Heap` slice
 at `Heap.base` (`[ptr, ptr + args_len)`), sets the entry locals to
 `(input_ptr = ptr, input_len = args_len)` (zero-extended 32-bit slots), and
 advances the entry frame's `heap_mark` to `align8(ptr + args_len)` so later
-allocations do not overwrite the input. The host allocates no guest memory and
+allocations do not overwrite the input. `Interpreter::enter_raw_bytes(fn_index,
+input)` implements this host-side entry step and returns `(ptr, len)`. The host allocates no guest memory and
 performs no typed decoding: `Bool`, `Enum`, `Record`, `Array`, or pointer
 fields are decoded by the entry function itself in Rattle MIR (with a verified
 total decoder where the proof needs one). Therefore no untrusted bytes can
@@ -387,8 +388,9 @@ bytecode-v1 §4.5, and does not end the run):
    heap arena (no host state was written except through syscalls).
 
 An empty return (`(0, 0)`) is the empty byte string and is a valid NEAR success
-value. Logs buffered by the adapter are flushed via `log_utf8` immediately
-before this successful return, never on a trap.
+value. `vm_interp::abi::encode_return_descriptor` / `decode_return_descriptor`
+pack and unpack the descriptor word. Logs buffered by the adapter are flushed via
+`log_utf8` immediately before this successful return, never on a trap.
 
 ### 5.5 Faults *during* decode or return
 

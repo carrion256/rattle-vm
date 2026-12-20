@@ -186,7 +186,7 @@ Dropped for v1, with reasons:
   replayers.
 
 IDs 0 and ≥ 64 remain reserved; each syscall charges `syscall_dispatch_base`
-plus its schedule entry, and syscall errors live in the 5xx range
+plus its schedule entry, and syscall errors live in the 4xx/5xx/6xx ranges
 (`CONVENTIONS.md` §7, §8). The NEAR adapter maps only these six onto NEAR host
 functions (`docs/design/architecture.md` §5); ashen's wider host surface is not
 a compatibility commitment.

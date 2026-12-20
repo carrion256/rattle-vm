@@ -588,7 +588,8 @@ scan without breaking deployed IDs.
   between calls.
 - `EMIT_LOG` topics are settled for v1: nested topic blob preserves the MIR
   `report` lowering channel; `topics_len == 0` means zero topics and gas uses
-  declared `topics_len` blob bytes (§4.6).
+  `input_bytes = topic_count * 32` (one 32-byte word per topic) plus declared
+  data bytes (§4.6).
 - NEAR adapter view-mode ceiling numeric value and UTF-8-safe log framing bytes
   must be pinned in Phase 0 (not consensus-affecting until deployed).
 - `READ_CONTEXT` field mask is settled (arity 3, `READ_CONTEXT_FIELD_*`);

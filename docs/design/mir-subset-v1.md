@@ -396,7 +396,7 @@ the pinned Rattle checkout is a Q6 obligation (§10) before enabling lowering.
 itself fault for a length above `max_log_bytes_per_call` (64 KiB) and makes no
 UTF-8 promise on the bytes. The VM adapter frames arbitrary bytes as canonical
 UTF-8-safe text and returns `BadSyscallArgument` (501) when the log cap is
-exceeded, while host failures return 5xx/6xx. Those host-limit statuses are
+exceeded, while host failures return 4xx/5xx/6xx (4xx gas, 5xx/6xx syscall/host). Those host-limit statuses are
 explicit `AllowedVmEscape` entries (`trust-model.md` §4.1,
 `verification-plan.md` T5), not MIR faults.
 
