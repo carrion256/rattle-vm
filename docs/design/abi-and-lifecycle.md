@@ -767,10 +767,17 @@ Rules:
    budget of a call (single-threaded, no reentrancy).
 6. **Storage limits and rent.** Bytecode + manifest are paid for in NEAR
    storage rent by whoever funds the contract account; the install policy must
-   make the installer pay (attached deposit ≥ storage cost) or restrict install
-   to the owner (Q10; security-review §J.3). Guest keys that accumulate lock
-   storage stake; `STORAGE_REMOVE` and context `storage_usage`/`account_balance`
-   let programs budget. There is no on-chain attestation of `proof_status` in v1.
+   make the installer pay (attached deposit ≥ measured storage cost for
+   bytecode + manifest) or restrict install to the owner (Q10; security-review
+   §J.3). On multi-tenant registries, **runtime storage-stake accounting is
+   per program and per call**: the adapter tracks the program's covered stake
+   (`attached_deposit` held at install) and the `storage_usage` delta of
+   `STORAGE_WRITE`/`STORAGE_REMOVE`; a `STORAGE_WRITE` that would grow usage
+   past the covered stake fails before the host effect (`601 StorageFault` /
+   `705`), so a guest cannot grief the contract into
+   `LackBalanceForState` after execution. `STORAGE_REMOVE` releases the
+   covered stake; `storage_usage`/`account_balance` context fields let guests
+   budget. There is no on-chain attestation of `proof_status` in v1.
 7. **Data-section mode** has no control keys for the embedded program; the
    guest namespace still exists (`0x01 || embedded_hash || …`) if the contract
    is built with state enabled, or guest storage is disabled for a purely
