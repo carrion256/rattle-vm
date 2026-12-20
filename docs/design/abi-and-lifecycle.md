@@ -283,7 +283,7 @@ Rules:
     default program in v1).
   A non-zero id in data-section mode must equal the embedded manifest's
   `bytecode_hash`, else `704 ProgramMismatch`.
-- **`args_len`** is bounded by `MAX_CALL_ARGS_BYTES_V1` (1 MiB,
+- **`args_len`** is bounded by `MAX_CALL_ARGS_BYTES_V1` (64 KiB,
   `vm_spec::limits`); exceeding it or a mismatched entry signature → `RVM-HOST-ERR
   703 BadEntryArgs`, checked **before** the VM starts. The bytes are passed to
   the entry function verbatim (raw-bytes ABI, §5.2): the host never decodes
@@ -383,7 +383,7 @@ bytecode-v1 §4.5, and does not end the run):
 
 1. Read the 64-bit slot as a packed descriptor: `out_ptr = word & 0xFFFF_FFFF`,
    `out_len = (word >> 32) & 0xFFFF_FFFF` (little-endian halves).
-2. If `out_len > MAX_RETURN_BYTES_V1` (1 MiB, `vm_spec::limits`) →
+2. If `out_len > MAX_RETURN_BYTES_V1` (64 KiB, `vm_spec::limits`) →
    `RVM-HOST-ERR 708 ReturnTooLarge`, checked before copying.
 3. If `out_len == 0`, the success value is the empty byte string
    (`value_return` with zero bytes); no memory is read.

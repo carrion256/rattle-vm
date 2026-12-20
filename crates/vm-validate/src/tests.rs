@@ -1174,6 +1174,37 @@ fn enum_tags_accept_tagless_and_eight_byte_discriminants() {
 }
 
 #[test]
+fn type_depth_cap_is_enforced() {
+    fn nested_records(count: u32) -> Vec<Vec<u8>> {
+        let mut entries = vec![int_type(8, false)];
+        for i in 1..=count {
+            entries.push(record_type(8, 8, &[(0, i - 1)]));
+        }
+        entries
+    }
+    let ok_types = nested_records(63);
+    let bytes = build(
+        &ok_types,
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    assert!(validate(&bytes).is_ok());
+    let deep_types = nested_records(64);
+    let bytes = build(
+        &deep_types,
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadLayout));
+}
+
+#[test]
 fn trailing_zero_sized_field_at_offset_size_is_valid() {
     let mut unit = vec![TypeKind::Unit.as_u8(), 0];
     push_u32(&mut unit, 0);

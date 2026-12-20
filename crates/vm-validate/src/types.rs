@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use vm_spec::bytecode::{TypeKind, TYPE_FLAG_SIGNED};
 use vm_spec::error::ErrorCode;
-use vm_spec::limits::{ResourceLimits, MAX_FIELDS_PER_TYPE_V1};
+use vm_spec::limits::{ResourceLimits, MAX_FIELDS_PER_TYPE_V1, MAX_TYPE_DEPTH_V1};
 
 use crate::reader::Reader;
 use crate::view::{FieldMeta, TypeLayout, TypeMeta, VariantMeta};
@@ -268,6 +268,39 @@ fn validate_layouts(types: &[TypeMeta]) -> Result<(), ErrorCode> {
                 }
             }
         }
+    }
+    let mut depths: Vec<u32> = Vec::with_capacity(types.len());
+    for meta in types.iter() {
+        let mut child_max: u32 = 0;
+        match &meta.layout {
+            TypeLayout::Record { fields } => {
+                for field in fields.iter() {
+                    let child = *depths.get(field.ty as usize).unwrap_or(&0);
+                    if child > child_max {
+                        child_max = child;
+                    }
+                }
+            }
+            TypeLayout::Enum { variants, .. } => {
+                for variant in variants.iter() {
+                    for field in variant.fields.iter() {
+                        let child = *depths.get(field.ty as usize).unwrap_or(&0);
+                        if child > child_max {
+                            child_max = child;
+                        }
+                    }
+                }
+            }
+            TypeLayout::Array { elem_ty, .. } => {
+                child_max = *depths.get(*elem_ty as usize).unwrap_or(&0);
+            }
+            TypeLayout::Scalar => {}
+        }
+        let depth = child_max.saturating_add(1);
+        if depth > MAX_TYPE_DEPTH_V1 {
+            return Err(ErrorCode::BadLayout);
+        }
+        depths.push(depth);
     }
     Ok(())
 }

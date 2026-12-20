@@ -110,11 +110,15 @@ pub const MAX_LOG_DATA_BYTES_V1: u64 = 64 * 1024;
 
 /// Maximum length of the raw entry-argument byte slice copied into guest
 /// Heap memory by the host adapter (1 MiB proposed cap, abi-and-lifecycle §14).
-pub const MAX_CALL_ARGS_BYTES_V1: u64 = 1024 * 1024;
+pub const MAX_CALL_ARGS_BYTES_V1: u64 = 64 * 1024;
 
 /// Maximum length of the entry-return byte slice referenced by the packed
 /// `(ptr, len)` return descriptor (1 MiB proposed cap, abi-and-lifecycle §14).
-pub const MAX_RETURN_BYTES_V1: u64 = 1024 * 1024;
+pub const MAX_RETURN_BYTES_V1: u64 = 64 * 1024;
+
+/// Maximum nesting depth of by-value `TYPES` children (records/enums/arrays);
+/// bounds layout-walk and host-decode recursion (validation-and-manifest §9).
+pub const MAX_TYPE_DEPTH_V1: u32 = 64;
 
 /// Maximum flattened SWITCH `(key, target)` entries (fixed 12-byte entries),
 /// checked before allocation/iteration (security-review J.5). See
@@ -391,6 +395,9 @@ mod tests {
         assert_eq!(MAX_STORAGE_IO_BYTES_PER_CALL_V1, 2 * 1024 * 1024);
         assert_eq!(MAX_SWITCH_ENTRIES_V1, 4096);
         assert_eq!(MAX_SWITCH_TOTAL_KEYS_V1, 1024);
+        assert_eq!(MAX_CALL_ARGS_BYTES_V1, 64 * 1024);
+        assert_eq!(MAX_RETURN_BYTES_V1, 64 * 1024);
+        assert_eq!(MAX_TYPE_DEPTH_V1, 64);
         assert_eq!(MAX_PROJECTIONS_PER_PLACE_V1, 16);
         assert_eq!(MAX_FIELDS_PER_TYPE_V1, 1024);
         assert_eq!(MAX_PARAMS_PER_FUNCTION_V1, 1024);

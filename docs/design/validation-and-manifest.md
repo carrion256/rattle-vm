@@ -403,6 +403,7 @@ allocation or count-driven loop**, including before remaining-byte checks:
 |---|---|---|
 | `MAX_SWITCH_ENTRIES_V1` | 4096 flattened `(key, target)` entries per `SWITCH` | `BadCode` 116 |
 | `MAX_SWITCH_TOTAL_KEYS_V1` | 1024 flattened `(key, target)` entries across all `SWITCH`es in one function | `BadCode` 116 |
+| `MAX_TYPE_DEPTH_V1` | 64 nested by-value `TYPES` children (records/enums/arrays) | `BadLayout` 109 |
 | `MAX_PROJECTIONS_PER_PLACE_V1` | 16 | `BadCode` 116 |
 | `MAX_FIELDS_PER_TYPE_V1` | 1024 per record or enum-variant field list | `BadLayout` 109 |
 | `MAX_PARAMS_PER_FUNCTION_V1` | 1024 | `BadFunctionTable` 110 |
