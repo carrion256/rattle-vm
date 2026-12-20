@@ -59,13 +59,13 @@ pub(crate) fn parse_types(
                 let tag_offset = rd.read_u32(ErrorCode::BadLayout)?;
                 let tag_size = rd.read_u8(ErrorCode::BadLayout)?;
                 let variant_count = rd.read_u32(ErrorCode::BadLayout)?;
-                // Each variant needs at least discriminant(4) + field_count(4).
-                if variant_count as usize > rd.remaining() / 8 {
+                // Each variant needs at least discriminant(8) + field_count(4).
+                if variant_count as usize > rd.remaining() / 12 {
                     return Err(ErrorCode::BadLayout);
                 }
                 let mut variants = Vec::with_capacity(variant_count as usize);
                 for _ in 0..variant_count {
-                    let discriminant = rd.read_u32(ErrorCode::BadLayout)?;
+                    let discriminant = rd.read_u64(ErrorCode::BadLayout)?;
                     let field_count = rd.read_u32(ErrorCode::BadLayout)?;
                     if field_count > MAX_FIELDS_PER_TYPE_V1 {
                         return Err(ErrorCode::BadLayout);
@@ -161,9 +161,6 @@ fn validate_layouts(types: &[TypeMeta]) -> Result<(), ErrorCode> {
                 if meta.flags != 0 || !align_is_valid(meta.align) {
                     return Err(ErrorCode::BadLayout);
                 }
-                if meta.size % meta.align != 0 {
-                    return Err(ErrorCode::BadLayout);
-                }
                 match &meta.layout {
                     TypeLayout::Record { fields } => {
                         validate_fields(fields, meta.size, types, index, None)?;
@@ -175,16 +172,13 @@ fn validate_layouts(types: &[TypeMeta]) -> Result<(), ErrorCode> {
                 if meta.flags != 0 || !align_is_valid(meta.align) {
                     return Err(ErrorCode::BadLayout);
                 }
-                if meta.size % meta.align != 0 {
-                    return Err(ErrorCode::BadLayout);
-                }
                 match &meta.layout {
                     TypeLayout::Enum {
                         tag_offset,
                         tag_size,
                         variants,
                     } => {
-                        if !matches!(*tag_size, 1 | 2 | 4) {
+                        if !matches!(*tag_size, 0 | 1 | 2 | 4 | 8) {
                             return Err(ErrorCode::BadLayout);
                         }
                         let tag_start = *tag_offset as u64;
@@ -194,15 +188,29 @@ fn validate_layouts(types: &[TypeMeta]) -> Result<(), ErrorCode> {
                         if tag_end > meta.size as u64 {
                             return Err(ErrorCode::BadLayout);
                         }
+                        if *tag_size == 0 {
+                            // Tagless: at most one inhabitant (0-variant `!` or
+                            // single-variant payload stored with discriminant 0).
+                            if variants.len() > 1 || tag_offset != &0 {
+                                return Err(ErrorCode::BadLayout);
+                            }
+                            if let Some(v) = variants.first() {
+                                if v.discriminant != 0 {
+                                    return Err(ErrorCode::BadLayout);
+                                }
+                            }
+                        }
                         // Discriminants must fit the tag width and be unique.
-                        let max_discriminant: u64 = if *tag_size == 4 {
-                            u32::MAX as u64
-                        } else {
-                            (1u64 << (8 * (*tag_size as u32))) - 1
+                        let max_discriminant: u64 = match *tag_size {
+                            8 => u64::MAX,
+                            4 => u32::MAX as u64,
+                            2 => 0xFFFF,
+                            1 => 0xFF,
+                            _ => 0,
                         };
-                        let mut seen: Vec<u32> = Vec::with_capacity(variants.len());
+                        let mut seen: Vec<u64> = Vec::with_capacity(variants.len());
                         for variant in variants.iter() {
-                            if variant.discriminant as u64 > max_discriminant {
+                            if variant.discriminant > max_discriminant {
                                 return Err(ErrorCode::BadLayout);
                             }
                             seen.push(variant.discriminant);
@@ -240,14 +248,13 @@ fn validate_layouts(types: &[TypeMeta]) -> Result<(), ErrorCode> {
                         elem_stride,
                     } => {
                         let elem_index = *elem_ty as usize;
-                        if elem_index >= types.len() || elem_index == index {
+                        // TYPES is topologically ordered: by-value children must
+                        // precede their container, which also rules out cycles.
+                        if elem_index >= index || elem_index >= types.len() {
                             return Err(ErrorCode::BadLayout);
                         }
                         let elem = &types[elem_index];
                         if *elem_stride < elem.size {
-                            return Err(ErrorCode::BadLayout);
-                        }
-                        if elem.align == 0 || *elem_stride % elem.align != 0 {
                             return Err(ErrorCode::BadLayout);
                         }
                         let total = (*count as u64)
@@ -265,9 +272,12 @@ fn validate_layouts(types: &[TypeMeta]) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-/// Check one field list: type indices valid, offsets aligned to the field
-/// type's alignment, in bounds, non-overlapping, and clear of an optional
-/// enum-tag range.
+/// Check one field list: type indices valid and topologically earlier than
+/// their container, offsets aligned to the field type and in bounds on
+/// half-open `[offset, offset+size)` intervals, non-overlapping (empty intervals
+/// do not overlap), and clear of an optional enum-tag range. `Projection::Unaligned`
+/// bypasses the access-time alignment check, not the canonical layout rule.
+/// Zero-sized fields at `offset == size` are valid.
 fn validate_fields(
     fields: &[FieldMeta],
     container_size: u32,
@@ -278,11 +288,11 @@ fn validate_fields(
     let mut spans: Vec<(u64, u64)> = Vec::with_capacity(fields.len());
     for field in fields {
         let field_index = field.ty as usize;
-        if field_index >= types.len() || field_index == owner {
+        if field_index >= types.len() || field_index >= owner {
             return Err(ErrorCode::BadLayout);
         }
         let field_ty = &types[field_index];
-        if field_ty.align == 0 || field.offset % field_ty.align != 0 {
+        if field_ty.align == 0 {
             return Err(ErrorCode::BadLayout);
         }
         let start = field.offset as u64;
@@ -292,17 +302,22 @@ fn validate_fields(
         if end > container_size as u64 {
             return Err(ErrorCode::BadLayout);
         }
+        if start % field_ty.align as u64 != 0 {
+            return Err(ErrorCode::BadLayout);
+        }
         if let Some((tag_start, tag_end)) = tag_range {
-            if start < tag_end && tag_start < end {
+            if start < end && start < tag_end && tag_start < end {
                 return Err(ErrorCode::BadLayout);
             }
         }
-        spans.push((start, end));
+        if start < end {
+            spans.push((start, end));
+        }
     }
-    spans.sort_unstable_by_key(|span| span.0);
+    spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut prev_end = 0u64;
-    for (i, &(start, end)) in spans.iter().enumerate() {
-        if i > 0 && start < prev_end {
+    for &(start, end) in spans.iter() {
+        if start < prev_end {
             return Err(ErrorCode::BadLayout);
         }
         if end > prev_end {

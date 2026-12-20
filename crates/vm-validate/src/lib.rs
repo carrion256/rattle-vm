@@ -44,9 +44,10 @@ extern crate std;
 use alloc::vec::Vec;
 
 use vm_spec::bytecode::{
-    find_section, parse_directory, parse_header, read_u16_le, read_u32_le, section_slice,
-    SectionEntry, SectionTag, SubsetInfoV1, DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN,
-    HEADER_LEN, MAX_SECTIONS_V1,
+    find_section, parse_directory, parse_exports, parse_header, read_u16_le, read_u32_le,
+    section_slice, ExportEntry, SectionEntry, SectionTag, SubsetInfoV1,
+    DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN, EXPORT_FLAGS_KNOWN_V1,
+    EXPORT_FLAG_ALLOW_DEPOSIT_V1, HEADER_LEN, MAX_SECTIONS_V1,
 };
 use vm_spec::error::ErrorCode;
 use vm_spec::limits::ResourceLimits;
@@ -70,14 +71,15 @@ pub use crate::view::{
     ValidatedProgram, VariantMeta,
 };
 
-/// Mandatory v1 sections in canonical directory order.
-const MANDATORY_TAGS: [SectionTag; 6] = [
+/// Mandatory v1 sections in canonical directory order (MANIFEST is optional).
+const MANDATORY_TAGS: [SectionTag; 7] = [
     SectionTag::Functions,
     SectionTag::Types,
     SectionTag::Consts,
     SectionTag::Statics,
     SectionTag::Code,
     SectionTag::Subset,
+    SectionTag::Exports,
 ];
 
 /// Validate a `.rvm` container against the v1 defaults in
@@ -125,6 +127,8 @@ pub fn validate_with_limits<'a>(
         .ok_or(ErrorCode::MissingSection)?;
     let code_bytes = section_slice(bytes, &section_entries, SectionTag::Code)
         .ok_or(ErrorCode::MissingSection)?;
+    let exports_bytes = section_slice(bytes, &section_entries, SectionTag::Exports)
+        .ok_or(ErrorCode::MissingSection)?;
 
     let type_table = types::parse_types(types_bytes, limits)?;
     let constants = tables::parse_consts(consts_bytes, &type_table, limits)?;
@@ -136,7 +140,7 @@ pub fn validate_with_limits<'a>(
             .ok_or(ErrorCode::MalformedContainer)?;
         readonly_bytes = readonly_bytes.max(end);
     }
-    if !limits.layout_fits_for(bytes.len() as u64, readonly_bytes) {
+    if !limits.layout_fits_for(readonly_bytes) {
         return Err(ErrorCode::MalformedContainer);
     }
     let functions = tables::parse_functions(
@@ -145,6 +149,8 @@ pub fn validate_with_limits<'a>(
         code_bytes.len() as u32,
         limits,
     )?;
+
+    let exports = validate_exports(exports_bytes, functions.len() as u32, limits.max_exports)?;
 
     for func in functions.iter() {
         let start = func.code_offset as usize;
@@ -169,10 +175,14 @@ pub fn validate_with_limits<'a>(
         Some(raw) => {
             let decoded = ContractDeployManifestV1::decode_valid(raw)?;
             manifest_check::validate_manifest_fields(&decoded)?;
-            for &entry in decoded.entry_points.iter() {
-                if entry >= functions.len() as u32 {
-                    return Err(ErrorCode::BadManifest);
-                }
+            // `manifest.entry_points` is an off-chain/registry mirror of the
+            // mandatory EXPORTS table; bytecode is authoritative at runtime.
+            let mut mirror: Vec<u32> = Vec::with_capacity(exports.len());
+            for entry in exports.iter() {
+                mirror.push(entry.func_idx);
+            }
+            if decoded.entry_points != mirror {
+                return Err(ErrorCode::BadManifest);
             }
             Some(decoded)
         }
@@ -187,6 +197,8 @@ pub fn validate_with_limits<'a>(
         consts_bytes,
         statics_bytes,
         code_bytes,
+        exports_bytes,
+        exports,
         subset,
         manifest_bytes,
         manifest,
@@ -226,7 +238,7 @@ fn parse_directory_checked(data: &[u8]) -> Result<Vec<SectionEntry>, ErrorCode> 
     for index in 0..count_usize {
         let entry_offset = DIRECTORY_ENTRIES_OFFSET + index * DIRECTORY_ENTRY_LEN;
         let tag_raw = read_u16_le(data, entry_offset).ok_or(ErrorCode::BadSectionDirectory)?;
-        if (1..=7).contains(&tag_raw) {
+        if (1..=8).contains(&tag_raw) {
             let bit = 1u64 << tag_raw;
             if seen_tags & bit != 0 {
                 return Err(ErrorCode::DuplicateSection);
@@ -237,16 +249,50 @@ fn parse_directory_checked(data: &[u8]) -> Result<Vec<SectionEntry>, ErrorCode> 
     parse_directory(data)
 }
 
+/// Validate the mandatory `EXPORTS` table: framed exactly, selector ids
+/// strictly increasing and unique, every `func_idx` in range, only known
+/// flags. Returns the entries for callers that need the exported surface.
+fn validate_exports(
+    bytes: &[u8],
+    function_count: u32,
+    max_exports: u32,
+) -> Result<Vec<ExportEntry>, ErrorCode> {
+    let entries = parse_exports(bytes)?;
+    if entries.is_empty() || entries.len() as u32 > max_exports {
+        return Err(ErrorCode::BadFunctionTable);
+    }
+    let mut prev_selector: Option<u32> = None;
+    for entry in entries.iter() {
+        if let Some(prev) = prev_selector {
+            if entry.selector_id <= prev {
+                return Err(ErrorCode::BadFunctionTable);
+            }
+        }
+        prev_selector = Some(entry.selector_id);
+        if entry.func_idx >= function_count {
+            return Err(ErrorCode::BadFunctionTable);
+        }
+        if entry.flags & !EXPORT_FLAGS_KNOWN_V1 != 0 {
+            return Err(ErrorCode::BadFunctionTable);
+        }
+        if entry.is_view() && entry.flags & EXPORT_FLAG_ALLOW_DEPOSIT_V1 != 0 {
+            return Err(ErrorCode::BadFunctionTable);
+        }
+    }
+    Ok(entries)
+}
+
 fn align_up_4(value: usize) -> Result<usize, ErrorCode> {
     let rounded = value.checked_add(3).ok_or(ErrorCode::BadSectionDirectory)? & !3usize;
     Ok(rounded)
 }
 
 /// The canonical bytes a manifest's `bytecode_hash` commits to:
-/// header + directory for the six mandatory sections + their payloads,
-/// canonically packed (4-byte aligned, zero padding, no trailing bytes).
+/// header + directory for the seven mandatory sections (FUNCTIONS..EXPORTS)
+/// + their payloads, canonically packed (4-byte aligned, zero padding, no
+/// trailing bytes).
 ///
-/// A container with an embedded `MANIFEST` section has a 7-entry directory
+/// A container with an embedded `MANIFEST` section has an 8-entry directory
 /// and therefore different section offsets, so the hashable form is
 /// *reconstructed* without that section (this is the "canonical `.rvm`
 /// container without its optional `MANIFEST` section" of

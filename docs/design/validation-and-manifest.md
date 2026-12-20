@@ -62,16 +62,17 @@ these checks in this order, returning the first `1xx` code that fails:
 |---|---|---|
 | 1 | Container length `<= limits.max_bytecode_bytes` (default 1 MiB) | `MalformedContainer` (100) |
 | 2 | Header (`vm_spec::bytecode::parse_header`): truncation, magic `RVM\x01`, `bytecode_version == 1`, `abi_version == 1`, `profile_id == "rattle-vm-v1"`, reserved `flags == 0` | 100 / `BadMagic` 101 / `UnsupportedBytecodeVersion` 102 / `UnsupportedAbi` 114 / `BadProfile` 103 |
-| 3 | Section directory canonically packed (`parse_directory`): `count <= 7`, tags strictly increasing and known, offsets 4-aligned and equal to `align_up_4(end of previous)`, zero padding, sections in bounds, no trailing bytes. A duplicate known tag is pre-scanned and reported as `DuplicateSection` before order checks collapse it into `BadSectionDirectory` | `DuplicateSection` 106 / `BadSectionDirectory` 104 / `MalformedContainer` 100 |
-| 4 | Mandatory sections `FUNCTIONS(1) TYPES(2) CONSTS(3) STATICS(4) CODE(5) SUBSET(6)` present; `MANIFEST(7)` optional and last | `MissingSection` 105 |
+| 3 | Section directory canonically packed (`parse_directory`): `count <= 8`, tags strictly increasing and known, offsets 4-aligned and equal to `align_up_4(end of previous)`, zero padding, sections in bounds, no trailing bytes. A duplicate known tag is pre-scanned (tags 1..=8) and reported as `DuplicateSection` before order checks collapse it into `BadSectionDirectory` | `DuplicateSection` 106 / `BadSectionDirectory` 104 / `MalformedContainer` 100 |
+| 4 | Mandatory sections `FUNCTIONS(1) TYPES(2) CONSTS(3) STATICS(4) CODE(5) SUBSET(6) EXPORTS(7)` present; `MANIFEST(8)` optional and last | `MissingSection` 105 |
 | 5 | `SUBSET` is exactly 16 bytes with `flags == 0`, `pointer_bits == 32`, `page_size == 65536`, `reserved == 0` (`SubsetInfoV1::parse_valid`; all subset flags — threads, atomics, floats, vectors, int128, bulk, mapping, system-call intrinsics, coroutines — are zero) | `SubsetViolation` 108 / `MalformedContainer` 100 |
-| 6 | `TYPES` (`crates/vm-validate/src/types.rs`): kind byte known, flags valid (`Int` bit0 signed only; others zero), sizes/alignments per kind (`Unit` 0/1, `Bool` 1/1, `Ref` 4/4, `Int` size ∈ {1,2,4,8} and align == size), records: field offsets in `[0,size)`, aligned to the field's alignment, non-overlapping, no self-reference; enums: `tag_size ∈ {1,2,4}`, `tag_offset + tag_size <= size`, unique discriminants fitting `tag_size`, variant fields in bounds/non-overlapping/clear of the tag; arrays: `size == count * elem_stride` (u64, no overflow), stride `>=` element size and multiple of element align; `size % align == 0` for aggregates; `type_count <= limits.max_types`; no trailing bytes | `BadLayout` 109 |
+| 6 | `TYPES` (`crates/vm-validate/src/types.rs`): kind byte known, flags valid (`Int` bit0 signed only; others zero), sizes/alignments per kind (`Unit` 0/1, `Bool` 1/1, `Ref` 4/4, `Int` size ∈ {1,2,4,8} and align == size), records: field offsets in `[0,size)`, non-overlapping (packed/unaligned records are representable), no self-reference and children earlier in the table; enums: `tag_size ∈ {0,1,2,4,8}`, `tag_offset + tag_size <= size`, tagless enums require `tag_offset == 0`, at most one variant and discriminant 0, unique `u64` discriminants fitting `tag_size`, variant fields in bounds/non-overlapping/clear of the tag; arrays: `size == count * elem_stride` (u64, no overflow), stride `>=` element size and multiple of element align; `size % align == 0` for aggregates; `type_count <= limits.max_types`; no trailing bytes | `BadLayout` 109 |
 | 7 | `CONSTS` (`tables.rs`): `const_count <= limits.max_constants`, type index valid and scalar (`Unit`/`Bool`/`Int`/`Ref`), value canonical (`Unit` 0, `Bool` 0/1, `Int` N bits `< 2^N`, `Ref <= u32::MAX`), no trailing bytes | `BadConstPool` 111 |
 | 8 | `STATICS` (`tables.rs`): `static_count <= limits.max_statics`, align ∈ {1,2,4,8}, offset aligned to `align` and equal to `align_up(prev_end, align)` (canonical packing), `offset + size` no overflow and total area `<= limits.max_memory_bytes` (coarse ReadOnly budget; exact region placement is `vm-memory`'s), no trailing bytes | `BadStaticTable` 115 |
-| 8a | Full four-region capacity (`lib.rs`): `layout_fits_for(container_len, max(static.offset + static.size))`, static extent 0 when empty; checked wasm-page-aligned Executable + ReadOnly + heap cap + stack cap ≤ `max_memory_bytes`; zero page size or overflow rejects, before layout-based allocation | `MalformedContainer` 100 |
+| 8a | Full layout capacity (`lib.rs`): `layout_fits_for(container_len, max(static.offset + static.size))`, static extent 0 when empty; checked reserved null page (4 KiB) + wasm-page-aligned Executable + ReadOnly + heap cap + stack cap ≤ `min(max_memory_bytes, 0x8000_0000)`; zero page size or overflow rejects, before layout-based allocation | `MalformedContainer` 100 |
 | 9 | `FUNCTIONS` (`tables.rs`): `1 <= function_count <= limits.max_functions`, 36-byte headers, `code_len > 0`, contiguous code slices starting at 0 summing to `CODE` length, `param_count <= local_count`, `local_count <= limits.max_locals_per_function`, `max_stack <= limits.max_stack_slots_per_frame`, `max_storage_depth <= limits.max_storage_depth_per_frame`, `local_bytes`/`temp_bytes` multiples of 8, locales canonically packed (offset == running offset, size 8 for scalar/Unit or `align_up(TYPES[ty].size,8)` for aggregates, sum == `local_bytes`), `return_ty` valid, frame bytes `local_bytes + temp_bytes + 8*max_stack <= limits.max_stack_bytes`, no trailing bytes | `BadFunctionTable` 110 |
 | 10 | `CODE` (`crates/vm-validate/src/code.rs`), each function slice fully decoded: every opcode assigned by `Opcode::from_u16`; every inline operand decoded (operand tags, local/const/static/type/function/syscall IDs in range, `ABORT` kind 0..=4, arithmetic `ty`/`mode` valid, modes for ops without MIR `Mode` must be `Strict`, `UNARY_ABS` signed, casts both `Int`, `BIT_CAST` equal size, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`/`VARIANT_AT` layout-valid, `ALLOC_STORAGE` local pointer-compatible, place pointer operand `Ref`/`u32`-compatible); reachable branch/switch/exit targets lie in `[0, code_len)` and at instruction starts; final instruction is a terminator (`RETURN`, `JUMP`, `EXIT`, `SWITCH`, `ABORT`, `UNREACHABLE`); operand-stack dataflow holds (no underflow, joins agree in depth) and observed depth `<= max_stack`; `temp_bytes` covers the largest aggregate producer (`CONSTRUCT`, aggregate `EXTRACT`/`LOAD`, aggregate-returning `CALL`) | `BadOpcode` 107 / `BadCode` 116 / `BadBranchTarget` 112 / `BadFunctionTable` 110 |
-| 11 | Optional embedded `MANIFEST`: `ContractDeployManifestV1::decode_valid` (canonical LE layout, no trailing bytes), then manifest field rules (§5 below) and every `entry_points` index `< function_count` | `BadManifest` 113 |
+| 10a | Mandatory `EXPORTS`: `parse_exports` framing exact (`u32 count` + `count * 12` bytes, `1 <= count <= max_exports`); selector ids strictly increasing and unique; `func_idx < function_count`; only `is_view`/`allow_deposit` flag bits, never both on one entry | `MalformedContainer` 100 (framing) / `BadFunctionTable` 110 (semantics) |
+| 11 | Optional embedded `MANIFEST`: `ContractDeployManifestV1::decode_valid` (canonical LE layout, no trailing bytes), then manifest field rules (§5 below); its `entry_points` must equal the `EXPORTS` `func_idx` list (off-chain/registry mirror) | `BadManifest` 113 |
 
 Notes:
 
@@ -152,7 +153,8 @@ borrowed, tables decoded into owned `alloc` vectors):
 |---|---|---|
 | `header` | `BytecodeHeader` | Parsed/validated 28-byte header |
 | `section_entries` | `Vec<SectionEntry>` | Canonical directory |
-| `functions_bytes`, `types_bytes`, `consts_bytes`, `statics_bytes`, `code_bytes` | `&'a [u8]` | Raw section payloads |
+| `functions_bytes`, `types_bytes`, `consts_bytes`, `statics_bytes`, `code_bytes`, `exports_bytes` | `&'a [u8]` | Raw section payloads |
+| `exports` | `Vec<ExportEntry>` | Validated mandatory `EXPORTS` table `(selector_id, func_idx, flags)` |
 | `subset` | `SubsetInfoV1` | Validated `SUBSET` (flags 0, ptr 32, page 65536) |
 | `manifest_bytes` / `manifest` | `Option<&'a [u8]>` / `Option<ContractDeployManifestV1>` | Embedded manifest (structure/labels/entry-point ranges checked; hash by caller) |
 | `type_count`, `const_count`, `static_count`, `function_count` | `u32` | Table sizes |
@@ -162,7 +164,8 @@ borrowed, tables decoded into owned `alloc` vectors):
 | `statics` | `Vec<StaticMeta>` | `(align, offset, size, data_offset)` |
 
 Helpers: `function(i)`, `function_code(i)`, `type_of(i)`, `constant(i)`,
-`static_of(i)`, `entry_points()`, `check_manifest(manifest, hash)`.
+`static_of(i)`, `exports()`, `exported_function_indices()`, `entry_points()`
+(validated manifest mirror), `check_manifest(manifest, hash)`.
 
 ---
 
@@ -180,12 +183,14 @@ big-endian; intentionally not mirrored, `CONVENTIONS.md` §14).
 | 3 | `mir_encoding` | `u16` | Rattle MIR pack encoding version; `vm-validate` requires non-zero (0 is the unset default; Q6 pins the value per Rattle commit) |
 | 4 | `translator_version` | `u16` | `1..=TRANSLATOR_VERSION_V1` (currently 1); equality reserved for future runtime-verification claims |
 | 5 | `proof_status` | `u8` | 0=`Unproven`, 1=`VerifiedSource`, 2=`VerifiedRuntime` |
-| 6 | reserved | 3 bytes | must be zero |
-| 7 | `profile_id` | `u16` len + UTF-8 | must be `"rattle-vm-v1"`; max 64 bytes |
-| 8 | `gas_schedule_id` | `u16` len + UTF-8 | must be `"gas-v1"`; max 32 bytes |
-| 9 | `rattle_commit` | `u16` len + UTF-8 | exactly 40 ASCII hex chars (commit of `github.com/anthropics/rattle`) |
-| 10 | `bytecode_hash` | 32 bytes | blake3 digest of canonical container without `MANIFEST` (§7) |
-| 11 | `entry_points` | `u32` count + `count * u32` | `FUNCTIONS` indices callable from the host; count `<= 4096`; strictly increasing and unique; each `< function_count` |
+| 6 | `allowed_axiom_profile` | `u8` | 0=`Unspecified`, 1=`Empty`, 2=`SyscallsV1Pure`, 3=`SyscallsV1` (axiom pin, below) |
+| 7 | reserved | 2 bytes | must be zero |
+| 8 | `profile_id` | `u16` len + UTF-8 | must be `"rattle-vm-v1"`; max 64 bytes |
+| 9 | `gas_schedule_id` | `u16` len + UTF-8 | must be `"gas-v1"`; max 32 bytes |
+| 10 | `rattle_commit` | `u16` len + UTF-8 | exactly 40 ASCII hex chars (commit of `github.com/anthropics/rattle`) |
+| 11 | `bytecode_hash` | 32 bytes | blake3 digest of canonical container without `MANIFEST` (§7) |
+| 12 | `axiom_manifest_hash` | 32 bytes | blake3 of canonical sorted `NAME.verdict.axioms`; all-zero for `Unproven`; `Empty` must equal the pinned empty-list digest |
+| 13 | `entry_points` | `u32` count + `count * u32` | off-chain/registry **mirror** of `.rvm` `EXPORTS` function indices; count `<= 4096`; strictly increasing and unique; each `< function_count`; must equal the `EXPORTS` `func_idx` list or validation fails `BadManifest` |
 
 Encoding (all little-endian, no trailing bytes; `encode` validates fields
 first; `decode` checks structure/lengths/UTF-8 and `decode_valid` also checks
@@ -193,9 +198,9 @@ v1 constants — all failures `BadManifest` 113):
 
 ```
 u16 schema_version | u16 abi_version | u16 mir_encoding | u16 translator_version
-u8 proof_status | 3 zero bytes
+u8 proof_status | u8 allowed_axiom_profile | 2 zero bytes
 u16 profile_len + profile_id | u16 gas_len + gas_schedule_id | u16 commit_len + rattle_commit
-bytecode_hash[32]
+bytecode_hash[32] | axiom_manifest_hash[32]
 u32 entry_count | entry_count * u32 entry_point
 ```
 
@@ -214,6 +219,41 @@ u32 entry_count | entry_count * u32 entry_point
   rejects it (`BadManifest`) so no v1 artifact can claim it. No Phase 1/2
   artifact may claim it.
 
+### Axiom pinning (`allowed_axiom_profile`, `axiom_manifest_hash`)
+
+Rattle's threat model makes every `extern`/foreign declaration an unchecked
+axiom recorded in `NAME.verdict.axioms`; a single false axiom voids all
+guarantees, including memory safety. Because a helper axiom can discharge any
+obligation, `proof_status: VerifiedSource` alone is gameable; the manifest pins
+the axiom boundary:
+
+| Profile | Value | Allowed axiom list |
+|---|---|---|
+| `Unspecified` | 0 | none — only valid with `Unproven` |
+| `Empty` | 1 | empty list (no `extern`/foreign axioms); digest must equal `vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1` |
+| `SyscallsV1Pure` | 2 | only the v1 read-only syscall axioms (`gas_left`, `read_context`, `storage_read`, `storage_scan_range`, `emit_log`); `report` is an intrinsic, not an axiom |
+| `SyscallsV1` | 3 | any subset of the six v1 syscall axioms |
+
+Canonical axiom manifest bytes: each axiom's canonical UTF-8 declaration
+followed by `\n`, sorted bytewise ascending; the digest is blake3 over those
+bytes (deploy tooling computes it; `vm-spec` has no hash dependency). The empty
+list encodes to zero bytes, digest
+`af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`.
+
+Rules enforced by `vm-spec::manifest::validate` (and therefore `vm-validate`):
+
+- `Unproven`: `allowed_axiom_profile == Unspecified` and `axiom_manifest_hash`
+  all-zero.
+- `VerifiedSource`/`VerifiedRuntime`: profile != `Unspecified`, digest non-zero,
+  and if profile is `Empty` the digest must equal the pinned empty-list digest
+  (`vm-validate` still rejects `VerifiedRuntime`).
+
+What the data does **not** prove: whether the attested digest/profile match the
+real Rattle verdict. That is the attestation process's job (Q5/Q10): the attestor
+runs `rattle` at `rattle_commit` and records the sorted axiom list so anyone
+can recompute the hash and re-check the profile off-chain. A `syscalls-v1-pure`
+or `empty` profile is the right policy for safety-critical predicates.
+
 For attested `VerifiedSource` only: **verified source, unverified runtime**;
 for default `Unproven`: **unverified source, unverified runtime**
 (`docs/design/trust-model.md` §6).
@@ -228,26 +268,28 @@ Default (Q5/Q10, `CONVENTIONS.md` §14):
    → `vm-validate::validate(&rvm)` → compute
    `hash = blake3(canonical_hash_bytes(&rvm))` → build manifest →
    `vm-validate::validate_manifest_for_program(&manifest, &hash, fn_count)`.
-   This is where the full structural validation runs; the validator is a
-   library (optionally a CLI) in the deploy tool.
-2. **On-chain install** (the interpreter contract's install/`__vm_validate`
-   entry, if present) must perform cheap checks: both
-   `blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash`
-   and header/directory/`SUBSET` structure, then stores `(bytecode, manifest)` in
-   contract state (state mode) or uses the wasm data-section mode for a
-   single-program contract (Q3). The contract never trusts the manifest at
-   runtime; it is metadata.
+   The validator is a library (optionally a CLI) in the deploy tool.
+2. **On-chain install** (`__vm_install` / `__vm_validate`) runs the **same
+   canonical validator**: `vm-interp` depends on `vm-validate` and re-exports
+   `validate_bytecode` (`validate`/`validate_with_limits`), so install performs
+   the full container/opcode/EXPORTS validation once before storing
+   `(bytecode, manifest)` under the domain-separated control prefix
+   (`0x00 || program_id || key`) and checking
+   `blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash`.
+   Zero per-step cost in `step()`; the interpreter need not trust an off-chain
+   validator for State/Global modes (data-section mode validates at build time).
+   Mid-instruction branch/operand-stack gadgets in unvalidated bytes are
+   therefore unreachable for installed programs; the interpreter is still
+   hardened against arbitrary input bytes.
 3. **No attestor in v1.** `proof_status` defaults to `Unproven`;
    `VerifiedSource` needs an attestation process that is not built. The
    on-chain check cannot validate `proof_status` truth — only its encoding and
    the structural rules above.
 
-Open until the Phase 1 deploy flow is exercised: whether on-chain install
-runs the full opcode validator (cheap structure/hash checks are mandatory),
-and who attests `VerifiedSource` (Q5/Q10). The validator being `no_std` + `alloc` means the
-same code can be compiled into the contract for a structural re-check if
-wanted, but v1's default puts full validation off-chain and reduces on-chain
-work to the hash/structure check.
+Open until the Phase 1 deploy flow is exercised: who attests `VerifiedSource`
+(Q5/Q10) and the exact on-chain gas/bytecode-size cost of compiling the full
+validator into `__vm_install` (it is `#![no_std]` + `alloc`, so it links into the
+same artifact; size budget measured in Phase 0).
 
 ---
 
@@ -270,11 +312,11 @@ re-checked by `vm-validate`):
 
 **`bytecode_hash`** is the 32-byte blake3 digest of the canonical `.rvm`
 container **without its optional `MANIFEST` section** (`crates/vm-spec/src/manifest.rs`):
-header + a 6-entry directory for tags 1..=6 + their payloads, canonically
-packed and truncated at the end of `SUBSET`. This avoids a self-referential
-hash when the manifest is embedded. Because a container with an embedded
-`MANIFEST` has a 7-entry directory and therefore different section offsets, the
-hashable bytes are *reconstructed*, not simply truncated:
+header + a 7-entry directory for tags 1..=7 (`FUNCTIONS..EXPORTS`) + their
+payloads, canonically packed and truncated at the end of `EXPORTS`. This avoids
+a self-referential hash when the manifest is embedded. Because a container with
+an embedded `MANIFEST` has an 8-entry directory and therefore different section
+offsets, the hashable bytes are *reconstructed*, not simply truncated:
 `vm_validate::canonical_hash_bytes(bytes)` returns exactly those bytes for
 either an embedded or external manifest container. `vm-validate` has no blake3
 dependency: the deploy tooling hashes the returned bytes and passes the digest
@@ -336,9 +378,12 @@ escape; a separate `progress` lemma is owed (`trust-model.md` §4.3).
 ## 9. Limits
 
 Every validated container passes `ResourceLimits::layout_fits_for` after
-bounded static parsing (§2): aligned Executable + aligned ReadOnly + maximum
-Heap + maximum Stack must fit `max_memory_bytes`, else `MalformedContainer`
-(100). The separate `max_bytecode_bytes` check remains in force.
+bounded static parsing (§2): reserved null page (4 KiB) + aligned Executable +
+aligned ReadOnly + maximum Heap + maximum Stack must fit
+`min(max_memory_bytes, MAX_GUEST_ADDRESSABLE_BYTES_V1 = 0x8000_0000)`, else
+`MalformedContainer` (100). Logical page 0 is unmapped; the maximum addressable
+guest byte is `0x7FFF_FFFF`. The separate `max_bytecode_bytes` check remains in
+force.
 
 Fixed shape caps in `crates/vm-spec/src/limits.rs` (security-review J.5)
 are enforced by both validator and runtime decoders **before the associated
@@ -346,8 +391,7 @@ allocation or count-driven loop**, including before remaining-byte checks:
 
 | Constant | Value | Rejection |
 |---|---|---|
-| `MAX_SWITCH_ARMS_V1` | 1024 | `BadCode` 116 |
-| `MAX_SWITCH_KEYS_PER_ARM_V1` | 1024 per arm | `BadCode` 116 |
+| `MAX_SWITCH_ENTRIES_V1` | 4096 flattened `(key, target)` entries | `BadCode` 116 |
 | `MAX_PROJECTIONS_PER_PLACE_V1` | 16 | `BadCode` 116 |
 | `MAX_FIELDS_PER_TYPE_V1` | 1024 per record or enum-variant field list | `BadLayout` 109 |
 | `MAX_PARAMS_PER_FUNCTION_V1` | 1024 | `BadFunctionTable` 110 |
@@ -363,8 +407,11 @@ wasm code, 128 MiB memory ceiling; defaults tuned with headroom):
 `max_frames` 1024, `max_types` 65536, `max_functions` 4096, `max_constants`
 65536, `max_statics` 4096, `max_locals_per_function` 4096,
 `max_stack_slots_per_frame` 16384, `max_storage_depth_per_frame` 64, logical
-page 4096, wasm page 65536, `max_log_bytes_per_call` 64 KiB. Changing a default
-is consensus-affecting once contracts are deployed (`limits.rs`). The validator
+page 4096, wasm page 65536, `max_log_bytes_per_call` 64 KiB,
+`max_storage_key_bytes` 1024, `max_storage_value_bytes` 64 KiB,
+`max_storage_io_bytes_per_call` 2 MiB (below NEAR protocol 88's 4 MB receipt
+proof limit), `max_exports` 256. Changing a default is consensus-affecting once
+contracts are deployed (`limits.rs`). The validator
 takes limits as a parameter so a host adapter can tighten them; the default
 `validate()` uses the v1 defaults.
 

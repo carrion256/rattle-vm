@@ -22,9 +22,7 @@ use alloc::vec::Vec;
 
 use vm_spec::bytecode::TypeKind;
 use vm_spec::error::ErrorCode;
-use vm_spec::limits::{
-    MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ARMS_V1, MAX_SWITCH_KEYS_PER_ARM_V1,
-};
+use vm_spec::limits::{MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ENTRIES_V1};
 use vm_spec::opcodes::{AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag};
 use vm_spec::syscalls::v1::Syscall;
 
@@ -175,23 +173,20 @@ fn decode_place(
     Ok(cur_ty)
 }
 
-fn validate_arith(
-    ty_raw: u8,
-    mode_raw: Option<u8>,
-    allow_non_strict_mode: bool,
-    require_signed: bool,
-) -> Result<(), ErrorCode> {
+fn validate_arith_ty(ty_raw: u8, allow_bool: bool) -> Result<ArithType, ErrorCode> {
     let ty = ArithType::from_u8(ty_raw).ok_or(ErrorCode::BadCode)?;
-    if require_signed && !ty.is_signed() {
+    if ty == ArithType::Bool && !allow_bool {
         return Err(ErrorCode::BadOpcode);
     }
-    if let Some(raw) = mode_raw {
-        let mode = ArithMode::from_u8(raw).ok_or(ErrorCode::BadCode)?;
-        if !allow_non_strict_mode && mode != ArithMode::Strict {
-            return Err(ErrorCode::BadOpcode);
-        }
+    Ok(ty)
+}
+
+fn parse_mode(mode_raw: u8, allow_non_strict: bool) -> Result<ArithMode, ErrorCode> {
+    let mode = ArithMode::from_u8(mode_raw).ok_or(ErrorCode::BadCode)?;
+    if !allow_non_strict && mode != ArithMode::Strict {
+        return Err(ErrorCode::BadOpcode);
     }
-    Ok(())
+    Ok(mode)
 }
 
 fn construct_field_count(meta: &TypeMeta, variant: u32) -> Result<u32, ErrorCode> {
@@ -268,24 +263,25 @@ pub(crate) fn validate_function(
                 flow = Flow::CondJump(target);
             }
             Opcode::Switch => {
-                let n_arms = rd.read_u16(ErrorCode::BadCode)?;
-                if n_arms > MAX_SWITCH_ARMS_V1 {
+                // Flat table: { key: u64, target: u32 } * n_entries, sorted by
+                // strictly increasing key, then otherwise_target: u32.
+                let n_entries = rd.read_u16(ErrorCode::BadCode)?;
+                if n_entries > MAX_SWITCH_ENTRIES_V1 {
                     return Err(ErrorCode::BadCode);
                 }
-                // Every arm needs n_keys(2) + target(4) bytes at minimum.
-                if n_arms as usize > rd.remaining() / 6 {
+                if n_entries as usize > rd.remaining() / 12 {
                     return Err(ErrorCode::BadCode);
                 }
-                let mut targets: Vec<u32> = Vec::with_capacity(n_arms as usize + 1);
-                for _ in 0..n_arms {
-                    let n_keys = rd.read_u16(ErrorCode::BadCode)?;
-                    if n_keys > MAX_SWITCH_KEYS_PER_ARM_V1 {
-                        return Err(ErrorCode::BadCode);
+                let mut targets: Vec<u32> = Vec::with_capacity(n_entries as usize + 1);
+                let mut prev: Option<u64> = None;
+                for _ in 0..n_entries {
+                    let key = rd.read_u64(ErrorCode::BadCode)?;
+                    if let Some(p) = prev {
+                        if key <= p {
+                            return Err(ErrorCode::BadCode);
+                        }
                     }
-                    if n_keys as usize > rd.remaining() / 8 {
-                        return Err(ErrorCode::BadCode);
-                    }
-                    let _keys = rd.read_bytes((n_keys as usize) * 8, ErrorCode::BadCode)?;
+                    prev = Some(key);
                     let target = rd.read_u32(ErrorCode::BadCode)?;
                     targets.push(target);
                 }
@@ -376,27 +372,40 @@ pub(crate) fn validate_function(
                     .get(local_index as usize)
                     .ok_or(ErrorCode::BadOpcode)?;
                 let local_meta = types.get(local.ty as usize).ok_or(ErrorCode::BadOpcode)?;
-                if !is_pointer_slot_type(local_meta) {
+                // The destination local must be a Ref slot, not an aggregate
+                // local: ALLOC_STORAGE writes a pointer, and aggregate locals
+                // have no scalar slot to overwrite.
+                if local_meta.kind != TypeKind::Ref {
                     return Err(ErrorCode::BadOpcode);
                 }
             }
             Opcode::FreeStorage => {}
             Opcode::UnaryNeg
             | Opcode::UnaryNot
+            | Opcode::UnaryAbs
             | Opcode::UnaryLeadingZeros
             | Opcode::UnaryTrailingZeros
             | Opcode::UnaryCountOnes
             | Opcode::UnarySwapBytes
             | Opcode::UnaryReverseBits => {
                 let ty_raw = rd.read_u8(ErrorCode::BadCode)?;
-                validate_arith(ty_raw, None, false, false)?;
-                pops = 1;
-                pushes = 1;
-            }
-            Opcode::UnaryAbs => {
-                let ty_raw = rd.read_u8(ErrorCode::BadCode)?;
                 let mode_raw = rd.read_u8(ErrorCode::BadCode)?;
-                validate_arith(ty_raw, Some(mode_raw), true, true)?;
+                let bool_ok = op == Opcode::UnaryNot;
+                let ty = validate_arith_ty(ty_raw, bool_ok)?;
+                match op {
+                    Opcode::UnaryNeg => {
+                        let _ = parse_mode(mode_raw, true)?;
+                    }
+                    Opcode::UnaryAbs => {
+                        if ty == ArithType::Bool || !ty.is_signed() {
+                            return Err(ErrorCode::BadOpcode);
+                        }
+                        let _ = parse_mode(mode_raw, true)?;
+                    }
+                    _ => {
+                        let _ = parse_mode(mode_raw, false)?;
+                    }
+                }
                 pops = 1;
                 pushes = 1;
             }
@@ -409,7 +418,13 @@ pub(crate) fn validate_function(
             | Opcode::BinaryShr => {
                 let ty_raw = rd.read_u8(ErrorCode::BadCode)?;
                 let mode_raw = rd.read_u8(ErrorCode::BadCode)?;
-                validate_arith(ty_raw, Some(mode_raw), true, false)?;
+                let _ = validate_arith_ty(ty_raw, false)?;
+                let mode = parse_mode(mode_raw, true)?;
+                if matches!(op, Opcode::BinaryShl | Opcode::BinaryShr)
+                    && mode == ArithMode::Saturating
+                {
+                    return Err(ErrorCode::BadOpcode);
+                }
                 pops = 2;
                 pushes = 1;
             }
@@ -433,7 +448,21 @@ pub(crate) fn validate_function(
             | Opcode::BinaryThreeWay => {
                 let ty_raw = rd.read_u8(ErrorCode::BadCode)?;
                 let mode_raw = rd.read_u8(ErrorCode::BadCode)?;
-                validate_arith(ty_raw, Some(mode_raw), false, false)?;
+                let bool_ok = matches!(
+                    op,
+                    Opcode::BinaryBitAnd
+                        | Opcode::BinaryBitOr
+                        | Opcode::BinaryBitXor
+                        | Opcode::BinaryBitNand
+                        | Opcode::BinaryEq
+                        | Opcode::BinaryNe
+                );
+                let _ = validate_arith_ty(ty_raw, bool_ok)?;
+                let _ = parse_mode(mode_raw, false)?;
+                pops = 2;
+                pushes = 1;
+            }
+            Opcode::PtrEq | Opcode::PtrNe => {
                 pops = 2;
                 pushes = 1;
             }
@@ -442,11 +471,19 @@ pub(crate) fn validate_function(
                 let to_ty = rd.read_u32(ErrorCode::BadCode)?;
                 let from_meta = types.get(from_ty as usize).ok_or(ErrorCode::BadOpcode)?;
                 let to_meta = types.get(to_ty as usize).ok_or(ErrorCode::BadOpcode)?;
-                if from_meta.kind != TypeKind::Int || to_meta.kind != TypeKind::Int {
-                    return Err(ErrorCode::BadOpcode);
-                }
-                if op == Opcode::BitCast && from_meta.size != to_meta.size {
-                    return Err(ErrorCode::BadOpcode);
+                if op == Opcode::BitCast {
+                    let ok = from_meta.size == to_meta.size
+                        && ((from_meta.kind == TypeKind::Int && to_meta.kind == TypeKind::Int)
+                            || (from_meta.kind == TypeKind::Ref && to_meta.kind == TypeKind::Ref));
+                    if !ok {
+                        return Err(ErrorCode::BadOpcode);
+                    }
+                } else {
+                    let ok = (from_meta.kind == TypeKind::Int && to_meta.kind == TypeKind::Int)
+                        || (from_meta.kind == TypeKind::Bool && to_meta.kind == TypeKind::Int);
+                    if !ok {
+                        return Err(ErrorCode::BadOpcode);
+                    }
                 }
                 pops = 1;
                 pushes = 1;
@@ -521,6 +558,23 @@ pub(crate) fn validate_function(
     match last_op {
         Some(op) if is_terminator(op) => {}
         _ => return Err(ErrorCode::BadCode),
+    }
+
+    // Branch-target check over every decoded instruction, reachable or not:
+    // a linear pass builds the instruction-boundary set and checks every
+    // JUMP/JUMP_IF_ZERO/SWITCH/EXIT target in the function slice.
+    for instr in instrs.iter() {
+        match &instr.flow {
+            Flow::Jump(target) | Flow::CondJump(target) => {
+                let _ = find_boundary(&instrs, *target)?;
+            }
+            Flow::Switch(targets) => {
+                for target in targets.iter() {
+                    let _ = find_boundary(&instrs, *target)?;
+                }
+            }
+            Flow::Fallthrough | Flow::Terminate => {}
+        }
     }
 
     // Operand-stack dataflow: validate branch targets are instruction

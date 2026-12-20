@@ -6,7 +6,9 @@ use vm_spec::bytecode::{
     find_section, parse_directory, profile_id_field, SectionTag, TypeKind,
     DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN, HEADER_LEN,
 };
-use vm_spec::manifest::{ContractDeployManifestV1, ProofStatus};
+use vm_spec::manifest::{
+    AxiomProfile, ContractDeployManifestV1, ProofStatus, AXIOM_MANIFEST_EMPTY_HASH_V1,
+};
 use vm_spec::{
     ErrorCode, BYTECODE_MAGIC, BYTECODE_VERSION_V1, CONTRACT_ABI_VERSION_V1, GAS_SCHEDULE_ID_V1,
     PROFILE_ID_V1,
@@ -26,6 +28,7 @@ fn layout_rejects_aligned_readonly_over_capacity() {
         max_memory_bytes: 65_536,
         max_bytecode_bytes: 65_536,
         max_heap_bytes: 0,
+        max_storage_bytes: 0,
         max_stack_bytes: 8,
         ..vm_spec::limits::ResourceLimits::default_limits()
     };
@@ -38,7 +41,9 @@ fn layout_rejects_aligned_readonly_over_capacity() {
         crate::validate_with_limits(&bytes, &limits).unwrap_err(),
         ErrorCode::MalformedContainer
     );
-    // RETURN CONST needs one operand slot, so reserve eight stack bytes.
+    // RETURN CONST needs one operand slot, so reserve eight stack bytes; the
+    // reserved null page (64 KiB) plus one wasm-aligned ReadOnly page fit at
+    // 131_080 bytes.
     limits.max_memory_bytes = 131_080;
     assert!(crate::validate_with_limits(&bytes, &limits).is_ok());
 }
@@ -57,6 +62,7 @@ fn layout_rejects_aligned_executable_over_capacity() {
         max_memory_bytes: 65_535,
         max_bytecode_bytes: 65_535,
         max_heap_bytes: 0,
+        max_storage_bytes: 0,
         max_stack_bytes: 8,
         ..vm_spec::limits::ResourceLimits::default_limits()
     };
@@ -81,7 +87,7 @@ fn shape_caps_record_and_enum_fields() {
                 push_u32(&mut entry, 0); // tag offset
                 entry.push(1); // tag size
                 push_u32(&mut entry, 1); // variants
-                push_u32(&mut entry, 0); // discriminant
+                push_u64(&mut entry, 0); // discriminant
                 push_u32(&mut entry, count);
                 for (offset, ty) in &fields {
                     push_u32(&mut entry, *offset);
@@ -133,18 +139,15 @@ fn shape_caps_function_params() {
     }
 }
 
-fn shape_switch_container(arms: u16, keys: u16) -> Vec<u8> {
+fn shape_switch_container(entries: u16) -> Vec<u8> {
     let mut code = Vec::new();
     push_u16(&mut code, 0x0100); // selector
     push_u32(&mut code, 0);
     push_u16(&mut code, 0x0003);
-    push_u16(&mut code, arms);
-    let target = 6 + 4 + u32::from(arms) * (6 + 8 * u32::from(keys)) + 4;
-    for arm in 0..arms {
-        push_u16(&mut code, keys);
-        for key in 0..keys {
-            push_u64(&mut code, u64::from(arm) * u64::from(keys) + u64::from(key));
-        }
+    let target = 6 + 2 + 2 + 12 * u32::from(entries) + 4;
+    push_u16(&mut code, entries);
+    for key in 0..entries {
+        push_u64(&mut code, u64::from(key));
         push_u32(&mut code, target);
     }
     push_u32(&mut code, target);
@@ -155,23 +158,26 @@ fn shape_switch_container(arms: u16, keys: u16) -> Vec<u8> {
 }
 
 #[test]
-fn shape_caps_switch_arms() {
-    use vm_spec::limits::MAX_SWITCH_ARMS_V1;
-    assert!(validate(&shape_switch_container(MAX_SWITCH_ARMS_V1, 1)).is_ok());
+fn shape_caps_switch_entries() {
+    use vm_spec::limits::MAX_SWITCH_ENTRIES_V1;
+    assert!(validate(&shape_switch_container(MAX_SWITCH_ENTRIES_V1)).is_ok());
     assert_eq!(
-        validate(&shape_switch_container(MAX_SWITCH_ARMS_V1 + 1, 1)).unwrap_err(),
+        validate(&shape_switch_container(MAX_SWITCH_ENTRIES_V1 + 1)).unwrap_err(),
         ErrorCode::BadCode
     );
 }
 
 #[test]
-fn shape_caps_switch_keys() {
-    use vm_spec::limits::MAX_SWITCH_KEYS_PER_ARM_V1;
-    assert!(validate(&shape_switch_container(1, MAX_SWITCH_KEYS_PER_ARM_V1)).is_ok());
-    assert_eq!(
-        validate(&shape_switch_container(1, MAX_SWITCH_KEYS_PER_ARM_V1 + 1)).unwrap_err(),
-        ErrorCode::BadCode
-    );
+fn switch_requires_sorted_unique_keys() {
+    let bytes = shape_switch_container(2);
+    let entries = parse_directory(&bytes).expect("directory");
+    let code_offset = find_section(&entries, SectionTag::Code)
+        .expect("code")
+        .offset as usize;
+    // First flattened entry key sits at code offset 6 + 2 + 2 = 10.
+    let mut mutated = bytes.clone();
+    mutated[code_offset + 10] = 9; // keys become 9 then 1 (unsorted)
+    assert_eq!(validate(&mutated).unwrap_err(), ErrorCode::BadCode);
 }
 
 #[test]
@@ -362,6 +368,17 @@ fn valid_subset() -> Vec<u8> {
     body
 }
 
+fn exports_body(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    push_u32(&mut body, entries.len() as u32);
+    for (selector, func_idx, flags) in entries.iter() {
+        push_u32(&mut body, *selector);
+        push_u32(&mut body, *func_idx);
+        push_u32(&mut body, *flags);
+    }
+    body
+}
+
 /// Assemble a complete container from typed parts.
 fn build(
     types: &[Vec<u8>],
@@ -371,6 +388,11 @@ fn build(
     code: Vec<u8>,
     manifest: Option<Vec<u8>>,
 ) -> Vec<u8> {
+    let exports: Vec<(u32, u32, u32)> = if specs.is_empty() {
+        vec![]
+    } else {
+        vec![(0, 0, 0)]
+    };
     let mut sections: Vec<(SectionTag, Vec<u8>)> = vec![
         (SectionTag::Functions, functions_body(specs)),
         (SectionTag::Types, types_body(types)),
@@ -378,6 +400,7 @@ fn build(
         (SectionTag::Statics, statics_body(statics)),
         (SectionTag::Code, code),
         (SectionTag::Subset, valid_subset()),
+        (SectionTag::Exports, exports_body(&exports)),
     ];
     if let Some(m) = manifest {
         sections.push((SectionTag::Manifest, m));
@@ -486,6 +509,10 @@ fn subset_section_offset(bytes: &[u8]) -> usize {
 }
 
 fn sample_manifest(entry_points: Vec<u32>, proof: ProofStatus) -> ContractDeployManifestV1 {
+    let (allowed_axiom_profile, axiom_manifest_hash) = match proof {
+        ProofStatus::Unproven => (AxiomProfile::Unspecified, [0u8; 32]),
+        _ => (AxiomProfile::Empty, AXIOM_MANIFEST_EMPTY_HASH_V1),
+    };
     ContractDeployManifestV1 {
         schema_version: 1,
         profile_id: alloc::string::String::from(PROFILE_ID_V1),
@@ -495,6 +522,8 @@ fn sample_manifest(entry_points: Vec<u32>, proof: ProofStatus) -> ContractDeploy
         gas_schedule_id: alloc::string::String::from(GAS_SCHEDULE_ID_V1),
         translator_version: 1,
         proof_status: proof,
+        allowed_axiom_profile,
+        axiom_manifest_hash,
         bytecode_hash: [7u8; 32],
         entry_points,
     }
@@ -753,10 +782,10 @@ fn rejects_bad_const_pool() {
 
 #[test]
 fn rejects_bad_layout_and_statics() {
-    // Field offset 1 is not aligned to the u64 field's alignment 8.
+    // Field at offset 16 with 8-byte size exceeds the 16-byte record.
     let bytes = build(
-        &[int_type(8, false), record_type(16, 8, &[(1, 0)])],
-        &[],
+        &[int_type(8, false), record_type(16, 8, &[(16, 0)])],
+        &[(0, 7)],
         &[],
         &[return_const_spec()],
         code_return_const(0),
@@ -845,6 +874,32 @@ fn manifest_checks_proof_status() {
 }
 
 #[test]
+fn manifest_requires_axiom_pinning() {
+    // VerifiedSource without an axiom profile/digest is rejected.
+    assert_bad_manifest(|m| {
+        m.proof_status = ProofStatus::VerifiedSource;
+    });
+    assert_bad_manifest(|m| {
+        m.proof_status = ProofStatus::VerifiedSource;
+        m.allowed_axiom_profile = AxiomProfile::Empty;
+    });
+    assert_bad_manifest(|m| {
+        m.proof_status = ProofStatus::VerifiedSource;
+        m.allowed_axiom_profile = AxiomProfile::Empty;
+        m.axiom_manifest_hash = [9u8; 32]; // must equal the empty-list digest
+    });
+    // Unproven must not carry an axiom pin.
+    assert_bad_manifest(|m| {
+        m.allowed_axiom_profile = AxiomProfile::SyscallsV1Pure;
+    });
+    // Non-empty profiles accept a non-zero attested digest.
+    let mut pinned = sample_manifest(vec![0], ProofStatus::VerifiedSource);
+    pinned.allowed_axiom_profile = AxiomProfile::SyscallsV1Pure;
+    pinned.axiom_manifest_hash = [9u8; 32];
+    assert_eq!(validate_manifest(&pinned, &[7u8; 32]), Ok(()));
+}
+
+#[test]
 fn manifest_rejects_duplicate_and_unsorted_entry_points() {
     for entries in [vec![0, 0], vec![1, 0]] {
         let manifest = sample_manifest(entries, ProofStatus::Unproven);
@@ -904,4 +959,109 @@ fn embedded_manifest_round_trip_and_canonical_hash() {
         Some(bad_manifest.encode().expect("encodes")),
     );
     assert_eq!(validate(&bad_embedded), Err(ErrorCode::BadManifest));
+}
+
+#[test]
+fn exports_table_is_mandatory_and_validated() {
+    let spec = return_const_spec();
+    let sections: Vec<(SectionTag, Vec<u8>)> = vec![
+        (SectionTag::Functions, functions_body(&[spec.clone()])),
+        (SectionTag::Types, types_body(&[int_type(8, false)])),
+        (SectionTag::Consts, consts_body(&[(0, 7)])),
+        (SectionTag::Statics, statics_body(&[])),
+        (SectionTag::Code, code_return_const(0)),
+        (SectionTag::Subset, valid_subset()),
+    ];
+    assert_eq!(validate(&build_container_raw(&sections)), Err(ErrorCode::MissingSection));
+
+    let legal = build(&[int_type(8, false)], &[(0, 7)], &[], &[spec], code_return_const(0), None);
+    let exports_offset = {
+        let entries = parse_directory(&legal).expect("directory");
+        find_section(&entries, SectionTag::Exports).expect("exports").offset as usize
+    };
+    let mut bad = legal.clone();
+    bad.push(0);
+    assert_eq!(validate(&bad), Err(ErrorCode::BadSectionDirectory));
+    // Framing must match the count exactly.
+    let mut bad = legal.clone();
+    bad[exports_offset] = 2;
+    assert_eq!(validate(&bad), Err(ErrorCode::MalformedContainer));
+    // Out-of-range function index.
+    let mut bad = legal.clone();
+    bad[exports_offset + 8] = 1;
+    assert_eq!(validate(&bad), Err(ErrorCode::BadFunctionTable));
+    // Unknown flag bit (bit 2).
+    let mut bad = legal.clone();
+    bad[exports_offset + 12] = 4;
+    assert_eq!(validate(&bad), Err(ErrorCode::BadFunctionTable));
+}
+
+#[test]
+fn enum_tags_accept_tagless_and_eight_byte_discriminants() {
+    fn enum_entry(
+        size: u32,
+        align: u32,
+        tag_offset: u32,
+        tag_size: u8,
+        variants: &[(u64, Vec<(u32, u32)>)],
+    ) -> Vec<u8> {
+        let mut entry = vec![TypeKind::Enum.as_u8(), 0];
+        push_u32(&mut entry, size);
+        push_u32(&mut entry, align);
+        push_u32(&mut entry, tag_offset);
+        entry.push(tag_size);
+        push_u32(&mut entry, variants.len() as u32);
+        for (disc, fields) in variants {
+            push_u64(&mut entry, *disc);
+            push_u32(&mut entry, fields.len() as u32);
+            for (off, ty) in fields {
+                push_u32(&mut entry, *off);
+                push_u32(&mut entry, *ty);
+            }
+        }
+        entry
+    }
+    let ok = enum_entry(16, 8, 0, 8, &[((1u64 << 40) + 3, Vec::new())]);
+    let bytes = build(
+        &[int_type(8, false), ok],
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    assert!(validate(&bytes).is_ok());
+
+    let tagless = enum_entry(0, 1, 0, 0, &[]);
+    let bytes = build(
+        &[int_type(8, false), tagless],
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    assert!(validate(&bytes).is_ok());
+
+    let oversized = enum_entry(8, 4, 0, 1, &[(256, Vec::new())]);
+    let bytes = build(
+        &[int_type(8, false), oversized],
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadLayout));
+
+    let two_tagless = enum_entry(0, 1, 0, 0, &[(0, Vec::new()), (1, Vec::new())]);
+    let bytes = build(
+        &[int_type(8, false), two_tagless],
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadLayout));
 }

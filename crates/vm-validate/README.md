@@ -32,8 +32,10 @@ pub fn canonical_hash_bytes(bytes: &[u8]) -> Result<Vec<u8>, ErrorCode>;
 The deploy tool hashes `canonical_hash_bytes(&container)` with blake3 (this
 crate has no hash dependency) and passes the digest to `validate_manifest`.
 For an embedded `MANIFEST` section, `validate()` checks its structure, v1
-fields and that `entry_points` are valid `FUNCTIONS` indices; hash equality is
-the caller's `validate_manifest` call.
+fields (including the axiom-pinning coupling: `Unproven` carries no axiom pin,
+`VerifiedSource` must name an `allowed_axiom_profile` and `axiom_manifest_hash`)
+and that `entry_points` are valid `FUNCTIONS` indices; hash equality is the
+caller's `validate_manifest` call.
 
 `ValidatedProgram` carries the parsed view (header, section slices, `SUBSET`,
 decoded `types`, `functions`, `constants`, `statics`, optional manifest).

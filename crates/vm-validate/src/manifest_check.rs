@@ -8,6 +8,11 @@
 //! - `proof_status` may not claim `VerifiedRuntime` on the v1 profile: the VM
 //!   refinement theorem (`IsRunByVm` + progress) does not exist yet
 //!   (`docs/design/trust-model.md` §4/§6, `CONVENTIONS.md` §10);
+//! - axiom pinning: `manifest.validate()` rejects `Unproven` manifests with an
+//!   axiom pin, and requires `VerifiedSource` manifests to name an
+//!   `allowed_axiom_profile` with a matching `axiom_manifest_hash` (the empty
+//!   profile must equal the pinned blake3 digest of the empty axiom list; whether
+//!   a non-empty profile/hash matches the verdict is attested off-chain);
 //! - `bytecode_hash` must equal the hash of the canonical container without
 //!   its `MANIFEST` section (computed by the deploy tool; this crate has no
 //!   blake3 dependency — see [`crate::canonical_hash_bytes`]);

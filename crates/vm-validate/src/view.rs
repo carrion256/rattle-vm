@@ -9,7 +9,7 @@
 
 use alloc::vec::Vec;
 
-use vm_spec::bytecode::{BytecodeHeader, SectionEntry, SubsetInfoV1, TypeKind};
+use vm_spec::bytecode::{BytecodeHeader, ExportEntry, SectionEntry, SubsetInfoV1, TypeKind};
 use vm_spec::error::ErrorCode;
 use vm_spec::manifest::ContractDeployManifestV1;
 
@@ -36,8 +36,9 @@ pub struct FieldMeta {
 /// One enum variant: discriminant plus its fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantMeta {
-    /// Discriminant (validated unique and fitting `tag_size` bytes).
-    pub discriminant: u32,
+    /// Discriminant (validated unique and fitting `tag_size` bytes; `u64` for
+    /// 8-byte tags and `0` for tagless enums).
+    pub discriminant: u64,
     /// Fields of this variant.
     pub fields: Vec<FieldMeta>,
 }
@@ -56,7 +57,7 @@ pub enum TypeLayout {
     Enum {
         /// Byte offset of the discriminant tag from the enum start.
         tag_offset: u32,
-        /// Tag width in bytes (`1`, `2`, or `4`).
+        /// Tag width in bytes (`0`, `1`, `2`, `4`, or `8`).
         tag_size: u8,
         /// Variants in table order.
         variants: Vec<VariantMeta>,
@@ -157,6 +158,10 @@ pub struct ValidatedProgram<'a> {
     pub statics_bytes: &'a [u8],
     /// Raw `CODE` section payload.
     pub code_bytes: &'a [u8],
+    /// Raw `EXPORTS` section payload.
+    pub exports_bytes: &'a [u8],
+    /// Parsed mandatory `EXPORTS` table (host-callable entry points).
+    pub exports: Vec<ExportEntry>,
     /// Parsed `SUBSET` section (exactly the v1 profile).
     pub subset: SubsetInfoV1,
     /// Raw embedded `MANIFEST` bytes, if the container carried one.
@@ -218,6 +223,21 @@ impl<'a> ValidatedProgram<'a> {
             Some(m) => m.entry_points.as_slice(),
             None => &[],
         }
+    }
+
+    /// Exported entry-point table from the hashed `.rvm` `EXPORTS` section.
+    pub fn exports(&self) -> &[ExportEntry] {
+        self.exports.as_slice()
+    }
+
+    /// `FUNCTIONS` indices exported by `EXPORTS`, in selector order.
+    /// (The manifest's `entry_points` is a validated mirror of this list.)
+    pub fn exported_function_indices(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.exports.len());
+        for entry in self.exports.iter() {
+            out.push(entry.func_idx);
+        }
+        out
     }
 
     /// Validate a manifest (embedded or externally attached) against this
