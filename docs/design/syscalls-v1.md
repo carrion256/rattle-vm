@@ -80,16 +80,17 @@ reverts on the trap anyway).
   the low 32 bits**; upper bits must be zero. A slot above `u32::MAX` is
   `BadSyscallArgument` (501) when used as a pointer/length.
 - `(ptr, len)` pairs denote the guest byte range `[ptr, ptr + len)` and must be
-  fully inside one readable region for inputs (`Executable`, `ReadOnly`, `Heap`,
-  or `Stack` for reading guest `WithStorage`/frame bytes) and inside
-  `PageRegion::Heap` for outputs. `Stack` is VM frame storage and is **never**
-  a syscall output target, so `Unproven` bytecode cannot corrupt caller locals
-  via `STORAGE_READ` or `READ_CONTEXT` (a future Rattle syscall intrinsic must
-  allocate its output buffer in `Heap`). A zero-length `(ptr, 0)` argument is
-  valid only when `ptr == 0` or `ptr` lies inside a valid mapped region of the
-  appropriate class (readable for inputs, `Heap` for outputs); any other
-  pointer is 501. Any nonzero memory fault (out-of-region, out-of-bounds,
-  wrong region/permission) maps to `501`.
+  fully inside one readable guest region for inputs (`ReadOnly`, `Heap`, or
+  `StorageStack` for guest `WithStorage` blocks) and inside writable guest
+  memory (`Heap` or `StorageStack`) for outputs. VM frame `Stack` is **never**
+  guest-addressable through a syscall: inputs reject it and outputs reject it
+  with `501`, so `Unproven` bytecode cannot read caller locals or corrupt them
+  via `STORAGE_READ` or `READ_CONTEXT`. A zero-length `(ptr, 0)` argument is
+  valid only when `ptr == 0` or `ptr` lies inside a mapped region of the
+  appropriate class (readable for inputs, `Heap`/`StorageStack` for outputs);
+  any other pointer — including an unmapped or wrong-region address — is `501`.
+  Any nonzero memory fault (out-of-region, out-of-bounds, wrong
+  region/permission) maps to `501`.
 - `(out_ptr, out_len)` output buffers are caller-supplied. For handlers that
   trap on undersized output (`READ_CONTEXT`), if the result bytes do not fit
   `out_len` the handler returns `501` and writes nothing. `STORAGE_READ`

@@ -11,10 +11,13 @@ the `no_std` library to `libvm_interp.rlib`, not a `.wasm` contract.
   Definitions only: host wrappers do not yet emit them; interpreter traps remain `ErrorCode`.
 - `Interpreter { state: VmState, memory: LinearMemory, gas: GasMeter, schedule: &'static GasSchedule }`.
 - `Interpreter::new(bytecode, memory_size, gas_limit)` loads a `.rvm` container, partitions
-  guest memory into the fixed regions (`Executable`, `ReadOnly`, `Heap`, `Stack`), copies
-  statics before locking `ReadOnly`, and sets up the entry frame for function 0.
-  Unused capacity past `stack_limit` is unmapped. Logical frame accounting includes
-  `max_stack * 8` even though operand slots physically live in Vecs.
+  guest memory into the fixed regions (`Null` unmapped, `ReadOnly`, `Heap`,
+  `StorageStack`, `Stack`), copies statics before locking `ReadOnly` (leaving it cold
+  for pricing), and sets up the entry frame for function 0. The bytecode container is
+  not mapped. Unused capacity past `stack_limit` is unmapped. Logical frame accounting
+  includes `max_stack * 8` even though operand slots physically live in Vecs; frame
+  aggregate locals and temp blocks live in guest-addressable `Stack` pages that are
+  materialized lazily and reject guest `Place`/syscall accesses.
 - Program load is metered first: `load_mem_init_cost(bytecode_bytes, statics_bytes,
   frame_bytes)` (checked; `gas-v1` §3.4 `mem_init` 1 cycle/byte) charges
   `bytecode_len + sum(static bytes) + frame_bytes_for(entry)` from `gas_limit`

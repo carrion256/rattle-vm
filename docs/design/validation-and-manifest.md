@@ -68,7 +68,7 @@ these checks in this order, returning the first `1xx` code that fails:
 | 6 | `TYPES` (`crates/vm-validate/src/types.rs`): kind byte known, flags valid (`Int` bit0 signed only; others zero), sizes/alignments per kind (`Unit` 0/1, `Bool` 1/1, `Ref` 4/4, `Int` size ∈ {1,2,4,8} and align == size), records: field offsets in `[0,size)`, non-overlapping (packed/unaligned records are representable), no self-reference and children earlier in the table; enums: `tag_size ∈ {0,1,2,4,8}`, `tag_offset + tag_size <= size`, tagless enums require `tag_offset == 0`, at most one variant and discriminant 0, unique `u64` discriminants fitting `tag_size`, variant fields in bounds/non-overlapping/clear of the tag; arrays: `size == count * elem_stride` (u64, no overflow), stride `>=` element size and multiple of element align; `size % align == 0` for aggregates; `type_count <= limits.max_types`; no trailing bytes | `BadLayout` 109 |
 | 7 | `CONSTS` (`tables.rs`): `const_count <= limits.max_constants`, type index valid and scalar (`Unit`/`Bool`/`Int`/`Ref`), value canonical (`Unit` 0, `Bool` 0/1, `Int` N bits `< 2^N`, `Ref <= u32::MAX`), no trailing bytes | `BadConstPool` 111 |
 | 8 | `STATICS` (`tables.rs`): `static_count <= limits.max_statics`, align ∈ {1,2,4,8}, offset aligned to `align` and equal to `align_up(prev_end, align)` (canonical packing), `offset + size` no overflow and total area `<= limits.max_memory_bytes` (coarse ReadOnly budget; exact region placement is `vm-memory`'s), no trailing bytes | `BadStaticTable` 115 |
-| 8a | Full layout capacity (`lib.rs`): `layout_fits_for(container_len, max(static.offset + static.size))`, static extent 0 when empty; checked reserved null page (4 KiB) + wasm-page-aligned Executable + ReadOnly + heap cap + stack cap ≤ `min(max_memory_bytes, 0x8000_0000)`; zero page size or overflow rejects, before layout-based allocation | `MalformedContainer` 100 |
+| 8a | Full layout capacity (`lib.rs`): `layout_fits_for(max(static.offset + static.size))`, static extent 0 when empty; checked reserved 64 KiB null wasm page + wasm-page-aligned ReadOnly + heap cap + storage-stack cap + stack cap ≤ `min(max_memory_bytes, 0x8000_0000)`; zero page size or overflow rejects, before layout-based allocation. The container is not mapped into guest memory, so its length is not part of the guest layout | `MalformedContainer` 100 |
 | 9 | `FUNCTIONS` (`tables.rs`): `1 <= function_count <= limits.max_functions`, 36-byte headers, `code_len > 0`, contiguous code slices starting at 0 summing to `CODE` length, `param_count <= local_count`, `local_count <= limits.max_locals_per_function`, `max_stack <= limits.max_stack_slots_per_frame`, `max_storage_depth <= limits.max_storage_depth_per_frame`, `local_bytes`/`temp_bytes` multiples of 8, locales canonically packed (offset == running offset, size 8 for scalar/Unit or `align_up(TYPES[ty].size,8)` for aggregates, sum == `local_bytes`), `return_ty` valid, frame bytes `local_bytes + temp_bytes + 8*max_stack <= limits.max_stack_bytes`, no trailing bytes | `BadFunctionTable` 110 |
 | 10 | `CODE` (`crates/vm-validate/src/code.rs`), each function slice fully decoded: every opcode assigned by `Opcode::from_u16`; every inline operand decoded (operand tags, local/const/static/type/function/syscall IDs in range, `ABORT` kind 0..=4, arithmetic `ty`/`mode` valid, modes for ops without MIR `Mode` must be `Strict`, `UNARY_ABS` signed, casts both `Int`, `BIT_CAST` equal size, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`/`VARIANT_AT` layout-valid, `ALLOC_STORAGE` local pointer-compatible, place pointer operand `Ref`/`u32`-compatible); reachable branch/switch/exit targets lie in `[0, code_len)` and at instruction starts; final instruction is a terminator (`RETURN`, `JUMP`, `EXIT`, `SWITCH`, `ABORT`, `UNREACHABLE`); operand-stack dataflow holds (no underflow, joins agree in depth) and observed depth `<= max_stack`; `temp_bytes` covers the largest aggregate producer (`CONSTRUCT`, aggregate `EXTRACT`/`LOAD`, aggregate-returning `CALL`) | `BadOpcode` 107 / `BadCode` 116 / `BadBranchTarget` 112 / `BadFunctionTable` 110 |
 | 10a | Mandatory `EXPORTS`: `parse_exports` framing exact (`u32 count` + `count * 12` bytes, `1 <= count <= max_exports`); selector ids strictly increasing and unique; `func_idx < function_count`; only `is_view`/`allow_deposit` flag bits, never both on one entry | `MalformedContainer` 100 (framing) / `BadFunctionTable` 110 (semantics) |
@@ -378,10 +378,10 @@ escape; a separate `progress` lemma is owed (`trust-model.md` §4.3).
 ## 9. Limits
 
 Every validated container passes `ResourceLimits::layout_fits_for` after
-bounded static parsing (§2): reserved null page (4 KiB) + aligned Executable +
-aligned ReadOnly + maximum Heap + maximum Stack must fit
+bounded static parsing (§2): reserved null wasm page (64 KiB) + aligned
+ReadOnly + maximum Heap + maximum StorageStack + maximum Stack must fit
 `min(max_memory_bytes, MAX_GUEST_ADDRESSABLE_BYTES_V1 = 0x8000_0000)`, else
-`MalformedContainer` (100). Logical page 0 is unmapped; the maximum addressable
+`MalformedContainer` (100). The first 64 KiB is unmapped; the maximum addressable
 guest byte is `0x7FFF_FFFF`. The separate `max_bytecode_bytes` check remains in
 force.
 
@@ -402,8 +402,9 @@ Exact-cap valid containers and cap+1 rejections are covered by
 tests in `vm-exec-core/src/{decode,program}.rs`.
 
 `crates/vm-spec/src/limits.rs::ResourceLimits::default_limits()` (NEAR 4 MiB
-wasm code, 128 MiB memory ceiling; defaults tuned with headroom):
-`max_bytecode_bytes` 1 MiB, `max_stack_bytes` 1 MiB, `max_heap_bytes` 32 MiB,
+wasm code, 64 MiB initial / 128 MiB max memory ceiling; defaults tuned with
+headroom): `max_memory_bytes` 64 MiB, `max_bytecode_bytes` 1 MiB,
+`max_stack_bytes` 1 MiB, `max_heap_bytes` 32 MiB, `max_storage_bytes` 1 MiB,
 `max_frames` 1024, `max_types` 65536, `max_functions` 4096, `max_constants`
 65536, `max_statics` 4096, `max_locals_per_function` 4096,
 `max_stack_slots_per_frame` 16384, `max_storage_depth_per_frame` 64, logical

@@ -217,15 +217,18 @@ requires one region; crossing a region end is `OutOfBounds` 303):
 
 1. `start_page = addr / 4096`, `end_page = (addr + len - 1) / 4096`.
 2. Let `is_cold = any page in start_page..=end_page currently not warm`
-   (check before marking). Region class: `Heap` = heap/data; `Stack`,
-   `ReadOnly`, `Executable` = stack/rodata (ashen `is_stack_rodata`
-   classification, `ashen: crates/vm-memory/src/lib.rs`).
-3. **Base** (load): `Heap` warm 4 / cold 10; stack/rodata warm 2 /
-   cold 6. (store): heap warm 6 / cold 12 (`store_cold_heap_data`); stack
-   `store_warm_stack` 2 regardless of coldness (there is no cold-stack store
-   entry; coldness is covered by first-touch below). `Executable`/`ReadOnly`
-   stores are rejected earlier (`AccessViolation` 304), so only `Heap`/
-   `Stack` stores are priced.
+   (check before marking). Region class: `Heap` and `StorageStack` =
+   heap/data; `Stack` and `ReadOnly` = stack/rodata (ashen
+   `is_stack_rodata` classification, `ashen: crates/vm-memory/src/lib.rs`).
+   `Null` is unmapped and faults `OutOfRegion` (300).
+3. **Base** (load): `Heap`/`StorageStack` warm 4 / cold 10; `Stack`/
+   `ReadOnly` warm 2 / cold 6. (store): `Heap`/`StorageStack` warm 6 /
+   cold 12 (`store_cold_heap_data`); any `Stack` store, warm or cold, has
+   base `store_warm_stack` 2 (there is no cold-stack store entry; coldness is
+   covered by first-touch below). `ReadOnly` writes are rejected earlier
+   (`AccessViolation` 304), so no rodata store rate exists; guest writes to
+   `Stack` are rejected too (`AccessViolation` 304), and only VM-internal
+   frame copies touch it.
 4. **Boundary**: if `start_page != end_page`, add
    `page_boundary_cross_penalty` 4 once per access range.
 5. **First touch**: for each page in `start_page..=end_page` not yet warm,
@@ -249,6 +252,17 @@ with `mem_zero_per_32b * words32(frame_bytes)` and charges/marks the Stack
 page overlay (first-touch + dirty) before copying aggregate parameters with
 `mem_copy_per_32b`; `RETURN` aggregate copy-out pays `mem_copy_per_32b` plus
 the combined source/destination overlay; scalar return has no memory copy.
+Aggregate copies additionally pay `mem_copy_per_32b * words32(bytes_copied)`
+at every copy site: aggregate `LOAD`, aggregate `STORE` source, aggregate
+`SET_LOCAL`, `CONSTRUCT` fields, `EXTRACT`, `CALL` parameter copies, and
+`RETURN` copy-out. Zero-fills pay `mem_zero_per_32b * words32(bytes_zeroed)`
+at `ALLOC_STORAGE` (`TYPES[ty].size`), `CONSTRUCT` temp block, `CALL` callee
+frame (`frame_bytes_for`), and load-time entry frame. Both bulk terms are
+charged per 32-byte word (ceil), never as a flat fee, so the outer WASM work
+(copy/fill) is covered by inner gas. `ALLOC_STORAGE` may not mark more than
+one logical page warm for its flat `alloc_storage` base; every cold page pays
+`page_fault_first_touch` 50 and every clean page pays
+`dirty_page_first_write` 10.
 All such multi-range instructions follow the single combined pre-effect charge
 rule in §3.1: one overlay for the union of source reads and destination
 writes, shared pages warmed once and dirtied once, bulk terms added to the

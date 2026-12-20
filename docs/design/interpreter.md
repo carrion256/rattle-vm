@@ -256,10 +256,14 @@ projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
    `addr % TYPES[cur_ty].align != 0` → `UnalignedAccess` (301); (2) the accessed
    range must be inside one region: outside every region → `OutOfRegion` (300),
    crossing a region end → `OutOfBounds` (303), `addr + len > u32::MAX` →
-   `BadAddress` (302) — all size arithmetic checked in `u64`; (3) permission:
-   `LOAD` needs a readable region (`Executable`, `ReadOnly`, `Heap`, `Stack`),
-   `STORE` needs writable (`Heap`, `Stack`; writing `ReadOnly`/`Executable` →
-   `AccessViolation` 304).
+   `BadAddress` (302) — all size arithmetic checked in `u64`; (3) permission and
+   region: guest `LOAD` needs readable `ReadOnly`/`Heap`/`StorageStack`;
+   guest `STORE` (and `VARIANT_AT`) needs writable `Heap`/`StorageStack`.
+   `Stack` (VM-internal frames) is rejected by guest `LOAD`/`STORE`/`VARIANT_AT`
+   with `AccessViolation` (304) and by syscall buffers with `BadSyscallArgument`
+   (501); only VM-internal aggregate copies, including a `STORE` aggregate
+   source read, use the internal accessors that may touch `Stack`.
+   Writing `ReadOnly` → `AccessViolation` (304); `Null` is `OutOfRegion` (300).
 3. `ADDRESS_OF` does step 1 and the 32-bit overflow check only — no
    alignment/region/permission check (no access happens).
 4. `LOAD` (0→1): scalar/Unit final type reads `size` bytes little-endian and
@@ -284,8 +288,9 @@ projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
    memory effects are skipped; `Unit` `LOAD` pushes 0, a zero-size aggregate
    pushes the frame temp address, `STORE` pops/discards. `ADDRESS_OF` performs
    place evaluation only and returns the computed `u32` even if unaligned or
-   unmapped. Guest address 0 maps to `Executable` (`LOAD` allowed; `STORE` →
-   `AccessViolation`).
+   unmapped. The first wasm page `[0, 0x10000)` is `Null` (unmapped), so a
+   nonzero access at address 0 or a small null field offset traps
+   `OutOfRegion` (300); there is no guest `Executable` region.
 
 ## 7. Traps vs faults
 
@@ -324,29 +329,31 @@ projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
    (`FUNCTIONS`, `TYPES`, `CONSTS`, `STATICS`, `CODE`), counts checked against
    `ResourceLimits` defaults, code slices inside `CODE`, local/return type
    indices valid, statics within `ReadOnly`. Errors map to `1xx` `VmError::Decode`.
-2. Before guest memory allocation, `ResourceLimits::layout_fits_for` checks
-   aligned container bytes + aligned static extent + heap cap + stack cap
-   against `max_memory_bytes` with checked arithmetic. Failure (including zero
-   page size or overflow) → `MalformedContainer` (100).
-   Deterministic fixed region layout (`memory-model.md` §2.1), also using
-   checked alignment, sums and subtraction:
-   - `Executable`: `[0, align_up(bytecode.len(), 65536))`;
-   - `ReadOnly`: next, sized `align_up(statics_data_bytes, 65536)` (0 if no
-     statics);
-   - `Stack`: `min(ResourceLimits.max_stack_bytes, remaining)`;
-   - `Heap`: `min(ResourceLimits.max_heap_bytes, remaining_after_stack)`;
-   - any leftover capacity beyond `stack_limit` is unmapped: backing storage
-     is allocated only through `stack_limit`.
-   Heap precedes Stack in address order, despite reserving stack capacity first.
-   Only Executable/ReadOnly are rounded; arbitrary totals can leave Stack's
-   base non-page-aligned (boundary isolation remains pending).
-   `memory_size` smaller than `Executable + ReadOnly` → `InternalError` (602).
-   Bytecode is copied to address 0; static bytes are copied to
-   `readonly_base + STATICS[i].offset` before ReadOnly permissions. Regions use
-   `LinearMemory::set_region` (`Executable`, `ReadOnly`, `Heap`, `Stack`).
+2. `compute_layout` builds the deterministic page-aligned layout
+   (`memory-model.md` §2.1; `compute_layout` in `vm-interp`). `caller_memory_size`
+   is rounded down to a `LOGICAL_PAGE_BYTES_V1` multiple first; the first 64 KiB
+   is `Null`, `ReadOnly` is `align64k(statics_bytes)` at `0x1_0000`, then
+   `Heap`, `StorageStack`, and `Stack` are each rounded down to a logical page
+   and reserved in that order (Stack first, then StorageStack, then Heap); a
+   caller total smaller than the fixed/null/ReadOnly minimum →
+   `MalformedContainer` (100). The layout is independent of container size and
+   embedded `MANIFEST` bytes. `max_memory_bytes` defaults to 64 MiB
+   (`NEAR_INITIAL_MEMORY_BYTES_V1`); `LinearMemory` allocates 4 KiB backing
+   chunks lazily, so startup work/gas is bounded by the container/statics copy
+   and entry frame, not the mapped ceiling. The unused tail beyond
+   `stack_limit` is unmapped; the bytecode container is not mapped into guest
+   memory.
+   Static bytes are copied to `readonly_base + STATICS[i].offset` while those
+   pages are still writable/Heap-class, then `ReadOnly` is assigned with
+   `LinearMemory::set_region`; warm/dirty bits then start all-zero at
+   instruction 0 (loader `copy_into` does not mark pages). The regions are
+   `Null`, `ReadOnly`, `Heap`, `StorageStack`, `Stack`.
 3. `VmState::new(program, entry_fn, layout)` allocates the entry frame at
    `stack_base` (zeroed locals); `StackOverflow` if it does not fit.
-4. `GasMeter::new(gas_limit)`, `schedule = GasSchedule::v1()`.
+4. `GasMeter::new(gas_limit)`, `schedule = GasSchedule::v1()`; load cost
+   (`mem_init` over the canonical manifest-free container + statics, plus
+   entry-frame `mem_zero_per_32b`) is charged before memory allocation and
+   instruction 0.
 
 `Interpreter::new_with_entry(..., entry_fn)` picks another entry index;
 `Interpreter::enter(fn_index, args)` restarts at an entry function with scalar
@@ -511,7 +518,7 @@ pub fn step<H: SyscallHandler>(state: &mut VmState, memory: &mut LinearMemory, s
 `vm-interp`:
 
 ```rust
-pub const DEFAULT_MEMORY_SIZE_BYTES_V1: GuestAddr;   // 128 MiB
+pub const DEFAULT_MEMORY_SIZE_BYTES_V1: GuestAddr;   // 64 MiB (NEAR_INITIAL_MEMORY_BYTES_V1)
 pub struct Interpreter { pub state: VmState, pub memory: LinearMemory,
                          pub gas: GasMeter, pub schedule: &'static GasSchedule }
 impl Interpreter {

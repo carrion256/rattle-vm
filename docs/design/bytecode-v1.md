@@ -465,11 +465,12 @@ across statements.
 ### 4.4 `WithStorage` storage stack
 
 `ALLOC_STORAGE ty, local` allocates `TYPES[ty].size` bytes from the strict
-LIFO **`ShadowStackArena`** (carved from the Stack region, aligned to
-`TYPES[ty].align`, **re-zeroed** via `LinearMemory::zero_range`), pushes on the
-frame's shadow stack (capacity `max_storage_depth`; overflow `StackOverflow`
-200), and stores the block address as a slot into `local` (a scalar pointer/
-`u32` local). The shadow stack is separate from the dynamic `Heap` bump arena:
+LIFO **`ShadowStackArena` in the dedicated `StorageStack` region** (separate
+from `Stack` and `Heap`; aligned to `TYPES[ty].align`, **re-zeroed** via
+`LinearMemory::zero_range`), pushes on the frame's shadow stack (capacity
+`max_storage_depth`; overflow `StackOverflow` 200), and stores the block
+address as a slot into `local` (a scalar pointer/`u32` local). The shadow
+stack is separate from the dynamic `Heap` bump arena:
 a lexically scoped `WithStorage` in a bounded loop must not leak dynamic heap.
 Allocation past the arena limit traps `HeapOverflow` (201). `FREE_STORAGE` pops
 the most recent entry and restores the exact previous cursor (including any
@@ -651,12 +652,14 @@ prefix is invalid (`BadOpcode`). Numbers are never reused.
 1. Read `ptr` operand (`OperandRef`): `Local` → slot word (aggregate local
    invalid; validator checks pointer/`u32`-compatible operand); `Const` → const
    slot word. If value > `u32::MAX` → `BadAddress` (302). `addr = value as u32`.
-   Logical page 0 `[0, 0x1000)` is reserved `Null` (unmapped) and `Executable`
-   starts at `0x1000`; a nonzero access at address 0 (or anywhere in page 0)
-   therefore traps `OutOfRegion` (300), not a null-pointer read of bytecode. The
-   address ceiling is `MAX_GUEST_ADDR_V1 = 0x7FFF_FFFF` (`i32::MAX`); an access
-   range crossing `0x8000_0000` traps `BadAddress` (302) in the memory layer
-   (see `docs/design/memory-model.md` §2). `ADDRESS_OF` computes projections
+   The first wasm page `[0, 0x10000)` is reserved `Null` (unmapped);
+   `ReadOnly.base = NULL_PAGE_BYTES_V1 = 0x1_0000`. The bytecode container is
+   not mapped into guest memory (no `Executable` region), so a nonzero access
+   at address 0 (or anywhere in the null page) traps `OutOfRegion` (300), not
+   a null-pointer read of bytecode. The address ceiling is
+   `MAX_GUEST_ADDR_V1 = 0x7FFF_FFFF` (`i32::MAX`); an access range crossing
+   `0x8000_0000` traps `BadAddress` (302) in the memory layer (see
+   `docs/design/memory-model.md` §2). `ADDRESS_OF` computes projections
    without an access check; the fault happens on the next nonzero access.
 2. `cur_ty = ty`; `TYPES[cur_ty]` must exist (else `BadLayout` 109). For each
    projection:

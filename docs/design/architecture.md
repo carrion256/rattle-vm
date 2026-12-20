@@ -98,7 +98,7 @@ rattle-mir-lower  (vm-spec, vm-types; std)
 |---|---|---|
 | `vm-types` | Primitive value types: `Gas`, `GuestAddr`, `Registers`, `Status`/`ErrorCode` carrier, `SyscallId`, context structs. | Any policy: no gas numbers, no limits, no opcode numbers. |
 | `vm-spec` | The single source of truth for the profile: `PROFILE_ID_V1`, bytecode version, opcode enum + `to_u16` table (see `docs/design/bytecode-v1.md`), mandatory `EXPORTS` table layout/constants, syscall ID table, `ErrorCode` ranges, `ResourceLimits`, manifest schema and constants. | Encoding/decoding logic with behavior; executable semantics; gas costs. |
-| `vm-memory` | One linear guest memory (`GuestAddr = u32`), page-aligned regions (`Null` reserved page 0, `Executable`, `ReadOnly`, `Heap`, `Stack`), region access rights, per-4 KiB-logical-page warm/cold accounting hooks, pure cost preview (`preview_read`/`preview_write`), `zero_range`, LIFO `ShadowStackArena` for `WithStorage` and `BumpArena` for dynamic heap blocks. | Heap allocation policy (that is guest-facing runtime/library), syscall effects, gas charging decisions. `vm-memory` does **not** depend on `vm-gas`; `vm-exec-core` queries the preview and charges `vm-gas` before mutating bytes. |
+| `vm-memory` | One linear guest memory (`GuestAddr = u32`), page-aligned regions (`Null` reserved first 64 KiB page, `ReadOnly`, `Heap`, `StorageStack`, `Stack`), lazy 4 KiB backing chunks, region access rights, per-4 KiB-logical-page warm/cold accounting hooks, pure cost preview (`preview_read`/`preview_write`), `zero_range`, LIFO `ShadowStackArena` for `WithStorage` and `BumpArena` for dynamic heap blocks (not guest-reachable in v1). | Heap allocation policy (that is guest-facing runtime/library), syscall effects, gas charging decisions. `vm-memory` does **not** depend on `vm-gas`; `vm-exec-core` queries the preview and charges `vm-gas` before mutating bytes. |
 | `vm-gas` | Compiled-in `gas-v1` tables (opcode/memory/syscall costs in abstract cycles), `GasMeter` (`charge`, `refund`, `remaining`), `words32` rounding, block-first-touch and dirty-write pricing. | Deciding *when* to charge except at the call sites in `vm-exec-core`/`vm-syscalls`; JSON parsing at runtime. |
 | `vm-syscalls` | Stable syscall ABI v1: `SyscallHandler::ecall(id, args, memory, gas, schedule) -> Result<u64, ErrorCode>`, ID→cost-name mapping, argument validation helpers, error statuses. | Any concrete host: storage, context, logs live behind the trait. |
 | `vm-exec-core` | Decode + execute one instruction: `step(state, memory, syscalls, gas, schedule)`. Stack, locals frame, control flow, arithmetic, casts, aggregates, calls, memory ops. All gas charging happens here and in syscalls. | Program loading/validation, host I/O, NEAR calls, threading (there is none). |
@@ -290,29 +290,34 @@ preemption, no scheduling nondeterminism**. Consequences:
   through the syscalls, and only one call executes at a time inside the contract
   invocation, so there is no race, no need for locks, and no thread-local model.
 - A `WithStorage` block is a lexically scoped region, not a shared-memory
-  operation. It lives in a strict LIFO `ShadowStackArena` (push on
-  `ALLOC_STORAGE`, pop on `FREE_STORAGE` and on every exit/trap path) and is
-  re-zeroed on entry. It is separate from the dynamic `Heap` `BumpArena`:
-  lowering `WithStorage` onto a monotonic bump pointer would leak on every loop
-  iteration and turn a bounded loop into `HeapOverflow`; the heap arena is
-  reserved for dynamic allocations. With `has_mapping = false` the guest
-  allocator is a deterministic bump/arena over a host-given region
-  (`rattle: library/heap/src/alloc.rt` uses `map_pages`, so it is replaced;
-  `library/bump`/`library/arena` are the closest in-tree building blocks; see
-  `docs/research/feasibility-brief.md`). **Open verification (Q6):** those
-  libraries may use `MaybeUninit`, `Addr`/`WithAddr`, or `Bulk`, all rejected
-  by the v1 gate (§6.6/§6.8/§7.4 of `mir-subset-v1.md`). If they do not lower,
-  ship a dedicated `WithStorage`-based guest arena (e.g. a `[u64; N]` slab)
-  instead of revisiting `Bulk` in v1.
+  operation. It lives in the dedicated `StorageStack` region in a strict LIFO
+  `ShadowStackArena` (push on `ALLOC_STORAGE`, pop on `FREE_STORAGE` and on
+  every exit/trap path) and is re-zeroed on entry. It is separate from the
+  dynamic `Heap` `BumpArena`: lowering `WithStorage` onto a monotonic bump
+  pointer would leak on every loop iteration and turn a bounded loop into
+  `HeapOverflow`. v1 provides **only lexical `WithStorage` storage**; the
+  dynamic `Heap` arena has no guest allocation opcode/syscall and `STATICS` are
+  read-only (`memory-model.md` §4.2). Guest library allocators (bump/slab/arena)
+  must run inside a `[u8; N]` `WithStorage` block passed down by `&mut`;
+  `library/heap` uses `map_pages` and is replaced (`rattle:
+  library/heap/src/alloc.rt`). **Open verification (Q6):** those libraries may
+  use `MaybeUninit`, `Addr`/`WithAddr`, or `Bulk`, all rejected by the v1 gate
+  (§6.6/§6.8/§7.4 of `mir-subset-v1.md`). If they do not lower, ship a dedicated
+  `WithStorage`-based guest arena (e.g. a `[u64; N]` slab) instead of revisiting
+  `Bulk` in v1.
 - Memory starts zeroed at load, and **every frame and `WithStorage` block is
   explicitly re-zeroed on entry** (not only instruction 0), so reused
   `Stack`/arena space never exposes stale bytes and padding written out via
   `STORAGE_WRITE`/`EMIT_LOG` is deterministic across differential runs.
-  Logical page 0 (`0x0000_0000..0x0000_1000`) is reserved unmapped (`Null`), so
-  null pointers fault with a `3xx` memory error and `Option<&T>` niche invariants
-  hold; the maximum addressable guest byte is `0x7FFF_FFFF` (`i32::MAX`, exclusive
-  end `0x8000_0000`), avoiding signed `isize` pointer-offset wraparound on 32-bit
-  targets (`docs/design/memory-model.md` §2).
+  The first wasm page `[0, 0x10000)` is reserved unmapped (`Null`), so null
+  pointers and small null field offsets fault with a `3xx` memory error and
+  `Option<&T>` niche invariants hold; the bytecode container is not mapped into
+  guest memory (no `Executable` region) and `ReadOnly.base = 0x1_0000`. The
+  maximum addressable guest byte is `0x7FFF_FFFF` (`i32::MAX`, exclusive end
+  `0x8000_0000`), avoiding signed `isize` pointer-offset wraparound on 32-bit
+  targets. Backing chunks are allocated lazily; the default guest-memory ceiling
+  is 64 MiB, leaving headroom under NEAR's 128 MiB cap
+  (`docs/design/memory-model.md` §2).
 
 ---
 
@@ -323,7 +328,11 @@ preemption, no scheduling nondeterminism**. Consequences:
 (`Cargo.toml` release profile). NEAR normalizes memory to 64 MiB initial /
 128 MiB max, 64 KiB wasm pages, rejects SIMD/threads/multi-value/memory64,
 limits code to 4 MiB (16 MiB instrumented), and requires all imports to be
-function imports from module `env`
+function imports from module `env`. Protocol 84+ Wasmtime/Winch enables WASM
+bulk-memory (`memory.fill`/`memory.copy`, metered linearly by finite-wasm) and
+reference-types, so zero-fills/copies and interpreter shadow-stack size are
+outer-gas and memory-budget concerns (`docs/design/memory-model.md` §2/§9,
+`docs/design/interpreter.md` §9)
 (`docs/research/near-constraints.md`; Nomicon
 `https://nomicon.io/RuntimeSpec/Preparation`, checked Dec 2026). Target: one
 memory, one table, no `unsafe`, lean wasm (budget < ~300 KB, §13/Q3).
@@ -487,11 +496,12 @@ wrapper/cdylib crate is not yet implemented.
 
 Every input to a run that can affect the result is pinned:
 
-- **Guest addresses** are fixed by the VM: deterministic arena/bump/LIFO
-  allocation over the fixed region layout. Logical page 0 is reserved unmapped
-  (`Null`) and `Executable` starts at `0x1000`; maximum addressable guest memory
-  is `0x7FFF_FFFF` (`i32::MAX`, exclusive end `0x8000_0000`) so signed 32-bit
-  pointer offsets cannot wrap. Rattle proofs quantify over all allowed placements
+- **Guest addresses** are fixed by the VM: deterministic LIFO allocation over
+  the fixed region layout. The first 64 KiB page is reserved unmapped (`Null`)
+  and `ReadOnly` starts at `0x1_0000`; the container is not mapped into guest
+  memory. Maximum addressable guest memory is `0x7FFF_FFFF` (`i32::MAX`,
+  exclusive end `0x8000_0000`) so signed 32-bit pointer offsets cannot wrap;
+  default memory is 64 MiB backed lazily. Rattle proofs quantify over all allowed placements
   ("the machine picks addresses, so a proof has to cover every placement",
   `rattle: logic/semantics/README.md`), so any deterministic choice is sound and
   need not match the reference interpreter's random addresses.

@@ -63,5 +63,6 @@ Reconciled against the landed crates (`vm-interp`, `vm-exec-core`, `vm-gas`,
   generic `per_32b` or `per_topic` field (unlike ashen's), so only
   `per_32b_input`/`per_32b_output` are asserted.
 - `DEFAULT_MEMORY_SIZE` (4 MiB) is generous for the fixed region layout
-  (`vm-interp::compute_layout`: Executable + ReadOnly rounded to 64 KiB pages,
-  Stack capped at 1 MiB, Heap gets the remainder).
+  (`vm-interp::compute_layout`: 64 KiB unmapped `Null` page + 64 KiB-aligned
+  `ReadOnly` + page-rounded `Heap`, `StorageStack`, and `Stack` within the
+  default 64 MiB guest-memory cap; Stack capped at 1 MiB).
