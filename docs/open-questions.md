@@ -105,20 +105,24 @@ in the deploy tool, and who attests the manifest?**
   `MANIFEST_SCHEMA_VERSION_V1`. Open until Phase 1's deploy flow is exercised
   (Q10).
 
-**Q6. Which Rattle commit / MIR encoding do we pin, and how do we handle an
-unmaintained repo?**
-- *Why it matters:* Rattle is a research preview, "not maintained and not
+**Q6. Which Rattle commit / MIR encoding do we pin, and how do we adopt
+[OpenRattle](https://github.com/openrattleorg/rattle) updates?**
+- *Why it matters:* The original release is a research preview, "not maintained and not
   accepting contributions", and not security audited (`rattle: README.md`). Its
-  MIR pack format is internal (`compiler/mir/src/pack.rs`, `bodies.rt`), and it
+  MIR pack format is internal (`compiler/mir/src/pack.rt`, `bodies.rt`), and it
   builds only on x86-64 Linux (4–6 h, 32 GiB to build the compiler). An
   unpinned frontend means a moving target for `mir_encoding`, bytecode hashes,
   and proofs.
 - *Default:* Pin the inspected commit **`3237c149`** (initial public commit) in
   fixtures and manifests (`rattle_commit` field, 40-hex); define
-  `mir_encoding = 1` for that pack format and bump it on any change. Keep a
-  checked-in parser/fixtures and a documented Linux build container; mirror
-  rather than upstream-fix; treat the repo as frozen, with a future fork policy
-  only if the format must change. Re-check the commit before relying on any
+  `mir_encoding = 1` for that pack format and bump it on any change. Keep the
+  parser and fixtures in-tree and document the Linux build environment.
+  The [development revision](design/CONVENTIONS.md) (`163b0390`) matches
+  `3237c149` in `rattle/compiler/mir/`, `rattle/logic/semantics/` and
+  `rattle/compiler/cli/src/mir_file.rt`, but interpreter memory handling changed.
+  Before repinning, compare MIR pack fixtures and run interpreter differential
+  tests against both builds. Document any
+  encoding or semantic changes. Re-check the commit before relying on any
   detail noted in the research docs. In particular, still to verify against the
   checkout: whether `quick-specialize` exhaustively monomorphizes closed
   non-recursive generic call graphs or bails out heuristically above a size

@@ -199,7 +199,7 @@ big-endian; intentionally not mirrored, `CONVENTIONS.md` §14).
 | 7 | reserved | 2 bytes | must be zero |
 | 8 | `profile_id` | `u16` len + UTF-8 | must be `"rattle-vm-v1"`; max 64 bytes |
 | 9 | `gas_schedule_id` | `u16` len + UTF-8 | must be `"gas-v1"`; max 32 bytes |
-| 10 | `rattle_commit` | `u16` len + UTF-8 | exactly 40 ASCII hex chars (commit of `github.com/anthropics/rattle`) |
+| 10 | `rattle_commit` | `u16` len + UTF-8 | exactly 40 ASCII hex chars (Rattle compiler commit that produced the MIR) |
 | 11 | `bytecode_hash` | 32 bytes | blake3 digest of canonical container without `MANIFEST` (§7) |
 | 12 | `axiom_manifest_hash` | 32 bytes | blake3 of canonical sorted `NAME.verdict.axioms`; all-zero for `Unproven`; `Empty` must equal the pinned empty-list digest |
 | 13 | `entry_points` | `u32` count + `count * u32` | off-chain/registry **mirror** of `.rvm` `EXPORTS` function indices; count `<= 4096`; strictly increasing and unique; each `< function_count`; must equal the `EXPORTS` `func_idx` list or validation fails `BadManifest` |

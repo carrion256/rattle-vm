@@ -731,7 +731,7 @@ them:
 |---|---|
 | `schema_version` | `MANIFEST_SCHEMA_VERSION_V1` = 1 |
 | `profile_id` | `"rattle-vm-v1"` |
-| `rattle_commit` | 40-hex commit of `anthropics/rattle` the MIR came from (from the checkout; `build_manifest` validates the format) |
+| `rattle_commit` | 40-hex Rattle compiler commit the MIR came from (from the checkout; `build_manifest` validates the format) |
 | `mir_encoding` | `MIR_ENCODING_V1` = 1 (bump when the MIR pack grammar changes) |
 | `abi_version` | `CONTRACT_ABI_VERSION_V1` = 1 |
 | `gas_schedule_id` | `"gas-v1"` |

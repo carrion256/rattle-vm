@@ -154,7 +154,7 @@ the table above is the intended contract, not implemented evidence.
 
 **Caveats to write in test READMEs** (roadmap Phase 1): the oracle is proved
 safe, not proved faithful; x86-64 target only; no foreign code; limited system
-calls; block addresses random per seed; and `rattle` is an unmaintained research
+calls; block addresses random per seed; and the original `3237c149` build is a research
 preview, not security audited (`rattle: README.md`).
 
 ---

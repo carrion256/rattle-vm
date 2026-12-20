@@ -36,7 +36,7 @@ pub fn proof_status_for_verdict(verdict_proved: bool, attestation_verified: bool
 /// `bytecode_hash` (left as `[0u8; 32]` for the deploy tooling to set with
 /// [`set_bytecode_hash`]). Validates the fields against `vm-spec`'s constants.
 ///
-/// `rattle_commit` must be the 40-hex commit of `anthropics/rattle` the MIR
+/// `rattle_commit` must be the 40-hex Rattle compiler commit the MIR
 /// came from; `mir_encoding` is `crate::MIR_ENCODING_V1` (bump when the MIR
 /// pack format changes); `entry_points` are `FUNCTIONS` indices callable by
 /// the host. `allowed_axiom_profile` and `axiom_manifest_hash` are the
