@@ -116,12 +116,12 @@ rodata store rate).
 | ID | Syscall | Cost name | Cost form (abstract cycles) | Notes |
 | --- | --- | --- | --- | --- |
 | 1 | `GAS_LEFT` | `gas_left` | `30 + 5` | query remaining gas budget |
-| 2 | `READ_CONTEXT` | `read_context` | `30 + 20` | field-selective (mask) sender/value/block metadata; declared `out_len` is validated in O(1) but only actual written bytes warm output pages |
+| 2 | `READ_CONTEXT` | `read_context` | `30 + 20` | field-selective (mask) predecessor/signer/value/block metadata; declared `out_len` capped at 1024, validated in O(1), only actual written bytes warm output pages |
 | 3 | `STORAGE_READ` | `storage_read_warm` / `storage_read_cold` | `30 + 8000 + words32(key_len) * 4 + words32(out_len + max_storage_value_bytes) * 4` / `30 + 24000 + words32(key_len) * 8 + words32(out_len + max_storage_value_bytes) * 8` | warm/cold decided by host warm set; whole-key read bounded by worst-case value; key and declared output both priced; no refunds |
 | 4 | `STORAGE_WRITE` | `storage_write` | `30 + 32000 + words32(key_len + val_len + max_storage_value_bytes) * 8` | charged on key + written value + worst-case evicted prior value; base above cold read base |
 | 7 | `STORAGE_REMOVE` | `storage_remove` | `30 + 12000 + words32(key_len) * 4` | key delete; key bytes priced per 32B input word |
 | 5 | `STORAGE_SCAN_RANGE` | — | — | unsupported in v1: 603 `UnsupportedHostOperation`, no charge entry |
-| 6 | `EMIT_LOG` | `emit_log` | `30 + 6000 + words32(topics_bytes) * 800 + words32(data_bytes) * 160` | charged linearly on declared length-prefixed topics blob bytes + data bytes; buffered, flushed on success |
+| 6 | `EMIT_LOG` | `emit_log` | `30 + 6000 + words32(topic_count * 32) * 800 + words32(data_bytes) * 160` | validated topics blob yields `topic_count` (0..=4); `topics_len == 0` = zero topics; one 32B word per topic + declared data bytes; buffered, flushed on success |
 
 JSON/table encoding of the per-32B terms (fixed `SyscallCost` has one input
 and one output rate):
@@ -142,9 +142,9 @@ the worst-case full-value bound (`ResourceLimits::max_storage_value_bytes`,
 64 KiB default) as output; `storage_write` charges declared `key_len +
 val_len` plus the same worst-case evicted-prior-value bound (NEAR's
 `storage_write_evicted_byte * old_len` and whole-key `storage_read`;
-architecture §5 gas inequality). `emit_log` input/output are the declared
-`topics_len` (length-prefixed blob bytes) and `data_len`; there is no
-32-byte-topic count conversion. All byte charges use declared sizes/bounds
+architecture §5 gas inequality). `emit_log` input is `topic_count * 32`
+(one 32-byte word per validated topic; `topics_len == 0` is zero topics) and
+output is declared `data_len`. All byte charges use declared sizes/bounds
 before host effects, with no refunds for short or absent results
 (CONVENTIONS §15). Sending bytes to `SYSCALL` also pays the `syscall`
 opcode base (1) and `predecode_per_byte`.
