@@ -14,7 +14,7 @@ Modules:
 | `syscalls::v1` | Syscall IDs 1..6 (`GAS_LEFT` .. `EMIT_LOG`), names, arities |
 | `opcodes` | `Opcode` (`u16`, prefixes 0x00xx..0x09xx), operand tag enums, `ArithType`, `ArithMode`, `AbortKind` |
 | `limits` | `ResourceLimits` defaults tuned to NEAR (128 MiB max memory, 4 MiB wasm code, 1 MiB bytecode, 1 MiB stack, 32 MiB heap, 1024 frames, 4 KiB logical page, 64 KiB wasm page) |
-| `manifest` | `ContractDeployManifestV1`, `ProofStatus`, canonical LE encode/decode |
+| `manifest` | `ContractDeployManifestV1`, `ProofStatus`, `AxiomProfile` (+ pinned empty-axiom digest), canonical LE encode/decode |
 | `bytecode` | Header (28 bytes), section directory, `SectionTag`, `SubsetInfoV1`, `TypeKind`, LE read helpers |
 
 Authority: `docs/design/CONVENTIONS.md` and `docs/design/bytecode-v1.md` (the

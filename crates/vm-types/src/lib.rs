@@ -78,15 +78,57 @@ pub const ACCOUNT_ID_MIN_LEN: usize = 2;
 /// Version byte of [`ReadContextV1`].
 pub const READ_CONTEXT_VERSION_V1: u8 = 1;
 
-/// Maximum Borsh-encoded size of a [`ReadContextV1`], in bytes:
-/// `1 + (4+64) + (4+64) + 16 + 8 + 8 = 169`.
-pub const READ_CONTEXT_BORSH_MAX_LEN: usize = 169;
+// Field-selective `READ_CONTEXT` mask bits (ascending bit order = wire order).
+/// Mask bit: `predecessor_account_id` (call-only; `ProhibitedInView` on NEAR).
+pub const READ_CONTEXT_FIELD_PREDECESSOR: u64 = 1 << 0;
+/// Mask bit: `signer_account_id` (original transaction signer; call-only
+/// because `env::signer_account_id` panics `ProhibitedInView` in view calls).
+pub const READ_CONTEXT_FIELD_SIGNER: u64 = 1 << 1;
+/// Mask bit: `attached_deposit`.
+pub const READ_CONTEXT_FIELD_ATTACHED_DEPOSIT: u64 = 1 << 2;
+/// Mask bit: `block_height`.
+pub const READ_CONTEXT_FIELD_BLOCK_HEIGHT: u64 = 1 << 3;
+/// Mask bit: `block_timestamp`.
+pub const READ_CONTEXT_FIELD_BLOCK_TIMESTAMP: u64 = 1 << 4;
+/// Mask bit: `block_index`.
+pub const READ_CONTEXT_FIELD_BLOCK_INDEX: u64 = 1 << 5;
+/// Mask bit: `epoch_height`.
+pub const READ_CONTEXT_FIELD_EPOCH_HEIGHT: u64 = 1 << 6;
+/// Mask bit: `random_seed` (32 bytes).
+pub const READ_CONTEXT_FIELD_RANDOM_SEED: u64 = 1 << 7;
+/// Mask bit: `current_account_id`.
+pub const READ_CONTEXT_FIELD_CURRENT_ACCOUNT: u64 = 1 << 8;
+/// Mask bit: `storage_usage`.
+pub const READ_CONTEXT_FIELD_STORAGE_USAGE: u64 = 1 << 9;
+/// Mask bit: `account_balance`.
+pub const READ_CONTEXT_FIELD_ACCOUNT_BALANCE: u64 = 1 << 10;
+/// Every field bit defined for v1; unknown bits are rejected.
+pub const READ_CONTEXT_FIELDS_KNOWN_V1: u64 = (1 << 11) - 1;
+/// Call-only fields: predecessor, signer and attached deposit. NEAR view
+/// calls trap `ProhibitedInView` on these host imports, so a view-mode
+/// `READ_CONTEXT` rejects them with `ContextFault` (600) and never calls them.
+pub const READ_CONTEXT_FIELDS_CALL_ONLY_V1: u64 = READ_CONTEXT_FIELD_PREDECESSOR
+    | READ_CONTEXT_FIELD_SIGNER
+    | READ_CONTEXT_FIELD_ATTACHED_DEPOSIT;
+
+/// Fields a view-mode call may request: every defined field except the
+/// call-only predecessor, signer and attached deposit.
+pub const READ_CONTEXT_FIELDS_VIEW_ALLOWED_V1: u64 =
+    READ_CONTEXT_FIELDS_KNOWN_V1 & !READ_CONTEXT_FIELDS_CALL_ONLY_V1;
+/// Every defined field (full-context encoding).
+pub const READ_CONTEXT_ALL_FIELDS_V1: u64 = READ_CONTEXT_FIELDS_KNOWN_V1;
+
+/// Maximum encoded size of a field-selective [`ReadContextV1`], in bytes:
+/// `1 version + 4 mask + (4+64)*3 accounts + 16 deposit + 8*5 u64 + 32 seed + 16 balance = 313`.
+pub const READ_CONTEXT_BORSH_MAX_LEN: usize = 313;
 
 /// Errors produced when constructing or encoding host context values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextError {
     /// Zero-length account identifier.
     AccountIdEmpty,
+    /// `READ_CONTEXT` mask contains bits not defined in v1.
+    UnknownFieldMask { mask: u64 },
     /// Account identifier shorter than [`ACCOUNT_ID_MIN_LEN`].
     AccountIdTooShort { len: usize },
     /// Account identifier longer than [`ACCOUNT_ID_MAX_LEN`].
@@ -123,6 +165,26 @@ impl AccountIdV1 {
             len: 0,
             bytes: [0u8; ACCOUNT_ID_MAX_LEN],
         }
+    }
+
+    /// Copy a host-authenticated account id (NEAR validates ids at its host
+    /// boundary). Only the v1 length bound (1..=64 bytes) is enforced; the
+    /// legacy charset regex is deliberately not re-run so a future NEAR
+    /// syntax extension cannot brick valid callers (`docs/design/syscalls-v1.md`
+    /// §4.2/§7). Off-chain harnesses and tests use strict `from_bytes`.
+    pub fn from_host_bytes(bytes: &[u8]) -> Result<Self, ContextError> {
+        if bytes.is_empty() {
+            return Err(ContextError::AccountIdEmpty);
+        }
+        if bytes.len() > ACCOUNT_ID_MAX_LEN {
+            return Err(ContextError::AccountIdTooLong { len: bytes.len() });
+        }
+        let mut out = [0u8; ACCOUNT_ID_MAX_LEN];
+        out[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            len: bytes.len() as u8,
+            bytes: out,
+        })
     }
 
     /// Validate and copy `bytes` into an identifier.
@@ -211,27 +273,41 @@ fn is_account_char(byte: u8) -> bool {
 ///
 /// Fields mirror the task's host context surface, keeping ashen's naming
 /// (`ashen: crates/vm-types/src/lib.rs` `ReadContextV1`) and NEAR primitives:
-/// predecessor account, sender account (the transaction signer), attached
-/// deposit in yoctoNEAR (`u128`, NEAR's native token amount; the guest VM has
-/// no 128-bit MIR arithmetic — the value is carried as bytes), block height
-/// (NEAR `block_height`) and block timestamp (NEAR `block_timestamp`, ns since
-/// epoch).
+/// predecessor account (immediate caller, `env::predecessor_account_id`),
+/// signer account (original transaction signer,
+/// `env::signer_account_id` — not the immediate caller; do not conflate them
+/// with an EVM-style `msg.sender`), attached deposit in yoctoNEAR (`u128`,
+/// NEAR's native token amount; the guest VM has no 128-bit MIR arithmetic —
+/// the value is carried as bytes), block height (NEAR `block_height`) and
+/// block timestamp (NEAR `block_timestamp`, ns since epoch).
 ///
-/// ## Borsh-compatible guest encoding (`encode_borsh`)
+/// ## Field-selective guest encoding (`encode_selected` / `encode_borsh`)
 ///
-/// Order and widths are fixed, all integers little-endian (Borsh spec):
+/// `READ_CONTEXT` carries a `u64` field mask (`READ_CONTEXT_FIELD_*`); the
+/// adapter queries **only** the selected host fields, so a view call can read
+/// `block_height` or `current_account_id` without touching the call-only
+/// `predecessor_account_id`/`signer_account_id` host imports (which panic with
+/// `ProhibitedInView` on NEAR), and view mode rejects the call-only bits
+/// (predecessor, signer, attached_deposit). Unknown mask bits are rejected.
 ///
-/// | Order | Field | Encoding |
-/// |---|---|---|
-/// | 1 | `version` | `u8` (`1`) |
-/// | 2 | `predecessor_account_id` | `u32` len + UTF-8/ASCII bytes (len <= 64) |
-/// | 3 | `sender_account_id` | `u32` len + bytes |
-/// | 4 | `attached_deposit` | `u128` LE, 16 bytes |
-/// | 5 | `block_height` | `u64` LE, 8 bytes |
-/// | 6 | `block_timestamp` | `u64` LE, 8 bytes |
+/// Encoding, all integers little-endian:
 ///
-/// Total encoded length is [`Self::borsh_len`], at most
-/// [`READ_CONTEXT_BORSH_MAX_LEN`] (169) bytes. There is no trailing padding.
+/// ```text
+/// u8  version = 1
+/// u32 field_mask                 -- echoed request mask
+/// for each field bit set, in ascending bit order:
+///   predecessor_account_id / signer_account_id / current_account_id:
+///       u32 len + ASCII bytes (len <= 64)
+///   attached_deposit:      u128 LE, 16 bytes
+///   block_height / block_timestamp / block_index / epoch_height / storage_usage:
+///       u64 LE, 8 bytes
+///   random_seed:           32 bytes
+///   account_balance:       u128 LE, 16 bytes
+/// ```
+///
+/// Total encoded length is [`Self::encoded_len`], at most
+/// [`READ_CONTEXT_BORSH_MAX_LEN`] (313) bytes. There is no trailing padding.
+/// `encode_borsh` encodes all fields ([`READ_CONTEXT_ALL_FIELDS_V1`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadContextV1 {
     /// Must equal [`READ_CONTEXT_VERSION_V1`].
@@ -239,13 +315,25 @@ pub struct ReadContextV1 {
     /// Account that sent the receipt (immediate predecessor).
     pub predecessor_account_id: AccountIdV1,
     /// Transaction signer (origin of the receipt chain).
-    pub sender_account_id: AccountIdV1,
-    /// Attached deposit, yoctoNEAR (u128 LE in Borsh encoding).
+    pub signer_account_id: AccountIdV1,
+    /// Attached deposit, yoctoNEAR (u128 LE in encoding).
     pub attached_deposit: u128,
     /// Block height.
     pub block_height: u64,
     /// Block timestamp (nanoseconds since Unix epoch, as NEAR reports).
     pub block_timestamp: u64,
+    /// Block index (NEAR `block_index`).
+    pub block_index: u64,
+    /// Epoch height (NEAR `epoch_height`).
+    pub epoch_height: u64,
+    /// Random seed (NEAR `random_seed`, 32 bytes).
+    pub random_seed: [u8; 32],
+    /// Current contract account id (NEAR `current_account_id`).
+    pub current_account_id: AccountIdV1,
+    /// Storage usage in bytes (NEAR `storage_usage`).
+    pub storage_usage: u64,
+    /// Account balance in yoctoNEAR (NEAR `account_balance`, u128 LE).
+    pub account_balance: u128,
 }
 
 impl Default for ReadContextV1 {
@@ -253,62 +341,165 @@ impl Default for ReadContextV1 {
         Self {
             version: READ_CONTEXT_VERSION_V1,
             predecessor_account_id: AccountIdV1::empty(),
-            sender_account_id: AccountIdV1::empty(),
+            signer_account_id: AccountIdV1::empty(),
             attached_deposit: 0,
             block_height: 0,
             block_timestamp: 0,
+            block_index: 0,
+            epoch_height: 0,
+            random_seed: [0u8; 32],
+            current_account_id: AccountIdV1::empty(),
+            storage_usage: 0,
+            account_balance: 0,
         }
     }
 }
 
 impl ReadContextV1 {
-    /// Number of bytes [`Self::encode_borsh`] writes (without needing the output buffer).
-    pub fn borsh_len(&self) -> usize {
-        let pred = self.predecessor_account_id.len();
-        let sender = self.sender_account_id.len();
-        // 1 version + 4+pred + 4+sender + 16 deposit + 8 height + 8 timestamp.
-        1 + 4 + pred + 4 + sender + 16 + 8 + 8
+    /// Number of bytes [`Self::encode_selected`] writes for `mask`.
+    pub fn encoded_len(&self, mask: u64) -> usize {
+        let mut len = 1 + 4;
+        if mask & READ_CONTEXT_FIELD_PREDECESSOR != 0 {
+            len += 4 + self.predecessor_account_id.len();
+        }
+        if mask & READ_CONTEXT_FIELD_SIGNER != 0 {
+            len += 4 + self.signer_account_id.len();
+        }
+        if mask & READ_CONTEXT_FIELD_ATTACHED_DEPOSIT != 0 {
+            len += 16;
+        }
+        if mask & READ_CONTEXT_FIELD_BLOCK_HEIGHT != 0 {
+            len += 8;
+        }
+        if mask & READ_CONTEXT_FIELD_BLOCK_TIMESTAMP != 0 {
+            len += 8;
+        }
+        if mask & READ_CONTEXT_FIELD_BLOCK_INDEX != 0 {
+            len += 8;
+        }
+        if mask & READ_CONTEXT_FIELD_EPOCH_HEIGHT != 0 {
+            len += 8;
+        }
+        if mask & READ_CONTEXT_FIELD_RANDOM_SEED != 0 {
+            len += 32;
+        }
+        if mask & READ_CONTEXT_FIELD_CURRENT_ACCOUNT != 0 {
+            len += 4 + self.current_account_id.len();
+        }
+        if mask & READ_CONTEXT_FIELD_STORAGE_USAGE != 0 {
+            len += 8;
+        }
+        if mask & READ_CONTEXT_FIELD_ACCOUNT_BALANCE != 0 {
+            len += 16;
+        }
+        len
     }
 
-    /// Encode this context into `out` in the Borsh-compatible layout documented
-    /// on the type. Returns the number of bytes written (`self.borsh_len()`).
-    ///
-    /// Rejects a wrong version, an empty predecessor or sender account
-    /// ([`ContextError::AccountIdEmpty`]), or an undersized buffer without
-    /// writing to `out`.
-    ///
-    /// Allocation-free: callers provide a buffer of at least
-    /// [`READ_CONTEXT_BORSH_MAX_LEN`] bytes (or [`Self::borsh_len`]).
+    /// Number of bytes [`Self::encode_borsh`] writes (all defined fields).
+    pub fn borsh_len(&self) -> usize {
+        self.encoded_len(READ_CONTEXT_ALL_FIELDS_V1)
+    }
+
+    /// Encode all defined fields; equivalent to
+    /// `encode_selected(READ_CONTEXT_ALL_FIELDS_V1, out)`.
     pub fn encode_borsh(&self, out: &mut [u8]) -> Result<usize, ContextError> {
+        self.encode_selected(READ_CONTEXT_ALL_FIELDS_V1, out)
+    }
+
+    /// Encode the fields selected by `mask` into `out`. Returns bytes written.
+    ///
+    /// Rejects a wrong version, an unknown mask bit
+    /// ([`ContextError::UnknownFieldMask`]), an empty account id for a selected
+    /// account field ([`ContextError::AccountIdEmpty`]), or an undersized
+    /// buffer without writing to `out`.
+    pub fn encode_selected(&self, mask: u64, out: &mut [u8]) -> Result<usize, ContextError> {
         if self.version != READ_CONTEXT_VERSION_V1 {
             return Err(ContextError::UnsupportedVersion {
                 version: self.version,
             });
         }
-        if self.predecessor_account_id.is_empty() || self.sender_account_id.is_empty() {
-            return Err(ContextError::AccountIdEmpty);
+        if mask & !READ_CONTEXT_FIELDS_KNOWN_V1 != 0 {
+            return Err(ContextError::UnknownFieldMask { mask });
         }
-        let needed = self.borsh_len();
+        let needed = self.encoded_len(mask);
         if out.len() < needed {
             return Err(ContextError::BufferTooSmall {
                 needed,
                 available: out.len(),
             });
         }
+        // Validate all selected account fields before writing anything so a
+        // failed encode leaves the caller's buffer untouched (J.8).
+        if mask & READ_CONTEXT_FIELD_PREDECESSOR != 0
+            && self.predecessor_account_id.is_empty()
+        {
+            return Err(ContextError::AccountIdEmpty);
+        }
+        if mask & READ_CONTEXT_FIELD_SIGNER != 0 && self.signer_account_id.is_empty() {
+            return Err(ContextError::AccountIdEmpty);
+        }
+        if mask & READ_CONTEXT_FIELD_CURRENT_ACCOUNT != 0
+            && self.current_account_id.is_empty()
+        {
+            return Err(ContextError::AccountIdEmpty);
+        }
         let mut off = 0usize;
         out[off] = self.version;
         off += 1;
-        write_borsh_string(self.predecessor_account_id.as_bytes(), out, &mut off);
-        write_borsh_string(self.sender_account_id.as_bytes(), out, &mut off);
-        let deposit = self.attached_deposit.to_le_bytes();
-        out[off..off + 16].copy_from_slice(&deposit);
-        off += 16;
-        let height = self.block_height.to_le_bytes();
-        out[off..off + 8].copy_from_slice(&height);
-        off += 8;
-        let timestamp = self.block_timestamp.to_le_bytes();
-        out[off..off + 8].copy_from_slice(&timestamp);
-        off += 8;
+        out[off..off + 4].copy_from_slice(&(mask as u32).to_le_bytes());
+        off += 4;
+        if mask & READ_CONTEXT_FIELD_PREDECESSOR != 0 {
+            if self.predecessor_account_id.is_empty() {
+                return Err(ContextError::AccountIdEmpty);
+            }
+            write_borsh_string(self.predecessor_account_id.as_bytes(), out, &mut off);
+        }
+        if mask & READ_CONTEXT_FIELD_SIGNER != 0 {
+            if self.signer_account_id.is_empty() {
+                return Err(ContextError::AccountIdEmpty);
+            }
+            write_borsh_string(self.signer_account_id.as_bytes(), out, &mut off);
+        }
+        if mask & READ_CONTEXT_FIELD_ATTACHED_DEPOSIT != 0 {
+            let deposit = self.attached_deposit.to_le_bytes();
+            out[off..off + 16].copy_from_slice(&deposit);
+            off += 16;
+        }
+        if mask & READ_CONTEXT_FIELD_BLOCK_HEIGHT != 0 {
+            out[off..off + 8].copy_from_slice(&self.block_height.to_le_bytes());
+            off += 8;
+        }
+        if mask & READ_CONTEXT_FIELD_BLOCK_TIMESTAMP != 0 {
+            out[off..off + 8].copy_from_slice(&self.block_timestamp.to_le_bytes());
+            off += 8;
+        }
+        if mask & READ_CONTEXT_FIELD_BLOCK_INDEX != 0 {
+            out[off..off + 8].copy_from_slice(&self.block_index.to_le_bytes());
+            off += 8;
+        }
+        if mask & READ_CONTEXT_FIELD_EPOCH_HEIGHT != 0 {
+            out[off..off + 8].copy_from_slice(&self.epoch_height.to_le_bytes());
+            off += 8;
+        }
+        if mask & READ_CONTEXT_FIELD_RANDOM_SEED != 0 {
+            out[off..off + 32].copy_from_slice(&self.random_seed);
+            off += 32;
+        }
+        if mask & READ_CONTEXT_FIELD_CURRENT_ACCOUNT != 0 {
+            if self.current_account_id.is_empty() {
+                return Err(ContextError::AccountIdEmpty);
+            }
+            write_borsh_string(self.current_account_id.as_bytes(), out, &mut off);
+        }
+        if mask & READ_CONTEXT_FIELD_STORAGE_USAGE != 0 {
+            out[off..off + 8].copy_from_slice(&self.storage_usage.to_le_bytes());
+            off += 8;
+        }
+        if mask & READ_CONTEXT_FIELD_ACCOUNT_BALANCE != 0 {
+            let balance = self.account_balance.to_le_bytes();
+            out[off..off + 16].copy_from_slice(&balance);
+            off += 16;
+        }
         Ok(off)
     }
 }
@@ -337,6 +528,23 @@ mod tests {
         assert_eq!(id.len(), 10);
         let id2 = AccountIdV1::from_bytes(b"a0-b_c").expect("valid");
         assert_eq!(id2.as_str(), "a0-b_c");
+    }
+
+    #[test]
+    fn host_authenticated_account_ids_only_check_length() {
+        // Live adapters rely on NEAR to authenticate ids; a future syntax
+        // extension (e.g. uppercase/@) must still encode without ContextFault.
+        let id = AccountIdV1::from_host_bytes(b"Future@AccountID").expect("host id");
+        assert_eq!(id.as_bytes(), b"Future@AccountID");
+        assert_eq!(
+            AccountIdV1::from_host_bytes(b""),
+            Err(ContextError::AccountIdEmpty)
+        );
+        let too_long = [b'a'; 65];
+        assert_eq!(
+            AccountIdV1::from_host_bytes(&too_long),
+            Err(ContextError::AccountIdTooLong { len: 65 })
+        );
     }
 
     #[test]
@@ -369,37 +577,77 @@ mod tests {
         let ctx = ReadContextV1 {
             version: 1,
             predecessor_account_id: AccountIdV1::from_bytes(b"bob").expect("valid"),
-            sender_account_id: AccountIdV1::from_bytes(b"alice").expect("valid"),
+            signer_account_id: AccountIdV1::from_bytes(b"alice").expect("valid"),
             attached_deposit: 1,
             block_height: 42,
             block_timestamp: 1_700_000_000_000_000_000,
+            block_index: 7,
+            epoch_height: 9,
+            random_seed: [0xAB; 32],
+            current_account_id: AccountIdV1::from_bytes(b"carol").expect("valid"),
+            storage_usage: 1234,
+            account_balance: 5,
         };
-        assert_eq!(ctx.borsh_len(), 1 + 4 + 3 + 4 + 5 + 16 + 8 + 8);
+        let full = 1 + 4 + (4 + 3) + (4 + 5) + 16 + 8 + 8 + 8 + 8 + 32 + (4 + 5) + 8 + 16;
+        assert_eq!(ctx.borsh_len(), full);
         let mut buf = [0u8; READ_CONTEXT_BORSH_MAX_LEN];
         let n = ctx.encode_borsh(&mut buf).expect("encodes");
         assert_eq!(n, ctx.borsh_len());
-        // version
         assert_eq!(buf[0], 1);
-        // predecessor string: len 3 LE then "bob"
-        assert_eq!(&buf[1..5], &[3, 0, 0, 0]);
-        assert_eq!(&buf[5..8], b"bob");
-        // sender string: len 5 LE then "alice"
-        assert_eq!(&buf[8..12], &[5, 0, 0, 0]);
-        assert_eq!(&buf[12..17], b"alice");
-        // deposit u128 LE = 1
-        assert_eq!(buf[17], 1);
-        assert_eq!(buf[18], 0);
-        // height 42
-        assert_eq!(&buf[33..41], &42u64.to_le_bytes());
-        // timestamp
-        assert_eq!(&buf[41..49], &1_700_000_000_000_000_000u64.to_le_bytes());
+        assert_eq!(&buf[1..5], &(READ_CONTEXT_ALL_FIELDS_V1 as u32).to_le_bytes());
+        assert_eq!(&buf[5..9], &[3, 0, 0, 0]);
+        assert_eq!(&buf[9..12], b"bob");
+        assert_eq!(&buf[12..16], &[5, 0, 0, 0]);
+        assert_eq!(&buf[16..21], b"alice");
+        assert_eq!(buf[21], 1);
+        assert_eq!(&buf[37..45], &42u64.to_le_bytes());
+        assert_eq!(&buf[45..53], &1_700_000_000_000_000_000u64.to_le_bytes());
+        assert_eq!(&buf[53..61], &7u64.to_le_bytes());
+        assert_eq!(&buf[61..69], &9u64.to_le_bytes());
+        assert_eq!(&buf[69..101], &[0xABu8; 32]);
+        assert_eq!(&buf[101..105], &[5, 0, 0, 0]);
+        assert_eq!(&buf[105..110], b"carol");
+        assert_eq!(&buf[110..118], &1234u64.to_le_bytes());
+        assert_eq!(&buf[118..134], &5u128.to_le_bytes());
+    }
+
+    #[test]
+    fn read_context_field_mask_is_selective_and_rejects_unknown_bits() {
+        let ctx = ReadContextV1 {
+            block_height: 42,
+            block_index: 7,
+            ..ReadContextV1::default()
+        };
+        let mask = READ_CONTEXT_FIELD_BLOCK_HEIGHT | READ_CONTEXT_FIELD_BLOCK_INDEX;
+        let mut buf = [0u8; READ_CONTEXT_BORSH_MAX_LEN];
+        let n = ctx.encode_selected(mask, &mut buf).expect("selected");
+        assert_eq!(n, ctx.encoded_len(mask));
+        assert_eq!(n, 1 + 4 + 8 + 8);
+        assert_eq!(buf[0], 1);
+        assert_eq!(&buf[1..5], &(mask as u32).to_le_bytes());
+        assert_eq!(&buf[5..13], &42u64.to_le_bytes());
+        assert_eq!(&buf[13..21], &7u64.to_le_bytes());
+        assert_eq!(
+            ctx.encode_selected(1 << 40, &mut buf),
+            Err(ContextError::UnknownFieldMask { mask: 1 << 40 })
+        );
+        assert_eq!(READ_CONTEXT_FIELDS_VIEW_ALLOWED_V1 & READ_CONTEXT_FIELD_PREDECESSOR, 0);
+        assert_eq!(READ_CONTEXT_FIELDS_VIEW_ALLOWED_V1 & READ_CONTEXT_FIELD_SIGNER, 0);
+        assert_eq!(READ_CONTEXT_FIELDS_VIEW_ALLOWED_V1 & READ_CONTEXT_FIELD_ATTACHED_DEPOSIT, 0);
+        assert_eq!(
+            READ_CONTEXT_FIELDS_CALL_ONLY_V1,
+            READ_CONTEXT_FIELD_PREDECESSOR
+                | READ_CONTEXT_FIELD_SIGNER
+                | READ_CONTEXT_FIELD_ATTACHED_DEPOSIT
+        );
+        assert_ne!(READ_CONTEXT_FIELDS_VIEW_ALLOWED_V1 & READ_CONTEXT_FIELD_BLOCK_HEIGHT, 0);
     }
 
     #[test]
     fn read_context_encode_rejects_small_buffer_and_bad_version() {
         let ctx = ReadContextV1 {
             predecessor_account_id: AccountIdV1::from_bytes(b"bob").expect("valid"),
-            sender_account_id: AccountIdV1::from_bytes(b"alice").expect("valid"),
+            signer_account_id: AccountIdV1::from_bytes(b"alice").expect("valid"),
             ..ReadContextV1::default()
         };
         let mut small = [0u8; 8];
@@ -425,7 +673,7 @@ mod tests {
     #[test]
     fn read_context_encode_rejects_empty_predecessor() {
         let ctx = ReadContextV1 {
-            sender_account_id: AccountIdV1::from_bytes(b"alice").expect("valid"),
+            signer_account_id: AccountIdV1::from_bytes(b"alice").expect("valid"),
             ..ReadContextV1::default()
         };
         let mut buf = [0xA5u8; READ_CONTEXT_BORSH_MAX_LEN];
@@ -437,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn read_context_encode_rejects_empty_sender() {
+    fn read_context_encode_rejects_empty_signer() {
         let ctx = ReadContextV1 {
             predecessor_account_id: AccountIdV1::from_bytes(b"bob").expect("valid"),
             ..ReadContextV1::default()

@@ -19,12 +19,14 @@
 //! | 3 | `mir_encoding` | `u16` |
 //! | 4 | `translator_version` | `u16` = 1 |
 //! | 5 | `proof_status` | `u8` (0=Unproven, 1=VerifiedSource, 2=VerifiedRuntime) |
-//! | 6 | reserved | 3 zero bytes |
-//! | 7 | `profile_id` | `u16` len + bytes (`"rattle-vm-v1"`) |
-//! | 8 | `gas_schedule_id` | `u16` len + bytes (`"gas-v1"`) |
-//! | 9 | `rattle_commit` | `u16` len + bytes (40 ASCII hex) |
-//! | 10 | `bytecode_hash` | 32 bytes (`[u8; 32]`) |
-//! | 11 | `entry_points` | `u32` count + `count` * `u32` |
+//! | 6 | `allowed_axiom_profile` | `u8` (0=Unspecified, 1=Empty, 2=SyscallsV1Pure, 3=SyscallsV1) |
+//! | 7 | reserved | 2 zero bytes |
+//! | 8 | `profile_id` | `u16` len + bytes (`"rattle-vm-v1"`) |
+//! | 9 | `gas_schedule_id` | `u16` len + bytes (`"gas-v1"`) |
+//! | 10 | `rattle_commit` | `u16` len + bytes (40 ASCII hex) |
+//! | 11 | `bytecode_hash` | 32 bytes (`[u8; 32]`) |
+//! | 12 | `axiom_manifest_hash` | 32 bytes (`[u8; 32]`) |
+//! | 13 | `entry_points` | `u32` count + `count` * `u32` |
 //!
 //! No trailing bytes are permitted after `entry_points`.
 //!
@@ -47,6 +49,20 @@
 //!   the VM refinement theorem does **not** cover execution here.
 //! - `VerifiedRuntime` — `VerifiedSource` **and** the VM refinement theorem
 //!   covers this bytecode/profile/gas version. Not achievable in v1.
+//!
+//! ## Axiom pinning
+//!
+//! Rattle records every `extern`/foreign declaration as an unchecked axiom in
+//! the verdict (`NAME.verdict.axioms`); one false axiom voids all guarantees.
+//! A non-`Unproven` manifest must therefore pin the axiom list:
+//! `allowed_axiom_profile` names the allowed axiom set (see `AxiomProfile`),
+//! and `axiom_manifest_hash` is blake3 over the canonical sorted axiom list
+//! (each axiom's canonical UTF-8 declaration followed by `\n`, sorted
+//! bytewise; an empty list is zero bytes, digest
+//! `AXIOM_MANIFEST_EMPTY_HASH_V1`). `Unproven` manifests carry
+//! `Unspecified` and an all-zero hash. The validator checks this structural
+//! coupling (and the empty-list digest); whether the attested hash/profile
+//! match the real verdict is an off-chain attestation question (Q5/Q10).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -115,6 +131,61 @@ impl Default for ProofStatus {
     }
 }
 
+/// Allowed foreign-axiom set for an attested manifest (`docs/design/validation-and-manifest.md` §5).
+///
+/// In Rattle's threat model every `extern`/foreign declaration becomes an
+/// unchecked axiom (`NAME.verdict.axioms`); one false axiom voids all
+/// guarantees. `VerifiedSource` manifests must declare which profile their
+/// verdict's axiom list was checked against (`Q5/Q10`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AxiomProfile {
+    /// No axiom attestation; only valid with `ProofStatus::Unproven`.
+    #[default]
+    Unspecified = 0,
+    /// The verdict's axiom list is empty (no `extern`/foreign axioms).
+    Empty = 1,
+    /// Axioms limited to the v1 read-only syscalls (`gas_left`, `read_context`,
+    /// `storage_read`, `emit_log`; `storage_scan_range` is unsupported in v1).
+    SyscallsV1Pure = 2,
+    /// Axioms limited to the seven v1 syscalls (IDs 1..=7).
+    SyscallsV1 = 3,
+}
+
+impl AxiomProfile {
+    /// Numeric encoding (stable ABI).
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a byte; `None` for unknown values.
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(AxiomProfile::Unspecified),
+            1 => Some(AxiomProfile::Empty),
+            2 => Some(AxiomProfile::SyscallsV1Pure),
+            3 => Some(AxiomProfile::SyscallsV1),
+            _ => None,
+        }
+    }
+
+    /// Stable symbolic name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            AxiomProfile::Unspecified => "unspecified",
+            AxiomProfile::Empty => "empty",
+            AxiomProfile::SyscallsV1Pure => "syscalls-v1-pure",
+            AxiomProfile::SyscallsV1 => "syscalls-v1",
+        }
+    }
+}
+
+/// blake3 digest of the canonical empty axiom manifest (zero input bytes).
+pub const AXIOM_MANIFEST_EMPTY_HASH_V1: [u8; 32] = [
+    0xaf, 0x13, 0x49, 0xb9, 0x5f, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
+    0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
+];
+
 impl core::fmt::Display for ProofStatus {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.name())
@@ -141,6 +212,10 @@ pub struct ContractDeployManifestV1 {
     pub translator_version: u16,
     /// Honest verification label.
     pub proof_status: ProofStatus,
+    /// Axiom-pinning policy declared by the attestation (Unspecified for Unproven).
+    pub allowed_axiom_profile: AxiomProfile,
+    /// blake3 digest of the canonical sorted axiom list; all-zero for Unproven.
+    pub axiom_manifest_hash: [u8; 32],
     /// blake3 digest over canonical bytecode bytes without MANIFEST section.
     pub bytecode_hash: [u8; 32],
     /// Strictly increasing, unique function indices callable from the host.
@@ -158,6 +233,8 @@ impl Default for ContractDeployManifestV1 {
             gas_schedule_id: String::from(GAS_SCHEDULE_ID_V1),
             translator_version: TRANSLATOR_VERSION_V1,
             proof_status: ProofStatus::Unproven,
+            allowed_axiom_profile: AxiomProfile::Unspecified,
+            axiom_manifest_hash: [0u8; 32],
             bytecode_hash: [0u8; 32],
             entry_points: Vec::new(),
         }
@@ -186,8 +263,32 @@ impl ContractDeployManifestV1 {
         if !is_hex_commit(&self.rattle_commit) {
             return Err(ErrorCode::BadManifest);
         }
+        self.validate_axiom_pin()?;
         if self.entry_points.len() > MAX_ENTRY_POINTS_V1 as usize
             || self.entry_points.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(ErrorCode::BadManifest);
+        }
+        Ok(())
+    }
+
+    /// Structural axiom-pinning rules: Unproven carries no pin; a non-Unproven
+    /// manifest must name a profile and non-zero digest, with Empty pinned to
+    /// the blake3 digest of the empty axiom list.
+    fn validate_axiom_pin(&self) -> Result<(), ErrorCode> {
+        let hash_zero = self.axiom_manifest_hash.iter().all(|b| *b == 0);
+        if self.proof_status == ProofStatus::Unproven {
+            return if self.allowed_axiom_profile == AxiomProfile::Unspecified && hash_zero {
+                Ok(())
+            } else {
+                Err(ErrorCode::BadManifest)
+            };
+        }
+        if self.allowed_axiom_profile == AxiomProfile::Unspecified || hash_zero {
+            return Err(ErrorCode::BadManifest);
+        }
+        if self.allowed_axiom_profile == AxiomProfile::Empty
+            && self.axiom_manifest_hash != AXIOM_MANIFEST_EMPTY_HASH_V1
         {
             return Err(ErrorCode::BadManifest);
         }
@@ -216,7 +317,7 @@ impl ContractDeployManifestV1 {
                 + profile.len()
                 + gas.len()
                 + commit.len()
-                + 32
+                + 64
                 + 4
                 + 4 * self.entry_points.len(),
         );
@@ -225,11 +326,13 @@ impl ContractDeployManifestV1 {
         out.extend_from_slice(&self.mir_encoding.to_le_bytes());
         out.extend_from_slice(&self.translator_version.to_le_bytes());
         out.push(self.proof_status.as_u8());
-        out.extend_from_slice(&[0u8, 0u8, 0u8]);
+        out.push(self.allowed_axiom_profile.as_u8());
+        out.extend_from_slice(&[0u8, 0u8]);
         write_len_prefixed(profile, &mut out)?;
         write_len_prefixed(gas, &mut out)?;
         write_len_prefixed(commit, &mut out)?;
         out.extend_from_slice(&self.bytecode_hash);
+        out.extend_from_slice(&self.axiom_manifest_hash);
         out.extend_from_slice(&entry_count.to_le_bytes());
         for &entry in self.entry_points.iter() {
             out.extend_from_slice(&entry.to_le_bytes());
@@ -252,11 +355,15 @@ impl ContractDeployManifestV1 {
         let status_raw = bytes.get(pos).copied().ok_or(ErrorCode::BadManifest)?;
         pos += 1;
         let proof_status = ProofStatus::from_u8(status_raw).ok_or(ErrorCode::BadManifest)?;
-        let reserved = bytes.get(pos..pos + 3).ok_or(ErrorCode::BadManifest)?;
-        if reserved[0] != 0 || reserved[1] != 0 || reserved[2] != 0 {
+        let profile_raw = bytes.get(pos).copied().ok_or(ErrorCode::BadManifest)?;
+        pos += 1;
+        let allowed_axiom_profile =
+            AxiomProfile::from_u8(profile_raw).ok_or(ErrorCode::BadManifest)?;
+        let reserved = bytes.get(pos..pos + 2).ok_or(ErrorCode::BadManifest)?;
+        if reserved[0] != 0 || reserved[1] != 0 {
             return Err(ErrorCode::BadManifest);
         }
-        pos += 3;
+        pos += 2;
         let profile_id = read_bounded_string(bytes, &mut pos, MAX_PROFILE_ID_LEN_V1 as usize)?;
         let gas_schedule_id =
             read_bounded_string(bytes, &mut pos, MAX_GAS_SCHEDULE_ID_LEN_V1 as usize)?;
@@ -265,6 +372,10 @@ impl ContractDeployManifestV1 {
         let hash_slice = bytes.get(pos..pos + 32).ok_or(ErrorCode::BadManifest)?;
         let mut bytecode_hash = [0u8; 32];
         bytecode_hash.copy_from_slice(hash_slice);
+        pos += 32;
+        let axiom_slice = bytes.get(pos..pos + 32).ok_or(ErrorCode::BadManifest)?;
+        let mut axiom_manifest_hash = [0u8; 32];
+        axiom_manifest_hash.copy_from_slice(axiom_slice);
         pos += 32;
         let entry_count = read_u32_le(bytes, pos).ok_or(ErrorCode::BadManifest)?;
         pos += 4;
@@ -296,6 +407,8 @@ impl ContractDeployManifestV1 {
             gas_schedule_id,
             translator_version,
             proof_status,
+            allowed_axiom_profile,
+            axiom_manifest_hash,
             bytecode_hash,
             entry_points,
         })
@@ -360,6 +473,8 @@ mod tests {
             gas_schedule_id: String::from("gas-v1"),
             translator_version: 1,
             proof_status: ProofStatus::Unproven,
+            allowed_axiom_profile: AxiomProfile::Unspecified,
+            axiom_manifest_hash: [0u8; 32],
             bytecode_hash: [7u8; 32],
             entry_points: alloc::vec![0u32, 2, 7],
         }
@@ -406,7 +521,8 @@ mod tests {
         assert_eq!(read_u16_le(&bytes, 4), Some(3)); // mir_encoding
         assert_eq!(read_u16_le(&bytes, 6), Some(1)); // translator
         assert_eq!(bytes.get(8).copied(), Some(0)); // proof_status Unproven
-        assert_eq!(&bytes[9..12], &[0, 0, 0]); // reserved
+        assert_eq!(bytes.get(9).copied(), Some(0)); // axiom profile Unspecified
+        assert_eq!(&bytes[10..12], &[0, 0]); // reserved
         assert_eq!(read_u16_le(&bytes, 12), Some(12)); // profile len
         assert_eq!(&bytes[14..26], b"rattle-vm-v1");
     }
@@ -437,6 +553,71 @@ mod tests {
         let mut m = sample();
         m.entry_points = alloc::vec![0u32; 5000];
         assert_eq!(m.validate(), Err(ErrorCode::BadManifest));
+    }
+
+    #[test]
+    fn axiom_profile_round_trip() {
+        for (raw, profile) in [
+            (0u8, AxiomProfile::Unspecified),
+            (1, AxiomProfile::Empty),
+            (2, AxiomProfile::SyscallsV1Pure),
+            (3, AxiomProfile::SyscallsV1),
+        ] {
+            assert_eq!(AxiomProfile::from_u8(raw), Some(profile));
+            assert_eq!(profile.as_u8(), raw);
+            assert_eq!(
+                profile.name(),
+                match profile {
+                    AxiomProfile::Unspecified => "unspecified",
+                    AxiomProfile::Empty => "empty",
+                    AxiomProfile::SyscallsV1Pure => "syscalls-v1-pure",
+                    AxiomProfile::SyscallsV1 => "syscalls-v1",
+                }
+            );
+        }
+        assert_eq!(AxiomProfile::from_u8(4), None);
+        assert_eq!(AxiomProfile::default(), AxiomProfile::Unspecified);
+    }
+
+    #[test]
+    fn axiom_pinning_rules() {
+        // Unproven: no attestation, so no axiom pin is permitted.
+        let mut m = sample();
+        m.allowed_axiom_profile = AxiomProfile::Empty;
+        m.axiom_manifest_hash = AXIOM_MANIFEST_EMPTY_HASH_V1;
+        assert_eq!(m.validate(), Err(ErrorCode::BadManifest));
+        m.proof_status = ProofStatus::VerifiedSource;
+        m.validate().expect("VerifiedSource + Empty + empty digest");
+        let bytes = m.encode().expect("encodes");
+        let decoded = ContractDeployManifestV1::decode_valid(&bytes).expect("decodes");
+        assert_eq!(decoded, m);
+        assert_eq!(decoded.allowed_axiom_profile, AxiomProfile::Empty);
+        assert_eq!(decoded.axiom_manifest_hash, AXIOM_MANIFEST_EMPTY_HASH_V1);
+
+        // VerifiedSource needs a declared profile, a non-zero digest, and the
+        // pinned empty-list digest for the Empty profile.
+        let mut m = sample();
+        m.proof_status = ProofStatus::VerifiedSource;
+        assert_eq!(m.validate(), Err(ErrorCode::BadManifest)); // Unspecified
+        m.allowed_axiom_profile = AxiomProfile::Empty;
+        assert_eq!(m.validate(), Err(ErrorCode::BadManifest)); // zero hash
+        m.axiom_manifest_hash = [9u8; 32];
+        assert_eq!(m.validate(), Err(ErrorCode::BadManifest)); // wrong Empty digest
+        m.allowed_axiom_profile = AxiomProfile::SyscallsV1Pure;
+        m.validate()
+            .expect("non-empty profile accepts a non-zero digest");
+
+        // VerifiedRuntime is structurally pinnable; vm-validate rejects it.
+        m.proof_status = ProofStatus::VerifiedRuntime;
+        m.validate().expect("pinnable");
+
+        // Unknown profile byte rejected by decode.
+        let mut bytes = sample().encode().expect("encodes");
+        bytes[9] = 4;
+        assert_eq!(
+            ContractDeployManifestV1::decode_valid(&bytes),
+            Err(ErrorCode::BadManifest)
+        );
     }
 
     #[test]

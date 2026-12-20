@@ -14,23 +14,23 @@
 //!   24..28  flags            u32 = 0 (reserved; must be zero)
 //!
 //! Directory (starts at offset 28):
-//!   28..32  section_count    u32 (<= 7)
+//!   28..32  section_count    u32 (<= 8)
 //!   then section_count * 10 bytes:
-//!     tag    u16   (SectionTag, strictly increasing: 1..=7)
+//!     tag    u16   (SectionTag, strictly increasing: 1..=8)
 //!     offset u32   (absolute file offset, 4-byte aligned, canonical packing)
 //!     len    u32   (bytes)
 //!
 //! Sections in canonical order: FUNCTIONS(1), TYPES(2), CONSTS(3), STATICS(4),
-//! CODE(5), SUBSET(6), [MANIFEST(7) optional]. Sections start at
+//! CODE(5), SUBSET(6), EXPORTS(7), [MANIFEST(8) optional]. Sections start at
 //! `align_up_4(end_of_previous)`; padding bytes are zero and no trailing bytes
 //! follow the last section.
 //! ```
 //!
-//! This module only parses the header/directory and the fixed `SUBSET` section.
-//! Section bodies (`FUNCTIONS`, `TYPES`, `CONSTS`, `STATICS`, `CODE`,
-//! `MANIFEST`) are decoded by `vm-validate`/`vm-interp` using the layout in
-//! `docs/design/bytecode-v1.md`; the manifest body is handled by
-//! [`crate::manifest`].
+//! This module parses the header/directory, the fixed `SUBSET` section and the
+//! fixed-shape `EXPORTS` table. Section bodies (`FUNCTIONS`, `TYPES`, `CONSTS`,
+//! `STATICS`, `CODE`, `MANIFEST`) are decoded by `vm-validate`/`vm-interp`
+//! using the layout in `docs/design/bytecode-v1.md`; the manifest body is
+//! handled by [`crate::manifest`].
 //!
 //! Evidence: `ashen: crates/vm-spec/src/lib.rs` style; container shape from
 //! `docs/design/CONVENTIONS.md` §6.
@@ -38,9 +38,9 @@
 use alloc::vec::Vec;
 
 use crate::error::ErrorCode;
-use crate::{BYTECODE_MAGIC, BYTECODE_VERSION_V1, CONTRACT_ABI_VERSION_V1};
 #[cfg(test)]
 use crate::PROFILE_ID_V1;
+use crate::{BYTECODE_MAGIC, BYTECODE_VERSION_V1, CONTRACT_ABI_VERSION_V1};
 
 /// Size of the fixed container header, in bytes.
 pub const HEADER_LEN: usize = 28;
@@ -51,8 +51,18 @@ pub const DIRECTORY_ENTRY_LEN: usize = 10;
 /// Offset of the first section-directory entry (header + `section_count: u32`).
 pub const DIRECTORY_ENTRIES_OFFSET: usize = HEADER_LEN + 4;
 
-/// Maximum number of sections in v1 (the 7 defined tags).
-pub const MAX_SECTIONS_V1: usize = 7;
+/// Maximum number of sections in v1 (the 8 defined tags).
+pub const MAX_SECTIONS_V1: usize = 8;
+
+/// `EXPORTS` flag bit 0: host-callable entry accepts view-mode invocation
+/// (read-only context, no prepaid_gas; `STORAGE_WRITE`/`STORAGE_REMOVE` reject).
+pub const EXPORT_FLAG_VIEW_V1: u32 = 1 << 0;
+/// `EXPORTS` flag bit 1: host-callable entry may receive an attached deposit.
+pub const EXPORT_FLAG_ALLOW_DEPOSIT_V1: u32 = 1 << 1;
+/// All defined `EXPORTS` flag bits; any other bit is rejected by validation.
+pub const EXPORT_FLAGS_KNOWN_V1: u32 = EXPORT_FLAG_VIEW_V1 | EXPORT_FLAG_ALLOW_DEPOSIT_V1;
+/// Fixed encoded size of one `EXPORTS` entry: `u32 selector_id`, `u32 func_idx`, `u32 flags`.
+pub const EXPORT_ENTRY_LEN: usize = 12;
 
 /// Fixed size of the `SUBSET` section payload, in bytes.
 pub const SUBSET_SECTION_LEN: usize = 16;
@@ -164,8 +174,10 @@ pub enum SectionTag {
     Code = 0x0005,
     /// Declared subset flags checked by vm-validate.
     Subset = 0x0006,
+    /// Mandatory exported entry-point table: `(selector_id, func_idx, flags)`.
+    Exports = 0x0007,
     /// Optional embedded deploy manifest (`ContractDeployManifestV1` bytes).
-    Manifest = 0x0007,
+    Manifest = 0x0008,
 }
 
 impl SectionTag {
@@ -181,7 +193,8 @@ impl SectionTag {
             0x0004 => Some(SectionTag::Statics),
             0x0005 => Some(SectionTag::Code),
             0x0006 => Some(SectionTag::Subset),
-            0x0007 => Some(SectionTag::Manifest),
+            0x0007 => Some(SectionTag::Exports),
+            0x0008 => Some(SectionTag::Manifest),
             _ => None,
         }
     }
@@ -195,6 +208,7 @@ impl SectionTag {
             SectionTag::Statics => "STATICS",
             SectionTag::Code => "CODE",
             SectionTag::Subset => "SUBSET",
+            SectionTag::Exports => "EXPORTS",
             SectionTag::Manifest => "MANIFEST",
         }
     }
@@ -240,6 +254,64 @@ pub struct SectionEntry {
     pub offset: u32,
     /// Length in bytes.
     pub len: u32,
+}
+
+/// One entry of the mandatory `EXPORTS` section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportEntry {
+    /// Host-facing selector id (unique, strictly increasing).
+    pub selector_id: u32,
+    /// `FUNCTIONS` index of the exported entry point.
+    pub func_idx: u32,
+    /// `EXPORT_FLAG_*` bits; unknown bits are rejected.
+    pub flags: u32,
+}
+
+impl ExportEntry {
+    /// True when `EXPORT_FLAG_VIEW_V1` is set.
+    pub const fn is_view(self) -> bool {
+        self.flags & EXPORT_FLAG_VIEW_V1 != 0
+    }
+
+    /// True when `EXPORT_FLAG_ALLOW_DEPOSIT_V1` is set.
+    pub const fn allow_deposit(self) -> bool {
+        self.flags & EXPORT_FLAG_ALLOW_DEPOSIT_V1 != 0
+    }
+}
+
+/// Parse the mandatory `EXPORTS` payload: `u32 count`, then `count` entries of
+/// `u32 selector_id, u32 func_idx, u32 flags` (little-endian), consuming the
+/// slice exactly. Structural checks beyond framing (ordering, range, flags) are
+/// `vm-validate`'s job. Caps `count` before allocation via
+/// [`crate::limits::MAX_EXPORTS_V1`].
+pub fn parse_exports(bytes: &[u8]) -> Result<Vec<ExportEntry>, ErrorCode> {
+    let count = read_u32_le(bytes, 0).ok_or(ErrorCode::MalformedContainer)?;
+    if count > crate::limits::MAX_EXPORTS_V1 {
+        return Err(ErrorCode::MalformedContainer);
+    }
+    let count_usize = count as usize;
+    let entries_len = count_usize
+        .checked_mul(EXPORT_ENTRY_LEN)
+        .ok_or(ErrorCode::MalformedContainer)?;
+    let expected = 4usize
+        .checked_add(entries_len)
+        .ok_or(ErrorCode::MalformedContainer)?;
+    if bytes.len() != expected {
+        return Err(ErrorCode::MalformedContainer);
+    }
+    let mut entries = Vec::with_capacity(count_usize);
+    for i in 0..count_usize {
+        let base = 4 + i * EXPORT_ENTRY_LEN;
+        let selector_id = read_u32_le(bytes, base).ok_or(ErrorCode::MalformedContainer)?;
+        let func_idx = read_u32_le(bytes, base + 4).ok_or(ErrorCode::MalformedContainer)?;
+        let flags = read_u32_le(bytes, base + 8).ok_or(ErrorCode::MalformedContainer)?;
+        entries.push(ExportEntry {
+            selector_id,
+            func_idx,
+            flags,
+        });
+    }
+    Ok(entries)
 }
 
 /// `SUBSET` section payload (fixed 16 bytes), parsed.
@@ -375,7 +447,7 @@ pub fn parse_header(data: &[u8]) -> Result<BytecodeHeader, ErrorCode> {
 /// Parse and validate the section directory of a `.rvm` container.
 ///
 /// Enforces the canonical v1 layout:
-/// - `section_count <= 7`, entries in strictly increasing tag order;
+/// - `section_count <= 8`, entries in strictly increasing tag order;
 /// - offsets are 4-byte aligned and exactly `align_up_4(end of previous item)`
 ///   (first section after `align_up_4(32 + 10 * count)`);
 /// - padding bytes between items are zero;
@@ -443,11 +515,7 @@ pub fn parse_directory(data: &[u8]) -> Result<Vec<SectionEntry>, ErrorCode> {
         if end > data.len() {
             return Err(ErrorCode::BadSectionDirectory);
         }
-        entries.push(SectionEntry {
-            tag,
-            offset,
-            len,
-        });
+        entries.push(SectionEntry { tag, offset, len });
         prev_end = end;
     }
     if prev_end != data.len() {
@@ -484,6 +552,37 @@ pub fn parse_container(data: &[u8]) -> Result<(BytecodeHeader, Vec<SectionEntry>
     let directory = parse_directory(data)?;
     Ok((header, directory))
 }
+/// Byte length of the canonical **manifest-free** container for `data`
+/// (header + seven-entry directory + the seven mandatory section payloads,
+/// 4-byte aligned, no trailing padding). Optional `MANIFEST` bytes are
+/// excluded, so embedding or omitting the manifest does not change this value
+/// (`docs/design/bytecode-v1.md` §3.10, `docs/design/gas-v1.md` §3.4).
+pub fn canonical_manifest_free_len(data: &[u8]) -> Result<u64, ErrorCode> {
+    parse_header(data)?;
+    let entries = parse_directory(data)?;
+    let directory_end = HEADER_LEN
+        .checked_add(4)
+        .and_then(|v| v.checked_add(7 * DIRECTORY_ENTRY_LEN))
+        .ok_or(ErrorCode::MalformedContainer)?;
+    let mut cursor = ((directory_end + 3) & !3) as u64;
+    let mut total: u64 = 0;
+    for tag in [
+        SectionTag::Functions,
+        SectionTag::Types,
+        SectionTag::Consts,
+        SectionTag::Statics,
+        SectionTag::Code,
+        SectionTag::Subset,
+        SectionTag::Exports,
+    ] {
+        let entry = find_section(&entries, tag).ok_or(ErrorCode::MissingSection)?;
+        total = cursor
+            .checked_add(u64::from(entry.len))
+            .ok_or(ErrorCode::MalformedContainer)?;
+        cursor = (total.checked_add(3).ok_or(ErrorCode::MalformedContainer)?) & !3u64;
+    }
+    Ok(total)
+}
 
 #[cfg(test)]
 mod tests {
@@ -506,14 +605,16 @@ mod tests {
             (4, SectionTag::Statics),
             (5, SectionTag::Code),
             (6, SectionTag::Subset),
-            (7, SectionTag::Manifest),
+            (7, SectionTag::Exports),
+            (8, SectionTag::Manifest),
         ] {
             assert_eq!(SectionTag::from_u16(raw), Some(tag));
             assert_eq!(tag.as_u16(), raw);
         }
         assert_eq!(SectionTag::from_u16(0), None);
-        assert_eq!(SectionTag::from_u16(8), None);
+        assert_eq!(SectionTag::from_u16(9), None);
         assert!(SectionTag::Functions.is_mandatory());
+        assert!(SectionTag::Exports.is_mandatory());
         assert!(!SectionTag::Manifest.is_mandatory());
 
         assert_eq!(BytecodeVersion::from_u16(1), Some(BytecodeVersion::V1));
@@ -537,6 +638,7 @@ mod tests {
         tags.push(SectionTag::Statics);
         tags.push(SectionTag::Code);
         tags.push(SectionTag::Subset);
+        tags.push(SectionTag::Exports);
         if extra_manifest {
             tags.push(SectionTag::Manifest);
         }
@@ -561,14 +663,28 @@ mod tests {
     }
 
     #[test]
+    fn canonical_manifest_free_len_is_manifest_invariant() {
+        let base = minimal_container(false);
+        let with_manifest = minimal_container(true);
+        assert_ne!(base.len(), with_manifest.len());
+        let expected = canonical_manifest_free_len(&base).expect("len");
+        assert_eq!(expected, base.len() as u64);
+        assert_eq!(
+            canonical_manifest_free_len(&with_manifest).expect("len"),
+            expected
+        );
+    }
+
+    #[test]
     fn header_and_directory_parse() {
         let bytes = minimal_container(false);
         let (header, entries) = parse_container(&bytes).expect("parses");
         assert_eq!(header.bytecode_version, 1);
         assert_eq!(header.abi_version, 1);
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 7);
         assert_eq!(entries[0].tag, SectionTag::Functions);
         assert_eq!(entries[5].tag, SectionTag::Subset);
+        assert_eq!(entries[6].tag, SectionTag::Exports);
         for e in &entries {
             assert_eq!(e.len, 0);
         }
@@ -594,10 +710,7 @@ mod tests {
         let mut bytes = minimal_container(false);
         bytes[24] = 1;
         assert_eq!(parse_header(&bytes), Err(ErrorCode::MalformedContainer));
-        assert_eq!(
-            parse_header(&[0u8; 3]),
-            Err(ErrorCode::MalformedContainer)
-        );
+        assert_eq!(parse_header(&[0u8; 3]), Err(ErrorCode::MalformedContainer));
     }
 
     #[test]
@@ -647,10 +760,36 @@ mod tests {
         assert_eq!(read_u8(&data, 8), None);
         assert_eq!(read_u16_le(&data, 0), Some(0x0201));
         assert_eq!(read_u32_le(&data, 0), Some(0x0403_0201));
-        assert_eq!(
-            read_u64_le(&data, 0),
-            Some(0x0807_0605_0403_0201)
-        );
+        assert_eq!(read_u64_le(&data, 0), Some(0x0807_0605_0403_0201));
         assert_eq!(read_u32_le(&data, 5), None);
+    }
+
+    #[test]
+    fn exports_table_parses_exactly() {
+        let mut body = alloc::vec::Vec::new();
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&7u32.to_le_bytes());
+        body.extend_from_slice(&3u32.to_le_bytes());
+        body.extend_from_slice(&(EXPORT_FLAG_VIEW_V1 | EXPORT_FLAG_ALLOW_DEPOSIT_V1).to_le_bytes());
+        body.extend_from_slice(&9u32.to_le_bytes());
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        let entries = parse_exports(&body).expect("exports");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].selector_id, 7);
+        assert_eq!(entries[0].func_idx, 3);
+        assert!(entries[0].is_view());
+        assert!(entries[0].allow_deposit());
+        assert_eq!(entries[1].selector_id, 9);
+        assert!(!entries[1].is_view());
+        assert!(!entries[1].allow_deposit());
+        assert_eq!(parse_exports(&[0u8; 3]), Err(ErrorCode::MalformedContainer));
+        assert_eq!(
+            parse_exports(&body[..body.len() - 1]),
+            Err(ErrorCode::MalformedContainer)
+        );
+        let mut too_many = alloc::vec::Vec::new();
+        too_many.extend_from_slice(&(crate::limits::MAX_EXPORTS_V1 + 1).to_le_bytes());
+        assert_eq!(parse_exports(&too_many), Err(ErrorCode::MalformedContainer));
     }
 }

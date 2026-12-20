@@ -10,7 +10,8 @@
 //! VM defaults (proposed, documented; other crates consume these):
 //! - bytecode container: 1 MiB
 //! - VM stack region (frames + locals + temps + operand stacks): 1 MiB
-//! - VM heap region (bump/arena, `WithStorage` blocks): 32 MiB
+//! - VM heap region (dynamic bump arena): 32 MiB
+//! - VM StorageStack region (strict LIFO `WithStorage` blocks, separate from Heap): 1 MiB
 //! - VM call frames: 1024
 //! - logical pricing page: 4096 bytes (ashen parity) though wasm pages are 65536
 //!
@@ -23,11 +24,27 @@ use vm_types::{GuestAddr, Word};
 /// NEAR contract code size cap (4 MiB).
 pub const NEAR_MAX_WASM_CODE_BYTES_V1: u64 = 4 * 1024 * 1024;
 
-/// NEAR max linear memory (128 MiB).
+/// NEAR max linear memory (128 MiB hard ceiling).
 pub const NEAR_MAX_MEMORY_BYTES_V1: u64 = 128 * 1024 * 1024;
+
+/// NEAR initial normalized memory (64 MiB). The default guest-memory cap is
+/// bounded by this so interpreter Vecs, .rvm buffers and the wasm shadow stack
+/// retain guaranteed headroom inside NEAR's 128 MiB ceiling.
+pub const NEAR_INITIAL_MEMORY_BYTES_V1: u64 = 64 * 1024 * 1024;
 
 /// Logical pricing page (4 KiB, ashen parity).
 pub const LOGICAL_PAGE_BYTES_V1: u64 = 4096;
+
+/// Reserved page 0 `[0, 65536)`: always unmapped so null pointers fault and
+/// `Option<&T>`-style non-null invariants hold (architecture §4).
+pub const NULL_PAGE_BYTES_V1: u64 = WASM_PAGE_BYTES_V1;
+
+/// Highest valid guest address (`i32::MAX`): avoids signed 32-bit `isize`
+/// pointer-offset wraparound (architecture §4, memory-model §2).
+pub const MAX_GUEST_ADDR_V1: GuestAddr = 0x7FFF_FFFF;
+
+/// Exclusive end of the addressable guest range (`MAX_GUEST_ADDR_V1 + 1`).
+pub const MAX_GUEST_ADDRESSABLE_BYTES_V1: u64 = (MAX_GUEST_ADDR_V1 as u64) + 1;
 
 /// wasm32 linear-memory page (64 KiB).
 pub const WASM_PAGE_BYTES_V1: u64 = 65_536;
@@ -38,8 +55,13 @@ pub const MAX_BYTECODE_BYTES_V1: u64 = 1024 * 1024;
 /// Default max VM stack region size, all frames (1 MiB).
 pub const MAX_STACK_BYTES_V1: u64 = 1024 * 1024;
 
-/// Default max VM heap region size (32 MiB).
+/// Default max VM heap region size (32 MiB) for dynamic guest allocations.
 pub const MAX_HEAP_BYTES_V1: u64 = 32 * 1024 * 1024;
+
+/// Default max VM StorageStack region size (1 MiB) for `WithStorage` blocks.
+/// Kept separate from `Heap` so a dynamic heap allocation and a `WithStorage`
+/// free/restore can never alias or rewind each other.
+pub const MAX_STORAGE_BYTES_V1: u64 = 1024 * 1024;
 
 /// Default max VM call frames.
 pub const MAX_FRAMES_V1: u32 = 1024;
@@ -48,10 +70,27 @@ pub const MAX_FRAMES_V1: u32 = 1024;
 pub const MAX_LOG_BYTES_PER_CALL_V1: u64 = 64 * 1024;
 
 /// Maximum opaque storage key length accepted by a host adapter (security-review J.12).
+/// Storage keys are non-empty (1..=MAX_STORAGE_KEY_BYTES_V1 bytes).
 pub const MAX_STORAGE_KEY_BYTES_V1: u64 = 1024;
 
 /// Maximum opaque storage value length accepted by a host adapter.
 pub const MAX_STORAGE_VALUE_BYTES_V1: u64 = 64 * 1024;
+
+/// Maximum declared `STORAGE_READ` output buffer length (64 KiB).
+pub const MAX_STORAGE_READ_OUT_BYTES_V1: u64 = MAX_STORAGE_VALUE_BYTES_V1;
+
+/// Maximum declared `READ_CONTEXT` output buffer length (bytes).
+/// `ReadContextV1` itself encodes at most 313 bytes; the 1 KiB cap keeps
+/// declaration/validation bounded even though the output rate is zero.
+pub const MAX_READ_CONTEXT_OUT_BYTES_V1: u64 = 1024;
+
+/// Maximum cumulative guest key + returned/written value bytes per call.
+/// Bounded below NEAR's per-receipt 4,000,000-byte storage-proof limit
+/// (protocol 88) so VMs cannot hit `RecordedStorageExceeded` (architecture §5).
+pub const MAX_STORAGE_IO_BYTES_PER_CALL_V1: u64 = 2 * 1024 * 1024;
+
+/// Maximum number of exported entry points in the mandatory `EXPORTS` section.
+pub const MAX_EXPORTS_V1: u32 = 256;
 
 /// Maximum declared `STORAGE_SCAN_RANGE` output buffer length.
 pub const MAX_STORAGE_SCAN_OUT_BYTES_V1: u64 = 64 * 1024;
@@ -69,13 +108,18 @@ pub const MAX_LOG_TOPICS_BYTES_V1: u64 =
 /// Maximum opaque data bytes in one `EMIT_LOG` event.
 pub const MAX_LOG_DATA_BYTES_V1: u64 = 64 * 1024;
 
-/// Maximum SWITCH arms, checked before allocation/iteration (security-review J.5).
-/// See docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
-pub const MAX_SWITCH_ARMS_V1: u16 = 1024;
+/// Maximum length of the raw entry-argument byte slice copied into guest
+/// Heap memory by the host adapter (1 MiB proposed cap, abi-and-lifecycle §14).
+pub const MAX_CALL_ARGS_BYTES_V1: u64 = 1024 * 1024;
 
-/// Maximum keys in each SWITCH arm, checked before allocation/iteration (security-review J.5).
-/// See docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
-pub const MAX_SWITCH_KEYS_PER_ARM_V1: u16 = 1024;
+/// Maximum length of the entry-return byte slice referenced by the packed
+/// `(ptr, len)` return descriptor (1 MiB proposed cap, abi-and-lifecycle §14).
+pub const MAX_RETURN_BYTES_V1: u64 = 1024 * 1024;
+
+/// Maximum flattened SWITCH `(key, target)` entries (fixed 12-byte entries),
+/// checked before allocation/iteration (security-review J.5). See
+/// docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
+pub const MAX_SWITCH_ENTRIES_V1: u16 = 4096;
 
 /// Maximum projections in a PlaceEnc, checked before allocation/iteration (security-review J.5).
 /// See docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
@@ -104,9 +148,12 @@ pub struct ResourceLimits {
     /// Maximum VM stack region size in bytes across all frames (default 1 MiB).
     /// Includes frame local storage, temp blocks and operand stacks.
     pub max_stack_bytes: u64,
-    /// Maximum VM heap region size in bytes (default 32 MiB). Used for
-    /// `WithStorage` blocks and the VM arena.
+    /// Maximum VM heap region size in bytes (default 32 MiB) for dynamic
+    /// guest allocations (separate from `StorageStack`).
     pub max_heap_bytes: u64,
+    /// Maximum VM StorageStack region size in bytes (default 1 MiB) for the
+    /// strict LIFO `WithStorage` shadow-stack arena.
+    pub max_storage_bytes: u64,
     /// Maximum number of simultaneously active VM call frames (default 1024).
     pub max_frames: u32,
     /// Maximum number of entries in the `TYPES` table (default 65536).
@@ -129,6 +176,14 @@ pub struct ResourceLimits {
     pub wasm_page_bytes: u64,
     /// Maximum bytes emitted to the host log per contract call (default 64 KiB).
     pub max_log_bytes_per_call: u64,
+    /// Maximum guest storage key bytes per syscall (default 1 KiB).
+    pub max_storage_key_bytes: u64,
+    /// Maximum guest storage value bytes per syscall (default 64 KiB).
+    pub max_storage_value_bytes: u64,
+    /// Maximum cumulative guest storage I/O bytes per call (default 2 MiB).
+    pub max_storage_io_bytes_per_call: u64,
+    /// Maximum exported entry points in `EXPORTS` (default 256).
+    pub max_exports: u32,
 }
 
 /// Checked alignment; zero remains zero for any nonzero alignment.
@@ -148,11 +203,12 @@ impl ResourceLimits {
     /// Const constructor with the v1 defaults (usable in `const` contexts).
     pub const fn default_limits() -> Self {
         Self {
-            max_memory_bytes: NEAR_MAX_MEMORY_BYTES_V1,
+            max_memory_bytes: NEAR_INITIAL_MEMORY_BYTES_V1,
             max_wasm_code_bytes: NEAR_MAX_WASM_CODE_BYTES_V1,
             max_bytecode_bytes: MAX_BYTECODE_BYTES_V1,
             max_stack_bytes: MAX_STACK_BYTES_V1,
             max_heap_bytes: MAX_HEAP_BYTES_V1,
+            max_storage_bytes: MAX_STORAGE_BYTES_V1,
             max_frames: MAX_FRAMES_V1,
             max_types: 65_536,
             max_functions: 4_096,
@@ -164,6 +220,10 @@ impl ResourceLimits {
             logical_page_bytes: LOGICAL_PAGE_BYTES_V1,
             wasm_page_bytes: WASM_PAGE_BYTES_V1,
             max_log_bytes_per_call: MAX_LOG_BYTES_PER_CALL_V1,
+            max_storage_key_bytes: MAX_STORAGE_KEY_BYTES_V1,
+            max_storage_value_bytes: MAX_STORAGE_VALUE_BYTES_V1,
+            max_storage_io_bytes_per_call: MAX_STORAGE_IO_BYTES_PER_CALL_V1,
+            max_exports: MAX_EXPORTS_V1,
         }
     }
 
@@ -185,48 +245,62 @@ impl ResourceLimits {
         }
     }
 
-    /// Complete worst-case capacity check for all four regions.
-    /// Executable and ReadOnly each use the wasm-page-aligned container cap:
-    /// statics live inside the container, so its cap also bounds ReadOnly data.
+    /// Complete worst-case capacity check for the mapped guest regions.
+    /// ReadOnly uses the wasm-page-aligned container cap: statics live inside
+    /// the container, so its cap also bounds ReadOnly data. The bytecode itself
+    /// stays in host memory (no Executable guest region).
     /// Zero page size or any alignment/addition overflow fails the check.
     pub const fn layout_fits(&self) -> bool {
-        self.layout_fits_for(self.max_bytecode_bytes, self.max_bytecode_bytes)
+        self.layout_fits_for(self.max_bytecode_bytes)
     }
 
-    /// Check aligned Executable + aligned ReadOnly + heap cap + stack cap
-    /// against max_memory_bytes for a particular container and static extent.
-    /// This checks layout capacity, not the separate max_bytecode_bytes cap.
+    /// Check aligned ReadOnly + reserved null page + heap cap + stack cap
+    /// against max_memory_bytes for a particular static extent. This checks
+    /// layout capacity, not the separate max_bytecode_bytes cap.
     /// Zero page size or any alignment/addition overflow fails the check.
-    pub const fn layout_fits_for(&self, bytecode_len: u64, readonly_bytes: u64) -> bool {
-        let executable = match align_up_checked(bytecode_len, self.wasm_page_bytes) {
-            Some(size) => size,
-            None => return false,
-        };
+    pub const fn layout_fits_for(&self, readonly_bytes: u64) -> bool {
         let readonly = match align_up_checked(readonly_bytes, self.wasm_page_bytes) {
             Some(size) => size,
             None => return false,
         };
-        let fixed = match executable.checked_add(readonly) {
+        let with_heap = match NULL_PAGE_BYTES_V1.checked_add(readonly) {
             Some(size) => size,
             None => return false,
         };
-        let with_heap = match fixed.checked_add(self.max_heap_bytes) {
+        let with_heap = match with_heap.checked_add(self.max_heap_bytes) {
             Some(size) => size,
             None => return false,
         };
-        match with_heap.checked_add(self.max_stack_bytes) {
-            Some(size) => size <= self.max_memory_bytes,
+        let with_storage = match with_heap.checked_add(self.max_storage_bytes) {
+            Some(size) => size,
+            None => return false,
+        };
+        match with_storage.checked_add(self.max_stack_bytes) {
+            Some(total) => {
+                total <= self.max_memory_bytes
+                    && total <= NEAR_INITIAL_MEMORY_BYTES_V1
+                    && total <= MAX_GUEST_ADDRESSABLE_BYTES_V1
+            }
             None => false,
         }
     }
 
-    /// True when limits fit inside NEAR's hard ceilings and are internally sane.
+    /// True when limits fit inside NEAR's hard ceilings and the default
+    /// 64 MiB guest-memory budget (leaving headroom for interpreter Vecs,
+    /// .rvm buffers and the wasm shadow stack inside NEAR's 128 MiB ceiling).
     pub const fn fits_near_v1(&self) -> bool {
-        self.max_memory_bytes <= NEAR_MAX_MEMORY_BYTES_V1
+        self.max_memory_bytes <= NEAR_INITIAL_MEMORY_BYTES_V1
             && self.max_wasm_code_bytes <= NEAR_MAX_WASM_CODE_BYTES_V1
+            && self.max_memory_bytes <= MAX_GUEST_ADDRESSABLE_BYTES_V1
+            && self.max_storage_key_bytes > 0
+            && self.max_storage_value_bytes > 0
+            && self.max_storage_io_bytes_per_call > 0
+            && self.max_exports > 0
+            && self.max_storage_io_bytes_per_call <= 4_000_000
             && self.max_bytecode_bytes <= self.max_memory_bytes
             && self.max_stack_bytes <= self.max_memory_bytes
             && self.max_heap_bytes <= self.max_memory_bytes
+            && self.max_storage_bytes <= self.max_memory_bytes
             && self.layout_fits()
             && self.max_frames > 0
             && self.logical_page_bytes > 0
@@ -255,56 +329,64 @@ mod tests {
             max_bytecode_bytes: 65_536,
             max_heap_bytes: 65_536,
             max_stack_bytes: 65_536,
-            max_memory_bytes: 131_072,
+            max_memory_bytes: 65_536 + 65_536 + 65_536,
             ..ResourceLimits::default_limits()
         };
+        // Null page + aligned ReadOnly + heap + stack = 262_144 > 196_608.
+        assert!(!limits.layout_fits());
         assert!(!limits.fits_near_v1());
     }
 
     #[test]
     fn layout_includes_aligned_readonly_bound() {
-        let limits = ResourceLimits {
+        let mut limits = ResourceLimits {
             max_memory_bytes: 131_071,
             max_bytecode_bytes: 65_536,
             max_heap_bytes: 0,
             max_stack_bytes: 0,
+            max_storage_bytes: 0,
             ..ResourceLimits::default_limits()
         };
         assert!(!limits.layout_fits());
-        assert!(!limits.fits_near_v1());
+        limits.max_memory_bytes = 131_072;
+        assert!(limits.layout_fits());
     }
 
     #[test]
     fn layout_for_alignment_boundaries_and_overflow() {
         let mut limits = ResourceLimits {
-            max_memory_bytes: 65_535,
+            max_memory_bytes: NULL_PAGE_BYTES_V1 - 1,
             max_heap_bytes: 0,
             max_stack_bytes: 0,
+            max_storage_bytes: 0,
             ..ResourceLimits::default_limits()
         };
-        assert!(!limits.layout_fits_for(1, 0));
-        limits.max_memory_bytes = 65_536;
-        assert!(limits.layout_fits_for(1, 0));
-        assert!(!limits.layout_fits_for(1, 1));
-        assert!(!limits.layout_fits_for(u64::MAX, 0));
-        assert!(!limits.layout_fits_for(0, u64::MAX));
-        limits.max_memory_bytes = u64::MAX;
-        limits.wasm_page_bytes = 1;
-        assert!(limits.layout_fits_for(u64::MAX, 0));
-        assert!(!limits.layout_fits_for(u64::MAX, 1));
+        assert!(!limits.layout_fits_for(0));
+        limits.max_memory_bytes = NULL_PAGE_BYTES_V1 + WASM_PAGE_BYTES_V1;
+        assert!(limits.layout_fits_for(0));
+        assert!(limits.layout_fits_for(WASM_PAGE_BYTES_V1));
+        assert!(!limits.layout_fits_for(WASM_PAGE_BYTES_V1 + 1));
+        assert!(!limits.layout_fits_for(u64::MAX));
+        limits.max_memory_bytes = NEAR_INITIAL_MEMORY_BYTES_V1;
         limits.max_heap_bytes = u64::MAX;
-        assert!(!limits.layout_fits_for(1, 0));
-        limits.max_stack_bytes = 1;
-        assert!(!limits.layout_fits_for(0, 0));
+        assert!(!limits.layout_fits_for(0));
+        limits.max_heap_bytes = 0;
+        limits.max_stack_bytes = u64::MAX;
+        assert!(!limits.layout_fits_for(0));
+        limits.max_stack_bytes = 0;
         limits.wasm_page_bytes = 0;
-        assert!(!limits.layout_fits_for(0, 0));
+        assert!(!limits.layout_fits_for(0));
         assert!(!limits.layout_fits());
     }
 
     #[test]
     fn shape_caps_match_v1() {
-        assert_eq!(MAX_SWITCH_ARMS_V1, 1024);
-        assert_eq!(MAX_SWITCH_KEYS_PER_ARM_V1, 1024);
+        assert_eq!(NULL_PAGE_BYTES_V1, 65_536);
+        assert_eq!(MAX_GUEST_ADDR_V1, 0x7FFF_FFFF);
+        assert_eq!(MAX_GUEST_ADDRESSABLE_BYTES_V1, 0x8000_0000);
+        assert_eq!(MAX_EXPORTS_V1, 256);
+        assert_eq!(MAX_STORAGE_IO_BYTES_PER_CALL_V1, 2 * 1024 * 1024);
+        assert_eq!(MAX_SWITCH_ENTRIES_V1, 4096);
         assert_eq!(MAX_PROJECTIONS_PER_PLACE_V1, 16);
         assert_eq!(MAX_FIELDS_PER_TYPE_V1, 1024);
         assert_eq!(MAX_PARAMS_PER_FUNCTION_V1, 1024);
@@ -313,22 +395,27 @@ mod tests {
     #[test]
     fn defaults_match_proposed_values() {
         let l = ResourceLimits::default();
-        assert_eq!(l.max_memory_bytes, 128 * 1024 * 1024);
+        assert_eq!(l.max_memory_bytes, NEAR_INITIAL_MEMORY_BYTES_V1);
         assert_eq!(l.max_wasm_code_bytes, 4 * 1024 * 1024);
         assert_eq!(l.max_bytecode_bytes, 1024 * 1024);
         assert_eq!(l.max_stack_bytes, 1024 * 1024);
         assert_eq!(l.max_heap_bytes, 32 * 1024 * 1024);
+        assert_eq!(l.max_storage_bytes, 1024 * 1024);
         assert_eq!(l.max_frames, 1024);
         assert_eq!(l.logical_page_bytes, 4096);
         assert_eq!(l.wasm_page_bytes, 65_536);
-        assert_eq!(l.max_wasm_pages(), 2048);
+        assert_eq!(l.max_wasm_pages(), 1024);
+        assert_eq!(l.max_storage_key_bytes, 1024);
+        assert_eq!(l.max_storage_value_bytes, 65_536);
+        assert_eq!(l.max_storage_io_bytes_per_call, 2 * 1024 * 1024);
+        assert_eq!(l.max_exports, 256);
         assert!(l.fits_near_v1());
     }
 
     #[test]
     fn near_ceilings_are_enforced() {
         let mut l = ResourceLimits::default_limits();
-        l.max_memory_bytes = NEAR_MAX_MEMORY_BYTES_V1 + 1;
+        l.max_memory_bytes = NEAR_INITIAL_MEMORY_BYTES_V1 + 1;
         assert!(!l.fits_near_v1());
         let mut l2 = ResourceLimits::default_limits();
         l2.max_wasm_code_bytes = NEAR_MAX_WASM_CODE_BYTES_V1 + 1;

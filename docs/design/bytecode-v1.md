@@ -133,7 +133,7 @@ File extension `.rvm`. Magic `RVM\x01` = `[0x52, 0x56, 0x4D, 0x01]`
 ```text
 header (28 bytes)
 section directory (u32 count + 10 * count bytes)
-FUNCTIONS  TYPES  CONSTS  STATICS  CODE  SUBSET  [MANIFEST optional]
+FUNCTIONS  TYPES  CONSTS  STATICS  CODE  SUBSET  EXPORTS  [MANIFEST optional]
 ```
 
 ### 3.1 Header (28 bytes, offset 0)
@@ -151,8 +151,8 @@ FUNCTIONS  TYPES  CONSTS  STATICS  CODE  SUBSET  [MANIFEST optional]
 
 ### 3.2 Section directory
 
-At offset 28: `section_count: u32` (1..=7 in v1 for valid containers; the
-parser rejects `> 7`), then `section_count` entries at offset 32, each 10 bytes:
+At offset 28: `section_count: u32` (7..=8 in v1 for valid containers; the
+parser rejects `> 8`), then `section_count` entries at offset 32, each 10 bytes:
 
 | Offset in entry | Size | Field |
 |---|---|---|
@@ -170,7 +170,8 @@ Section tags:
 | `0x0004` | `STATICS` | yes | static initializers (copied to ReadOnly) |
 | `0x0005` | `CODE` | yes | concatenated per-function instruction streams |
 | `0x0006` | `SUBSET` | yes | declared profile flags (16 bytes) |
-| `0x0007` | `MANIFEST` | no | embedded `ContractDeployManifestV1` bytes |
+| `0x0007` | `EXPORTS` | yes | host-callable entry-point table `(selector_id, func_idx, flags)` |
+| `0x0008` | `MANIFEST` | no | embedded `ContractDeployManifestV1` bytes |
 
 **Canonical packing (enforced by `vm_spec::bytecode::parse_directory`):**
 
@@ -245,10 +246,10 @@ repeat type_count:
       field_count * { u32 offset, u32 ty }      // 8 bytes each; offsets from record start
     Enum (5):
       u32 tag_offset
-      u8  tag_size                              // in {1,2,4}; written LE at tag_offset
+      u8  tag_size                              // in {0,1,2,4,8}; written LE at tag_offset
       u32 variant_count
       variant_count * {
-        u32 discriminant                        // fits in tag_size bytes
+        u64 discriminant                        // fits in tag_size bytes (0 if tagless)
         u32 field_count
         field_count * { u32 offset, u32 ty }
       }
@@ -271,7 +272,9 @@ Notes and invariants:
   alignment is ≤ 8 so the frame temp block (8-aligned) satisfies every
   aggregate's alignment. Variants' fields live at offsets from the enum start;
   `tag_offset + tag_size <= size`; variant discriminants are unique and fit
-  `tag_size`.
+  `tag_size` bytes (low `tag_size` bytes of the `u64`). `tag_size` is in
+  `{0,1,2,4,8}`; `tag_size == 0` requires `tag_offset == 0`, at most one
+  variant, and discriminant `0` (tagless enum / empty uninhabited type).
 - `Array`: `size == count * elem_stride` (checked without overflow);
   `elem_stride == align_up(TYPES[elem_ty].size, TYPES[elem_ty].align)` (or an
   explicit Rattle stride, must be ≥ elem size and multiple of elem align).
@@ -345,19 +348,43 @@ bit7 MIR system-call intrinsics, bit8 coroutines
 parses/validates this section. The logical pricing page (4096) is fixed by
 `vm_spec::limits::LOGICAL_PAGE_BYTES_V1`, not the SUBSET section.
 
-### 3.9 `MANIFEST` section (tag 7, optional)
+### 3.9 `EXPORTS` section (tag 7, mandatory)
+
+The runtime source of truth for host-callable entry points (the manifest is
+never consulted at runtime):
+
+```text
+u32 count                              // 1..=MAX_EXPORTS_V1 (256)
+repeated count times:
+  u32 selector_id                      // strictly increasing, unique
+  u32 func_idx                         // < FUNCTIONS.function_count
+  u32 flags                            // bit0 = is_view, bit1 = allow_deposit
+```
+
+Total length is `4 + 12 * count` bytes, consumed exactly; framing errors map to
+`MalformedContainer` and semantic errors (empty table, duplicate/non-increasing
+selector, out-of-range `func_idx`, unknown flag bits, or `is_view` combined
+with `allow_deposit`) to `BadFunctionTable` (110). `vm_spec::bytecode` owns the
+flags/entry layout and `parse_exports`; `vm-validate` owns the semantic checks.
+Callers select only `selector_id`; `func_idx` and flags are enforced before the
+VM starts. `selector_id` is never a raw function index.
+
+### 3.10 `MANIFEST` section (tag 8, optional)
 
 Contains the bytes produced by `vm_spec::manifest::ContractDeployManifestV1::encode`:
 fixed LE header (`schema_version`, `abi_version`, `mir_encoding`,
-`translator_version`, `proof_status: u8`, 3 reserved zero bytes), then
-length-prefixed `u16` strings `profile_id`, `gas_schedule_id`, `rattle_commit`,
-then `bytecode_hash: [u8;32]`, then `entry_points: u32 count + count*u32`. See
-`manifest.rs` for the exact table. `bytecode_hash` is
+`translator_version`, `proof_status: u8`, `allowed_axiom_profile: u8`, 2
+reserved zero bytes), then length-prefixed `u16` strings `profile_id`,
+`gas_schedule_id`, `rattle_commit`, then `bytecode_hash: [u8;32]`,
+`axiom_manifest_hash: [u8;32]`, then `entry_points: u32 count + count*u32`. See
+`manifest.rs` for the exact table and axiom-pinning rules. `bytecode_hash` is
 `blake3(vm_validate::canonical_hash_bytes(bytecode))`: the reconstructed
-canonical container **without MANIFEST**, with a six-entry directory, avoiding
-self-reference (not a raw-file hash or simple truncation). The deploy pipeline
-may attach the manifest externally instead. `validate()` checks embedded
-manifest structure only; deploy tooling must supply the canonical digest to
+canonical container **without MANIFEST**, with a seven-entry directory
+(`FUNCTIONS..EXPORTS`), avoiding self-reference (not a raw-file hash or simple
+truncation). `entry_points` is an off-chain/registry **mirror** of `EXPORTS`'
+`func_idx` list; `vm-validate` rejects any mismatch. The deploy pipeline may
+attach the manifest externally instead. `validate()` checks embedded manifest
+structure only; deploy tooling must supply the canonical digest to
 `validate_manifest_for_program` to check equality.
 
 ---
@@ -390,9 +417,15 @@ frame_bytes = local_bytes + temp_bytes + max_stack * 8   (all multiples of 8)
 - `CALL` allocates the callee frame at the current stack top; if
   `stack_top + frame_bytes > stack_base + limits.max_stack_bytes` or the call
   depth would exceed `limits.max_frames`, trap `StackOverflow` (200). Frames are
-  popped on `RETURN`. Each frame also records `heap_mark`: the heap arena bump
-  pointer at call entry, restored on frame exit (freeing every `WithStorage`
-  block in the frame).
+  popped on `RETURN`. Each frame records `heap_mark` (dynamic heap bump pointer)
+  and its `ShadowStackArena` depth at call entry, restoring both on frame exit
+  (freeing every dynamic block and `WithStorage` block in the frame).
+- **Frame zeroing:** every frame's guest Stack bytes (locals, temp block,
+  operand reservation) are re-zeroed on entry via `LinearMemory::zero_range`,
+  so bytes left by a prior frame/block are never observable. Entry-frame
+  zeroing is charged at `mem_zero_per_32b * words32(frame_bytes)` as part of
+  load; `CALL` charges `mem_zero_per_32b * words32(callee_frame_bytes)` plus
+  the Stack page overlay (first-touch + dirty) and marks those pages warm/dirty.
 - **Scalar/Unit locals** have 8-byte storage holding the slot word. **Aggregate
   locals** have `align_up(TYPES[ty].size, 8)` bytes of storage; `GET_LOCAL` of
   an aggregate pushes `frame_base + local.offset` as its value; `SET_LOCAL`
@@ -418,16 +451,20 @@ across statements.
 
 ### 4.4 `WithStorage` storage stack
 
-`ALLOC_STORAGE ty, local` allocates `TYPES[ty].size` bytes from the heap arena
-(aligned to `TYPES[ty].align`, zero-filled), pushes the previous arena mark onto
-the frame's storage mark stack (capacity `max_storage_depth`; overflow
-`StackOverflow` 200), and stores the block address as a slot into `local`
-(which is a scalar pointer/`u32` local). Allocation past
-`limits.max_heap_bytes` traps `HeapOverflow` (201). `FREE_STORAGE` pops the most
-recent mark and restores the arena bump pointer. Validation **must** check LIFO
-balance, but this check is unimplemented (including merges/underflow). The
-planned lowerer emits matching frees on every path leaving `WithStorage` (§8.4). On function return/trap, the frame's
-`heap_mark` restores the arena to its state at call entry.
+`ALLOC_STORAGE ty, local` allocates `TYPES[ty].size` bytes from the strict
+LIFO **`ShadowStackArena`** (carved from the Stack region, aligned to
+`TYPES[ty].align`, **re-zeroed** via `LinearMemory::zero_range`), pushes on the
+frame's shadow stack (capacity `max_storage_depth`; overflow `StackOverflow`
+200), and stores the block address as a slot into `local` (a scalar pointer/
+`u32` local). The shadow stack is separate from the dynamic `Heap` bump arena:
+a lexically scoped `WithStorage` in a bounded loop must not leak dynamic heap.
+Allocation past the arena limit traps `HeapOverflow` (201). `FREE_STORAGE` pops
+the most recent entry and restores the exact previous cursor (including any
+alignment padding). Validation **must** check LIFO balance, but this check is
+unimplemented (including merges/underflow). The planned lowerer emits matching
+frees on every path leaving `WithStorage` (§8.4). On function return/trap, the
+frame's shadow-stack depth and dynamic `heap_mark` are restored to their values
+at call entry.
 
 ### 4.5 Call/return marshalling
 
@@ -462,9 +499,9 @@ Stack column is `pops -> pushes`.
 | `0x0000` | `RETURN` | — | 1 -> 0 (terminates) | `Return(Operand)` (operand pushed first). Pops return slot and returns to `CALL`. |
 | `0x0001` | `JUMP` | `target: u32` | 0 -> 0 | unconditional branch to byte offset `target` |
 | `0x0002` | `JUMP_IF_ZERO` | `target: u32` | 1 -> 0 | pops test; jumps if slot == 0 (false); used for `Cond` |
-| `0x0003` | `SWITCH` | `n_arms: u16`, then per arm `n_keys: u16, keys[n_keys]: u64, target: u32`, then `otherwise_target: u32` | 1 -> 0 | `Switch(Operand, arms, otherwise)`. Pop test; first arm (in order) whose keys contain a value equal to test (raw 64-bit slot equality) jumps to its target; else `otherwise_target`. |
+| `0x0003` | `SWITCH` | `n_entries: u16`, then `n_entries` fixed 12-byte entries `{ key: u64, target: u32 }`, then `otherwise_target: u32` | 1 -> 0 | `Switch(Operand, arms, otherwise)`. Entries are flattened from MIR arms in first-arm/key order and sorted strictly ascending; pop test; first entry whose key equals test (raw 64-bit slot equality) jumps to its target; else `otherwise_target`. Encoded length is `10 + 12 * n_entries` (O(1) predecode). |
 | `0x0004` | `EXIT` | `target: u32` | 0 -> 0 | `Exit(depth)` after resolution; runtime identical to `JUMP` |
-| `0x0005` | `LABEL` | `id: u32` | 0 -> 0 | no-op anchor/marker (optional); `id` informational |
+| `0x0005` | `LABEL` | `id: u32` | 0 -> 0 | legacy/hand-written no-op anchor/marker; `id` informational. The lowerer never emits `LABEL` (branch targets are raw offsets) so optional markers cannot perturb gas. |
 | `0x0006` | `ABORT` | `kind: u8` | 0 -> 0 | `Abort(AbortKind)` 0=UserAbort, 1=StackOverflow, 2=HeapOverflow, 3=TypeOverflow, 4=TableOverflow → trap 204/200/201/202/203 |
 | `0x0007` | `UNREACHABLE` | — | 0 -> 0 | `Unreachable` → trap 205 |
 
@@ -503,21 +540,25 @@ match a canonical narrower slot. Keys with high 128-bit parts are rejected.
 ### 5.5 `0x04xx` — integer arithmetic / logic
 
 All pop their operands and push one canonical slot. `ty: u8` is `ArithType`:
-`0=u8, 1=u16, 2=u32, 3=u64, 4=i8, 5=i16, 6=i32, 7=i64`. `mode: u8` is
-`ArithMode`: `0=Strict, 1=Wrapping, 2=Saturating` (3 `AnyNan` rejected). For
-opcodes whose MIR operator has no `Mode` the byte must be `0` (Strict) and is
-ignored (validator rejects non-zero).
+`0=u8, 1=u16, 2=u32, 3=u64, 4=i8, 5=i16, 6=i32, 7=i64, 8=Bool` (`Bool` is
+accepted only by `UNARY_NOT` and the boolean `BINARY_*` forms). `mode: u8` is
+`ArithMode`: `0=Strict, 1=Wrapping, 2=Saturating` (3 `AnyNan` rejected). Every
+`0x04xx` instruction carries `(ty: u8, mode: u8)`; for operators whose MIR
+operator has no `Mode` (`Neg`, `Not`, bit-count/byte/bit queries) lowering emits
+`0` (`Strict`). The validator requires mode 0 for `Not` and the bit queries;
+`Neg` accepts the uniform mode operand but its semantics are strict (`MIN`/nonzero
+unsigned traps `Overflow` 207).
 
 | Opcode | Name | Operands | Stack | MIR operator |
 |---|---|---|---|---|
-| `0x0400` | `UNARY_NEG` | `ty: u8` | 1 -> 1 | `UnaryOp::Neg` (strict; overflow traps 207) |
-| `0x0401` | `UNARY_NOT` | `ty: u8` | 1 -> 1 | `UnaryOp::Not` (wrapping, within width) |
+| `0x0400` | `UNARY_NEG` | `ty: u8, mode: u8` | 1 -> 1 | `UnaryOp::Neg` (strict; `MIN` or unsigned `x > 0` traps 207) |
+| `0x0401` | `UNARY_NOT` | `ty: u8, mode: u8` | 1 -> 1 | `UnaryOp::Not` (wrapping, within width; `Bool` returns `1 - b`) |
 | `0x0402` | `UNARY_ABS` | `ty: u8, mode: u8` | 1 -> 1 | `UnaryOp::Abs(Mode)` (signed only) |
-| `0x0403` | `UNARY_LEADING_ZEROS` | `ty: u8` | 1 -> 1 | `UnaryOp::LeadingZeros` |
-| `0x0404` | `UNARY_TRAILING_ZEROS` | `ty: u8` | 1 -> 1 | `UnaryOp::TrailingZeros` |
-| `0x0405` | `UNARY_COUNT_ONES` | `ty: u8` | 1 -> 1 | `UnaryOp::CountOnes` |
-| `0x0406` | `UNARY_SWAP_BYTES` | `ty: u8` | 1 -> 1 | `UnaryOp::SwapBytes` |
-| `0x0407` | `UNARY_REVERSE_BITS` | `ty: u8` | 1 -> 1 | `UnaryOp::ReverseBits` |
+| `0x0403` | `UNARY_LEADING_ZEROS` | `ty: u8, mode: u8` | 1 -> 1 | `UnaryOp::LeadingZeros` |
+| `0x0404` | `UNARY_TRAILING_ZEROS` | `ty: u8, mode: u8` | 1 -> 1 | `UnaryOp::TrailingZeros` |
+| `0x0405` | `UNARY_COUNT_ONES` | `ty: u8, mode: u8` | 1 -> 1 | `UnaryOp::CountOnes` |
+| `0x0406` | `UNARY_SWAP_BYTES` | `ty: u8, mode: u8` | 1 -> 1 | `UnaryOp::SwapBytes` |
+| `0x0407` | `UNARY_REVERSE_BITS` | `ty: u8, mode: u8` | 1 -> 1 | `UnaryOp::ReverseBits` |
 | `0x0410` | `BINARY_ADD` | `ty: u8, mode: u8` | 2 -> 1 | `BinaryOp::Add(Mode)` |
 | `0x0411` | `BINARY_SUB` | `ty: u8, mode: u8` | 2 -> 1 | `BinaryOp::Sub(Mode)` |
 | `0x0412` | `BINARY_MUL` | `ty: u8, mode: u8` | 2 -> 1 | `BinaryOp::Mul(Mode)` |
@@ -543,18 +584,22 @@ ignored (validator rejects non-zero).
 | `0x0426` | `BINARY_GT` | `ty: u8, mode: u8` (0) | 2 -> 1 | `BinaryOp::Gt` → bool slot |
 | `0x0427` | `BINARY_GE` | `ty: u8, mode: u8` (0) | 2 -> 1 | `BinaryOp::Ge` → bool slot |
 | `0x0428` | `BINARY_THREE_WAY` | `ty: u8, mode: u8` (0) | 2 -> 1 | `BinaryOp::ThreeWay` → `i8` slot: 0xFF (-1), 0x00 (0), 0x01 (+1) |
+| `0x0429` | `PTR_EQ` | — | 2 -> 1 | `BinaryOp::Eq` on `RawPointer`/`NonNull` (raw `u32` slot equality) → bool slot |
+| `0x042A` | `PTR_NE` | — | 2 -> 1 | `BinaryOp::Ne` on `RawPointer`/`NonNull` → bool slot |
 
 ### 5.6 `0x05xx` — casts
 
-Both type operands are `TYPES` indices; validator requires both are `Int`
-kinds.
+Both type operands are `TYPES` indices. `CAST`/`TRUNCATING_CAST`/
+`SATURATING_CAST` require `Int`→`Int` or `Bool`→`Int`; `BIT_CAST` requires
+`Int`→`Int` of equal size or `Ref`→`Ref` (a no-op on the `u32` address).
+Pointer↔integer casts are invalid.
 
 | Opcode | Name | Operands | Stack | MIR |
 |---|---|---|---|---|
-| `0x0500` | `CAST` | `from_ty: u32, to_ty: u32` | 1 -> 1 | `Cast(Ty, Ty)` (strict: result must fit `to_ty`, else 207) |
+| `0x0500` | `CAST` | `from_ty: u32, to_ty: u32` | 1 -> 1 | `Cast(Ty, Ty)` (strict: result must fit `to_ty`, else 207; Bool→Int widening) |
 | `0x0501` | `TRUNCATING_CAST` | `from_ty: u32, to_ty: u32` | 1 -> 1 | `TruncatingCast` (wrapping) |
 | `0x0502` | `SATURATING_CAST` | `from_ty: u32, to_ty: u32` | 1 -> 1 | `SaturatingCast` (clamp) |
-| `0x0503` | `BIT_CAST` | `from_ty: u32, to_ty: u32` | 1 -> 1 | `BitCast` (same size; reinterpret) |
+| `0x0503` | `BIT_CAST` | `from_ty: u32, to_ty: u32` | 1 -> 1 | `BitCast` (same size; int reinterpret or `Ref`↔`Ref` no-op) |
 
 ### 5.7 `0x06xx` — aggregates and layout queries
 
@@ -576,7 +621,7 @@ kinds.
 
 | Opcode | Name | Operands | Stack | MIR / semantics |
 |---|---|---|---|---|
-| `0x0800` | `SYSCALL` | `syscall_id: u16` (1..=6) | `arity(id)` -> 1 | Host boundary (`docs/design/syscalls-v1.md`); args popped as `a0..a{arity-1}`; one result slot pushed on `STATUS_OK`; non-zero status traps (5xx/6xx). Arity table in `vm_spec::syscalls::v1`: `GAS_LEFT` 0, `READ_CONTEXT` 2, `STORAGE_READ` 4, `STORAGE_WRITE` 4, `STORAGE_SCAN_RANGE` 4, `EMIT_LOG` 4. |
+| `0x0800` | `SYSCALL` | `syscall_id: u16` (1..=7) | `arity(id)` -> 1 | Host boundary (`docs/design/syscalls-v1.md`); args popped as `a0..a{arity-1}`; one result slot pushed on `STATUS_OK`; non-zero status traps (5xx/6xx). Arity table in `vm_spec::syscalls::v1`: `GAS_LEFT` 0, `READ_CONTEXT` 3, `STORAGE_READ` 4, `STORAGE_WRITE` 4, `STORAGE_SCAN_RANGE` 4, `EMIT_LOG` 4, `STORAGE_REMOVE` 2. |
 
 ### 5.10 `0x09xx` — reserved; all other numbers invalid
 
@@ -593,10 +638,13 @@ prefix is invalid (`BadOpcode`). Numbers are never reused.
 1. Read `ptr` operand (`OperandRef`): `Local` → slot word (aggregate local
    invalid; validator checks pointer/`u32`-compatible operand); `Const` → const
    slot word. If value > `u32::MAX` → `BadAddress` (302). `addr = value as u32`.
-   `Executable.base = 0`, so guest address 0 is a mapped `Executable` address
-   (the first bytecode byte), not a null pointer: an aligned `LOAD` at 0 reads
-   bytecode bytes, while a `STORE` at 0 runs the normal checks and traps
-   `AccessViolation` (304) because `Executable` is read-only.
+   Logical page 0 `[0, 0x1000)` is reserved `Null` (unmapped) and `Executable`
+   starts at `0x1000`; a nonzero access at address 0 (or anywhere in page 0)
+   therefore traps `OutOfRegion` (300), not a null-pointer read of bytecode. The
+   address ceiling is `MAX_GUEST_ADDR_V1 = 0x7FFF_FFFF` (`i32::MAX`); an access
+   range crossing `0x8000_0000` traps `BadAddress` (302) in the memory layer
+   (see `docs/design/memory-model.md` §2). `ADDRESS_OF` computes projections
+   without an access check; the fault happens on the next nonzero access.
 2. `cur_ty = ty`; `TYPES[cur_ty]` must exist (else `BadLayout` 109). For each
    projection:
    - **Field(variant, field)**: `TYPES[cur_ty]` must be `Record` (requires
@@ -652,7 +700,9 @@ returns the computed `u32` address even if it is unaligned or unmapped
   temp-block address (`frame_base + local_bytes`, u32 zero-extended) after a
   0-byte copy.
 - Nonzero scalar/`Unit`: read `size` bytes LE from `addr`; push canonical slot:
-  `Bool` reads 1 byte (0/1), `Int` reads `size` bytes with upper bits
+  `Bool` reads 1 byte and must be `0` or `1`; a byte `> 1` traps
+  `InvalidOperand` (209) so an untyped raw buffer cannot inject a
+  non-canonical bool slot. `Int` reads `size` bytes with upper bits
   zero-extended, `Ref` reads 4 bytes zero-extended.
 - Nonzero aggregate: check region/bounds/alignment for `size` bytes, copy them
   into the frame temp block, push temp address (u32 zero-extended).
@@ -663,9 +713,10 @@ For a zero-size final type (`Unit` or a zero-size aggregate), `STORE` writes
 nothing, performs no memory access or alignment/region/permission check, and
 simply pops/discards the value slot (a zero-size aggregate source pointer is
 not dereferenced). For nonzero types, pops the value slot first. Scalar/`Unit`:
-`Unit` writes nothing; `Bool` writes 1 byte (`slot & 1`? validated values are
-0/1; write the low byte), `Int` writes the low `size` bytes of the slot, `Ref`
-writes low 4 bytes. Aggregate: the popped slot is a source pointer; check the
+`Unit` writes nothing; `Bool` requires the popped slot to be `0` or `1` (a
+value `> 1` traps `InvalidOperand` 209 before the overlay charge) and writes
+that one byte; `Int` writes the low `size` bytes of the slot, `Ref` writes low 4
+bytes. Aggregate: the popped slot is a source pointer; check the
 source block `[src, src+size)` is in a readable region (bounds/faults as above;
 no alignment requirement on the source pointer), check destination
 alignment/region/read-write, then copy `size` bytes (overlap-safe if source and
@@ -689,9 +740,12 @@ zero-extended. Evidence/semantics mirror
   or unsigned per `ty`.
 - `Shl`/`Shr`: shift amount `b`; `reduced = (b as u8) & (N - 1)` (the low byte
   of `b` interpreted as unsigned, modulo 256, then mask N-1 — matches
-  `shift_amount` in `operators.rt`). Strict: if `b != reduced` (as a natural
-  integer) trap `ShiftOutOfRange` (208); Wrapping: use `reduced`. `Shr` is
-  arithmetic for signed, logical for unsigned. `Shl` masks to width.
+  `shift_amount` in `operators.rt`). `Strict` and `Wrapping` are the only valid
+  shift modes; `Saturating` (mode 2) is invalid (`BadOpcode` at validation and
+  rejected by the MIR gate) because no saturating-shift semantics is defined.
+  Strict: if `b != reduced` (as a natural integer) trap `ShiftOutOfRange` (208);
+  Wrapping: use `reduced`. `Shr` is arithmetic for signed, logical for unsigned.
+  `Shl` masks to width.
 - `RotateLeft`/`RotateRight`: rotate by `(b as u8) & (N - 1)`.
 - `BitAnd`/`BitOr`/`BitXor`/`BitNand`: bitwise on N-bit patterns; `BitNand =
   !(a & b)` masked to N bits.
@@ -701,13 +755,20 @@ zero-extended. Evidence/semantics mirror
   positions packed to low bits).
 - `CarrylessMul`: carryless product (XOR of shifted copies) truncated to N
   bits (`bits::carryless_product` low part).
-- Comparisons (`Eq`,`Ne`,`Lt`,`Le`,`Gt`,`Ge`): push `bool` 0/1.
+- `Bool` operands: `Not` returns `1 - b`; `BitAnd`/`BitOr`/`BitXor`/
+  `BitNand` and `Eq`/`Ne` operate on canonical `{0,1}` slots and return a
+  canonical bool slot; all other `0x04xx` forms reject `ty = Bool` at
+  validation. `RawPointer`/`NonNull` operands are accepted only by
+  `PTR_EQ`/`PTR_NE` (raw zero-extended `u32` slot equality, no provenance).
+- Comparisons (`Eq`,`Ne`,`Lt`,`Le`,`Gt`,`Ge`) on integer types: push `bool`
+  0/1.
 - `ThreeWay`: push `i8` canonical slot: left<right → `0x00FF` (-1),
   equal → `0`, left>right → `1` (evidence `three_way` in `operators.rt`,
   which constructs `Integer::new(order.is_lt(), order.is_ne() as u128)` on
   `i8`).
-- Unary `Neg`: strict exact negation; `MIN` traps `Overflow`. `Not`: `!bits`
-  masked. `Abs(mode)`: signed only; Strict `MIN` traps, Wrapping `MIN`,
+- Unary `Neg`: strict exact negation. Unsigned types are accepted: `-0 == 0` and
+  any `x > 0` traps `Overflow` (207); signed `MIN` traps `Overflow`. `Not`:
+  `!bits` masked. `Abs(mode)`: signed only; Strict `MIN` traps, Wrapping `MIN`,
   Saturating `MAX`. `LeadingZeros`/`TrailingZeros`/`CountOnes` count over N
   bits and return value masked to N bits (so e.g. `u8` counts fit in 8 bits).
   `SwapBytes`/`ReverseBits` operate within N bits (`at_the_top` trick in
@@ -715,14 +776,16 @@ zero-extended. Evidence/semantics mirror
 
 ### 6.5 Casts
 
-Both type indices refer to `Int` `TYPES` entries. Interpret the source slot as
-signed/unsigned per `from_ty`; produce the target:
+Both type indices refer to `TYPES` entries; `CAST`/`TRUNCATING_CAST`/
+`SATURATING_CAST` are `Int`→`Int` (interpret signed/unsigned per `from_ty`) or
+`Bool`→`Int` (widening 0/1 to the target width); `BIT_CAST` is `Int`→`Int` of
+equal size or `Ref`→`Ref` (no-op, address masked to 32 bits). Produce:
 - `CAST`: strict; if the mathematical source value is outside the target range,
   trap `Overflow` (207).
 - `TRUNCATING_CAST`: take the low target-width bits of the source bit pattern.
 - `SATURATING_CAST`: clamp to target min/max.
-- `BIT_CAST`: require `from_ty.size == to_ty.size`; result bits are the source
-  bits (signedness reinterpreted).
+- `BIT_CAST`: require equal sizes; result bits are the source bits
+  (signedness reinterpreted for ints; `Ref`→`Ref` is the identity).
 
 ### 6.6 Aggregates
 
@@ -772,25 +835,34 @@ one result slot and status→trap mapping.
 
 ### 6.8 `READ_CONTEXT` payload (`vm_types::ReadContextV1`)
 
-Syscall `READ_CONTEXT` (ID 2) takes `(out_ptr: u32, out_len: u32)` and writes
-the host context into guest memory in this fixed Borsh-compatible layout (all
-integers little-endian, strings are `u32` LE byte-length + UTF-8/ASCII bytes):
+Syscall `READ_CONTEXT` (ID 2) is **field-selective**: arity 3, arguments
+`(field_mask: u64, out_ptr: u32, out_len: u32)`. The mask bits are
+`READ_CONTEXT_FIELD_*` in `vm-types` (predecessor, sender, attached_deposit,
+block_height, block_timestamp, block_index, epoch_height, random_seed,
+current_account, storage_usage, account_balance); unknown bits are
+`BadSyscallArgument` (501). The adapter queries **only** the selected NEAR host
+imports, so view calls can read e.g. `block_height` or `current_account_id`
+without touching `predecessor_account_id`/`sender_account_id`
+(`ProhibitedInView`). Fixed little-endian encoding:
 
-| Order | Field | Encoding |
-|---|---|---|
-| 1 | `version` | `u8` = 1 |
-| 2 | `predecessor_account_id` | `u32` len + bytes (`len <= 64`) |
-| 3 | `sender_account_id` | `u32` len + bytes (`len <= 64`) |
-| 4 | `attached_deposit` | `u128` LE, 16 bytes (yoctoNEAR) |
-| 5 | `block_height` | `u64` LE, 8 bytes |
-| 6 | `block_timestamp` | `u64` LE, 8 bytes (ns since Unix epoch) |
+```text
+u8  version = 1
+u32 field_mask                          // echoed request mask
+for each selected field bit, in ascending bit order:
+  predecessor/sender/current_account_id: u32 len + ASCII bytes (len <= 64)
+  attached_deposit:   u128 LE, 16 bytes
+  block_height / block_timestamp / block_index / epoch_height / storage_usage:
+                      u64 LE, 8 bytes
+  random_seed:        32 bytes
+  account_balance:    u128 LE, 16 bytes
+```
 
-Encoded length is `1 + 4+pred_len + 4+sender_len + 16 + 8 + 8`, at most 169
-bytes (`vm_types::READ_CONTEXT_BORSH_MAX_LEN`); no trailing padding. The host
-adapter encodes via `ReadContextV1::encode_borsh`, requires `out_len >= encoded
-len` (else `BadSyscallArgument` 501), writes the bytes and returns the byte
-count as the single result slot. Account ids are validated per NEAR rules
-(length 2..=64, `a-z0-9._-`, first/last alphanumeric).
+Encoded length is `encoded_len(mask)`; at most 313 bytes
+(`vm_types::READ_CONTEXT_BORSH_MAX_LEN`), no trailing padding. A selected
+account field with an empty account id is `ContextFault` (600); undersized
+output is 501; all-or-nothing: a failed encode writes nothing. Account ids are
+validated per NEAR rules (length 2..=64, `a-z0-9._-`, first/last alphanumeric).
+See `docs/design/syscalls-v1.md` §4.2.
 
 ---
 
@@ -802,13 +874,13 @@ Kept statements (`rattle: compiler/mir/src/body.rt`):
 |---|---|
 | `Assign(L, rvalue)` | `<rvalue instruction(s) producing 1 slot>` ; `SET_LOCAL L` |
 | `Store(Place, Operand)` | push Operand (`GET_LOCAL`/`PUSH_CONST`) ; `STORE place_enc` |
-| `Cond(test, then, else)` | push test ; `JUMP_IF_ZERO L_else` ; then ; `JUMP L_end` ; `LABEL L_else` ; else ; `LABEL L_end` |
+| `Cond(test, then, else)` | push test ; `JUMP_IF_ZERO L_else` ; then ; `JUMP L_end` ; else ; `L_end` (raw offsets, no `LABEL` emission) |
 | `Switch(test, arms, otherwise)` | push test ; `SWITCH` with arm targets and `otherwise_target` ; arm bodies each followed by `JUMP L_end` ; otherwise body ; `L_end` (see §8.2) |
 | `Block(body)` | body inline; `Exit` targeting it jumps to offset just after body |
 | `Loop(body)` | `L_loop:` body ; `JUMP L_loop` (normal fallthrough repeats, per `frame.rt` `finish_body`) |
 | `Exit(depth)` | resolve target scope among enclosing `Block`/`Loop` (innermost = 0, skipping `WithStorage` scopes per `frame.rt` `exit_target`); emit `FREE_STORAGE` for each `WithStorage` body left; then `EXIT target` where target is end-of-block or loop header |
 | `Return(Operand)` | push Operand ; `RETURN` |
-| `Label(id)` | `LABEL id` (no-op marker; optional) |
+| `Label(id)` | no instruction emitted: `Label(id)` only records a label point; branch targets resolve to raw byte offsets to avoid 7-cycle `LABEL` no-ops |
 | `Abort(kind)` | `ABORT kind_u8` |
 | `WithStorage(Local, Ty, body)` | `ALLOC_STORAGE ty_idx, local` ; body ; `FREE_STORAGE` (plus frees before any `Exit` leaving the body; §8.4) |
 | `Call(Local dst, Function(fn, args), operands)` | push each argument operand in order ; `CALL fn_index` ; `SET_LOCAL dst` |
@@ -821,8 +893,8 @@ Kept rvalues (`rattle: compiler/mir/src/rvalue.rt`):
 | `Operand(Copy(L))` | `GET_LOCAL L` |
 | `Operand(Constant(ty, bits))` | `PUSH_CONST k` (pool entry with `ty` + canonical `bits`) |
 | `Operand(WideConstant(..))` | rejected (128-bit ints not in v1) |
-| `Unary(op, ty, a)` | push `a` ; `UNARY_*` with `ty` as `ArithType` (+ `mode` for `Abs`) |
-| `Binary(op, ty, a, b)` | push `a` ; push `b` ; `BINARY_*` with `ty` as `ArithType`, `mode` (0 if op has none) |
+| `Unary(op, ty, a)` | push `a` ; `UNARY_*` with `ty` as `ArithType` and the uniform `mode` byte (0 for `Neg`/`Not`/bit queries; `m.arith_mode()` for `Abs`) |
+| `Binary(op, ty, a, b)` | push `a` ; push `b` ; `BINARY_*` with `ty` as `ArithType` / `PTR_EQ`/`PTR_NE`, `mode` (0 if op has none) |
 | `MulAdd` | rejected (float-only) |
 | `Cast(from, to, a)` | push `a` ; `CAST from_ty_index, to_ty_index` |
 | `TruncatingCast(from, to, a)` | push `a` ; `TRUNCATING_CAST` |
@@ -834,232 +906,5 @@ Kept rvalues (`rattle: compiler/mir/src/rvalue.rt`):
 | `VariantOf(operand)` | push `operand` ; `VARIANT_OF operand_ty_index` |
 | `Load(place)` | `LOAD place_enc` |
 | `AddressOf(place)` | `ADDRESS_OF place_enc` |
-| `VariantAt(place)` | `VARIANT_AT place_enc` |
-| `SizeOf(ty)` | `SIZE_OF ty_index` |
-| `AlignOf(ty)` | `ALIGN_OF ty_index` |
-| `SizeFrom` / `AlignFrom` | rejected (generic terms; specialization must remove them) |
-| `ConstValue(TermIndex)` | resolved concrete term value → `PUSH_CONST k` (pool entry) |
-| `IsSame` | rejected |
-| `FunctionPointer` / `CFunctionPointer` / `TablePointer` / `ThreadLocalPointer` | rejected |
-| `StaticPointer(ItemId)` | `PUSH_STATIC static_index` (lowerer maps ItemId → STATICS entry) |
-| `Intrinsic(..)` | all rejected except `report` note: lowerer-owned; `SYSCALL EMIT_LOG` is the only host observation channel (see `mir-subset-v1.md`) |
 
-Rejected statements: `Vector`, `Bulk`, `ReadConstant`, `WithWitness`; rejected
-callee refs: `Method`, `Indirect`, `IndirectC`; rejected generic args:
-`GenericArg::{FromTable, TablePart}`; rejected types: floats, 128-bit ints,
-vectors, pointers/`usize` casts (casts are `Int`-only; `Cast` on bool/pointer
-rejected in v1). Bool bitwise/comparison forms (`bool_binary` in
-`operators.rt`) are rejected because 0x04xx is integer-only per CONVENTIONS §5
-(judgment call recorded here).
-
-`place_enc` is built directly from `Place { pointer, ty, projections }`:
-`pointer` → `OperandRef`; `ty` → TYPES index; each `Projection::Field(v,f)` →
-tag `0` + `v,f`; `Element(operand)` → tag `1` + `OperandRef(operand)`;
-`Further(operand)` → tag `2` + `OperandRef`; `Unaligned` → tag `3`. Note the
-lowerer does **not** pre-fold field offsets: the interpreter resolves them from
-`TYPES` (single source of truth for layout).
-
----
-
-## 8. Lowering patterns
-
-### 8.1 `Cond`
-
-```text
-  <push test>            # GET_LOCAL / PUSH_CONST
-  JUMP_IF_ZERO L_else
-  <then body>
-  JUMP L_end
-L_else:
-  <else body>
-L_end:
-```
-
-### 8.2 `Switch`
-
-MIR: `Switch(test, [Arm{keys, body}...], otherwise)` — first arm whose key list
-contains the integer's bits, else `otherwise`. Lowering:
-
-```text
-  <push test>
-  SWITCH
-    n_arms = A
-    arm[0]: keys = arm0.keys (each u64 canonical), target = L_arm0
-    arm[1]: keys = arm1.keys, target = L_arm1
-    ...
-    otherwise_target = L_otherwise
-L_arm0: <arm0 body> ; JUMP L_end
-L_arm1: <arm1 body> ; JUMP L_end
-...
-L_otherwise: <otherwise body> ; (falls through to L_end)
-L_end:
-```
-
-To compute targets, the lowerer emits the `SWITCH` instruction first with
-placeholder targets, lowers arm/otherwise bodies as instruction streams, then
-fills in each `target` with `current_instruction_start_offset` at the start of
-the corresponding body, `L_end` with the offset after the last body, and
-`otherwise_target` with the start of the otherwise body. `SWITCH` encoding
-length is `2 + 2 + sum(n_keys_i * 8 + 6) + 4` bytes; bodies follow immediately.
-Because arms are checked in table order, overlapping key sets keep MIR's "first
-arm" semantics. Example with 2 arms of 1 key each: `SWITCH` operands = 2 (arms)
-+ (2+8+4)×2 + 4 (otherwise) = 34 bytes; if `SWITCH` starts at function offset
-`S`, arm0 body starts at `S + 2 + 34 = S + 36`.
-
-### 8.3 `Block`, `Loop`, `Exit`, `Label`
-
-Per `rattle: compiler/interpreter/src/denotation/frame.rt`:
-
-- `Block` executes its body once; normal fallthrough continues after the block.
-  Lowering: body inline; the "end of block" target is the offset after the
-  body (optionally anchored with `LABEL`).
-- `Loop` re-enters its body whenever the body finishes normally
-  (`finish_body`: innermost `ScopeKind::Loop` pops and begins the loop again),
-  so lowering is `L_loop: <body> ; JUMP L_loop`; the loop is exited only by
-  `Exit`/`Return`/trap.
-- `Exit(depth)` picks the `depth`-th enclosing scope that is a `Block` or
-  `Loop`, counting `0` = innermost, skipping `WithStorage`/witness scopes
-  (`exit_target`). Target:
-  - `Block`: offset after that block's body (continue after the block);
-  - `Loop`: that loop's header offset (re-begin the loop body).
-  Any `WithStorage` bodies left between the exit point and the target have their
-  storage freed first (see §8.4), then `EXIT target`.
-- `Label(id)`: no-op `LABEL` instruction at the label point (optional; branch
-  targets are raw offsets and need not be `LABEL`s).
-
-### 8.4 `WithStorage`
-
-`WithStorage(Local, Ty, body)` allocates fresh "stack" memory for the body and
-binds the local to its pointer; the block's lifetime is the body, freed however
-the body is left (`frame.rt`: "Its storage is freed however it is left").
-
-```text
-  ALLOC_STORAGE ty_index, local   # local becomes pointer to fresh zeroed block
-  <body>
-  FREE_STORAGE
-```
-
-Leaving the body other than by fallthrough:
-
-- `Exit(depth)` whose path crosses this body: lowerer emits `FREE_STORAGE`
-  (once per crossed `WithStorage` body, innermost first) immediately before the
-  `EXIT target` instruction. Because targets are byte offsets, the extra free
-  instructions are emitted before the branch and do not change already-computed
-  targets except as recomputed by the fixpoint/patch pass.
-- `Return`/`Abort`/trap/out-of-gas: the frame is torn down; the interpreter
-  restores the heap arena to the frame's `heap_mark`, freeing all remaining
-  blocks of the frame. No explicit free needed.
-- Normal fallthrough of the body executes `FREE_STORAGE`.
-
-Nested `WithStorage` bodies nest `ALLOC_STORAGE`/`FREE_STORAGE` LIFO;
-`max_storage_depth` in `FUNCTIONS` is an upper bound on simultaneous blocks on
-any path.
-
-### 8.5 `Assign`, `Store`, `Call`, `Return`
-
-- `Assign(L, Binary(Add, U64, Copy(a), Copy(b)))` →
-  `GET_LOCAL a; GET_LOCAL b; BINARY_ADD 3,0; SET_LOCAL L`.
-  Stack peak = 2; `max_stack` computed by reachable control-flow depth propagation.
-- `Store(place, Operand)` → push operand, then `STORE place_enc` (stack peak 1
-  during the store; place evaluation uses inline operands only).
-- `Call(dst, fn, [a, b])` → `GET_LOCAL a; GET_LOCAL b; CALL fn_idx; SET_LOCAL
-  dst` (stack effect of `CALL` pops callee's `param_count`, pushes 1).
-- `Return(operand)` → push operand; `RETURN`.
-
----
-
-## 9. Worked example
-
-MIR (conceptual): `fn add(a: u64, b: u64) -> u64 { return a + b; }`, lowered
-from `Assign(tmp, Binary(Add, U64, Copy(a), Copy(b)))` + `Return(Copy(tmp))` or
-directly `Return(Binary)` inlined as:
-
-```text
-GET_LOCAL 0            ; 6 bytes: 00 02 00 00 00 00
-GET_LOCAL 1            ; 6 bytes: 00 02 01 00 00 00
-BINARY_ADD ty=U64(3), mode=Strict(0) ; 4 bytes: 10 04 03 00
-RETURN                 ; 2 bytes: 00 00
-```
-
-Total `code_len = 18` bytes. `FUNCTIONS` entry: `param_count = 2`,
-`local_count = 2`, locals `(offset 0, size 8, ty=U64)`, `(offset 8, size 8,
-ty=U64)`, `local_bytes = 16`, `temp_bytes = 0`, `max_stack = 2`,
-`max_storage_depth = 0`, `return_ty = 0`. `TYPES`: entry 0 = `Int`, flags
-`signed=0`, size 8, align 8. `CONSTS`: empty. `STATICS`: empty. `SUBSET`: flags
-0, pointer_bits 32, page_size 65536, reserved 0. `CODE`: the 18 bytes above.
-
----
-
-## 10. Reserved / future
-
-- `0x0900..0x09FF`: `Bulk` (copy/fill/compare bytes), `Vector` (SIMD), and
-  coroutine instructions; unassigned/invalid in v1. `SUBSET` flags for
-  bulk/vectors/coroutines/threads/atomics/floats/int128/mapping/system-call
-  intrinsics are all defined (bits) but must be 0 in v1.
-- No `Method`/`Indirect`/`IndirectC` calls, no function pointers, no witness
-  tables/generics at runtime, no precompiles, no cross-contract calls, no
-  promises/async in v1.
-- LEB128 is not used in v1; if introduced later, unsigned LEB128 must be
-  canonical (minimal length, at most 5 bytes for `u32`, value fits).
-
----
-
-## 11. Error codes used (see `vm-spec/src/error.rs`)
-
-- Validation (`1xx`): `BadMagic` 101, `UnsupportedBytecodeVersion` 102,
-  `BadProfile` 103, `BadSectionDirectory` 104, `MissingSection` 105,
-  `DuplicateSection` 106, `BadOpcode` 107, `SubsetViolation` 108, `BadLayout`
-  109, `BadFunctionTable` 110, `BadConstPool` 111, `BadBranchTarget` 112,
-  `BadManifest` 113, `UnsupportedAbi` 114, `BadStaticTable` 115, `BadCode` 116,
-  `MalformedContainer` 100.
-- Traps (`2xx`): `StackOverflow` 200, `HeapOverflow` 201, `TypeOverflow` 202,
-  `TableOverflow` 203, `UserAbort` 204, `Unreachable` 205, `DivisionByZero`
-  206, `Overflow` 207, `ShiftOutOfRange` 208, `InvalidOperand` 209,
-  `MissingReturn` 210.
-- Memory (`3xx`): `OutOfRegion` 300, `UnalignedAccess` 301, `BadAddress` 302,
-  `OutOfBounds` 303, `AccessViolation` 304.
-- Gas (`4xx`): `OutOfGas` 400, `GasScheduleMismatch` 401, `GasOverflow` 402.
-- Syscall (`5xx`): `IllegalSyscall` 500, `BadSyscallArgument` 501,
-  `HostError` 502.
-- Host/runtime (`6xx`): `ContextFault` 600, `StorageFault` 601,
-  `InternalError` 602, `UnsupportedHostOperation` 603.
-
-One trap terminates the contract call and the host reverts state atomically
-(CONVENTIONS §3); out-of-gas is `OutOfGas` 400.
-
----
-
-## 12. Deploy validation checklist (`vm-validate`)
-1. `header.len` ≥ 28, magic/version/abi/profile/flags (`parse_header`).
-2. Directory canonical (`parse_directory`); mandatory tags 1..=6 present once;
-   `MANIFEST` at most once and last; unknown tags rejected.
-3. Section sizes within `ResourceLimits` (`max_bytecode_bytes`, `max_types`,
-   `max_functions`, `max_constants`, `max_statics`, `max_locals_per_function`,
-   `max_stack_slots_per_frame`, `max_storage_depth_per_frame`).
-4. `SUBSET` exactly the v1 profile (`SubsetInfoV1::validate`).
-5. `TYPES`: valid kinds/flags/sizes/alignments/offsets/fields/tags/discriminants
-   (`BadLayout`), no overflow in `size * count`.
-6. `CONSTS`: scalar types, canonical values (`BadConstPool`).
-7. `STATICS`: canonical alignment/packing, bounds (`BadStaticTable`).
-8. `FUNCTIONS`: header/local invariants, code slices contiguous, `return_ty`
-   valid, `temp_bytes` covers aggregate producers, `max_stack` bounds reachable
-   control-flow depth propagation (`BadFunctionTable`).
-9. `CODE`: full decode of every slice; assigned opcodes; operand tags/indices
-   valid; TYPES references valid; reachable stack **depths** and joins checked;
-   reachable branch/switch/exit targets are instruction boundaries within the
-   slice; every function ends with a terminator (`BadOpcode`/`BadCode`/
-   `BadBranchTarget`). **Pending:** typed-stack consistency at returns, local
-   stores, calls and joins; WithStorage LIFO/balance; unreachable target checks.
-   Acceptance does not establish canonical typed slots for arbitrary bytecode.
-10. `MANIFEST` (if present): `ContractDeployManifestV1::decode_valid`;
-    `entry_points` strictly increasing, unique and < `function_count`.
-    Deploy tooling must separately compute
-    `blake3(vm_validate::canonical_hash_bytes(bytecode))` and check equality
-    with `bytecode_hash` via `validate_manifest_for_program`; `validate()`
-    does not hash.
-11. Record the result and `proof_status` honestly (`Unproven` default; v1 can
-    at most claim `VerifiedSource` with attestation).
-
-Beyond the static checks the interpreter still enforces dynamic checks: gas
-(`OutOfGas`), stack/heap limits, memory region/permission/alignment, arithmetic
-strict-mode faults, syscall statuses.
+[Showing lines 1-907 of 1149 (50.0KB limit). Use offset=908 to continue.]

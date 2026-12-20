@@ -124,12 +124,15 @@ pub enum ErrorCode {
     GasOverflow = 402,
 
     // ---- 5xx: syscall faults ------------------------------------------------
-    /// Syscall ID is 0, unassigned in 1..=6, or >= 64 (reserved).
+    /// Syscall ID is 0, unassigned in 1..=7, or >= 64 (reserved).
     IllegalSyscall = 500,
     /// Bad syscall pointer/length argument, or output buffer too small.
     BadSyscallArgument = 501,
     /// Host returned an error; status passed through in the 5xx/6xx range.
     HostError = 502,
+    /// A mutating syscall (`STORAGE_WRITE`, `STORAGE_REMOVE`) was attempted in
+    /// view mode, where the host provides no mutable context.
+    ReadOnlyMode = 503,
 
     // ---- 6xx: host / runtime ------------------------------------------------
     /// Host context unavailable or could not be encoded (e.g. `READ_CONTEXT`).
@@ -144,7 +147,7 @@ pub enum ErrorCode {
 
 /// Every assigned [`ErrorCode`], in ascending numeric order. Useful for
 /// exhaustive validation tests and tables.
-pub const ALL_ERROR_CODES: [ErrorCode; 44] = [
+pub const ALL_ERROR_CODES: [ErrorCode; 45] = [
     ErrorCode::Ok,
     ErrorCode::MalformedContainer,
     ErrorCode::BadMagic,
@@ -185,6 +188,7 @@ pub const ALL_ERROR_CODES: [ErrorCode; 44] = [
     ErrorCode::IllegalSyscall,
     ErrorCode::BadSyscallArgument,
     ErrorCode::HostError,
+    ErrorCode::ReadOnlyMode,
     ErrorCode::ContextFault,
     ErrorCode::StorageFault,
     ErrorCode::InternalError,
@@ -240,6 +244,7 @@ impl ErrorCode {
             500 => Some(ErrorCode::IllegalSyscall),
             501 => Some(ErrorCode::BadSyscallArgument),
             502 => Some(ErrorCode::HostError),
+            503 => Some(ErrorCode::ReadOnlyMode),
             600 => Some(ErrorCode::ContextFault),
             601 => Some(ErrorCode::StorageFault),
             602 => Some(ErrorCode::InternalError),
@@ -291,6 +296,7 @@ impl ErrorCode {
             ErrorCode::IllegalSyscall => "IllegalSyscall",
             ErrorCode::BadSyscallArgument => "BadSyscallArgument",
             ErrorCode::HostError => "HostError",
+            ErrorCode::ReadOnlyMode => "ReadOnlyMode",
             ErrorCode::ContextFault => "ContextFault",
             ErrorCode::StorageFault => "StorageFault",
             ErrorCode::InternalError => "InternalError",
@@ -370,7 +376,7 @@ mod tests {
 
     #[test]
     fn unassigned_codes_are_none() {
-        for code in [1u32, 99, 117, 211, 305, 403, 503, 604, 1000, u32::MAX] {
+        for code in [1u32, 99, 117, 211, 305, 403, 504, 604, 1000, u32::MAX] {
             assert_eq!(ErrorCode::from_u32(code), None);
         }
     }

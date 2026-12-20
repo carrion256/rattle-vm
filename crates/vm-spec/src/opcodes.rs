@@ -104,10 +104,12 @@ impl ProjectionTag {
     }
 }
 
-/// Integer type descriptor used by 0x04xx arithmetic/logic opcodes (`ty: u8`).
+/// Type descriptor used by 0x04xx arithmetic/logic opcodes (`ty: u8`).
 ///
 /// Canonical slot values are the low `width_bits()` bits, zero-extended to 64
-/// bits (see `vm_types::Value`).
+/// bits (see `vm_types::Value`). `Bool` (8) is accepted only by the boolean
+/// forms documented in §5.5 (NOT, bitwise and/or/xor/nand, Eq/Ne) and by
+/// widening casts to integers; its operand slots must be canonical {0, 1}.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArithType {
@@ -119,6 +121,7 @@ pub enum ArithType {
     I16 = 5,
     I32 = 6,
     I64 = 7,
+    Bool = 8,
 }
 
 impl ArithType {
@@ -136,12 +139,14 @@ impl ArithType {
             5 => Some(ArithType::I16),
             6 => Some(ArithType::I32),
             7 => Some(ArithType::I64),
+            8 => Some(ArithType::Bool),
             _ => None,
         }
     }
 
     pub const fn width_bits(self) -> u32 {
         match self {
+            ArithType::Bool => 1,
             ArithType::U8 | ArithType::I8 => 8,
             ArithType::U16 | ArithType::I16 => 16,
             ArithType::U32 | ArithType::I32 => 32,
@@ -229,7 +234,6 @@ impl AbortKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Opcode {
     // ---- 0x00xx: control ----------------------------------------------------
-
     /// `RETURN` — encode: no operands. Stack: pops 1 (return value), returns.
     /// The popped slot is the function's result; an aggregate result is a
     /// pointer whose bytes `CALL` copies before popping the callee frame.
@@ -271,7 +275,6 @@ pub enum Opcode {
     Unreachable = 0x0007,
 
     // ---- 0x01xx: stack / const / exchange -----------------------------------
-
     /// `PUSH_CONST` — encode: `const_index: u32`. Stack: 0->1. Pushes the
     /// constant-pool entry's 64-bit slot value.
     PushConst = 0x0100,
@@ -293,7 +296,6 @@ pub enum Opcode {
     Swap = 0x0104,
 
     // ---- 0x02xx: locals -----------------------------------------------------
-
     /// `GET_LOCAL` — encode: `local: u32`. Stack: 0->1. Scalar/Unit local: pushes
     /// its 8-byte slot word. Aggregate local: pushes the address (`u32`
     /// zero-extended) of its frame storage.
@@ -306,7 +308,6 @@ pub enum Opcode {
     SetLocal = 0x0201,
 
     // ---- 0x03xx: memory -----------------------------------------------------
-
     /// `LOAD` — encode: `PlaceEnc`. Stack: 0->1. Computes the place
     /// (address, final type, unaligned flag) and reads it: scalar -> value
     /// slot; aggregate -> copies `size` bytes into the frame temp block and
@@ -328,17 +329,17 @@ pub enum Opcode {
     /// `tag_size` bytes (LE) and pushes it zero-extended to 64 bits.
     VariantAt = 0x0303,
 
-    /// `ALLOC_STORAGE` — encode: `ty: u32, local: u32`. Stack: 0->0. Lowers
-    /// MIR `WithStorage(Local, Ty, body)`: allocates `TYPES[ty].size` bytes
-    /// (aligned to `TYPES[ty].align`, zero-filled) from the heap arena, saves
-    /// the previous arena mark on the frame's storage stack, and stores the
-    /// block address as a slot into `local`. Traps `HeapOverflow` on
-    /// exhaustion.
+    /// `ALLOC_STORAGE` — encode: `ty: u32, local: u32` (`local` must be a Ref
+    /// local). Stack: 0->0. Lowers MIR `WithStorage(Local, Ty, body)`:
+    /// allocates `TYPES[ty].size` bytes (aligned to `TYPES[ty].align`,
+    /// zero-filled) from the dedicated LIFO `StorageStack`, saves the previous
+    /// arena mark on the frame's storage stack, and stores the block address
+    /// into `local`. Traps `HeapOverflow` on exhaustion.
     AllocStorage = 0x0304,
 
     /// `FREE_STORAGE` — encode: no operands. Stack: 0->0. Releases the most
-    /// recent `ALLOC_STORAGE` block (restores the saved arena mark). Emitted
-    /// at the end of a `WithStorage` body and before any `Exit` that leaves it.
+    /// recent `ALLOC_STORAGE` block (restores the saved arena mark). Underflow
+    /// traps `InvalidOperand` (209) until static LIFO validation lands.
     FreeStorage = 0x0305,
 
     // ---- 0x04xx: integer arithmetic / logic ---------------------------------
@@ -347,35 +348,36 @@ pub enum Opcode {
     // from the value stack and pushes one canonical slot. `mode: ArithMode` is
     // present on BINARY_* uniformly and on UNARY_ABS; where the MIR operator
     // has no Mode the byte must be 0 (Strict) and is ignored.
-
-    /// `UNARY_NEG` — encode: `ty: u8`. Stack: 1->1. Strict negation (`Neg` has
-    /// no Mode in MIR; overflow traps `Overflow`).
+    /// `UNARY_NEG` — encode: `ty: u8, mode: u8`. Stack: 1->1. Signed types
+    /// per `Neg(Mode)`; strict overflow traps `Overflow`.
     UnaryNeg = 0x0400,
 
-    /// `UNARY_NOT` — encode: `ty: u8`. Stack: 1->1. Bitwise not within width
-    /// (wrapping). (MIR `UnaryOp::Not`.)
+    /// `UNARY_NOT` — encode: `ty: u8, mode: u8` (mode must be 0). Stack: 1->1.
+    /// Bitwise not within an integer width; `ty = Bool` returns 1-x.
     UnaryNot = 0x0401,
 
     /// `UNARY_ABS` — encode: `ty: u8, mode: u8`. Stack: 1->1. Signed types
     /// only; `mode` 0..=2. Strict traps `Overflow` on `MIN`.
     UnaryAbs = 0x0402,
 
-    /// `UNARY_LEADING_ZEROS` — encode: `ty: u8`. Stack: 1->1. Count over the
-    /// type's width; result masked to width.
+    /// `UNARY_LEADING_ZEROS` — encode: `ty: u8, mode: u8` (mode must be 0).
+    /// Stack: 1->1. Count over the type's width; zero -> width.
     UnaryLeadingZeros = 0x0403,
 
-    /// `UNARY_TRAILING_ZEROS` — encode: `ty: u8`. Stack: 1->1.
+    /// `UNARY_TRAILING_ZEROS` — encode: `ty: u8, mode: u8` (mode must be 0).
+    /// Stack: 1->1. Zero -> width.
     UnaryTrailingZeros = 0x0404,
 
-    /// `UNARY_COUNT_ONES` — encode: `ty: u8`. Stack: 1->1.
+    /// `UNARY_COUNT_ONES` — encode: `ty: u8, mode: u8` (mode must be 0).
+    /// Stack: 1->1.
     UnaryCountOnes = 0x0405,
 
-    /// `UNARY_SWAP_BYTES` — encode: `ty: u8`. Stack: 1->1. Byte swap within
-    /// the type's width (wrapping).
+    /// `UNARY_SWAP_BYTES` — encode: `ty: u8, mode: u8` (mode must be 0).
+    /// Stack: 1->1. Byte swap within the type's width (wrapping).
     UnarySwapBytes = 0x0406,
 
-    /// `UNARY_REVERSE_BITS` — encode: `ty: u8`. Stack: 1->1. Bit reversal
-    /// within the type's width (wrapping).
+    /// `UNARY_REVERSE_BITS` — encode: `ty: u8, mode: u8` (mode must be 0).
+    /// Stack: 1->1. Bit reversal within the type's width (wrapping).
     UnaryReverseBits = 0x0407,
 
     /// `BINARY_ADD` — encode: `ty: u8, mode: u8`. Stack: pops 2 (left then
@@ -464,10 +466,18 @@ pub enum Opcode {
     /// `three_way`.
     BinaryThreeWay = 0x0428,
 
-    // ---- 0x05xx: casts ------------------------------------------------------
+    /// `PTR_EQ` — encode: no operands. Stack: 2->1. Compares two Ref slots
+    /// (canonical u32 addresses) as raw 64-bit words; pushes bool 0/1.
+    PtrEq = 0x0429,
 
-    /// `CAST` — encode: `from_ty: u32, to_ty: u32` (indices into `TYPES`, both
-    /// Int). Stack: 1->1. Strict integer cast; out-of-range traps `Overflow`.
+    /// `PTR_NE` — encode: no operands. Stack: 2->1. Inequality of two Ref
+    /// slots, pushes bool 0/1.
+    PtrNe = 0x042A,
+
+    // ---- 0x05xx: casts ------------------------------------------------------
+    /// `CAST` — encode: `from_ty: u32, to_ty: u32` (indices into `TYPES`:
+    /// Int->Int, or Bool->Int widening). Stack: 1->1. Strict cast; out-of-range
+    /// traps `Overflow`.
     Cast = 0x0500,
 
     /// `TRUNCATING_CAST` — encode: `from_ty: u32, to_ty: u32`. Stack: 1->1.
@@ -479,11 +489,11 @@ pub enum Opcode {
     SaturatingCast = 0x0502,
 
     /// `BIT_CAST` — encode: `from_ty: u32, to_ty: u32`. Stack: 1->1. Same-size
-    /// integer reinterpretation (validator requires equal size).
+    /// reinterpretation: Int->Int, or Ref->Ref (a u32 address no-op, preserving
+    /// provenance blindness). Validator requires equal size.
     BitCast = 0x0503,
 
     // ---- 0x06xx: aggregates / type layout -----------------------------------
-
     /// `CONSTRUCT` — encode: `ty: u32, variant: u32`. Stack: pops
     /// `field_count` (from `TYPES[ty]` for `variant`; record requires
     /// `variant == 0`), pushes 1 (temp block address). Zero-fills a temp block
@@ -508,22 +518,20 @@ pub enum Opcode {
     AlignOf = 0x0604,
 
     // ---- 0x07xx: calls ------------------------------------------------------
-
     /// `CALL` — encode: `fn_index: u32`. Stack: pops `param_count` (from the
     /// callee's `FUNCTIONS` metadata), pushes 1 (return value). Direct MIR
     /// `FunctionRef::Function` only; no generic arguments in v1.
     Call = 0x0700,
 
     // ---- 0x08xx: host / syscall ---------------------------------------------
-
-    /// `SYSCALL` — encode: `syscall_id: u16` (valid IDs 1..=6). Stack: pops
+    /// `SYSCALL` — encode: `syscall_id: u16` (valid IDs 1..=7). Stack: pops
     /// `arity(id)` argument slots, pushes 1 result slot on success; non-zero
     /// host status traps with the `5xx`/`6xx` code.
     Syscall = 0x0800,
 }
 
 /// Every assigned opcode, ascending. Useful for exhaustive tests/tables.
-pub const ALL_OPCODES: [Opcode; 65] = [
+pub const ALL_OPCODES: [Opcode; 67] = [
     Opcode::Return,
     Opcode::Jump,
     Opcode::JumpIfZero,
@@ -578,6 +586,8 @@ pub const ALL_OPCODES: [Opcode; 65] = [
     Opcode::BinaryGt,
     Opcode::BinaryGe,
     Opcode::BinaryThreeWay,
+    Opcode::PtrEq,
+    Opcode::PtrNe,
     Opcode::Cast,
     Opcode::TruncatingCast,
     Opcode::SaturatingCast,
@@ -659,6 +669,8 @@ impl Opcode {
             0x0426 => Some(Opcode::BinaryGt),
             0x0427 => Some(Opcode::BinaryGe),
             0x0428 => Some(Opcode::BinaryThreeWay),
+            0x0429 => Some(Opcode::PtrEq),
+            0x042A => Some(Opcode::PtrNe),
             0x0500 => Some(Opcode::Cast),
             0x0501 => Some(Opcode::TruncatingCast),
             0x0502 => Some(Opcode::SaturatingCast),
@@ -691,6 +703,8 @@ mod tests {
         assert_eq!(Opcode::Unreachable.to_u16(), 0x0007);
         assert_eq!(Opcode::Syscall.to_u16(), 0x0800);
         assert_eq!(Opcode::BinaryThreeWay.to_u16(), 0x0428);
+        assert_eq!(Opcode::PtrEq.to_u16(), 0x0429);
+        assert_eq!(Opcode::PtrNe.to_u16(), 0x042A);
         assert_eq!(Opcode::BinaryThreeWay.group(), 0x04);
         assert_eq!(Opcode::Syscall.group(), 0x08);
     }
@@ -712,22 +726,8 @@ mod tests {
     #[test]
     fn unassigned_and_reserved_numbers_are_none() {
         for n in [
-            0x0008u16,
-            0x00FF,
-            0x0105,
-            0x0202,
-            0x0306,
-            0x0408,
-            0x040F,
-            0x0429,
-            0x0504,
-            0x0605,
-            0x0701,
-            0x0801,
-            0x0900,
-            0x09FF,
-            0x0A00,
-            0xFFFF,
+            0x0008u16, 0x00FF, 0x0105, 0x0202, 0x0306, 0x0408, 0x040F, 0x042B, 0x0504, 0x0605,
+            0x0701, 0x0801, 0x0900, 0x09FF, 0x0A00, 0xFFFF,
         ] {
             assert_eq!(Opcode::from_u16(n), None);
         }
@@ -744,11 +744,13 @@ mod tests {
             (5, ArithType::I16),
             (6, ArithType::I32),
             (7, ArithType::I64),
+            (8, ArithType::Bool),
         ] {
             assert_eq!(ArithType::from_u8(code), Some(ty));
             assert_eq!(ty.as_u8(), code);
         }
-        assert_eq!(ArithType::from_u8(8), None);
+        assert_eq!(ArithType::from_u8(9), None);
+        assert_eq!(ArithType::Bool.width_bits(), 1);
         assert_eq!(ArithType::U32.width_bits(), 32);
         assert_eq!(ArithType::I64.width_bits(), 64);
         assert!(ArithType::I16.is_signed());

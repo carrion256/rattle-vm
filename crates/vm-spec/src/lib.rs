@@ -1,6 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 #![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
 
 //! Canonical specification for **rattle-vm v1** — the single contract profile
@@ -39,10 +42,10 @@ pub mod manifest;
 pub mod opcodes;
 pub mod syscalls;
 
-pub use crate::error::{ErrorCode, STATUS_OK};
 pub use crate::bytecode::{BytecodeVersion, SectionTag};
+pub use crate::error::{ErrorCode, STATUS_OK};
 pub use crate::limits::ResourceLimits;
-pub use crate::manifest::{ContractDeployManifestV1, ProofStatus};
+pub use crate::manifest::{AxiomProfile, ContractDeployManifestV1, ProofStatus};
 
 /// The single contract profile implemented by this repository (CONVENTIONS §2).
 pub const PROFILE_ID_V1: &str = "rattle-vm-v1";
@@ -78,8 +81,7 @@ pub const WASM_PAGE_BYTES_V1: u64 = 65_536;
 pub const PAGE_SIZE_BYTES: u64 = LOGICAL_PAGE_BYTES_V1;
 
 /// Number of wasm pages at the NEAR max memory (128 MiB / 64 KiB = 2048).
-pub const MAX_MEMORY_PAGES_V1: u64 =
-    crate::limits::NEAR_MAX_MEMORY_BYTES_V1 / WASM_PAGE_BYTES_V1;
+pub const MAX_MEMORY_PAGES_V1: u64 = crate::limits::NEAR_MAX_MEMORY_BYTES_V1 / WASM_PAGE_BYTES_V1;
 
 #[cfg(test)]
 mod tests {
