@@ -119,8 +119,11 @@ pub enum VmError { Trap(ErrorCode), Memory(ErrorCode), Gas(ErrorCode),
   - scalar/Unit (`TypeKind::{Unit,Bool,Int,Ref}`): push `locals[i]`;
   - aggregate (`Record`, `Enum`, `Array`): push `frame_base + local.offset`
     (`u32` zero-extended) — the aggregate's storage in the Stack region.
-  `SET_LOCAL i`: pops one slot; scalar writes `locals[i] = slot` (the whole slot
-  word); aggregate treats the popped slot as a source pointer (must fit `u32`,
+  `SET_LOCAL i`: pops one slot; scalar validates the canonical slot range
+  for the local type (`Unit` 0, `Bool` 0/1, `Int` in its low N bits, `Ref`
+  zero-extended u32; out of range traps `InvalidOperand` 209) and writes
+  `locals[i] = slot`; aggregate treats the popped slot as a source pointer
+  (must fit `u32`,
   else `BadAddress` 302), validates both ranges, charges their combined
   read/write overlay, marks warmth/dirty state, then reads `TYPES[local.ty].size`
   bytes (must be in one readable region and in bounds, else `3xx`) through a temporary copy and
@@ -407,9 +410,10 @@ Halt conditions (`Interpreter::run`):
 
 Assumptions recorded for the implemented arithmetic (bytecode-v1 §6.4):
 `UNARY_NEG` on unsigned types is strict mathematical negation (only `0` fits;
-nonzero traps `Overflow`); `Saturating` mode on shifts/rotates behaves like
-`Wrapping` (reduced shift amount); `Min`/`Max` ignore the mode byte (validator
-requires 0).
+nonzero traps `Overflow`). `Saturating` on `Shl`/`Shr` is rejected at the
+gate, validator and runtime decoder (`OperatorModeNotAllowed` /
+`BadOpcode` 107); operators without a MIR `Mode` require mode byte 0
+(`Strict`) at all three layers.
 
 ## 11. Kani scope
 

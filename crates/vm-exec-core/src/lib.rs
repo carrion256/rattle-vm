@@ -362,6 +362,21 @@ fn scalar_size(meta: &TypeInfo) -> Result<u32, ErrorCode> {
     }
 }
 
+/// Canonical scalar slot per vm_types::Value: Unit 0, Bool 0/1, Int in the
+/// low 8*size bits, Ref zero-extended u32.
+fn is_canonical_scalar(meta: &TypeInfo, value: Word) -> bool {
+    match meta.kind {
+        TypeKind::Unit => value == 0,
+        TypeKind::Bool => value <= 1,
+        TypeKind::Int => {
+            let bits = meta.size * 8;
+            bits >= 64 || value < (1u64 << bits)
+        }
+        TypeKind::Ref => value <= u32::MAX as Word,
+        _ => false,
+    }
+}
+
 // ---- 64-bit canonical-slot arithmetic helpers ------------------------------
 //
 // Slot invariant (`vm_types::Value`): an integer of width N bits is the raw
@@ -1167,6 +1182,13 @@ fn exec_set_local(
         let bytes = memory.internal_slice(src, size as usize)?;
         memory.internal_copy_into(dst, &bytes)?;
     } else {
+        let meta = state
+            .program
+            .type_info(local.ty)
+            .ok_or(ErrorCode::BadLayout)?;
+        if !is_canonical_scalar(&meta, value) {
+            return Err(ErrorCode::InvalidOperand.into());
+        }
         let slot = state
             .locals
             .get_mut(local_index as usize)
@@ -2247,6 +2269,38 @@ mod tests {
         let mut state = VmState::new(program, 0, test_layout()).expect("state");
         let reason = run_steps(&mut state, &mut memory, &mut gas, schedule).expect("run");
         assert_eq!(reason, ExitReason::Return(5));
+    }
+
+    #[test]
+    fn set_local_rejects_noncanonical_bool_slot() {
+        let mut bool_ty = scalar_u64_type();
+        bool_ty.kind = vm_spec::bytecode::TypeKind::Bool;
+        bool_ty.size = 1;
+        bool_ty.align = 1;
+        let mut code = Vec::new();
+        op_const(&mut code, 0); // 2 is not a Bool slot
+        op_local(&mut code, Opcode::SetLocal, 0);
+        op_none(&mut code, Opcode::Return);
+        let locals = alloc_vec(&[LocalInfo {
+            offset: 0,
+            size: 8,
+            ty: 0,
+        }]);
+        let program = program_with(code, alloc_vec(&[2]), alloc_vec(&[bool_ty]), locals);
+        let schedule = GasSchedule::v1();
+        let mut memory = LinearMemory::new(4096);
+        memory
+            .set_region(0, 4096, PageRegion::Stack)
+            .expect("stack region");
+        let layout = MemoryLayout {
+            stack_base: 0,
+            stack_limit: 4096,
+            ..MemoryLayout::default()
+        };
+        let mut gas = GasMeter::new(1_000_000);
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        let err = run_steps(&mut state, &mut memory, &mut gas, schedule).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidOperand);
     }
 
     #[test]

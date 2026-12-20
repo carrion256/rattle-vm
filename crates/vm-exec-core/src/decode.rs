@@ -206,6 +206,13 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
             let ty = ArithType::from_u8(raw_ty).ok_or(ErrorCode::BadOpcode)?;
             let raw_mode = cur.u8()?;
             let mode = ArithMode::from_u8(raw_mode).ok_or(ErrorCode::BadOpcode)?;
+            let mode_allowed = match opcode {
+                Opcode::UnaryNeg | Opcode::UnaryAbs => true,
+                _ => mode == ArithMode::Strict,
+            };
+            if !mode_allowed {
+                return Err(ErrorCode::BadOpcode.into());
+            }
             Operand::UnaryArith { ty, mode }
         }
         Opcode::BinaryAdd
@@ -237,6 +244,18 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
             let ty = ArithType::from_u8(raw_ty).ok_or(ErrorCode::BadOpcode)?;
             let raw_mode = cur.u8()?;
             let mode = ArithMode::from_u8(raw_mode).ok_or(ErrorCode::BadOpcode)?;
+            let mode_allowed = match opcode {
+                Opcode::BinaryAdd
+                | Opcode::BinarySub
+                | Opcode::BinaryMul
+                | Opcode::BinaryDiv
+                | Opcode::BinaryRem => true,
+                Opcode::BinaryShl | Opcode::BinaryShr => mode != ArithMode::Saturating,
+                _ => mode == ArithMode::Strict,
+            };
+            if !mode_allowed {
+                return Err(ErrorCode::BadOpcode.into());
+            }
             Operand::BinaryArith { ty, mode }
         }
 
@@ -302,6 +321,40 @@ mod tests {
                 assert_eq!(decode_at(&bytes, 0).unwrap_err().code(), ErrorCode::BadCode);
             }
         }
+    }
+
+    #[test]
+    fn rejects_invalid_mode_bytes_for_non_mode_ops() {
+        fn binary_bytes(op: Opcode, mode: ArithMode) -> Vec<u8> {
+            let mut bytes = op.to_u16().to_le_bytes().to_vec();
+            bytes.push(ArithType::U32.as_u8());
+            bytes.push(mode.as_u8());
+            bytes
+        }
+        assert_eq!(
+            decode_at(&binary_bytes(Opcode::BinaryMin, ArithMode::Wrapping), 0)
+                .unwrap_err()
+                .code(),
+            ErrorCode::BadOpcode
+        );
+        assert_eq!(
+            decode_at(&binary_bytes(Opcode::BinaryShl, ArithMode::Saturating), 0)
+                .unwrap_err()
+                .code(),
+            ErrorCode::BadOpcode
+        );
+        assert!(decode_at(&binary_bytes(Opcode::BinaryAdd, ArithMode::Wrapping), 0).is_ok());
+        let mut unary = Opcode::UnaryNot.to_u16().to_le_bytes().to_vec();
+        unary.push(ArithType::U32.as_u8());
+        unary.push(ArithMode::Wrapping.as_u8());
+        assert_eq!(
+            decode_at(&unary, 0).unwrap_err().code(),
+            ErrorCode::BadOpcode
+        );
+        let mut neg = Opcode::UnaryNeg.to_u16().to_le_bytes().to_vec();
+        neg.push(ArithType::U32.as_u8());
+        neg.push(ArithMode::Wrapping.as_u8());
+        assert!(decode_at(&neg, 0).is_ok());
     }
 
     fn switch_bytes(entries: u16) -> Vec<u8> {
