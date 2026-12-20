@@ -2,7 +2,7 @@
 name = "rattle-mir-lower"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license-file = "../../LICENSE"
 description = "MIR-subset gate, layout/encoding helpers and (stubbed) MIR -> .rvm lowerer for rattle-vm v1."
 
 [dependencies]
