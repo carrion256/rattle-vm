@@ -525,7 +525,7 @@ stack; `Assign` then `SET_LOCAL`s it.
 | `AlignOf(ty)` | `ALIGN_OF ty_index`. |
 | `ConstValue(term)` | Resolve `Generics::constant_of(term)` → `n: u64` (gate ensures it resolves). In v1 `ConstValue` is accepted only as the whole RHS of `Assign(local, ConstValue(t))`: the destination local's declared type gives the `TYPES` index and canonicalisation rule (a narrow signed const carrying sign-extension bits is narrowed to its width); intern `(ty_index, canonical n)` in `CONSTS` and emit `PUSH_CONST k`. Non-canonical/impossible values reject `InvalidConstant`. Any other use is rejected. |
 | `StaticPointer(id)` | `PUSH_STATIC static_index` (id → `STATICS` entry index). |
-| `Intrinsic(SystemCall(name), operands)` | Gate admits only the §6.9 host-ABI allowlist and checks operand arity. `report(text_ptr, size)` materializes a readable four-byte LE zero `topic_count` blob in `STATICS`, then pushes `topics_ptr`, `PUSH_CONST k4`, `text_ptr`, `size`, `SYSCALL 6` (`(0,0)` is not a valid empty topics encoding, syscalls-v1 §4.6). Each host-ABI name lowers directly: `rattle_gas_left()` → `SYSCALL 1`; `rattle_read_context(field_mask, out_ptr, out_len)` → `SYSCALL 2`; `rattle_storage_read(key_ptr, key_len, out_ptr, out_len)` → `SYSCALL 3`; `rattle_storage_write(key_ptr, key_len, val_ptr, val_len)` → `SYSCALL 4`; `rattle_storage_scan_range(prefix_ptr, prefix_len, out_ptr, out_len)` → `SYSCALL 5`; `rattle_emit_log(topics_ptr, topics_len, data_ptr, data_len)` → `SYSCALL 6`; `rattle_storage_remove(key_ptr, key_len)` → `SYSCALL 7`. Push operands in order, emit `SYSCALL id`, one result slot on status 0. Emission remains unimplemented. |
+| `Intrinsic(SystemCall(name), operands)` | Gate admits only the §6.9 host-ABI allowlist and checks operand arity. `report(text_ptr, size)` pushes `PUSH_CONST 0` (`topics_ptr = 0`), `PUSH_CONST 0` (`topics_len = 0`, valid zero topics per syscalls-v1 §4.6), `text_ptr`, `size`, then `SYSCALL 6` — no synthetic `topic_count` static is needed. Each host-ABI name lowers directly: `rattle_gas_left()` → `SYSCALL 1`; `rattle_read_context(field_mask, out_ptr, out_len)` → `SYSCALL 2`; `rattle_storage_read(key_ptr, key_len, out_ptr, out_len)` → `SYSCALL 3`; `rattle_storage_write(key_ptr, key_len, val_ptr, val_len)` → `SYSCALL 4`; `rattle_storage_scan_range(prefix_ptr, prefix_len, out_ptr, out_len)` → `SYSCALL 5` (v1 NEAR returns 603); `rattle_emit_log(topics_ptr, topics_len, data_ptr, data_len)` → `SYSCALL 6`; `rattle_storage_remove(key_ptr, key_len)` → `SYSCALL 7`. Push operands in order, emit `SYSCALL id`, one result slot on status 0. Emission remains unimplemented. |
 | all rejected rvalues | rejected by the gate before emission. |
 
 ### 7.3 `PlaceEnc` from `Place` (`bytecode-v1.md` §2, §6.1)
@@ -766,9 +766,10 @@ crate emits.)
   1. Outer `encoding` decoder for `Bodies` / `MirFile` and inner `mir::Pack`
      `Function`/`Declaration` decoder (spec §2) — the main unimplemented piece;
   2. layout re-implementation (§5) and the representability gate;
-  3. host-ABI `SystemCall` emission (§7.2/§6.9): `report` uses the 4-byte LE
-     zero topics blob; `rattle_*` names map 1:1 to `SYSCALL` 1..=7; the
-     `vm-syscalls` boundary is specified, code emission is stub work;
+  3. host-ABI `SystemCall` emission (§7.2/§6.9): `report` uses `(0, 0)`
+     zero topics (no synthetic static); `rattle_*` names map 1:1 to `SYSCALL`
+     1..=7 (ID 5 returns 603 on NEAR v1); the `vm-syscalls` boundary is
+     specified, code emission is stub work;
   4. `ConstValue` type inference restricted to `Assign` RHS (§7.2);
   5. whether the pipeline input is `rattle verdict --mir` (specialized) or
      `bodies` — recommended the former; record in the manifest's

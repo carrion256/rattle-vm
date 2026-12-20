@@ -369,6 +369,19 @@ flags/entry layout and `parse_exports`; `vm-validate` owns the semantic checks.
 Callers select only `selector_id`; `func_idx` and flags are enforced before the
 VM starts. `selector_id` is never a raw function index.
 
+**Entry-point calling convention (v1).** Exported entry functions use the
+raw-bytes ABI: the host copies `CallRequestV1.args` (bounded by
+`MAX_CALL_ARGS_BYTES_V1`) verbatim into a zeroed guest `Heap` slice at
+`Heap.base` and enters the function with two scalar parameters
+`(input_ptr: u32, input_len: u32)` (locals 0 and 1). The entry function decodes
+the bytes in MIR; the host never constructs typed aggregate locals from
+untrusted bytes (`docs/design/abi-and-lifecycle.md` §5,
+`docs/design/syscalls-v1.md` §1). Variable-length output is not an encoded
+MIR type: the depth-0 `RETURN` slot is a packed `(out_ptr, out_len)` descriptor
+(`out_ptr` in bits 0..=31, `out_len` in bits 32..=63) pointing to readable
+guest bytes; the host validates the range and `MAX_RETURN_BYTES_V1` and copies
+exactly `out_len` bytes to NEAR `value_return`.
+
 ### 3.10 `MANIFEST` section (tag 8, optional)
 
 Contains the bytes produced by `vm_spec::manifest::ContractDeployManifestV1::encode`:
@@ -621,7 +634,7 @@ Pointer↔integer casts are invalid.
 
 | Opcode | Name | Operands | Stack | MIR / semantics |
 |---|---|---|---|---|
-| `0x0800` | `SYSCALL` | `syscall_id: u16` (1..=7) | `arity(id)` -> 1 | Host boundary (`docs/design/syscalls-v1.md`); args popped as `a0..a{arity-1}`; one result slot pushed on `STATUS_OK`; non-zero status traps (5xx/6xx). Arity table in `vm_spec::syscalls::v1`: `GAS_LEFT` 0, `READ_CONTEXT` 3, `STORAGE_READ` 4, `STORAGE_WRITE` 4, `STORAGE_SCAN_RANGE` 4, `EMIT_LOG` 4, `STORAGE_REMOVE` 2. |
+| `0x0800` | `SYSCALL` | `syscall_id: u16` (1..=7) | `arity(id)` -> 1 | Host boundary (`docs/design/syscalls-v1.md`); args popped as `a0..a{arity-1}`; one result slot pushed on `STATUS_OK`; non-zero status traps (4xx/5xx/6xx). Arity table in `vm_spec::syscalls::v1`: `GAS_LEFT` 0, `READ_CONTEXT` 3, `STORAGE_READ` 4, `STORAGE_WRITE` 4, `STORAGE_SCAN_RANGE` 4 (603 unsupported in v1 NEAR), `EMIT_LOG` 4, `STORAGE_REMOVE` 2. |
 
 ### 5.10 `0x09xx` — reserved; all other numbers invalid
 
@@ -638,12 +651,14 @@ prefix is invalid (`BadOpcode`). Numbers are never reused.
 1. Read `ptr` operand (`OperandRef`): `Local` → slot word (aggregate local
    invalid; validator checks pointer/`u32`-compatible operand); `Const` → const
    slot word. If value > `u32::MAX` → `BadAddress` (302). `addr = value as u32`.
-   Logical page 0 `[0, 0x1000)` is reserved `Null` (unmapped) and `Executable`
-   starts at `0x1000`; a nonzero access at address 0 (or anywhere in page 0)
-   therefore traps `OutOfRegion` (300), not a null-pointer read of bytecode. The
-   address ceiling is `MAX_GUEST_ADDR_V1 = 0x7FFF_FFFF` (`i32::MAX`); an access
-   range crossing `0x8000_0000` traps `BadAddress` (302) in the memory layer
-   (see `docs/design/memory-model.md` §2). `ADDRESS_OF` computes projections
+   The first wasm page `[0, 0x10000)` (64 KiB) is reserved `Null` (unmapped);
+   `ReadOnly.base = NULL_PAGE_BYTES_V1 = 0x1_0000`. The bytecode container is
+   not mapped into guest memory (no `Executable` region), so a nonzero access
+   at address 0 (or anywhere in the null page) traps `OutOfRegion` (300), not a
+   null-pointer read of bytecode. The address ceiling is
+   `MAX_GUEST_ADDR_V1 = 0x7FFF_FFFF` (`i32::MAX`); an access range crossing
+   `0x8000_0000` traps `BadAddress` (302) in the memory layer (see
+   `docs/design/memory-model.md` §2). `ADDRESS_OF` computes projections
    without an access check; the fault happens on the next nonzero access.
 2. `cur_ty = ty`; `TYPES[cur_ty]` must exist (else `BadLayout` 109). For each
    projection:
@@ -683,9 +698,12 @@ Access checks for nonzero `LOAD`/`STORE`/`VARIANT_AT` (order is deterministic):
    fully inside one guest region. Address outside every region → `OutOfRegion`
    (300); crossing a region end → `OutOfBounds` (303). All size additions use
    checked 64-bit arithmetic; > `u32::MAX` → `BadAddress`.
-3. Permission: `LOAD` requires a readable region (`Executable`, `ReadOnly`,
-   `Heap`, `Stack`); `STORE` requires writable (`Heap`, `Stack`; writing
-   `ReadOnly`/`Executable` → `AccessViolation` 304).
+3. Permission (guest `Place` accesses): `LOAD` requires a guest-readable
+   region (`ReadOnly`, `Heap`, or `StorageStack`); `STORE` requires a
+   guest-writable region (`Heap` or `StorageStack`). `Stack` (VM frame
+   storage) is never guest-addressable: a nonzero `LOAD`/`STORE`/`VARIANT_AT`
+   targeting `Stack` traps `AccessViolation` (304). Writing `ReadOnly` also
+   traps `AccessViolation` (304); `Null` traps `OutOfRegion` (300).
 
 `ADDRESS_OF` performs place evaluation only (step 1–2 projections and the
 32-bit overflow checks; projection errors rejected as above); it does not
@@ -717,10 +735,11 @@ not dereferenced). For nonzero types, pops the value slot first. Scalar/`Unit`:
 value `> 1` traps `InvalidOperand` 209 before the overlay charge) and writes
 that one byte; `Int` writes the low `size` bytes of the slot, `Ref` writes low 4
 bytes. Aggregate: the popped slot is a source pointer; check the
-source block `[src, src+size)` is in a readable region (bounds/faults as above;
-no alignment requirement on the source pointer), check destination
-alignment/region/read-write, then copy `size` bytes (overlap-safe if source and
-destination overlap).
+source block `[src, src+size)` is in a readable mapped region (bounds/faults as
+above; no alignment requirement on the source pointer; VM-internal aggregate
+copy paths may read `Stack` so an aggregate local can be copied out), check
+destination alignment/guest region/read-write, then copy `size` bytes
+(overlap-safe if source and destination overlap).
 
 ### 6.4 Integer arithmetic and comparisons
 
@@ -820,49 +839,65 @@ handler with registers `a0.. = args` (continuation style per CONVENTIONS §7,
 `gas-v1` (dispatch base + syscall entry + per-32B bytes, owned by `vm-gas`).
 
 - Success (`status == 0`): push one result slot (64-bit zero-extended value;
-  for `GAS_LEFT` the remaining gas; for `READ_CONTEXT` bytes written; for
-  `STORAGE_READ` bytes read (0 if absent); for `STORAGE_WRITE`/`EMIT_LOG` 0;
-  `STORAGE_SCAN_RANGE` bytes written).
-- Non-zero status must be a `5xx`/`6xx` `ErrorCode`; the interpreter traps with
-  that code (whole call fails, host reverts). Invalid pointer arguments map to
-  `BadSyscallArgument` (501); output buffer smaller than required → 501;
-  illegal/unassigned ID → `IllegalSyscall` (500) (also rejected by validation).
+  `GAS_LEFT` remaining gas; `READ_CONTEXT` bytes written; `STORAGE_READ` the
+  packed found/actual-length descriptor (§4.3 of syscalls-v1: bit 63 found,
+  bits 0..=31 length, 0 absent); `STORAGE_WRITE`/`STORAGE_REMOVE`/`EMIT_LOG` 0;
+  `STORAGE_SCAN_RANGE` bytes written if a host implements it).
+- Non-zero status must be a `4xx`/`5xx`/`6xx` `ErrorCode` (`4xx` gas/schedule
+  failures from charging helpers; `5xx`/`6xx` syscall/host faults); the
+  interpreter traps with that code (whole call fails, host reverts). Invalid
+  pointer arguments map to `BadSyscallArgument` (501); an output buffer too
+  small for a trapping handler is 501 (`STORAGE_READ` returns its descriptor
+  instead); `STORAGE_SCAN_RANGE` in v1 NEAR is `UnsupportedHostOperation`
+  (603) without charge/effect; illegal/unassigned ID → `IllegalSyscall` (500).
 
-Exact argument/output encodings (storage key/value bytes, scan result format,
-topic/data layout for `EMIT_LOG`) are owned by `docs/design/syscalls-v1.md`
-(vm-syscalls); the VM-level contract fixed here is ID, arity, argument order,
-one result slot and status→trap mapping.
+Exact argument/output encodings (storage key/value bytes, `STORAGE_READ`
+descriptor, scan result format, topic/data layout and gas mapping for
+`EMIT_LOG`) are owned by `docs/design/syscalls-v1.md` (vm-syscalls); the
+VM-level contract fixed here is ID, arity, argument order, one result slot and
+status→trap mapping.
 
 ### 6.8 `READ_CONTEXT` payload (`vm_types::ReadContextV1`)
 
 Syscall `READ_CONTEXT` (ID 2) is **field-selective**: arity 3, arguments
 `(field_mask: u64, out_ptr: u32, out_len: u32)`. The mask bits are
-`READ_CONTEXT_FIELD_*` in `vm-types` (predecessor, sender, attached_deposit,
+`READ_CONTEXT_FIELD_*` in `vm-types` (predecessor, signer, attached_deposit,
 block_height, block_timestamp, block_index, epoch_height, random_seed,
 current_account, storage_usage, account_balance); unknown bits are
-`BadSyscallArgument` (501). The adapter queries **only** the selected NEAR host
-imports, so view calls can read e.g. `block_height` or `current_account_id`
-without touching `predecessor_account_id`/`sender_account_id`
-(`ProhibitedInView`). Fixed little-endian encoding:
+`BadSyscallArgument` (501); declared `out_len` is capped at 1024
+(`MAX_READ_CONTEXT_OUT_BYTES_V1`). `predecessor` is
+`env::predecessor_account_id` (immediate caller) and `signer` is
+`env::signer_account_id` (original transaction signer — not msg.sender).
+Predecessor, signer and attached_deposit are **call-only**
+(`READ_CONTEXT_FIELDS_CALL_ONLY_V1`): in view mode
+`READ_CONTEXT_FIELDS_VIEW_ALLOWED_V1` excludes them and requesting one returns
+`ContextFault` (600) without touching the host import. The adapter queries
+**only** the selected NEAR host imports, so view calls can read e.g.
+`block_height` or `current_account_id` without touching
+`predecessor_account_id`/`signer_account_id`/`attached_deposit`.
+Host-supplied account ids are authenticated by NEAR: the live adapter enforces
+only length 1..=64 (`AccountIdV1::from_host_bytes`), not the legacy charset
+regex (`from_bytes` is for off-chain harnesses). No `block_hash` import
+exists in nearcore 2.14.0. Fixed little-endian encoding:
 
 ```text
 u8  version = 1
 u32 field_mask                          // echoed request mask
 for each selected field bit, in ascending bit order:
-  predecessor/sender/current_account_id: u32 len + ASCII bytes (len <= 64)
-  attached_deposit:   u128 LE, 16 bytes
+  predecessor/signer/current_account_id: u32 len + bytes (len <= 64)
+  attached_deposit / account_balance:    u128 LE, 16 bytes
   block_height / block_timestamp / block_index / epoch_height / storage_usage:
-                      u64 LE, 8 bytes
-  random_seed:        32 bytes
-  account_balance:    u128 LE, 16 bytes
+                                         u64 LE, 8 bytes
+  random_seed:                           32 bytes
 ```
 
 Encoded length is `encoded_len(mask)`; at most 313 bytes
 (`vm_types::READ_CONTEXT_BORSH_MAX_LEN`), no trailing padding. A selected
 account field with an empty account id is `ContextFault` (600); undersized
-output is 501; all-or-nothing: a failed encode writes nothing. Account ids are
-validated per NEAR rules (length 2..=64, `a-z0-9._-`, first/last alphanumeric).
-See `docs/design/syscalls-v1.md` §4.2.
+output is 501 (checked after the gas charge, so insufficient gas traps 400
+first); all-or-nothing: a failed encode writes nothing. Only actual encoded
+bytes (`encoded_len`) warm/dirty output pages. See
+`docs/design/syscalls-v1.md` §4.2.
 
 ---
 

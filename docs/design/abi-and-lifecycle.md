@@ -193,7 +193,7 @@ byte string is `u32` length + bytes (Borsh-compatible).
 
 | NEAR method (wasm export) | Required | Input | Output on success | Used in |
 |---|---|---|---|---|
-| `call` | yes | `CallRequestV1` (§4) | the entry point's return bytes (§5.3) | all modes |
+| `call` | yes | `CallRequestV1` (§4) | the entry point's return bytes (§5.4) | all modes |
 | `view` | yes | `CallRequestV1` (§4) | return bytes, read-only | all modes |
 | `__vm_install` | state/global mode | `InstallRequestV1` (§2.3) | empty | state, global |
 | `__vm_validate` | optional | `InstallRequestV1` | empty | either |
@@ -252,7 +252,7 @@ CallRequestV1 (header 42 bytes, then args):
                                 -- all-zero = "the embedded program" (data-section mode)
   u32       entry_selector     -- selector_id in the .rvm EXPORTS table (0-based index)
   u32       args_len
-  u8[args_len] args            -- §5.2 canonical entry-argument bytes
+  u8[args_len] args            -- §5.2 raw entry-argument bytes (copied to guest Heap, never host-decoded)
 ```
 
 Rules:
@@ -273,10 +273,12 @@ Rules:
     default program in v1).
   A non-zero id in data-section mode must equal the embedded manifest's
   `bytecode_hash`, else `704 ProgramMismatch`.
-- **`args_len`** must equal the sum of the entry function's parameter storage
-  sizes as encoded in §5.2 (and both are bounded: `MAX_CALL_ARGS_BYTES_V1` =
-  1 MiB proposed, §14) — mismatch or non-canonical args → `RVM-HOST-ERR 703
-  BadEntryArgs`, checked **before** the VM starts.
+- **`args_len`** is bounded by `MAX_CALL_ARGS_BYTES_V1` (1 MiB,
+  `vm_spec::limits`); exceeding it or a mismatched entry signature → `RVM-HOST-ERR
+  703 BadEntryArgs`, checked **before** the VM starts. The bytes are passed to
+  the entry function verbatim (raw-bytes ABI, §5.2): the host never decodes
+  them into typed locals, so malformed `Bool`/`Enum`/`Record`
+  representations cannot be constructed before instruction 0.
 - The table above is re-checked at call time against the manifest:
   - stored bytecode's header `profile_id`/`abi_version`/`bytecode_version` must
     equal the interpreter's constants (`103`/`114`/`102` if not),
@@ -295,7 +297,7 @@ Rules:
 
 ---
 
-## 5. **Entry-point ABI: selector → locals → return**
+## 5. **Entry-point ABI: raw input bytes and `(ptr, len)` return descriptor**
 
 ### 5.1 Selector resolution
 
@@ -306,93 +308,85 @@ selector_id s  -->  EXPORTS[entry with selector_id == s]       (mandatory table)
 ```
 
 `F` supplies `param_count`, the per-local `(offset, size, ty)` entries
-(bytecode-v1 §3.3), and `return_ty`. By construction, locals `0..param_count-1`
-are the parameters. The top-level frame is built exactly like a `CALL` target
-(bytecode-v1 §4.5), except no caller frame exists and the call result is the
-encoded return value.
+(bytecode-v1 §3.3), and `return_ty`. For v1 exported entry points the host
+requires the raw-bytes signature `(input_ptr: u32, input_len: u32) -> u64`:
+`param_count == 2`, both parameter locals scalar (32-bit-compatible slot),
+and `return_ty` a scalar integer slot. A mismatched entry signature is
+`RVM-HOST-ERR 703 BadEntryArgs` before the VM starts (the container validator
+enforces structural invariants; the host adapter enforces this calling
+convention). The top-level frame is built exactly like a `CALL` target
+(bytecode-v1 §4.5) with those two scalar slots; no caller frame exists, and the
+depth-0 return slot is interpreted by the host as the packed return descriptor
+(§5.4).
 
-### 5.2 Argument encoding ("canonical value encoding", CVE)
+### 5.2 Raw input bytes (no host-side value decoding)
 
-The argument bytes are a concatenation, **in parameter order**, of each
-parameter's canonical value encoding. The encoding is the same one used for
-returns; it is layout-exact, and for padding-free records with `u8` enum tags it
-coincides with Borsh.
+The v1 calling convention is **raw-bytes** (Q12 resolved). `args` from
+`CallRequestV1` are opaque bytes. The host validates only the envelope (§4 and
+`MAX_CALL_ARGS_BYTES_V1`), then after the VM layout/load charge and before
+instruction 0 copies the raw bytes verbatim into a zeroed guest `Heap` slice
+at `Heap.base` (`[ptr, ptr + args_len)`), sets the entry locals to
+`(input_ptr = ptr, input_len = args_len)` (zero-extended 32-bit slots), and
+advances the entry frame's `heap_mark` to `align8(ptr + args_len)` so later
+allocations do not overwrite the input. The host allocates no guest memory and
+performs no typed decoding: `Bool`, `Enum`, `Record`, `Array`, or pointer
+fields are decoded by the entry function itself in Rattle MIR (with a verified
+total decoder where the proof needs one). Therefore no untrusted bytes can
+construct an invalid aggregate representation before instruction 0, preserving
+the `mir-subset-v1` §9.1 `repr.valid` assumption, and malformed-input handling
+stays inside MIR rather than trusted host code. The O(args_len) host copy is
+covered by the deterministic startup overhead bound (`architecture.md` §5,
+`gas-v1.md` §4); no host-side validation or decoding burns unbounded uncharged
+outer gas.
 
-| Parameter type (`TYPES` kind) | Bytes | Canonicality rules (decode rejects `703`) |
-|---|---|---|
-| `Unit` (0) | 0 | — (Unit parameters are allowed and consume no bytes) |
-| `Bool` (1) | 1 | byte ∈ {0, 1} |
-| `Int` (2) | `size` (1/2/4/8) | unsigned/signed value; the slot is the LE bit pattern zero-extended to 64 bits (bytecode-v1 §1); a signed value's high bytes must be a valid two's-complement pattern of that width (all bit patterns are valid for the width) |
-| `Ref` (3) | 4 | a `u32` guest address, LE; **not dereferenced or validated at decode time** — any 32-bit value is accepted as a pointer value; using it later is the program's business (`3xx` faults if invalid) |
-| `Record` (4) | `TYPES[ty].size` | bytes of the canonical layout; padding bytes must be zero; each field's bytes canonical per its type recursively (scalars and nested aggregates) |
-| `Enum` (5) | `TYPES[ty].size` | tag bytes at `tag_offset` (LE, `tag_size`) must equal one of the declared variant discriminants; that variant's fields' bytes canonical; bytes outside the selected variant's fields and tag must be zero (inactive fields may overlap active fields) |
-| `Array` (6) | `TYPES[ty].size` | `count` elements of `elem_stride` bytes, each canonical; padding inside an element (stride > elem size) must be zero |
+The earlier host-side canonical value encoding (CVE) decode into typed locals is
+retired from v1; CVE remains an off-chain/serialization vocabulary for future
+ABI versions.
 
-- **No pointers are relocated.** References are `u32` guest addresses chosen by
-  the guest, not by the host; a host-supplied `Ref` is just a number. (A host
-  that wants to pass bytes passes them in guest memory; with no constructor
-  syscall in v1, callers pass serialized values and the program reads storage or
-  the context. This is deliberate: v1 has no host-allocated memory.)
-- The host **must not** read past `args_len` or below 0; the sum of parameter
-  sizes is computed with checked arithmetic from `TYPES`/`FUNCTIONS` (validator
-  checked it fits `local_bytes`); if the sum ≠ `args_len` → `703`.
-
-**Trust note (Q12).** This CVE decode (§5.2–§5.3) runs in the interpreter/host
-marshaler, so malformed-input handling is trusted host code outside the Rattle
-MIR proof. For predicates whose input handling is part of the spec, a
-raw-bytes entry mode — the interpreter copies argument bytes into a guest-visible
-`(ptr, len)` buffer and the entry function decodes them with a verified total
-Rattle decoder — is the proof-preserving alternative. It is an open ABI design
-question, not the v1 draft default.
-
-### 5.3 Decoding into the entry function's locals
+### 5.3 Entry frame setup
 
 The interpreter creates the entry frame at the bottom of the `Stack` region
 (§6.2), with `frame_base = Stack.base`. Deterministic order:
 
 1. Zero the frame: `local_bytes` + `temp_bytes` bytes, and the operand stack
    area (bytecode-v1 §4.2). All locals start at 0.
-2. For each parameter `i` in `0..param_count-1`:
-   - scalar or `Unit`: write the 64-bit canonical slot word at
-     `frame_base + local.offset` (8 bytes; `Unit` = 0, `Bool` = 0/1, `Int` =
-     zero-extended bit pattern, `Ref` = low 32 bits, upper zero).
-   - aggregate (`Record`/`Enum`/`Array`): copy the `TYPES[ty].size` bytes of the
-     CVE from the argument buffer into `frame_base + local.offset` (local
-     storage is `align_up(size, 8)` bytes per bytecode-v1 §3.3, so it fits).
-3. `args_len` must be exactly consumed; remaining bytes → `703` (checked before
-   the copy in practice: sum-of-sizes == `args_len` is verified first).
-4. The entry frame's `heap_mark` is the heap base (arena bump pointer at
-   `Heap.base`); its operand stack is empty (depth 0); `pc` = the entry
-   function's `code_offset`.
+2. Copy the raw `CallRequestV1.args` bytes (`args_len <=
+   MAX_CALL_ARGS_BYTES_V1`) into a zeroed `Heap` slice starting at
+   `Heap.base` (`ptr = Heap.base`), then set the entry frame's parameter
+   locals: `local 0 = ptr` (zero-extended `u32`) and `local 1 = args_len`
+   (zero-extended `u32`). No aggregate or typed value is decoded by the host.
+3. Set the entry frame's `heap_mark` to `align8(ptr + args_len)` (bounded by
+   the `Heap` region; capacity failure is `RVM-HOST-ERR 703 BadEntryArgs`),
+   the operand stack empty (depth 0), and `pc` = the entry function's
+   `code_offset`. A function whose scalar signature does not match §5.1 fails
+   `703` before execution.
+4. The `Executable` and `ReadOnly` regions are untouched; a run that traps at
+   instruction 0 still has well-defined raw input bytes in `Heap`.
 
-No other memory is written before the first instruction. In particular the
-`Executable` and `ReadOnly` regions and the heap are untouched; a run that traps
-at instruction 0 has still produced a well-defined state.
-
-### 5.4 Return encoding
+### 5.4 Return descriptor and NEAR `value_return`
 
 The VM run ends successfully when the **depth-0 frame** executes `RETURN` and
 pops its result slot (a `RETURN` from a deeper frame is the `CALL` return path,
 bytecode-v1 §4.5, and does not end the run):
 
-1. Let `ty = F.return_ty`.
-2. Scalar/`Unit`: encode the slot in `TYPES[ty].size` bytes LE (`Bool` 1 byte,
-   `Int` low `size` bytes of the canonical zero-extended pattern, `Ref` 4 bytes,
-   `Unit` 0 bytes). Canonical slot invariant (bytecode-v1 §1) makes this exact.
-3. Aggregate: the popped slot is an address of a block of `TYPES[ty].size` bytes.
-   Check `[addr, addr+size)` lies in a readable region (else `3xx` — an invalid
-   return pointer is a trap, not a truncation), check `size <=
-   MAX_RETURN_BYTES_V1`, copy the bytes out, and remove trailing zero padding
-   **only if** the manifest/ABI says so — v1 returns the full layout bytes
-   (padding included, zero), so the result is a pure function of the layout.
-4. `size > MAX_RETURN_BYTES_V1` → `RVM-HOST-ERR 708 ReturnTooLarge` (checked
-   before copying; proposed cap 1 MiB, §14).
-5. Return the bytes as the NEAR success value. Then tear the frame down and
-   restore the heap arena (irrelevant to the output; no host state was written
-   except through syscalls).
+1. Read the 64-bit slot as a packed descriptor: `out_ptr = word & 0xFFFF_FFFF`,
+   `out_len = (word >> 32) & 0xFFFF_FFFF` (little-endian halves).
+2. If `out_len > MAX_RETURN_BYTES_V1` (1 MiB, `vm_spec::limits`) →
+   `RVM-HOST-ERR 708 ReturnTooLarge`, checked before copying.
+3. If `out_len == 0`, the success value is the empty byte string
+   (`value_return` with zero bytes); no memory is read.
+4. If `out_len > 0`, validate that `[out_ptr, out_ptr + out_len)` lies in one
+   readable guest region (else `RVM-ERR 300`/`303` for out-of-region/
+   out-of-bounds, or `302` for address arithmetic overflow) and copy exactly
+   `out_len` bytes from guest memory to the NEAR success value. The host
+   performs no type decoding, padding removal, or re-encoding: the guest MIR
+   owns the bytes.
+5. `value_return` the copied bytes, then tear the frame down and restore the
+   heap arena (no host state was written except through syscalls).
 
-An empty return (`Unit`, or an empty aggregate) is the empty byte string and is a
-valid NEAR success value.
+An empty return (`(0, 0)`) is the empty byte string and is a valid NEAR success
+value. Logs buffered by the adapter are flushed via `log_utf8` immediately
+before this successful return, never on a trap.
 
 ### 5.5 Faults *during* decode or return
 
@@ -401,10 +395,10 @@ valid NEAR success value.
 | envelope malformed, wrong ABI, trailing bytes, oversize | host `700` |
 | unknown program / embedded mismatch | host `701` / `704` |
 | selector out of range | host `702` |
-| args not canonical or wrong length; unknown enum discriminant; nonzero padding | host `703` |
+| args_len over cap, input slice exceeds Heap, or entry signature mismatch | host `703` |
 | entry function missing / not terminated / bad layout discovered at load | `1xx` (e.g. `110`, `116`, `109`) |
-| aggregate return pointer out of region | `3xx` (`300`/`303`) |
-| return larger than the cap | host `708` |
+| return descriptor pointer out of region/bounds or bad address | `3xx` (`300`/`302`/`303`) |
+| return descriptor length larger than the cap | host `708` |
 | `RETURN` on an empty operand stack / `MissingReturn` | `209 InvalidOperand` / `210 MissingReturn` |
 | `OUT_OF_GAS` before completing | `400` |
 
@@ -483,9 +477,11 @@ allocations also consume wasm memory (interpreter §9).
    charge failure is `OutOfGas` (400) with the meter unchanged and no interpreter.
 3. Copy bytecode to `Executable`, statics to `ReadOnly` (only after the load
    charge succeeds).
-4. Build the entry frame (§5.3): zero locals/temp/stack area, decode and place
-   arguments.
-5. `pc` = entry function's `code_offset`, frame depth 1, heap bump = `Heap.base`.
+4. Build the entry frame (§5.3): zero locals/temp/stack area, copy raw
+   argument bytes into a zeroed Heap slice at `Heap.base`, and set parameter
+   locals `(input_ptr, input_len)`.
+5. `pc` = entry function's `code_offset`, frame depth 1, `heap_mark =
+   align8(Heap.base + args_len)`.
 
 ---
 
@@ -802,7 +798,7 @@ the intended host failure semantics, not existing call sites:
 | 700 | `BadRequest` | request envelope malformed, wrong `abi_version`, trailing bytes, oversize, bad `program_id` length |
 | 701 | `UnknownProgram` | state mode: no `p/<hash>`; all-zero `program_id` in state mode |
 | 702 | `BadSelector` | `entry_selector >= manifest.entry_points.len()` |
-| 703 | `BadEntryArgs` | args length ≠ sum of parameter sizes; non-canonical scalar/enum/padding |
+| 703 | `BadEntryArgs` | args_len over `MAX_CALL_ARGS_BYTES_V1`, input slice exceeds Heap, or entry signature mismatch |
 | 704 | `ProgramMismatch` | stored bytecode manifest/hash mismatch; manifest ids ≠ interpreter constants; embedded hash ≠ requested id |
 | 705 | `InstallRejected` | install policy refusal; hash ≠ manifest; manifest invalid/`VerifiedRuntime`; structural check failed |
 | 706 | `BudgetUnavailable` | prepaid gas too small to derive a VM budget (`vm_budget == 0` or below a pinned floor) |

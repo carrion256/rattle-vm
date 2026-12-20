@@ -361,7 +361,7 @@ allowlist instead of accepting arbitrary target names. The allowlist is exactly:
 
 | Name | MIR operands | Lowering | Syscall (arity) |
 |---|---|---|---|
-| `report` | `(text_ptr, size)` | `EMIT_LOG` with an empty topics blob (4-byte LE zero `topic_count`) and `(text_ptr, size)` as the data pair | `EMIT_LOG` (6), arity 4 |
+| `report` | `(text_ptr, size)` | `EMIT_LOG` with `topics_ptr = 0, topics_len = 0` (valid zero topics, no synthetic static) and `(text_ptr, size)` as the data pair | `EMIT_LOG` (6), arity 4 |
 | `rattle_gas_left` | `()` | `SYSCALL GAS_LEFT` | `GAS_LEFT` (1), arity 0 |
 | `rattle_read_context` | `(field_mask, out_ptr, out_len)` | `SYSCALL READ_CONTEXT` | `READ_CONTEXT` (2), arity 3 |
 | `rattle_storage_read` | `(key_ptr, key_len, out_ptr, out_len)` | `SYSCALL STORAGE_READ` | `STORAGE_READ` (3), arity 4 |
@@ -372,7 +372,10 @@ allowlist instead of accepting arbitrary target names. The allowlist is exactly:
 
 `report` is the legacy Rattle two-operand log call (`is_report` on every
 target); `rattle_emit_log` is the v1 form that makes `EMIT_LOG`'s priced topic
-channel reachable from MIR. `rattle_gas_left` is a pure read of `GasMeter`;
+channel reachable from MIR. `report` passes `(0, 0)` for topics — valid zero
+topics in `syscalls-v1` §4.6 — so no dummy `topic_count` static is needed.
+`rattle_storage_scan_range` lowers to ID 5 but the v1 NEAR adapter returns
+`UnsupportedHostOperation` (603) without charging or side effects. `rattle_gas_left` is a pure read of `GasMeter`;
 `READ_CONTEXT` and `STORAGE_READ`/`STORAGE_SCAN_RANGE` fill their declared
 output buffers; `STORAGE_WRITE`/`STORAGE_REMOVE` read their input buffers. The
 operand list must have exactly the arity in the table (wrong arity is rejected

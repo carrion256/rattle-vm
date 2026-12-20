@@ -98,7 +98,7 @@ rattle-mir-lower  (vm-spec, vm-types; std)
 |---|---|---|
 | `vm-types` | Primitive value types: `Gas`, `GuestAddr`, `Registers`, `Status`/`ErrorCode` carrier, `SyscallId`, context structs. | Any policy: no gas numbers, no limits, no opcode numbers. |
 | `vm-spec` | The single source of truth for the profile: `PROFILE_ID_V1`, bytecode version, opcode enum + `to_u16` table (see `docs/design/bytecode-v1.md`), mandatory `EXPORTS` table layout/constants, syscall ID table, `ErrorCode` ranges, `ResourceLimits`, manifest schema and constants. | Encoding/decoding logic with behavior; executable semantics; gas costs. |
-| `vm-memory` | One linear guest memory (`GuestAddr = u32`), page-aligned regions (`Null` reserved page 0, `Executable`, `ReadOnly`, `Heap`, `Stack`), region access rights, per-4 KiB-logical-page warm/cold accounting hooks, pure cost preview (`preview_read`/`preview_write`), `zero_range`, LIFO `ShadowStackArena` for `WithStorage` and `BumpArena` for dynamic heap blocks. | Heap allocation policy (that is guest-facing runtime/library), syscall effects, gas charging decisions. `vm-memory` does **not** depend on `vm-gas`; `vm-exec-core` queries the preview and charges `vm-gas` before mutating bytes. |
+| `vm-memory` | One linear guest memory (`GuestAddr = u32`), page-aligned regions (`Null` 64 KiB reserved page 0, `ReadOnly`, `Heap`, `StorageStack`, `Stack`; no guest `Executable` region), lazy 4 KiB backing chunks, guest vs VM-internal access rights, per-logical-page warm/cold accounting hooks, pure cost preview, `zero_range`, LIFO `ShadowStackArena` for `WithStorage` and `BumpArena` for host/future dynamic heap blocks. | Heap allocation policy (that is guest-facing runtime/library), syscall effects, gas charging decisions. `vm-memory` does **not** depend on `vm-gas`; `vm-exec-core` queries the preview and charges `vm-gas` before mutating bytes. |
 | `vm-gas` | Compiled-in `gas-v1` tables (opcode/memory/syscall costs in abstract cycles), `GasMeter` (`charge`, `refund`, `remaining`), `words32` rounding, block-first-touch and dirty-write pricing. | Deciding *when* to charge except at the call sites in `vm-exec-core`/`vm-syscalls`; JSON parsing at runtime. |
 | `vm-syscalls` | Stable syscall ABI v1: `SyscallHandler::ecall(id, args, memory, gas, schedule) -> Result<u64, ErrorCode>`, ID→cost-name mapping, argument validation helpers, error statuses. | Any concrete host: storage, context, logs live behind the trait. |
 | `vm-exec-core` | Decode + execute one instruction: `step(state, memory, syscalls, gas, schedule)`. Stack, locals frame, control flow, arithmetic, casts, aggregates, calls, memory ops. All gas charging happens here and in syscalls. | Program loading/validation, host I/O, NEAR calls, threading (there is none). |
@@ -290,28 +290,36 @@ preemption, no scheduling nondeterminism**. Consequences:
   through the syscalls, and only one call executes at a time inside the contract
   invocation, so there is no race, no need for locks, and no thread-local model.
 - A `WithStorage` block is a lexically scoped region, not a shared-memory
-  operation. It lives in a strict LIFO `ShadowStackArena` (push on
-  `ALLOC_STORAGE`, pop on `FREE_STORAGE` and on every exit/trap path) and is
-  re-zeroed on entry. It is separate from the dynamic `Heap` `BumpArena`:
-  lowering `WithStorage` onto a monotonic bump pointer would leak on every loop
-  iteration and turn a bounded loop into `HeapOverflow`; the heap arena is
-  reserved for dynamic allocations. With `has_mapping = false` the guest
-  allocator is a deterministic bump/arena over a host-given region
-  (`rattle: library/heap/src/alloc.rt` uses `map_pages`, so it is replaced;
-  `library/bump`/`library/arena` are the closest in-tree building blocks; see
-  `docs/research/feasibility-brief.md`). **Open verification (Q6):** those
-  libraries may use `MaybeUninit`, `Addr`/`WithAddr`, or `Bulk`, all rejected
-  by the v1 gate (§6.6/§6.8/§7.4 of `mir-subset-v1.md`). If they do not lower,
-  ship a dedicated `WithStorage`-based guest arena (e.g. a `[u64; N]` slab)
-  instead of revisiting `Bulk` in v1.
-- Memory starts zeroed at load, and **every frame and `WithStorage` block is
-  explicitly re-zeroed on entry** (not only instruction 0), so reused
-  `Stack`/arena space never exposes stale bytes and padding written out via
-  `STORAGE_WRITE`/`EMIT_LOG` is deterministic across differential runs.
-  Logical page 0 (`0x0000_0000..0x0000_1000`) is reserved unmapped (`Null`), so
-  null pointers fault with a `3xx` memory error and `Option<&T>` niche invariants
-  hold; the maximum addressable guest byte is `0x7FFF_FFFF` (`i32::MAX`, exclusive
-  end `0x8000_0000`), avoiding signed `isize` pointer-offset wraparound on 32-bit
+  operation. It lives in the dedicated `StorageStack` region's strict LIFO
+  `ShadowStackArena` (push on `ALLOC_STORAGE`, pop on `FREE_STORAGE` and on
+  every exit/trap path) and is re-zeroed on entry. It is separate from the
+  dynamic `Heap` `BumpArena`: lowering `WithStorage` onto a monotonic bump
+  pointer would leak on every loop iteration and turn a bounded loop into
+  `HeapOverflow`. v1 exposes only these lexical `WithStorage` blocks to guest
+  code; there is no `HEAP_ALLOC`/sbrk opcode or syscall and `STATICS` are
+  read-only, so the dynamic `Heap` arena has no guest-reachable allocation path
+  and guest libraries run inside a `WithStorage`-backed `[u64; N]` slab passed
+  by `&mut`. With `has_mapping = false` (`rattle: library/heap/src/alloc.rt`
+  uses `map_pages`, so it is replaced; `library/bump`/`library/arena` are the
+  closest in-tree building blocks; see `docs/research/feasibility-brief.md`)
+  **Open verification (Q6):** those libraries may use `MaybeUninit`,
+  `Addr`/`WithAddr`, or `Bulk`, all rejected by the v1 gate
+  (§6.6/§6.8/§7.4 of `mir-subset-v1.md`); if they do not lower, ship a
+  dedicated `WithStorage`-based guest arena instead of revisiting `Bulk` in
+  v1.
+- Memory starts zeroed at load (lazy 4 KiB backing chunks read as zero), and
+  **every frame and `WithStorage` block is explicitly re-zeroed on entry** (not
+  only instruction 0), so reused `Stack`/`StorageStack` space never exposes
+  stale bytes and padding written out via `STORAGE_WRITE`/`EMIT_LOG` is
+  deterministic across differential runs. The first wasm page
+  (`0x0000_0000..0x0001_0000`, `NULL_PAGE_BYTES_V1 = 65536`) is reserved
+  unmapped (`Null`), and there is no guest `Executable` region (the bytecode
+  container stays in host memory; `ReadOnly.base = 65536`), so null pointers
+  fault with a `3xx` memory error and `Option<&T>` niche invariants hold. Guest
+  `Place`/syscall accesses reject VM-internal `Stack` (304 / 501); aggregate
+  copy paths may touch `Stack` only via internal accessors. The maximum
+  addressable guest byte is `0x7FFF_FFFF` (`i32::MAX`, exclusive end
+  `0x8000_0000`), avoiding signed `isize` pointer-offset wraparound on 32-bit
   targets (`docs/design/memory-model.md` §2).
 
 ---
@@ -325,8 +333,16 @@ preemption, no scheduling nondeterminism**. Consequences:
 limits code to 4 MiB (16 MiB instrumented), and requires all imports to be
 function imports from module `env`
 (`docs/research/near-constraints.md`; Nomicon
-`https://nomicon.io/RuntimeSpec/Preparation`, checked Dec 2026). Target: one
-memory, one table, no `unsafe`, lean wasm (budget < ~300 KB, §13/Q3).
+`https://nomicon.io/RuntimeSpec/Preparation`, checked Dec 2026). Since protocol
+84 Wasmtime/Winch enables wasm **bulk-memory** and reference-types, with
+finite-wasm metering bulk byte operations linearly (priced by
+`mem_copy_per_32b`/`mem_zero_per_32b`). NEAR's
+`max_stack_height = 262144` (256 KiB) traps `MemoryAccessViolation` when a
+wasm call would exceed the stack budget, whereas rustc's wasm32 default shadow
+stack is 1 MiB; the NEAR cdylib wrapper build must therefore set
+`-C link-arg=-zstack-size=131072` (or 65536) and Phase 0 must measure the
+interpreter's remaining stack margin. Target: one memory, one table, no
+`unsafe`, lean wasm (budget < ~300 KB, §13/Q3).
 
 **Program storage, three adapter modes.**
 - *State mode* (default; supports many programs per deployed contract): bytecode
@@ -372,9 +388,14 @@ In `view` mode the adapter derives `vm_budget` from a **pinned view ceiling**
 503`), and uses field-selective `READ_CONTEXT`: the guest passes a field mask
 (`READ_CONTEXT_FIELD_*`) and the adapter calls only the selected NEAR host
 imports, so reading `block_height` or `current_account_id` never touches
-`predecessor_account_id`/`signer_account_id` (both `ProhibitedInView` in view
-calls). Arguments/results are byte slices in guest memory; the calling convention
-is borsh-compatible and documented in the bytecode/syscall docs.
+`predecessor_account_id`/`signer_account_id`/`attached_deposit` (all call-only;
+predecessor/signer panic `ProhibitedInView` and attached_deposit is rejected in
+view mode with `ContextFault` 600). The entry ABI is **raw-bytes** (no host-side
+CVE decode): the host copies `CallRequestV1.args` verbatim into a guest
+`Heap` slice at `Heap.base` and enters the exported function with scalar
+`(input_ptr, input_len)` locals; the depth-0 return slot is a packed
+`(out_ptr, out_len)` descriptor copied to `value_return`
+(`abi-and-lifecycle.md` §5, `bytecode-v1.md` §3.9).
 
 **Host adapter.** `vm-syscalls::SyscallHandler::ecall` is the only door out of the
 VM (`CONVENTIONS.md` §7). The concrete NEAR adapter implements the trait by
@@ -383,16 +404,17 @@ calling NEAR host functions and translating errors:
 | VM syscall (v1 ID) | NEAR host surface (nearcore 2.14.0 / protocol 88) | Notes |
 |---|---|---|
 | `GAS_LEFT` (1) | interpreter's own `vm-gas::GasMeter::remaining()` | VM gas, not NEAR wasm gas; `GAS_LEFT` is a non-deterministic oracle in the MIR refinement (§4). |
-| `READ_CONTEXT` (2) | field-mask selected: `env::current_account_id`, `predecessor_account_id`, `signer_account_id`, `attached_deposit`, `block_height`, `block_timestamp`, `block_index`, `epoch_height`, `random_seed`, `storage_usage`, `account_balance` | Field-selective `u64` mask + `(out_ptr, out_len)`; adapter calls only selected imports. No `block_hash` import exists in nearcore 2.14.0. In view mode predecessor/signer are rejected (ProhibitedInView avoided); attached_deposit is host-derived 0 or rejected per adapter policy. |
-| `STORAGE_READ` (3) | `env::storage_read(key)` (whole value; no `storage_get_range` in protocol 88) | Warm set per call, empty at start. Charge declared `key_len` (per-32B input) + declared `out_len` + worst-case full-value bound (`max_storage_value_bytes`) on top of the re-anchored entry so a large stored value cannot undercharge outer gas; reject key/value above caps (501). |
+| `READ_CONTEXT` (2) | field-mask selected: `env::current_account_id`, `predecessor_account_id`, `signer_account_id`, `attached_deposit`, `block_height`, `block_timestamp`, `block_index`, `epoch_height`, `random_seed`, `storage_usage`, `account_balance` | Field-selective `u64` mask + `(out_ptr, out_len)` capped at 1024; adapter calls only selected imports and never re-runs the legacy account-id charset regex (host-authenticated IDs, length 1..=64). No `block_hash` import exists in nearcore 2.14.0. Predecessor, signer and attached_deposit are call-only: view mode rejects them with `ContextFault` (600) before importing. Only actual encoded bytes warm/dirty output pages. |
+| `STORAGE_READ` (3) | `env::storage_read(key)` (whole value; no `storage_get_range` in protocol 88) | Warm set per call, empty at start; absent reads never insert and remove drops a key. Result is the packed found/actual-length descriptor (no 501 for undersize). Charge declared `key_len` (per-32B input) + declared `out_len` + worst-case full-value bound (`max_storage_value_bytes`) on top of the re-anchored entry; key 1..=1024, `out_len` <= 64 KiB. |
 | `STORAGE_WRITE` (4) | `env::storage_write(key, value)` (`val_len == 0` writes an empty value, not delete) | NEAR charges `storage_write_evicted_byte * old_len` plus trie touches; VM charge is `key_len + val_len + worst-case evicted bound` (per-32B input) with a 40–80× re-anchored base, so outer(s) <= k*vm(s) holds. Hard caps on key/value lengths. |
 | `STORAGE_REMOVE` (7) | `env::storage_remove(key)` | Arity 2 `(key_ptr, key_len) -> 0` (absent key no-op). Prevents key-count bloat that locks storage stake and causes post-execution `LackBalanceForState`; use `READ_CONTEXT` `storage_usage`/`account_balance` to budget rent. |
 | `STORAGE_SCAN_RANGE` (5) | **Unsupported in v1 NEAR** | No native prefix scan and no adapter index shipped; returns `UnsupportedHostOperation` (603) before any charge or host effect. No `gas-v1` schedule entry; future implementation needs `gas-v2`. |
-| `EMIT_LOG` (6) | `env::log_utf8` (UTF-8 checked) | `log_binary` is unavailable and raw binary in `log_utf8` panics `BadUtf8`; adapter emits a canonical UTF-8-safe framing (hex/base64) of `(topics, data)` so arbitrary bytes never trap uncatchably. Events are buffered in wasm memory and flushed only before a successful return (§6). Charged linearly on declared length-prefixed topics-blob bytes (input) + declared data bytes (output) under the cumulative log cap. |
+| `EMIT_LOG` (6) | `env::log_utf8` (UTF-8 checked) | `log_binary` is unavailable and raw binary in `log_utf8` panics `BadUtf8`; adapter emits a canonical UTF-8-safe framing (hex/base64) of `(topics, data)` so arbitrary bytes never trap uncatchably. Events are buffered in wasm memory and flushed only before a successful return (§6). `topics_len == 0` is valid zero topics (`report` lowers to `(0,0)`); gas input is `topic_count * 32` (one 32-byte word per topic) plus declared data bytes under the cumulative log cap. |
 
 No `call`/`static_call`/precompile syscalls in v1 (`CONVENTIONS.md` §7, §13).
 Every syscall charges `syscall_dispatch_base` plus its schedule entry; syscall
-errors are `5xx` statuses. Because the adapter lives behind the trait, the same
+errors may be `4xx` (gas/schedule), `5xx` (syscall faults) or `6xx` (host
+faults). Because the adapter lives behind the trait, the same
 `vm-interp` binary can be compiled against a test host (for conformance) or any
 other WASM chain host without touching `vm-exec-core`.
 
@@ -482,10 +504,13 @@ wrapper/cdylib crate is not yet implemented.
 Every input to a run that can affect the result is pinned:
 
 - **Guest addresses** are fixed by the VM: deterministic arena/bump/LIFO
-  allocation over the fixed region layout. Logical page 0 is reserved unmapped
-  (`Null`) and `Executable` starts at `0x1000`; maximum addressable guest memory
-  is `0x7FFF_FFFF` (`i32::MAX`, exclusive end `0x8000_0000`) so signed 32-bit
-  pointer offsets cannot wrap. Rattle proofs quantify over all allowed placements
+  allocation over the fixed region layout. The first wasm page
+  (`[0, 0x10000)`) is reserved unmapped (`Null`), `ReadOnly.base = 0x10000`, and
+  there is no guest `Executable` region (bytecode stays in host memory), so
+  layout is independent of optional embedded `MANIFEST` bytes; maximum
+  addressable guest memory is `0x7FFF_FFFF` (`i32::MAX`, exclusive end
+  `0x8000_0000`) so signed 32-bit pointer offsets cannot wrap. Rattle proofs
+  quantify over all allowed placements
   ("the machine picks addresses, so a proof has to cover every placement",
   `rattle: logic/semantics/README.md`), so any deterministic choice is sound and
   need not match the reference interpreter's random addresses.
@@ -495,7 +520,7 @@ Every input to a run that can affect the result is pinned:
   `has_threads = false`, etc. No floats in v1, so no NaN/rounding questions;
   casts are the integer casts allowed by the subset.
 - **WithStorage and frames** are strict LIFO (`ShadowStackArena` + frame stack) and
-  every frame/block is re-zeroed on entry, so reused Stack/Heap bytes are never
+  every frame/block is re-zeroed on entry, so reused Stack/StorageStack bytes are never
   observable and stale padding cannot leak into storage/log traces.
 - **Gas schedule** is versioned: `GAS_SCHEDULE_ID_V1 = "gas-v1"`, compiled into
   `vm-gas`, with `docs/gas-schedules/gas-v1.json` as the canonical artifact and a

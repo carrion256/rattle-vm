@@ -767,7 +767,7 @@ pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 8] = [
         base: SC_EMIT_LOG.base,
         per_32b_input: SC_EMIT_LOG.per_32b_input,
         per_32b_output: SC_EMIT_LOG.per_32b_output,
-        notes: "declared topics blob bytes (input) + data bytes (output), each per 32B word; no refunds",
+        notes: "topics (topic_count * 32 input bytes; per 32B word) + declared data_len (output); no refunds",
     },
 ];
 

@@ -211,14 +211,14 @@ requires one region; crossing a region end is `OutOfBounds` 303):
 
 1. `start_page = addr / 4096`, `end_page = (addr + len - 1) / 4096`.
 2. Let `is_cold = any page in start_page..=end_page currently not warm`
-   (check before marking). Region class: `Heap` = heap/data; `Stack`,
-   `ReadOnly`, `Executable` = stack/rodata (ashen `is_stack_rodata`
-   classification, `ashen: crates/vm-memory/src/lib.rs`).
-3. **Base** (load): `Heap` warm 4 / cold 10; stack/rodata warm 2 /
-   cold 6. (store): heap warm 6 / cold 12 (`store_cold_heap_data`); stack
-   `store_warm_stack` 2 regardless of coldness (there is no cold-stack store
-   entry; coldness is covered by first-touch below). `Executable`/`ReadOnly`
-   stores are rejected earlier (`AccessViolation` 304), so only `Heap`/
+   (check before marking). Region class: `Heap`/`StorageStack` = heap/data;
+   `Stack`/`ReadOnly` = stack/rodata (ashen `is_stack_rodata` classification,
+   `ashen: crates/vm-memory/src/lib.rs`; the bytecode container is not mapped).
+3. **Base** (load): `Heap`/`StorageStack` warm 4 / cold 10; stack/rodata warm
+   2 / cold 6. (store): heap/data warm 6 / cold 12 (`store_cold_heap_data`);
+   stack `store_warm_stack` 2 regardless of coldness (there is no cold-stack
+   store entry; coldness is covered by first-touch below). `ReadOnly` stores
+   are rejected earlier (`AccessViolation` 304), so only `Heap`/`StorageStack`/
    `Stack` stores are priced.
 4. **Boundary**: if `start_page != end_page`, add
    `page_boundary_cross_penalty` 4 once per access range.

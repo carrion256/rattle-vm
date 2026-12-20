@@ -39,8 +39,7 @@ Terms are alphabetical. Acronyms are spelled out on first use.
 *Defined in:* `docs/design/bytecode-v1.md` §3.9; `crates/vm-spec/src/manifest.rs` (module docs); `docs/design/abi-and-lifecycle.md` §2.2, §4.
 *See:* "manifest"; "state mode / data-section mode".
 
-**canonical value encoding (CVE).** The v1 byte encoding of an entry point's arguments and return value: concatenation in parameter order of each parameter's layout-exact value (scalars LE at their width, aggregates as their `TYPES` memory-layout bytes with zero padding and canonical enum tags). For padding-free records with `u8` tags it coincides with Borsh. Non-canonical bytes are rejected (`BadEntryArgs` host code 703).
-*Defined in:* `docs/design/abi-and-lifecycle.md` §5.2–§5.4.
+**canonical value encoding (CVE).** A serialization vocabulary for layout-exact MIR values (scalars LE at their width, aggregates as their `TYPES` memory-layout bytes with zero padding and canonical enum tags; for padding-free records with `u8` tags it coincides with Borsh). The v1 entry ABI is **raw-bytes** (no host-side CVE decode): arguments and returns are opaque byte slices referenced by `(ptr, len)` (§5.2–§5.4). CVE is retained for future ABI versions/off-chain tooling.
 
 **data-section mode.** One of the two ways a program is held: the `.rvm` bytes are a static byte array compiled into the interpreter wasm's data section (one program per contract; deployment = contract deployment; the contract code hash is the commitment). Contrast **state mode** (many programs per contract, bytes in storage).
 *Defined in:* `docs/design/CONVENTIONS.md` §14; `docs/design/open-questions.md` Q3; `docs/design/architecture.md` §5; `docs/design/abi-and-lifecycle.md` §1.

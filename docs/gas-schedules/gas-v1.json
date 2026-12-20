@@ -243,7 +243,7 @@
         "base": 6000,
         "per_32b_input": 800,
         "per_32b_output": 160,
-        "notes": "declared topics blob bytes (input) + data bytes (output), each per 32B word; no refunds"
+        "notes": "topics (topic_count * 32 input bytes; per 32B word) + declared data_len (output); no refunds"
       }
     ]
   }

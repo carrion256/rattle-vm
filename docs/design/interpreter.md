@@ -255,12 +255,14 @@ remains **`todo!("SPEC: ...")`**; the decoder is complete and tested):
      final access only).
 2. **Access checks** (deterministic order): (1) if `!unaligned` and
    `addr % TYPES[cur_ty].align != 0` → `UnalignedAccess` (301); (2) the accessed
-   range must be inside one region: outside every region → `OutOfRegion` (300),
-   crossing a region end → `OutOfBounds` (303), `addr + len > u32::MAX` →
-   `BadAddress` (302) — all size arithmetic checked in `u64`; (3) permission:
-   `LOAD` needs a readable region (`Executable`, `ReadOnly`, `Heap`, `Stack`),
-   `STORE` needs writable (`Heap`, `Stack`; writing `ReadOnly`/`Executable` →
-   `AccessViolation` 304).
+   range must be inside one region: `Null` or outside every region →
+   `OutOfRegion` (300), crossing a region end → `OutOfBounds` (303),
+   `addr + len > 0x8000_0000` → `BadAddress` (302) — all size arithmetic checked
+   in `u64`; (3) guest permission: `LOAD` needs a guest-readable region
+   (`ReadOnly`, `Heap`, `StorageStack`), `STORE` needs guest-writable (`Heap`,
+   `StorageStack`). `Stack` (VM frame storage) is never guest-addressable, so a
+   nonzero Place access targeting it traps `AccessViolation` (304); writing
+   `ReadOnly` is also 304.
 3. `ADDRESS_OF` does step 1 and the 32-bit overflow check only — no
    alignment/region/permission check (no access happens).
 4. `LOAD` (0→1): scalar/Unit final type reads `size` bytes little-endian and
@@ -271,8 +273,9 @@ remains **`todo!("SPEC: ...")`**; the decoder is complete and tested):
 5. `STORE` (1→0): pops value first. Scalar/Unit writes the low `size` bytes of
    the slot (`Unit` writes nothing). Aggregate: popped slot is a source
    pointer; check the source block readable/bounds (no alignment requirement on
-   the source), check the destination (alignment/region/writable), copy
-   `size` bytes overlap-safely.
+   the source; internal aggregate-copy paths may read `Stack`), check the
+   destination alignment/guest region/writable, copy `size` bytes
+   overlap-safely.
 6. `VARIANT_AT` (0→1): final place type must be `Enum`; reads `tag_size` bytes
    LE at `addr + tag_offset` with alignment/region checks (the tag access is
    the accessed range for check 2) and pushes the discriminant zero-extended.
@@ -285,8 +288,9 @@ remains **`todo!("SPEC: ...")`**; the decoder is complete and tested):
    memory effects are skipped; `Unit` `LOAD` pushes 0, a zero-size aggregate
    pushes the frame temp address, `STORE` pops/discards. `ADDRESS_OF` performs
    place evaluation only and returns the computed `u32` even if unaligned or
-   unmapped. Guest address 0 maps to `Executable` (`LOAD` allowed; `STORE` →
-   `AccessViolation`).
+   unmapped. There is no guest `Executable` region; guest address 0 (and the
+   whole `[0, 65536)` null page) faults `OutOfRegion` on any nonzero guest
+   `LOAD`/`STORE`; guest access to `Stack` faults `AccessViolation` (304).
 
 ## 7. Traps vs faults
 
@@ -325,26 +329,36 @@ remains **`todo!("SPEC: ...")`**; the decoder is complete and tested):
    (`FUNCTIONS`, `TYPES`, `CONSTS`, `STATICS`, `CODE`), counts checked against
    `ResourceLimits` defaults, code slices inside `CODE`, local/return type
    indices valid, statics within `ReadOnly`. Errors map to `1xx` `VmError::Decode`.
-2. Before guest memory allocation, `ResourceLimits::layout_fits_for` checks
-   aligned container bytes + aligned static extent + heap cap + stack cap
-   against `max_memory_bytes` with checked arithmetic. Failure (including zero
-   page size or overflow) → `MalformedContainer` (100).
-   Deterministic fixed region layout (`memory-model.md` §2.1), also using
-   checked alignment, sums and subtraction:
-   - `Executable`: `[0, align_up(bytecode.len(), 65536))`;
-   - `ReadOnly`: next, sized `align_up(statics_data_bytes, 65536)` (0 if no
-     statics);
-   - `Stack`: `min(ResourceLimits.max_stack_bytes, remaining)`;
-   - `Heap`: `min(ResourceLimits.max_heap_bytes, remaining_after_stack)`;
-   - any leftover capacity beyond `stack_limit` is unmapped: backing storage
-     is allocated only through `stack_limit`.
-   Heap precedes Stack in address order, despite reserving stack capacity first.
-   Only Executable/ReadOnly are rounded; arbitrary totals can leave Stack's
-   base non-page-aligned (boundary isolation remains pending).
-   `memory_size` smaller than `Executable + ReadOnly` → `InternalError` (602).
-   Bytecode is copied to address 0; static bytes are copied to
-   `readonly_base + STATICS[i].offset` before ReadOnly permissions. Regions use
-   `LinearMemory::set_region` (`Executable`, `ReadOnly`, `Heap`, `Stack`).
+2. `bytecode_len > limits.max_bytecode_bytes` or
+   `ResourceLimits::layout_fits_for(readonly_bytes)` failure (zero page size or
+   overflow) → `MalformedContainer` (100). `layout_fits_for` checks
+   `NULL_PAGE_BYTES_V1 (64 KiB) + align_wasm(readonly_bytes) + max_heap_bytes +
+   max_storage_bytes + max_stack_bytes <= min(max_memory_bytes, NEAR_INITIAL_MEMORY_BYTES_V1,
+   0x8000_0000)`.
+   Deterministic fixed region layout (`memory-model.md` §2.1), using checked
+   alignment, sums and subtraction:
+   - `Null`: `[0, NULL_PAGE_BYTES_V1 = 65536)` (unmapped first wasm page);
+   - `ReadOnly`: base `65536`, size `align_up(statics_data_bytes, 65536)` (0 if
+     no statics);
+   - `Heap`: dynamic `BumpArena` region, no guest allocation path in v1;
+   - `StorageStack`: strict LIFO `ShadowStackArena` for `WithStorage` blocks;
+   - `Stack`: VM frames (aggregate locals/temp; VM-internal only);
+   - `caller_memory_size` is rounded down to a 4 KiB logical page at the top;
+     Stack, StorageStack and Heap caps are each rounded down to a logical page
+     (stack reserved first, then StorageStack, then Heap), so every base/size is
+     page-aligned and no two regions share a page;
+   - the mapped virtual length is `stack_limit`; backing 4 KiB chunks are
+     allocated lazily on first write and any tail beyond `stack_limit` is
+     unmapped. There is no guest `Executable` region: the bytecode container
+     stays in host memory, so layout does not depend on optional embedded
+     `MANIFEST` bytes.
+   Static bytes are copied to `readonly_base + STATICS[i].offset` while pages
+   are still default `Heap`, then `set_region` marks `Null`, `Heap`,
+   `StorageStack`, `Stack`, and `ReadOnly`. Entry-frame zeroing uses the
+   internal zero-range path; loader operations leave the warm/dirty bitvectors
+   all zero at instruction 0. `mem_init` is charged before this allocation/copy
+   using `canonical_manifest_free_len(container)`, static bytes and entry-frame
+   size.
 3. `VmState::new(program, entry_fn, layout)` allocates the entry frame at
    `stack_base` (zeroed locals); `StackOverflow` if it does not fit.
 4. `GasMeter::new(gas_limit)`, `schedule = GasSchedule::v1()`.
@@ -494,7 +508,7 @@ pub struct Program { pub functions: Vec<FunctionInfo>, pub types: Vec<TypeInfo>,
 impl Program { pub fn parse(container: &[u8]) -> Result<Self, ErrorCode>; pub fn function(&self, i: u32) -> Option<&FunctionInfo>;
                pub fn type_info(&self, i: u32) -> Option<&TypeInfo>; pub fn statics_data_bytes(&self) -> u64; }
 // state.rs
-pub struct MemoryLayout { pub readonly_base, heap_base, heap_limit, stack_base, stack_limit: GuestAddr }
+pub struct MemoryLayout { pub readonly_base, heap_base, heap_limit, storage_base, storage_limit, stack_base, stack_limit: GuestAddr }
 pub struct Frame { pub fn_index: u32, pub pc: u32, pub locals: Vec<Word>, pub stack: Vec<Word>,
                    pub frame_base: GuestAddr, pub heap_mark: GuestAddr, pub storage_marks: Vec<GuestAddr> }
 pub enum ExitReason { Return(Word) }
@@ -512,7 +526,7 @@ pub fn step<H: SyscallHandler>(state: &mut VmState, memory: &mut LinearMemory, s
 `vm-interp`:
 
 ```rust
-pub const DEFAULT_MEMORY_SIZE_BYTES_V1: GuestAddr;   // 128 MiB
+pub const DEFAULT_MEMORY_SIZE_BYTES_V1: GuestAddr;   // 64 MiB
 pub struct Interpreter { pub state: VmState, pub memory: LinearMemory,
                          pub gas: GasMeter, pub schedule: &'static GasSchedule }
 impl Interpreter {

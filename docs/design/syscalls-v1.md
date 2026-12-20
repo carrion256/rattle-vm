@@ -80,16 +80,18 @@ reverts on the trap anyway).
   the low 32 bits**; upper bits must be zero. A slot above `u32::MAX` is
   `BadSyscallArgument` (501) when used as a pointer/length.
 - `(ptr, len)` pairs denote the guest byte range `[ptr, ptr + len)` and must be
-  fully inside one readable region for inputs (`Executable`, `ReadOnly`, `Heap`,
-  or `Stack` for reading guest `WithStorage`/frame bytes) and inside
-  `PageRegion::Heap` for outputs. `Stack` is VM frame storage and is **never**
-  a syscall output target, so `Unproven` bytecode cannot corrupt caller locals
-  via `STORAGE_READ` or `READ_CONTEXT` (a future Rattle syscall intrinsic must
-  allocate its output buffer in `Heap`). A zero-length `(ptr, 0)` argument is
-  valid only when `ptr == 0` or `ptr` lies inside a valid mapped region of the
-  appropriate class (readable for inputs, `Heap` for outputs); any other
-  pointer is 501. Any nonzero memory fault (out-of-region, out-of-bounds,
-  wrong region/permission) maps to `501`.
+  fully inside one readable guest region for inputs (`ReadOnly`, `Heap`, or
+  `StorageStack` for guest `WithStorage` blocks) and inside `Heap` or
+  `StorageStack` for output buffers. `Stack` is VM frame storage and is
+  **never** guest-addressable: neither syscall inputs nor outputs may target it,
+  so `Unproven` bytecode cannot read or corrupt caller locals/frame data via
+  `STORAGE_READ`, `READ_CONTEXT`, or any other syscall. The bytecode container
+  is not mapped (no `Executable` region). A zero-length `(ptr, 0)` argument is
+  valid only when `ptr == 0` or `ptr` lies inside a mapped region of the
+  appropriate guest class (readable for inputs, writable `Heap`/`StorageStack`
+  for outputs); wild or wrong-region pointers are `501` even with `len == 0`.
+  Any nonzero memory fault (out-of-region, out-of-bounds, wrong
+  region/permission) maps to `501`.
 - `(out_ptr, out_len)` output buffers are caller-supplied. For handlers that
   trap on undersized output (`READ_CONTEXT`), if the result bytes do not fit
   `out_len` the handler returns `501` and writes nothing. `STORAGE_READ`
@@ -164,7 +166,7 @@ write or log/host mutation.
 | 4 `STORAGE_WRITE` | `storage_write` | declared `key_len + val_len` + worst-case evicted bound `limits.max_storage_value_bytes` | 0 | — |
 | 7 `STORAGE_REMOVE` | `storage_remove` | declared `key_len` (per-32B input rate) | 0 | — |
 | 5 `STORAGE_SCAN_RANGE` | — (unsupported in v1; 603) | — | — | — |
-| 6 `EMIT_LOG` | `emit_log` | declared `topics_len` (length-prefixed blob bytes) | declared `data_len` (output-rate column is a pricing label, not a guest write) | — |
+| 6 `EMIT_LOG` | `emit_log` | `topic_count * 32` (validated topic count, one 32-byte word per topic; empty/zero topics = 0) | declared `data_len` (output-rate column is a pricing label, not a guest write) | — |
 
 `storage_read` is the only warm/cold-dependent entry; `gas_cost_name_v1(STORAGE_READ)`
 returns `None` (ashen parity) and handlers pick the entry via
@@ -392,18 +394,21 @@ production NEAR logging adapters are still unimplemented, and
   `log_utf8`, so invalid UTF-8 can never trigger an uncatchable host `BadUtf8`
   trap.
 - Result: `0`.
-- Errors: `501` bad pointer/length, malformed nonempty topics blob, empty-key
-  caps, or checked `topics_len + data_len` over the per-event/per-call cap
-  (default 64 KiB, `MAX_LOG_BYTES_PER_CALL_V1`); `502`/`600` host log failure.
-- Gas: after validating the blob in step 2, the handler passes
-  `input_bytes = topics_len` (the declared length-prefixed blob byte length,
-  including its `u32` count and per-topic length prefixes; zero/empty blob
-  charges 0 input words) and `output_bytes = data_len`. `emit_log` therefore
-  charges `words32(topics_len) * 800 + words32(data_len) * 160` linearly in
-  declared blob and data bytes — no 32-byte-topic count conversion — matching
-  `gas-v1` and avoiding undercharging headers. `per_32b_output` prices the
-  declared `data_len` (a pricing label, not an output buffer). The budget is
-  checked in step 2 and committed only after the step-3 charge succeeds.
+- Errors: `501` bad pointer/length, malformed nonempty topics blob, or checked
+  `topics_len + data_len` over the per-event/per-call cap (default 64 KiB,
+  `MAX_LOG_BYTES_PER_CALL_V1`); `502`/`600` host log failure.
+- Gas: after `validate_log_topics_blob_count` validates the blob in step 2 and
+  yields `topic_count` (0..=4), the handler passes
+  `input_bytes = vm_syscalls::emit_log_topic_input_bytes(topic_count) =
+  topic_count * 32` and `output_bytes = data_len`. Because
+  `words32(topic_count * 32) == topic_count`, the compiled schedule charges
+  exactly `topic_count * per_32b_input` (800 per topic in gas-v1) independent
+  of the header/topic-length encoding, with an empty/zero-topic blob cost 0
+  input words; this reconciles the length-prefixed blob with `gas-v1`'s
+  32-byte-topic pricing without changing the schedule schema. `per_32b_output`
+  prices the declared `data_len` (a pricing label, not an output buffer). The
+  budget is checked in step 2 and committed only after the step-3 charge
+  succeeds.
 
 ### 4.7 ID 7 — `STORAGE_REMOVE` (arity 2, cost `storage_remove`)
 
