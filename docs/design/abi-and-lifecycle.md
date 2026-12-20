@@ -63,17 +63,19 @@ relate this lifecycle to Rattle's MIR semantics are in
                      └─ NEAR: success commits storage + return bytes; failure reverts atomically
 ```
 
-Two modes for holding the program (Q3, CONVENTIONS §14):
+Three modes for holding the program (Q3, CONVENTIONS §14):
 
 | Mode | Program bytes live in | Install | Writes to contract state on install | Serves |
 |---|---|---|---|---|
-| **state** (default for multi-program contracts) | NEAR contract storage, `p/<hash>`, `m/<hash>` | `__vm_install` call (permissioned) | yes (bytecode + manifest) | many programs per interpreter contract (registry) |
+| **state** (default for multi-program contracts) | NEAR contract storage under `0x00 || program_id || key` (control) / `0x01 || program_id || guest_key` | `__vm_install` call (permissioned) | yes (bytecode + manifest) | many programs per interpreter contract |
 | **data-section** (small single-program contracts) | interpreter wasm data section (Rust `static [u8]`) | none: deployed with the wasm | no | one program per contract |
+| **global-contract (NEP-591, nearcore 2.14.0+)** | vm-interp deployed once globally by code hash; each vault account stores only its `.rvm` in account-local state | `__vm_install` on the account (local state) | yes (only `.rvm` + manifest) | per-account isolation without per-vault interpreter code stake |
 
-The interpreter binary is identical in both modes except for the loader it is
-built with; `call`'s request format is the same (§4). Guest addresses never
-depend on where the wasm data section landed: in both modes the loader copies
-the canonical container into the fixed `Executable` region at address 0 (§6).
+The interpreter binary is identical in all three modes except for the loader it
+is built with; `call`/`view` request format is the same (§4). Guest addresses
+never depend on where the bytecode came from: in every mode the loader copies
+the canonical container into the fixed `Executable` region starting at `0x1000`
+(logical page 0 is reserved `Null`/unmapped, §6).
 
 ---
 
@@ -83,11 +85,11 @@ the canonical container into the fixed `Executable` region at address 0 (§6).
 
 | # | Stage | Producer | Input | Output | Failure is reported as |
 |---|---|---|---|---|---|
-| 1 | Rattle verify | `rattle build` / AnTT (`rattle: docs/THREAT_MODEL.md`) | Rattle source + proofs | verdict; `rattle_commit` | not this project's error; recorded in the manifest as `proof_status` (at most `VerifiedSource`) |
+| 1 | Rattle verify | pinned `rattle build` / AnTT with target-table patch `BuildTarget::RattleVmV1` (`rattle: docs/THREAT_MODEL.md`; architecture §3 Step 1) | Rattle source + proofs | 32-bit-layout MIR verdict; `rattle_commit` + target patch digest | not this project's error; recorded in the manifest as `proof_status` (at most `VerifiedSource`); stock `X64Linux` MIR rejected by lowerer |
 | 2 | MIR extraction | `rattle bodies ROOT` (`rattle: compiler/cli/src/arguments.rt`) | verified crate | packed MIR bodies | parse error in `rattle-mir-lower` |
-| 3 | Subset gate + lower | `rattle-mir-lower` | MIR bodies | `program.rvm`, manifest (CONVENTIONS §10) | gate rejects a construct by name (`docs/design/mir-subset-v1.md`) |
-| 4 | Validation | `vm-validate` | `.rvm`, manifest | `Valid` or the first `ErrorCode` 1xx (bytecode-v1 §12) | `1xx` codes, e.g. `107 BadOpcode`, `108 SubsetViolation`, `112 BadBranchTarget` |
-| 5 | Install (state mode) | `__vm_install` on the interpreter contract | `InstallRequestV1` (§3.2) | `p/<hash>`, `m/<hash>` in contract state | `RVM-HOST-ERR 705` (or a validator `1xx` if full validation is compiled in) |
+| 3 | Subset gate + lower | `rattle-mir-lower` | MIR bodies | `program.rvm` (with mandatory `EXPORTS`), manifest (CONVENTIONS §10) | gate rejects a construct by name (`docs/design/mir-subset-v1.md`) |
+| 4 | Validation | `vm-validate` | `.rvm`, manifest | `Valid` or the first `ErrorCode` 1xx (bytecode-v1 §12) | `1xx` codes, e.g. `107 BadOpcode`, `108 SubsetViolation`, `110 BadFunctionTable` (EXPORTS), `112 BadBranchTarget` |
+| 5 | Install (state/global mode) | `__vm_install` on the interpreter contract | `InstallRequestV1` (§3.2) | control keys `0x00 || hash32 || ...` in contract/account state | `RVM-HOST-ERR 705` or the canonical validator's `1xx` |
 | 5' | Install (data-section mode) | build tooling | `.rvm` + manifest | interpreter wasm with the bytes embedded | build failure |
 
 **Validation is defense in depth** (CONVENTIONS §5): the same allowlist is checked
@@ -102,17 +104,19 @@ branch targets) while still enforcing every dynamic trap (bytecode-v1 §0).
   input MIR and `TRANSLATOR_VERSION_V1` (little-endian, fixed section order, zero
   padding, no relocations, no trailing bytes; bytecode-v1 §3). The file extension
   is `.rvm`, magic `RVM\x01`.
-- **`manifest`** — `ContractDeployManifestV1` (CONVENTIONS §10; bytecode-v1 §3.9;
+- **`manifest`** — `ContractDeployManifestV1` (CONVENTIONS §10; bytecode-v1 §3.10;
   canonical LE encoding in `vm-spec::manifest`). Fields: `schema_version` = 1,
   `profile_id` = `rattle-vm-v1`, `rattle_commit` (40 hex), `mir_encoding` = 1,
   `abi_version` = 1, `gas_schedule_id` = `gas-v1`, `translator_version` = 1,
   `proof_status` ∈ {`Unproven`, `VerifiedSource`, `VerifiedRuntime`},
-  `bytecode_hash` (32 bytes), `entry_points` (list of `FUNCTIONS` indices).
+  `allowed_axiom_profile` + `axiom_manifest_hash` (axiom pin; §5 of
+  `validation-and-manifest.md`), `bytecode_hash` (32 bytes), `entry_points`
+  (off-chain/registry **mirror** of the `.rvm` `EXPORTS` function indices).
 - **`bytecode_hash`** = `blake3(vm_validate::canonical_hash_bytes(bytecode))`:
   the reconstructed canonical container **without** optional `MANIFEST`, with
-  a six-entry directory and tags 1..=6 (not simple truncation), avoiding self-reference
-  (bytecode-v1 §3.9). The hash is also the **program id** used as the state key
-  suffix and in `call` requests (§4, §9).
+  a seven-entry directory and tags 1..=7 (`FUNCTIONS..EXPORTS`; not simple
+  truncation), avoiding self-reference (bytecode-v1 §3.10). The hash is also
+  the **program id** used in `call`/`view` requests and state prefixes (§4, §9).
 - **What the hash does and does not commit to.** It binds the exact bytes that
   will execute to the manifest that names the profile/AIB/gas/translator versions
   and the `proof_status` label. It does **not** make `proof_status` true; the
@@ -144,28 +148,31 @@ do not authenticate metadata or preserve selector meaning.
    deposit to cover storage rent (§13, security-review §J) — else `705`.
 3. `ContractDeployManifestV1::decode_valid(manifest)` (`BadManifest` 113,
    `UnsupportedAbi` 114, or the profile/gas/translator constants in
-   `vm-spec::manifest::validate`). `proof_status == VerifiedRuntime` is
-   **rejected** in v1 (nothing can claim it: trust-model §6); `Unproven` is the
-   deployment-policy default without attestation; helpers can explicitly encode
-   `VerifiedSource` metadata but do not attest it.
+   `vm-spec::manifest::validate`, including the axiom-pinning coupling).
+   `proof_status == VerifiedRuntime` is **rejected** in v1 (nothing can claim
+   it: trust-model §6); `Unproven` is the deployment-policy default without
+   attestation; helpers can explicitly encode `VerifiedSource` metadata (with an
+   `allowed_axiom_profile` + `axiom_manifest_hash`) but do not attest it.
 4. `blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash` — else `705 InstallRejected`.
    A zero `bytecode_hash` is rejected (it is the reserved "embedded" program id,
    §4).
-5. Header/directory/`SUBSET` structural re-check (magic, version, ABI, profile,
-   section order and bounds, canonical packing, `SUBSET` all-zero flags and
-   `pointer_bits = 32`, `page_size = 65536`) — a cheap subset of
-   `vm-validate` (bytecode-v1 §12 items 1–4); failures surface as the
-   corresponding `1xx` code or `705`. Whether the **full** opcode-stream
-   validation of `vm-validate` runs here is the on-chain/off-chain gap discussed
-   in security-review §J; v1 default (Q5) is that full validation is off-chain
-   and the interpreter is hardened against arbitrary bytes.
-6. `entry_points` is strictly increasing, duplicate-free, and every index is
-   `< function_count` (needs the `FUNCTIONS` header only, cheap).
-7. Store:
-   - `p/` ‖ hash32 → `.rvm` bytes
-   - `m/` ‖ hash32 → manifest bytes
-   and emit an install log event. If any host write fails, fail the call
-   (`RVM-HOST-ERR 705`); NEAR reverts the partial writes.
+5. **Full canonical validation:** `vm_interp::validate_bytecode(bytecode)`
+   (`vm_validate::validate`, compiled into the contract because `vm-interp`
+   depends on `vm-validate`) runs the complete container/opcode/EXPORTS check
+   once — including `SUBSET`, layouts, branch targets at instruction boundaries
+   with consistent stack depth, and mandatory `EXPORTS` (strictly increasing
+   selectors, in-range `func_idx`, known flags, no view+deposit). Failures
+   surface as the corresponding `1xx` code or `705`. This is one-time cost, not
+   per-step; the interpreter remains hard against arbitrary bytes.
+6. `manifest.entry_points` equals the `EXPORTS` `func_idx` list (mirror check);
+   the `.rvm` `EXPORTS` table is the runtime source of truth.
+7. Store under domain-separated control prefixes:
+   - `0x00 || program_id || 0x01 || ..` → `.rvm` bytes
+   - `0x00 || program_id || 0x02 || ..` → manifest bytes
+   (guest storage is `0x01 || program_id || guest_key`; guest keys can never
+   collide with control/bytecode/manifest records) and emit an install log
+   event. If any host write fails, fail the call (`RVM-HOST-ERR 705`); NEAR
+   reverts the partial writes.
 
 `__vm_validate` is the same check without the store and without the install
 policy gate (a dry run that returns the same codes). `__vm_program_info`
@@ -186,22 +193,31 @@ byte string is `u32` length + bytes (Borsh-compatible).
 
 | NEAR method (wasm export) | Required | Input | Output on success | Used in |
 |---|---|---|---|---|
-| `call` | yes | `CallRequestV1` (§4) | the entry point's return bytes (§5.3) | both modes |
-| `__vm_install` | state mode only | `InstallRequestV1` (§2.3) | empty | state |
+| `call` | yes | `CallRequestV1` (§4) | the entry point's return bytes (§5.3) | all modes |
+| `view` | yes | `CallRequestV1` (§4) | return bytes, read-only | all modes |
+| `__vm_install` | state/global mode | `InstallRequestV1` (§2.3) | empty | state, global |
 | `__vm_validate` | optional | `InstallRequestV1` | empty | either |
 | `__vm_program_info` | optional | `ProgramInfoRequestV1` (§3.3) | manifest bytes | state |
 
 There is **no wasm export per MIR function**; the entry point is data in the
-manifest (CONVENTIONS §14). A new program does not change the interpreter's
-exports.
+mandatory `.rvm` `EXPORTS` table `(selector_id, func_idx, is_view,
+allow_deposit)`. `view` resolves selectors from `EXPORTS` entries with
+`is_view` set, derives its budget from a pinned view ceiling (never
+`env::prepaid_gas()`, which panics `ProhibitedInView`), rejects
+`STORAGE_WRITE`/`STORAGE_REMOVE` with `ReadOnlyMode` (503), and allows only
+view-safe `READ_CONTEXT` mask bits (no predecessor/signer). `call` entries with
+`allow_deposit` unset reject nonzero attached deposit (`705`/`700`). A new
+program does not change the interpreter's exports.
 
 ### 3.1 Common response rule
 
-- **Success**: return the success bytes. NEAR commits the call's storage changes.
-- **Failure**: the contract must **fail the NEAR call** (panic with a fixed,
-  short ASCII message; no attacker-controlled bytes in it) so NEAR reverts
-  storage and logs atomically. Returning a success value that carries an error
-  code would commit state and is forbidden (CONVENTIONS §3; trust-model §4.3).
+- **Success**: flush buffered `EMIT_LOG` events via `log_utf8`, then return the
+  success bytes. NEAR commits the call's storage changes.
+- **Failure**: discard buffered logs (never call `log_utf8`), then fail the NEAR
+  call (panic with a fixed, short ASCII message; no attacker-controlled bytes
+  in it) so NEAR reverts storage atomically. Returning a success value that
+  carries an error code would commit state and is forbidden (CONVENTIONS §3;
+  trust-model §4.3).
   Message format, deterministic and parseable:
   - `RVM-ERR <decimal ErrorCode>` for a `vm-spec::ErrorCode` (1xx..6xx),
   - `RVM-HOST-ERR <decimal host code>` for a host-ABI code 7xx (§10.2),
@@ -234,19 +250,22 @@ CallRequestV1 (header 42 bytes, then args):
   u16       abi_version        -- == CONTRACT_ABI_VERSION_V1 (1)
   u8[32]    program_id         -- blake3 bytecode_hash of an installed program;
                                 -- all-zero = "the embedded program" (data-section mode)
-  u32       entry_selector     -- index into manifest.entry_points (0-based)
+  u32       entry_selector     -- selector_id in the .rvm EXPORTS table (0-based index)
   u32       args_len
   u8[args_len] args            -- §5.2 canonical entry-argument bytes
 ```
 
 Rules:
 
-- **Selector = index, not function index.** `entry_selector` selects
-  `manifest.entry_points[entry_selector]`, which is a `FUNCTIONS` index. The
-  caller can never name a raw function index; only manifest-declared entry
-  points are reachable from the host. `entry_selector >= entry_points.len()` →
-  `RVM-HOST-ERR 702 BadSelector`. `entry_points` is strictly increasing and
-  duplicate-free so the mapping is canonical (and validated at install, §2.3).
+- **Selector resolves in `EXPORTS`, not `FUNCTIONS` and not the manifest.**
+  `entry_selector` is a `selector_id` in the `.rvm` `EXPORTS` table; only
+  exported entry points are reachable from the host, so internal MIR helpers
+  (whose `requires` were proved for internal call sites) can never be invoked
+  directly even without a manifest. Missing selector → `RVM-HOST-ERR 702
+  BadSelector`. `EXPORTS` selector ids are strictly increasing and unique; the
+  entry's `is_view` must match the wasm entry (`call` vs `view`) and
+  `allow_deposit` gates nonzero attached deposit. The manifest's `entry_points`
+  is only a validated mirror.
 - **Program selection.** All-zero `program_id` is reserved and never a valid
   blake3 digest (install rejects a zero hash):
   - data-section mode: selects the embedded program;
@@ -266,11 +285,13 @@ Rules:
     constants; `translator_version` must be in `1..=current` (`704 ProgramMismatch`).
     Equality is reserved for future runtime-verification claims (§14.3),
   - manifest `bytecode_hash` must equal
-    `blake3(vm_validate::canonical_hash_bytes(bytecode))` for the stored `p/<hash>`
-    bytes (reconstructing the canonical manifest-less container). v1 policy: hash is verified at install; at call time a cheap header
-    /directory/`SUBSET` re-parse is mandatory and a full re-hash is performed
-    only if the deployer enabled `c/verify_hash_on_call` (it costs O(len) inner
-    gas; see security-review §A.11).
+    `blake3(vm_validate::canonical_hash_bytes(bytecode))` for the stored control
+    key bytes (`0x00 || program_id || ..`; reconstructing the canonical
+    manifest-less container over tags 1..=7). v1 policy: hash is verified at
+    install; at call time a cheap header/directory/`EXPORTS`/`SUBSET` re-parse is
+    mandatory and a full re-hash is performed only if the deployer enabled
+    `c/verify_hash_on_call` (it costs O(len) inner gas; see security-review
+    §A.11).
 
 ---
 
@@ -279,8 +300,9 @@ Rules:
 ### 5.1 Selector resolution
 
 ```text
-selector s  -->  fn_index = manifest.entry_points[s]          (bound: s < len)
-            -->  F = FUNCTIONS[fn_index]                      (bound: fn_index < function_count)
+selector_id s  -->  EXPORTS[entry with selector_id == s]       (mandatory table)
+                -->  fn_index = entry.func_idx                 (bound: fn_index < function_count)
+                -->  F = FUNCTIONS[fn_index]
 ```
 
 `F` supplies `param_count`, the per-local `(offset, size, ty)` entries
@@ -314,6 +336,14 @@ coincides with Borsh.
 - The host **must not** read past `args_len` or below 0; the sum of parameter
   sizes is computed with checked arithmetic from `TYPES`/`FUNCTIONS` (validator
   checked it fits `local_bytes`); if the sum ≠ `args_len` → `703`.
+
+**Trust note (Q12).** This CVE decode (§5.2–§5.3) runs in the interpreter/host
+marshaler, so malformed-input handling is trusted host code outside the Rattle
+MIR proof. For predicates whose input handling is part of the spec, a
+raw-bytes entry mode — the interpreter copies argument bytes into a guest-visible
+`(ptr, len)` buffer and the entry function decodes them with a verified total
+Rattle decoder — is the proof-preserving alternative. It is an open ABI design
+question, not the v1 draft default.
 
 ### 5.3 Decoding into the entry function's locals
 
@@ -408,22 +438,23 @@ The 4 KiB pricing overlay is distinct from this layout. The default region
 sum fits NEAR's 64 MiB initial / 128 MiB maximum, but metadata and scratch
 allocations also consume wasm memory (interpreter §9).
 
-- `Executable.base = 0`. Address 0 is therefore a readable address (bytecode
-  bytes). It is not a valid *pointer value* in the MIR sense (Rattle pointers
-  reach only their own block, `rattle: logic/semantics/README.md`), and no MIR
-  operation produces 0 as a valid reference; this is recorded as a
-  defense-in-depth note in security-review §A.13.
-- Rights: `Executable` read-only, `ReadOnly` read-only (`STORE` →
-  `304 AccessViolation`), `Heap` and `Stack` read-write (`STORE` into
-  `Executable`/`ReadOnly` → `304`). `LOAD` may read any of the four
-  (bytecode-v1 §6.1). `UNALIGNED` projections bypass the alignment check only
-  (bytecode-v1 §6.1).
-- Loading: copy the `.rvm` bytes into `Executable` at base 0 (in data-section
-  mode from the embedded static — *copy*, not slice: guest addresses must not
-  depend on where wasm put the static); copy each `STATICS` entry to
-  `ReadOnly.base + offset` **before** installing ReadOnly permissions
-  (bytecode-v1 §3.6). `Heap` and `Stack` are zero
-  (fresh wasm instance, and the interpreter never writes them before §5.3).
+- **Logical page 0 `[0, 0x1000)` is `Null` (unmapped); `Executable.base =
+  0x1000`.** A nonzero access at address 0 (or anywhere in page 0) traps
+  `OutOfRegion` (300), so null pointers are caught with a `3xx` fault and
+  `Option<&T>` niche invariants hold. The maximum addressable guest byte is
+  `0x7FFF_FFFF` (`i32::MAX`; exclusive end `0x8000_0000`), avoiding signed
+  `isize` pointer-offset wraparound; accesses beyond fault `BadAddress` (302).
+- Rights: `Null` unmapped; `Executable` read-only; `ReadOnly` read-only
+  (`STORE` → `304 AccessViolation`); `Heap` and `Stack` read-write. `LOAD` may
+  read `Executable`/`ReadOnly`/`Heap`/`Stack` (not `Null`; bytecode-v1 §6.1).
+  `UNALIGNED` projections bypass the alignment check only (bytecode-v1 §6.1).
+- Loading: copy the `.rvm` bytes into `Executable` at base `0x1000` (in
+  data-section mode from the embedded static — *copy*, not slice: guest
+  addresses must not depend on where wasm put the static); copy each `STATICS`
+  entry to `ReadOnly.base + offset` **before** installing ReadOnly permissions
+  (bytecode-v1 §3.6). `Heap` and `Stack` are zero; **every frame/`WithStorage`
+  block is re-zeroed on entry** (`LinearMemory::zero_range`), so reused stack
+  pages never expose stale bytes.
 - The page table (warm/dirty bits per logical page) starts **all cold/clean**;
   the interpreter's own pre-guest copies do not warm pages (pricing overlay
   only; CONVENTIONS §4 "must not change observable program behavior").
@@ -433,18 +464,22 @@ allocations also consume wasm memory (interpreter §9).
 
 ### 6.2 Initialisation sequence
 
-1. Decode request, select and load program bytes (§4), decode manifest, check
-   header/`SUBSET` (§4), compute the region layout (above); if any layout size
-   would exceed `limits.max_memory_bytes` → `MalformedContainer` (100).
-   Implemented in validation and interpreter load via `layout_fits_for`:
-   checked aligned Executable + aligned ReadOnly + heap cap + stack cap,
+1. Decode request, select and load program bytes (§4), resolve the entry from
+   `.rvm` `EXPORTS`/flags and check header/`EXPORTS`/`SUBSET` (§4), compute the
+   region layout (above); if any layout size would exceed
+   `limits.max_memory_bytes` or the `0x8000_0000` address ceiling →
+   `MalformedContainer` (100). Implemented via `layout_fits_for`: checked null
+   page (4 KiB) + aligned Executable + aligned ReadOnly + heap cap + stack cap,
    before guest memory allocation (zero page size or overflow also rejects).
-2. Derive `vm_budget` only from the call's deterministic inputs: `prepaid_gas`
-   minus a pinned overhead, scaled by a pinned conversion (§7.4; Q4).
-   `env::used_gas()` may be logged for diagnostics but must not enter any
-   branch that changes the outcome. Create `GasMeter::new(vm_budget)` and charge
-   the checked load-time `mem_init` for `bytecode_len + sum(static bytes) +
-   entry_frame_bytes` (`gas-v1` §3.4) **before** guest-memory allocation/copy;
+2. Derive `vm_budget` only from the call's deterministic inputs: in `call` mode
+   `prepaid_gas` minus the deterministic affine overhead
+   `O(code_len, input_len, memory_size)` and scaled by a pinned conversion (§7.4;
+   Q4); in `view` mode from a pinned view ceiling (never `env::prepaid_gas()`, a
+   `ProhibitedInView` host panic). `env::used_gas()` may be logged for
+   diagnostics but must not enter any branch that changes the outcome. Create `GasMeter::new(vm_budget)` and charge
+   the checked load-time charge for canonical manifest-free container length +
+   sum(static bytes) at `mem_init` plus `words32(entry_frame_bytes) *
+   mem_zero_per_32b` (`gas-v1` §3.4) **before** guest-memory allocation/copy;
    charge failure is `OutOfGas` (400) with the meter unchanged and no interpreter.
 3. Copy bytecode to `Executable`, statics to `ReadOnly` (only after the load
    charge succeeds).
@@ -514,18 +549,21 @@ returns what the meter says; `OutOfGas` is `400`.
 
 Mapping to NEAR (information, not normative — adapter owns it; architecture §5):
 
-| VM syscall (ID, arity) | NEAR host surface | Guest-observable result |
+| VM syscall (ID, arity) | NEAR host surface (protocol 88) | Guest-observable result |
 |---|---|---|
-| `GAS_LEFT` (1, 0) | `GasMeter::remaining()` | remaining `gas-v1` cycles |
-| `READ_CONTEXT` (2, 2) | predecessor/signer/deposit/height/timestamp | bytes written (Borsh `ReadContextV1`) |
-| `STORAGE_READ` (3, 4) | storage read of `g/<hash>/` ‖ key | bytes read (0 if absent) |
-| `STORAGE_WRITE` (4, 4) | storage write of `g/<hash>/` ‖ key | 0 |
-| `STORAGE_SCAN_RANGE` (5, 4) | bounded prefix scan inside `g/<hash>/` | bytes written |
-| `EMIT_LOG` (6, 4) | host log | 0; log entry order = call order |
+| `GAS_LEFT` (1, 0) | `GasMeter::remaining()` | remaining `gas-v1` cycles (oracle in MIR refinement) |
+| `READ_CONTEXT` (2, 3) | field-mask selected: current/predecessor/signer account, deposit, block_height/timestamp/index, epoch_height, random_seed, storage_usage, account_balance | bytes written (field-selective `ReadContextV1`) |
+| `STORAGE_READ` (3, 4) | `storage_read` of `0x01 || program_id || key` (whole value) | bytes read (0 if absent) |
+| `STORAGE_WRITE` (4, 4) | `storage_write` of `0x01 || program_id || key` | 0 |
+| `STORAGE_REMOVE` (7, 2) | `storage_remove` of `0x01 || program_id || key` | 0 (absent no-op) |
+| `STORAGE_SCAN_RANGE` (5, 4) | bounded prefix scan inside `0x01 || program_id ||` | bytes written |
+| `EMIT_LOG` (6, 4) | buffered `log_utf8` (UTF-8-safe framed), flushed on success | 0; log entry order = call order |
 
 No `call`, `static_call`, `return`, promise, precompile, or cross-contract
 operation exists in v1 (CONVENTIONS §7, §13). NEAR's cross-contract mechanism is
-asynchronous receipts; the VM has no representation for it.
+asynchronous receipts; the VM has no representation for it. Storage adapter
+prefixes are mandatory: control/bytecode/manifest live under
+`0x00 || program_id || ..`, guest storage under `0x01 || program_id || ..`.
 
 ### 7.3 Outcome
 
@@ -541,7 +579,7 @@ used by the proof (`docs/design/trust-model.md` §4.1 clause 2 and
 | `Unreachable` | `UNREACHABLE` / past end of code | `205` |
 | `ArithmeticTrap` | strict-mode overflow / div-by-zero / shift out of range | `207` / `206` / `208` |
 | `MemoryFault` | region, alignment, bounds, access violation | `300`–`304` |
-| `SyscallFault` | illegal ID, bad argument, host error | `500`–`502` |
+| `SyscallFault` | illegal ID, bad argument, host error, read-only mutation | `500`–`503` |
 | `HostFault` | context, storage, internal, unsupported host op | `600`–`603` |
 | `OutOfGas` | a step's charge exceeds the remainder | `400` |
 
@@ -557,35 +595,49 @@ used by the proof (`docs/design/trust-model.md` §4.1 clause 2 and
   the VM semantics (architecture §7).
 - **Budget derivation**: the contract computes `vm_budget` only from the call's
   deterministic consensus inputs:
-  `vm_budget = floor((prepaid_gas - pinned overhead) / k)`, where `k > 0`
-  has units **outer-gas units per VM cycle**. Reject insufficient prepaid gas
-  before subtraction. Overhead must be deterministic/prepaid-based, never
-  observed `used_gas`. Both constants depend on (interpreter build,
-  NEAR protocol release) and are re-measured per release (Q4).
+  `vm_budget = floor((prepaid_gas - O(code_len, input_len, memory_size)) / k)`,
+  where `k > 0` has units **outer-gas units per VM cycle** and the pinned
+  overhead is a deterministic **affine bound** covering pre-step startup work
+  (State-mode `.rvm` read bytes/trie nodes, `env::input()` copy, section-table
+  parse, memory zeroing) and terminal decode/error-return work. Reject prepaid
+  below `O(...)` before subtraction; cap `code_len`/`input_len`/`memory_size`
+  first. Overhead is deterministic/prepaid-based, never observed `used_gas`.
+  `view` mode uses a pinned view ceiling instead of `prepaid_gas`. Both constants
+  depend on (interpreter build, NEAR protocol release) and are re-measured per
+  release (Q4).
 - **The invariant to hold**: for successful charged steps/syscalls, the outer wasm
   + host gas that NEAR charges must be **no more than** `k` × the inner charge
   for the same work. Pinned overhead additionally bounds terminal decode,
   validation and error return, including failed-charge attempts that spend zero
   inner gas or fail after earlier successful charges. The call-level bound is
-  `outer(call) <= pinned overhead + k * vm_spent(call)`. Because inner charges use declared buffer sizes (not actual
-  bytes) and every opcode has a positive cost, the schedule can be chosen as an
-  upper bound on measured outer cost per inner cycle. If this invariant
-  fails, a run the inner meter would let finish can be killed by the outer
-  meter — a result that depends on the NEAR/Wasmtime version, i.e. a
-  determinism break, not just a fairness issue. Phase 0 measures worst-case
-  charged-step ratios and absolute terminal failed-charge costs;
-  Phase 3 option (c) has to justify the constants (verification-plan T8).
+  `outer(call) <= O(code_len, input_len, memory_size) + k * vm_spent(call)`.
+  Because inner charges use declared buffer sizes plus worst-case storage
+  value/eviction bounds (not actual returned bytes) and every opcode has a
+  positive cost, the schedule can be chosen as an upper bound on measured outer
+  cost per inner cycle. If this invariant fails, a run the inner meter would let
+  finish can be killed by the outer meter — a result that depends on the
+  NEAR/Wasmtime version, i.e. a determinism break, not just a fairness issue.
+  Additionally, NEAR protocol 88 aborts a receipt with `RecordedStorageExceeded`
+  at 4,000,000 cumulative storage-proof bytes (4.5 MB in nearcore 2.15/89)
+  independent of TGas; `ResourceLimits::max_storage_io_bytes_per_call` (2 MiB) and
+  `max_storage_value_bytes` keep every receipt below that non-gas ceiling.
+  Phase 0 measures worst-case charged-step ratios and absolute terminal
+  failed-charge costs; Phase 3 option (c) has to justify the constants
+  (verification-plan T8).
 - `env::used_gas()` may be observed for diagnostics; it must never influence a
   branch that decides success vs failure.
 
 ### 7.5 Logs
 
-`EMIT_LOG` → adapter → host log; logs are appended to the host trace in call
-order. They are observable output (part of `Observable` in T3). Per-call total
-log bytes are capped (`MAX_LOG_BYTES_PER_CALL_V1` = 64 KiB; vm-spec::limits);
-exceeding the cap is a syscall-argument fault (`501`) — or `603` if the host
-refuses; the rule must be pinned in `syscalls-v1.md`. On any failure (§11) the
-call reverts and logs are not part of the successful outcome.
+`EMIT_LOG` → adapter buffers canonical `(topics, data)` events in wasm memory
+under `CumulativeLogBudget` (per-call total capped at
+`MAX_LOG_BYTES_PER_CALL_V1` = 64 KiB; exceeding is `501`). They are observable
+output (part of `Observable` in T3). Because NEAR keeps `log_utf8` output
+emitted before a trap in `ExecutionOutcome.logs`, the adapter calls `log_utf8`
+with a canonical UTF-8-safe framing **only immediately before a successful
+return**; on any failure (§11) the buffer is discarded and no log is emitted.
+NEAR has no `log_binary`; raw invalid UTF-8 in `log_utf8` would be an
+uncatchable `BadUtf8` panic, so framing must always be valid UTF-8.
 
 ---
 
@@ -606,7 +658,7 @@ thread. The target fields it reports, all existing in today's semantics
 pointer_size = bits32        pointer_align = 4      int_max_align = 8
 endianness   = little_endian page_size = 65536
 max_atomic_size = 4           has_fetch = λ _ _. false
-has_system_calls = false     has_mapping = false
+has_system_calls = true      has_mapping = false
 has_threads = false          has_thread_locals = false
 No atomic surface is accepted by the subset gate (CONVENTIONS §5).
 This mirrors the normative target table in mir-subset-v1 §2; external
@@ -621,15 +673,17 @@ Target.antt field types still require verification against the pinned checkout.
 | atomics, fences, `compare_exchange`/`fetch`/`swap`, `atomic_load`/`store` | gate + `SUBSET` flag bit1 | `Target.antt` `max_atomic_size`, `has_fetch`; CONVENTIONS §3 |
 | coroutines / async / `await` | gate + `SUBSET` flag bit8; MIR `denotation/Coroutine` library deferred | CONVENTIONS §3, Q8 |
 | promises, receipts, async callbacks | no syscall, no instruction, no state | CONVENTIONS §7, §13; NEAR calls are asynchronous promises (`docs/research/near-constraints.md`) |
-| cross-contract calls and reentrancy | syscall IDs 1..=6 only (no `CALL`/`STATIC_CALL`); no receipt creation | CONVENTIONS §7, §13; `ashen: crates/vm-spec/src/lib.rs` call syscalls deliberately absent |
+| cross-contract calls and reentrancy | syscall IDs 1..=7 only (no `CALL`/`STATIC_CALL`); no receipt creation | CONVENTIONS §7, §13; NEAR's call syscalls deliberately absent |
 | cross-shard receipts | same: the VM never creates a receipt, so a VM run is confined to the single contract invocation that started it | `docs/research/near-constraints.md`; Q8 |
 | mapping (`map_pages`/`unmap_pages`) | `SUBSET` flag bit6, gate; guest allocator is bump/arena | CONVENTIONS §4; `rattle: library/heap/src/alloc.rt` uses `map_pages` so it must be replaced |
-| MIR system-call intrinsics other than `report` | `SUBSET` flag bit7; `has_system_calls = false` | `rattle: logic/semantics/README.md`: "a panic's `report`, a system call that every target has" |
+| target system-call intrinsics outside the closed §6.9 host-ABI allowlist | `SUBSET` flag bit7; gate name allowlist | `rattle: logic/semantics/README.md`: "a panic's `report`, a system call that every target has". The target has `has_system_calls = true`, and the gate lowers only the allowlisted host-ABI `SystemCall` names to `SYSCALL` IDs 1..=7; those calls are axiomatized foreign-call trace transitions in Phase 2 (`architecture.md` §4) |
 
 **What the invariant does *not* exclude** — so no reader over-claims:
 
 - **Sequential invocations.** Two calls to the same program are two separate
-  runs; state continuity is only through storage syscalls (`g/<hash>/…`).
+  runs; state continuity is only through storage syscalls (`0x01 || program_id || …`).
+  Frames and `WithStorage` blocks are re-zeroed on entry, so reused Stack bytes
+  are never observable across calls.
 - **External actors' interleaving across transactions.** A transaction ordering
   can change what a storage read returns; that is modelled as a different host
   trace `H` (a different input to the run), not as concurrency inside a run.
@@ -647,37 +701,40 @@ interpreter owns a small set of **system keys** and maps all guest storage
 accesses into a per-program **guest namespace**:
 
 ```text
-  p/  [32]  = canonical .rvm bytes           (program record)
-  m/  [32]  = manifest bytes                 (program metadata; content-addressed)
-  g/  [32]  /  [guest key]                   (guest-visible state of program <hash>)
-  c/  [name]                                (contract config: install policy, hash-check flag, mode)
-  b/  [name]                                (build info: interpreter version strings; informational)
+  0x00 || program_id || subkey              (control/bytecode/manifest records)
+    subkey 0x01 || ..                      = canonical .rvm bytes (program record)
+    subkey 0x02 || ..                      = manifest bytes (content-addressed)
+  0x01 || program_id || guest_key           (guest-visible storage namespace)
+  0x00 || 0xFE || name                      (contract config: install policy, hash-check, mode)
+  0x00 || 0xFF || name                      (build info: interpreter version strings)
 
-  [] = raw bytes; the 32 is the blake3 bytecode_hash (raw, not hex)
+  [] = raw bytes; program_id is the 32-byte blake3 bytecode_hash (raw, not hex)
 ```
 
 Rules:
 
-1. **Disjoint, fixed-length prefixes.** System keys begin with `p/`, `m/`, `c/`,
-   `b/`; guest keys always start with the 35-byte prefix `g/`‖hash‖`/`. Guest
-   code supplies only the suffix; the host constructs the full key. A guest
-   key can therefore never name a program record, another program's namespace,
-   or config: any bytes the guest passes (including `/`, NUL, or `..`) sit
-   inside the suffix.
-2. **`STORAGE_READ`/`STORAGE_WRITE`** operate on `g/<hash>/`‖guest_key.
-   `STORAGE_WRITE` with zero-length value: v1 semantics = write the empty value
-   (NEAR `storage_write` accepts empty values); a delete operation is **not** in
-   the v1 syscall set (no `storage_remove`), so a program that wants absence
-   semantics must encode its own marker. (Proposed rule for `syscalls-v1.md`.)
-3. **`STORAGE_SCAN_RANGE`** is confined to `g/<hash>/`: the host scans the host
-   range `[g/<hash>/‖prefix, …)` with a bound derived from the fixed prefix
-   (never by incrementing the guest prefix, which can overflow/unboundedly
-   spill), stops when the result would exceed `out_len` or the per-call scan
-   budget, and **strips exactly 35 bytes** from each returned key. Returned keys
-   are in NEAR's lexicographic byte order, which equals the order on the
-   stripped suffix within the namespace. A guest prefix that is empty scans its
-   whole namespace.
-4. **Content addressing.** A program is `(p/<hash>, m/<hash>)`; `<hash>` =
+1. **Hard-coded domain-separated prefixes.** The host adapter constructs the
+   first byte (`0x00` control vs `0x01` guest) and the 32-byte program id;
+   guest code supplies only `guest_key`. A guest key can therefore never name a
+   program record, another program's namespace, config/build keys, or another
+   program's `.rvm`/manifest regardless of bytes (NUL, slash, `..` included).
+   The prefixing is mandatory in the NEAR SyscallHandler adapter and is not
+   negotiable by state mode.
+2. **`STORAGE_READ`/`STORAGE_WRITE`/`STORAGE_REMOVE`** operate on
+   `0x01 || program_id || guest_key`. `STORAGE_WRITE` with zero-length value
+   writes the empty value (NEAR `storage_write` accepts empty values);
+   `STORAGE_REMOVE` deletes the key (absent no-op) to avoid storage-stake key
+   bloat and post-execution `LackBalanceForState`.
+3. **`STORAGE_SCAN_RANGE`** is confined to `0x01 || program_id ||`: the host
+   scans the host range `[0x01 || program_id || prefix, …)` with a bound derived
+   from the fixed 33-byte prefix (never by incrementing the guest prefix, which
+   can overflow/unboundedly spill), stops when the result would exceed `out_len`
+   or the per-call scan budget, and **strips exactly 33 bytes** from each
+   returned key. Returned keys are in NEAR's lexicographic byte order, which
+   equals the order on the stripped suffix within the namespace. An empty guest
+   prefix scans its whole namespace.
+4. **Content addressing.** A program is
+   `(0x00 || hash || 0x01.., 0x00 || hash || 0x02..)`; `<hash>` =
    `manifest.bytecode_hash` = `blake3(vm_validate::canonical_hash_bytes(bytecode))`. Swapping
    bytecode for another program's bytecode is detected by the hash check
    (install and, if enabled, call time). The hash excludes MANIFEST: identical
@@ -685,21 +742,25 @@ Rules:
    distinguished. Required install policy: reject non-identical manifests for
    an existing program ID. Host wrappers and this policy are not implemented.
 5. **Registry shape** (examples/proof-carrying-registry): one interpreter
-   contract, many programs, `call(program_id, selector, args)`; `all_worker_
-   state` per program lives under its prefix. Program code cannot read or write
-   another program's namespace; the only shared resource is the gas budget of a
-   call (single-threaded, no reentrancy).
+   contract, many programs, `call`/`view` with `(program_id, selector, args)`;
+   per-program state lives under its guest prefix. Program code cannot read or
+   write another program's namespace; the only shared resource is the gas
+   budget of a call (single-threaded, no reentrancy).
 6. **Storage limits and rent.** Bytecode + manifest are paid for in NEAR
    storage rent by whoever funds the contract account; the install policy must
    make the installer pay (attached deposit ≥ storage cost) or restrict install
-   to the owner (Q10; security-review §J.3). There is no on-chain attestation
-   of `proof_status` in v1.
-7. **Data-section mode** has no `p/`/`m/` keys for the embedded program; the
-   guest namespace still exists (`g/<embedded hash>/…`) if the contract is
-   built with state enabled, or guest storage is disabled for a purely
-   stateless contract (build-time flag, `RVM-HOST-ERR 707` for storage
-   syscalls if disabled). The embedded program's id is its bytecode hash; `call`
-   accepts either all-zero or that hash.
+   to the owner (Q10; security-review §J.3). Guest keys that accumulate lock
+   storage stake; `STORAGE_REMOVE` and context `storage_usage`/`account_balance`
+   let programs budget. There is no on-chain attestation of `proof_status` in v1.
+7. **Data-section mode** has no control keys for the embedded program; the
+   guest namespace still exists (`0x01 || embedded_hash || …`) if the contract
+   is built with state enabled, or guest storage is disabled for a purely
+   stateless contract (build-time flag, `RVM-HOST-ERR 707` for storage syscalls
+   if disabled). The embedded program's id is its bytecode hash; `call` accepts
+   either all-zero or that hash.
+8. **Global-contract mode (NEP-591)** uses the same control/guest prefix layout
+   inside the account's own local state; the global code hash isolates the
+   interpreter code while each vault account isolates balance/storage stake.
 
 ---
 
@@ -717,7 +778,7 @@ once assigned. The host-facing mapping is:
 | `200`–`210` (2xx) | `StackOverflow` 200, `HeapOverflow` 201, `TypeOverflow` 202, `TableOverflow` 203, `UserAbort` 204, `Unreachable` 205, `DivisionByZero` 206, `Overflow` 207, `ShiftOutOfRange` 208, `InvalidOperand` 209, `MissingReturn` 210 | fail NEAR call: `RVM-ERR <code>`; revert. `200`–`204` mirror MIR `AbortKind` (`rattle: compiler/mir/src/body.rt`) |
 | `300`–`304` (3xx) | `OutOfRegion` 300, `UnalignedAccess` 301, `BadAddress` 302, `OutOfBounds` 303, `AccessViolation` 304 | fail: `RVM-ERR <code>`; revert. Unreachable for proved-safe MIR (escape clause) |
 | `400`–`402` (4xx) | `OutOfGas` 400, `GasScheduleMismatch` 401, `GasOverflow` 402 | fail: `RVM-ERR <code>`; revert. `400` = the gas-kill escape; `401`/`402` are configuration/internal faults |
-| `500`–`502` (5xx) | `IllegalSyscall` 500, `BadSyscallArgument` 501, `HostError` 502 | fail: `RVM-ERR <code>`; revert |
+| `500`–`503` (5xx) | `IllegalSyscall` 500, `BadSyscallArgument` 501, `HostError` 502, `ReadOnlyMode` 503 (mutation in view mode) | fail: `RVM-ERR <code>`; revert |
 | `600`–`603` (6xx) | `ContextFault` 600, `StorageFault` 601, `InternalError` 602, `UnsupportedHostOperation` 603 | fail: `RVM-ERR <code>`; revert |
 | `700`–`708` (7xx) | host-ABI / pre-VM errors (§10.2) — **not** `ErrorCode` variants | fail: `RVM-HOST-ERR <code>`; revert |
 | — (no code) | NEAR-level failure: outer wasm gas exhausted, wasm trap/abort (allocator OOM), contract `panic` from our own message | NEAR execution failure (`GasExceeded`, `HostError`, ...); revert. Not a VM outcome; §10.3 |
@@ -762,178 +823,5 @@ inner budget once the §7.4 invariant holds (T6/T8).
 
 - NEAR reverts a failed contract call atomically: storage writes made earlier in
   the call are discarded, state is not committed, and the receipt reports the
-  failure (example: `RVM-ERR 400`). The VM therefore does not need transactional
-  memory: it mutates its linear memory freely and commits only through host
-  calls, which revert together on failure (architecture §6). This is an
-  assumption about NEAR until the host abstraction is proved (verification-plan
-  T5); it is also what maps `OutOfGas` onto the "unless the process is killed"
-  escape of `rattle: compiler/backend/refinement/README.md` (trust-model §4.3).
-- **A failed call must be a NEAR call failure.** A success value carrying an
-  error code would commit the call's writes — wrong. So the contract panics on
-  every non-zero status, with the canonical message (§3.1).
-- **No partial observability inside a failed call.** Logs emitted before the
-  failure and guest memory are not part of the outcome; a syscall that
-  succeeded before a later trap has no visible effect once NEAR reverts. A
-  failed call's only visible result is (failure, code).
-- **What is *not* reverted**: nothing in the contract's storage survives, but
-  the caller paid gas; the interpreter contract's own account balance changes
-  are chain-level and out of scope.
-- **Traps never catch.** There is no guest-level exception handler: every
-  `ErrorCode` terminates the call (MIR: "A fault is undefined behavior, which a
-  proof has to rule out. An abort is defined, and says why it happened",
-  `rattle: logic/semantics/README.md`).
 
----
-
-## 12. **Replay and determinism checklist**
-
-A run is determined by: bytecode `B`, manifest `M`, call input `I` (the entry
-selector and arg bytes), host trace `H` (context, storage replies, warm/cold
-classification, log acknowledgements), and VM budget `G`. Two replayers that
-agree on these must agree on the outcome bit-for-bit. The checklist — each item
-is "how it is pinned / how it is checked":
-
-| # | Source of nondeterminism | Pinned by | Checked by |
-|---|---|---|---|
-| 1 | Target width | `pointer_size = bits32`, little-endian, wasm page 64 KiB; `SUBSET.pointer_bits = 32`, `page_size = 65536`; `usize`/`isize` 32-bit | `vm-validate` (`SubsetInfoV1::validate`); native unit tests; wasm32 build (not execution tests); `docs/design/bytecode-v1.md` §1 |
-| 2 | Floating point | none in v1: `SUBSET` flag bit2 must be 0; gate rejects `f32`/`f64`, `MulAdd`, `RoundingCast`, `ChooseBits`, `any_nan` | gate (CONVENTIONS §5), validator, T7 |
-| 3 | Threads/atomics/scheduling | excluded (§8); `SUBSET` flags bits 0,1,6,7,8 = 0; single instruction stream | gate, validator |
-| 4 | Guest addresses | deterministic bump/arena over the fixed layout; `heap_mark` restored on frame exit; no RNG, no ASLR-like behaviour | `vm-memory` tests; T1 (the machine is deterministic); *any* placement is sound because proofs quantify over every placement ("the machine picks addresses, so a proof has to cover every placement", `rattle: logic/semantics/README.md`) so the VM need not match the reference interpreter's random addresses (`rattle: compiler/interpreter/README.md`: "A new block goes at a random address…") |
-| 5 | Uninitialized bytes | fresh wasm instance (memory zeroed); frame locals/temp/operand stack zeroed on entry; `ALLOC_STORAGE` zero-fills; `CONSTRUCT` zero-fills and zero-pads; statics copied from `STATICS`; no read of uninitialized memory is possible | interpreter tests; review (security-review §G.1) |
-| 6 | Clocks / randomness | none: no `std::time`, no RNG syscall (`RANDOM_BEACON` dropped, `docs/design/ashen-alignment.md` §4); `block_timestamp` reaches the guest only through `READ_CONTEXT`, as an input in `H` | gate/syscall table; T5 |
-| 7 | Gas | `gas-v1` schedule id in the manifest; compiled-in tables == `docs/gas-schedules/gas-v1.json` (conformance test); who pays what at each call site fixed (including load-time `mem_init`); no wall-clock; charge-before-effect; all arithmetic checked | `vm-conformance` JSON-vs-table test, gas snapshots; `vm-interp` load-charge/boundary tests; T6 |
-| 8 | Memory-page warm/cold | derived only from the deterministic access trace and fixed layout; pricing overlay never changes faults or values (CONVENTIONS §4) | memory-model tests; T6 G5 |
-| 9 | Storage warm/cold | **input** `H`: per-access classification from the adapter's per-call warm set, which starts empty at call entry and is derived only from this call's own access trace, independent of NEAR caches/state; not computed by the VM; must not change storage *replies*, only gas | T5/T6; `docs/design/syscalls-v1.md` §6; Q4 |
-| 10 | Host replies (context, storage values, scan results, log ack) | input `H`; a replayer must replay `H` (or re-execute the same transaction in the same state), not recompute from a different snapshot | T5 planned; current harness records IDs/args only, not replies or warm sets; full `H` capture pending |
-| 11 | Encoding | every container/manifest/request encoding is canonical LE: fixed section order, zero padding, no trailing bytes, no alternative forms (no LEB128 overlong forms in v1) | `vm-validate`, `vm-spec` unit tests; bytecode-v1 §2–§3; T7 |
-| 12 | Hashing | `bytecode_hash` = `blake3(vm_validate::canonical_hash_bytes(bytecode))`; pin the deploy tool's hash library in the dossier; v1 hash is 32 bytes | canonical embedded/external byte equality unit test in `vm-validate`; known blake3 digest vector remains pending (validator does not hash) |
-| 13 | Iteration order | no `HashMap`/`HashSet` anywhere in `vm-*` (no std; no hash maps); all iteration over slices/arrays in declared order; scan results in lexicographic order | review/CI lint (security-review §G.2) |
-| 14 | Fault precedence | decode/fetch → opcode/predecode charge → operand/stack → place/address → alignment → region/bounds/permission → arithmetic/overflow → syscall status (bytecode-v1 §6.1); tests pin the code for multi-fault inputs | decode-before-charge regression required (unknown opcode with zero gas → `BadOpcode`); T1 "first applicable rule" |
-| 15 | Integer semantics | width/signedness from the instruction (`ArithType`) or `TYPES`; wrapping/strict/saturating per bytecode-v1 §6.4; shifts masked per `operators.rt`; `usize`/`isize` are 32-bit; no host-width `usize` inside guest-visible arithmetic | operator table unit tests; differential execution vs `rattle interpret --seed N` pending (runner stub) |
-| 16 | Syscall argument validation order | fixed order in `vm-syscalls` (ID → arity → region/permission → lengths/overflow → out-buffer budget → charge → host) | unit tests; T5 |
-| 17 | `usize` / native-vs-wasm differences | guest-visible quantities are fixed-width (`u32`/`u64`); `usize` only for Rust slice lengths; native unit tests and wasm32 release build are separate checks; wasm execution tests pending | no CI configuration yet; target-execution evidence pending |
-| 18 | Manifest pinning at call time | profile/abi/bytecode-version/gas id checked against the interpreter's constants; `proof_status` is never read by the interpreter | §4 table; tests |
-| 19 | Outer wasm gas | **not** part of the semantic state: excluded from `Observable`; must never bind before the inner budget (§7.4) | Phase 0 measurements; T8(c) budget derivation; Q4 |
-| 20 | Interpreter build & NEAR protocol | not a per-run input; recorded in the verification dossier and (optionally) `b/build`; re-pinning after any protocol release | §13; roadmap risk table |
-
-If any item is not pinned, a manifest may not claim a deterministic execution for
-that input; the honest label stays `Unproven`/`VerifiedSource` (trust-model §6).
-
----
-
-## 13. **Upgrade policy notes**
-
-Versioning knobs (CONVENTIONS §2) and what each one governs:
-
-| Knob | Constant | Governs | Bump when | Compatibility rule |
-|---|---|---|---|---|
-| `profile_id` | `PROFILE_ID_V1` = `rattle-vm-v1` | the whole contract (ISA + target + memory model) | target/ISA/semantics change (e.g. 64-bit pointers, floats, threads) | a new profile is a new interpreter; old bytecode is rejected with `103 BadProfile` — never reinterpreted |
-| `bytecode_version` | `BYTECODE_VERSION_V1` = 1 | container + instruction encoding | new opcode numbers, changed operand widths, changed section layout | a new interpreter **must keep accepting v1** bytecode (frozen deployed contracts); v1 interpreters reject newer versions with `102 UnsupportedBytecodeVersion`; new opcodes are never allocated inside a version that already has bytecode deployed (CONVENTIONS §6 "never reuse numbers"; §5 "the subset can grow… it cannot shrink") |
-| `abi_version` | `CONTRACT_ABI_VERSION_V1` = 1 | host call request envelope, entry ABI, syscall IDs/arities/encodings | any change to §3–§7 encodings or the syscall table | header and manifest both carry it; mismatch → `114`/`704`; old ABI supported by the new interpreter, or old interpreter refuses explicitly |
-| `gas_schedule_id` | `GAS_SCHEDULE_ID_V1` = `gas-v1` | the number and placement of every charge | **any** change to a charge point, category, or price (re-pricing, new syscall, new `load` category, warm/cold rule) | never re-price under the same id; manifests pin it; the interpreter compiles in the schedules it supports and rejects unknown ids with `401 GasScheduleMismatch` (install: `705`); keeping old programs runnable means keeping the old schedule compiled in or keeping the old interpreter deployed |
-| `translator_version` | `TRANSLATOR_VERSION_V1` = 1 | lowering decisions that can change emitted bytecode layout/cost | any determinism-affecting lowering change (frame layout, placement of temps, operand order, place folding) | informational for execution (bytecode_version is what the loader checks), **load-bearing** for `VerifiedRuntime` claims and the dossier; a manifest with an older translator version is still runnable — see §14 item 3 for the accepted validation rule |
-| `manifest schema_version` | `MANIFEST_SCHEMA_VERSION_V1` = 1 | manifest byte layout | any change to the manifest fields/encoding | `decode` rejects unknown; `BadManifest` 113 |
-| `mir_encoding` | manifest field, 1 | Rattle MIR pack format | pack format change | recorded for reproducibility only; not used at runtime |
-| `rattle_commit` | manifest field | which Rattle produced the MIR | always (pin `3237c149` for v1; Q6) | 40 ASCII hex, validated; needed for a `VerifiedSource` claim |
-
-Operational notes:
-
-1. **Old bytecode vs new interpreter.** A new interpreter build that claims
-   `rattle-vm-v1` must run every previously deployed `.rvm` with the same
-   observable behavior and the same `gas-v1` charges for the run that completes.
-   The only allowed differences are in the outer wasm gas (not semantic) and in
-   error *messages*, never codes. This is the reason the subset cannot shrink
-   and the schedule cannot be re-priced under the same id.
-2. **New bytecode vs old interpreter.** A newly emitted `.rvm` may use only a
-   version the deploying interpreter accepts; an interpreter that meets an
-   unknown or unassigned opcode/version rejects at install (`1xx`) or call
-   (`RVM-ERR 102/107`), never guesses.
-3. **Interpreter contract upgrades are not semantics-neutral.** NEAR lets the
-   contract's owning account replace its wasm. There is **no upgrade authority in
-   v1** and no on-chain immutability (Q10): the contract code hash is the real
-   commitment and consumers must pin it off-chain. Recommended deployments:
-   either (a) a frozen interpreter build, or (b) an upgrade announced as a new
-   interpreter identity recorded in `b/build` and in the dossier, with the old
-   interpreter's programs still supported by the new build. A contract state
-   naming a profile/schedule the new interpreter lacks must fail with `1xx`/`401`
-   — an explicit refusal, never a silent reinterpretation.
-4. **Data-section mode** binds interpreter + program into a single wasm code
-   hash; upgrading the interpreter means re-embedding and re-validating the
-   bytecode (re-run `vm-validate`), and redeploying.
-5. **`proof_status` is a label, not a version claim.** v1 tooling emits
-   `Unproven` only; `VerifiedSource` requires the attestation process that does
-   not exist yet (Q5); `VerifiedRuntime` requires `IsRunByVm` + progress + the
-   Phase 3 path and is not achievable in v1 (trust-model §6). Any upgrade
-   invalidates prior `VerifiedRuntime` claims for this bytecode/profile/gas
-   combination; the manifest tuple `(profile_id, abi_version, gas_schedule_id,
-   translator_version, bytecode_hash)` plus the interpreter code hash and the
-   NEAR protocol version must be pinned together in the dossier.
-6. **NEAR protocol releases.** `finite-wasm` instrumentation/Wasmtime change
-   between protocol versions; the outer-cost margin (§7.4) must be re-measured
-   and re-pinned, and a deployment document should say which protocol version
-   was measured (Q4, roadmap risk table).
-
----
-
-## 14. Lifecycle decisions and implementation status
-
-Most decisions introduced here were accepted in CONVENTIONS §15 (with earlier
-rules in §4/§14). Acceptance is not implementation: the host wrappers and proposed
-host-boundary limit values below still require implementation.
-Items 1, 3, the shape caps in 4 and the load-time `mem_init` pricing in 5 have landed;
-remaining proposals must not be read as existing APIs.
-
-1. **Host-ABI codes 7xx** (§10.2): a separate `RVM-HOST-ERR` space for pre-VM and
-   wrapper errors; not part of `vm-spec::ErrorCode`. Accepted in CONVENTIONS §15
-   and implemented as `vm-interp::abi::HostCode`; emitting host wrappers remain
-   unimplemented.
-2. **`CallRequestV1`** (§4): `abi_version` + `program_id[32]` + `entry_selector`
-   + `args_len` + args; selector is an index into `manifest.entry_points`, never
-   a function index; all-zero `program_id` = embedded program in data-section
-   mode, error in state mode. `__vm_validate` (dry-run) vs `__vm_install`
-   (stores) as separate names (§2.3).
-3. **`translator_version` in `manifest::validate`** accepts
-   `translator_version ∈ [1, TRANSLATOR_VERSION_V1]`, preserving older manifests
-   (`crates/vm-spec/src/manifest.rs`). CONVENTIONS §15 requires equality only
-   for `VerifiedRuntime` claims; such claims remain unavailable for v1.
-4. **Constants to add** (vm-spec/limits or syscalls-v1), proposed values:
-   `MAX_CALL_ARGS_BYTES_V1 = 1 MiB`, `MAX_RETURN_BYTES_V1 = 1 MiB`,
-   `MAX_CALL_REQUEST_BYTES_V1 = 1 MiB + 42`, `MAX_MANIFEST_BYTES_V1 = 4 KiB`,
-   `MAX_GUEST_KEY_BYTES_V1 = 256`, `MAX_GUEST_VALUE_BYTES_V1 = 64 KiB`,
-   `MAX_SCAN_OUT_BYTES_V1 = 64 KiB`.
-   **Implemented shape caps** in `vm-spec/src/limits.rs`:
-   `MAX_PROJECTIONS_PER_PLACE_V1 = 16`, `MAX_SWITCH_ARMS_V1 = 1024`,
-   `MAX_SWITCH_KEYS_PER_ARM_V1 = 1024`, `MAX_FIELDS_PER_TYPE_V1 = 1024`
-   (per record or enum-variant field list), `MAX_PARAMS_PER_FUNCTION_V1 = 1024`.
-   Validator and runtime parsers check these before allocation/iteration;
-   errors are `BadCode` (116), `BadLayout` (109) for fields, and
-   `BadFunctionTable` (110) for parameters (validation-and-manifest §9).
-   These resolve the missing shape caps in security-review J.5, not the
-   remaining outer-gas measurement (J.10) or hash-cost measurement (J.13).
-5. **Load-time `mem_init` gas category** (implemented; security-review J.6):
-   `memory_costs.mem_init = 1` cycle per byte in `gas-v1`, charged once at
-   program load for `bytecode_len + sum(static bytes) + entry_frame_bytes`
-   (checked; `GasOverflow` on overflow) in `Interpreter::new_with_entry` before
-   guest-memory allocation/copy and before the first instruction; failure is
-   `OutOfGas` with the meter unchanged and no interpreter returned. The same
-   one-time term is included in the MIR lift (`gas-v1` §3.4, verification-plan
-   G4/G7). Copy to `Executable`, copy `STATICS`, entry-frame zeroing are covered;
-   optional hash-if-enabled is not enabled in v1 and adds no charge.
-6. **Every opcode costs ≥ 1** abstract cycle (gas-v1 invariant), so steps ≤ budget;
-   and **no refunds** in v1 (declared-size worst-case charging only).
-7. **Storage key layout** (§9): `p/`, `m/`, `g/<hash>/`, `c/`, `b/` prefixes;
-   guest namespace confined to `g/<hash>/`; scan strips exactly 35 bytes; no
-   `storage_remove` in v1 (empty value ≠ delete).
-8. **`entry_points` canonical order**: strictly increasing, duplicate-free,
-   each index `< function_count` (validated at install).
-9. **Warm-set-at-entry is part of the host trace `H`** (§12 item 9), and
-   memory-page warm/cold is a pricing overlay only.
-10. **Zero-length accesses and `ADDRESS_OF`** (resolved; security-review J.9):
-    `len == 0` / size-0 `LOAD`/`STORE` performs no memory access and no
-    alignment/region/bounds/permission fault (place pointer/overflow checks
-    still trap `BadAddress`); `ADDRESS_OF` returns the computed `u32` even if
-    unaligned/unmapped. Pinned in bytecode-v1 §6.1–§6.3, memory-model §3, and
-    security-review §A.14/§D.2.
-11. **Doc-location note:** the open-questions file is `docs/open-questions.md`
-    (not `docs/design/open-questions.md`); references in this repo should use
-    that path.
+[Showing lines 1-824 of 1016 (50.0KB limit). Use offset=825 to continue.]

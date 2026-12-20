@@ -83,6 +83,8 @@ install(bytecode: bytes, manifest: Manifest) -> Ok(hash)
     require: manifest.profile_id == "rattle-vm-v1"
     require: manifest.abi_version == CONTRACT_ABI_VERSION_V1
     require: manifest.gas_schedule_id == "gas-v1"
+    require: axiom pin is structurally valid (Unproven: none; VerifiedSource:
+             allowed_axiom_profile + axiom_manifest_hash, Empty = pinned digest)
     store  prog:<hash> = bytecode
     store  manifest:<hash> = encode(manifest)
 
@@ -107,10 +109,17 @@ A candidate manifest example:
   "gas_schedule_id": "gas-v1",
   "translator_version": 1,
   "proof_status": "VerifiedSource",
+  "allowed_axiom_profile": "syscalls-v1",
+  "axiom_manifest_hash": "<blake3 of sorted NAME.verdict.axioms>",
   "bytecode_hash": "b3a1…",
   "entry_points": [0, 1]
 }
 ```
+
+The axiom pin matters in a registry: one false `extern` axiom voids every
+guarantee, including memory safety, so registries should reject profiles outside
+policy (e.g. only `empty`/`syscalls-v1-pure` for policy predicates) and record
+the attested sorted axiom list for off-chain re-hashing.
 
 ---
 
@@ -124,6 +133,9 @@ isolation in storage (key prefixing), one interpreter version for all programs.
 **Not proven:**
 
 - That `proof_status` is true — depends on the attestation model above.
+- That the pinned axiom profile/hash matches the verdict's
+  `NAME.verdict.axioms` — the registry checks the structural pin and any policy
+  profile restriction, not the verdict itself (Q5).
 - The compiler/lowerer that produced the `.rvm` from MIR (until `IsRunByVm` +
   verified lowering).
 - Inter-program isolation beyond storage namespacing: programs share the same gas

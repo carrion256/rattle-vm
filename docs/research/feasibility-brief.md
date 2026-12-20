@@ -83,11 +83,12 @@ See `docs/design/mir-subset-v1.md` for the full keep/reject table. Summary:
 - **Stdlib**: Rattle's heap allocator is built on `map_pages` (mmap)
   (`rattle/library/heap/src/alloc.rt`), so with `has_mapping=false` the contract
   runtime needs a bump/arena allocator over a host-given region; `library/bump` and
-  `library/arena` are the closest in-tree building blocks.
-- **Host boundary**: six VM-level syscalls are specified, but accepted MIR can
-  reach only `report` → `EMIT_LOG`. Storage/context source access requires a
-  separately approved target/gate/lowering extension and proof bridge
-  (`docs/design/trust-model.md` §4.2).
+  `library/arena` are the closest in-tree building blocks; verify whether they
+  use `MaybeUninit`/`Addr`/`WithAddr`/`Bulk` (rejected by the v1 gate), else
+  ship a dedicated `WithStorage`-backed arena.
+- **Host boundary**: the v1 closed §6.9 host-ABI allowlist lowers `report` and
+  the seven host syscalls to `SYSCALL` IDs 1..=7; host-limit 5xx/6xx statuses
+  are explicit `AllowedVmEscape` entries (`docs/design/trust-model.md` §4.1).
 - **`usize`**: in Rattle, `usize` may be 32 bits unless the crate is
   `#![targets("x86_64-linux")]` (`rattle/docs/GUIDE.md`), which fits the
   contract target.

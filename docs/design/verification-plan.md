@@ -174,7 +174,8 @@ placement" (`rattle: logic/semantics/README.md`); the VM is *a* placement
 choice, so T1's allocator is a total deterministic function of the state. The
 target is the `wasm32_vm` record of trust-model §4.2 (`pointer_size = bits32`,
 `endianness = little_endian`, `page_size = 65536`, `has_threads =
-has_thread_locals = has_mapping = has_system_calls = false`), which exists in
+has_thread_locals = has_mapping = false`, `has_system_calls = true` bounded by
+the closed §6.9 host-ABI allowlist), which exists in
 today's `Target` (`rattle: logic/semantics/language/src/Target.antt` lines
 28–42) — no MIR semantics change is needed to state it. Arithmetic modes and
 faults mirror `rattle: compiler/interpreter/src/language/operators.rt`
@@ -250,15 +251,16 @@ MIR denotation of a statement and the bytecode entry from `pc`:
 | `Call(Local, Function(fn), args)` / `CALL` | frame layout and marshalling (bytecode-v1 §4.5): locals zeroed, args copied (aggregate by value), callee `RETURN` copies aggregate into caller temp, result slot on caller stack, `heap_mark` restored | stack-effect accounting; aggregate arg copy; recursive calls and the frame limit |
 | `Unreachable` / `UNREACHABLE` | → 205; MIR treats it as unreachable-after-proof (a proof rules out reaching it) | — |
 | rvalues (bytecode-v1 §7) | `Operand`, `Unary`/`Binary` with `Mode` (strict/wrapping/saturating), `Cast`/`TruncatingCast`/`SaturatingCast`/`BitCast`, `Construct`/`Extract`/`VariantOf`/`VariantAt`, `Load`/`AddressOf`, `SizeOf`/`AlignOf`, `ConstValue`, `StaticPointer` | arithmetic edge cases (min/-1, shift masking, `ThreeWay` slot `0x00FF`), cast strictness, enum discriminants/niches, `Construct` zero-padding, `StaticPointer` mapping `ItemId` → `STATICS` index |
-| any statement with an intrinsic | v1 rejects all intrinsics except `report` (bytecode-v1 §7); the lowering of `report` to `EMIT_LOG` must be pinned in `mir-subset-v1.md` and proved to be an observation only | undocumented intrinsic path |
+| any statement with an intrinsic | v1 rejects every intrinsic outside the closed §6.9 host-ABI allowlist; each allowlisted lowering is pinned in `mir-subset-v1.md`/`lowering.md` and must be proved either an observation only or an explicit `AllowedVmEscape` entry | undocumented intrinsic path |
 | container-level | `STATICS` → `ReadOnly` copy; `CONSTS` canonical values; `entry_points` order; `FUNCTIONS` header invariance (`local_bytes`, `temp_bytes`, `max_stack` cover what the code does) | `max_stack` undercount, `temp_bytes` undercount |
 
 **Out of T2:** statements rejected by the gate (T7), generics/`WithWitness`/
 `ReadConstant`/table pointers (the proved specializer makes them vanish for
 proved programs — "A proved program is compiled whole, by its verdict, and has
 the backend's theorem", `rattle: compiler/backend/README.md` — but the gate does
-not *assume* it and rejects them unconditionally), floats/vectors/128-bit,
-threads.
+not *assume* it and rejects them unconditionally; specializer exhaustiveness and
+whether contracts are checked pre- or post-specialization are open verification
+items under Q6), floats/vectors/128-bit, threads.
 
 **Effort.** 6–12 focused weeks for the integer/control-flow core; +4–8 weeks for
 aggregates, `WithStorage`, calls and layouts. This is the most bug-prone piece
@@ -330,6 +332,7 @@ pub record IsRunByVm (config : VmConfig) (program : Program) (main : FunctionId)
         ∨ (VmEndsVanillaAbort vmRun has_mir_abort)
         ∨ (VmEndsFaultUnreachableForProvedSafe vmRun)
         ∨ (VmEndsHostFailure vmRun host)
+        ∨ (VmEndsHostLimitTrap vmRun host)  -- 501/5xx/6xx host-imposed caps (e.g. log > 64 KiB)
   -- T6 + T1 step progress: a completing MIR run inside the budget is not an escape
   pub progress :
       ∀ (input : Input) (host : HostTrace) (budget : Gas) (mirRun : MirRun) (vmRun : VmRun) →
@@ -428,11 +431,16 @@ No Phase 1/2 artifact may claim it.
 
 ## 7. **T5 — Host/platform abstraction**
 
-**Scope.** All six rows below describe the VM host boundary, not six reachable
-MIR constructs. The current target/gate admits only `report` → `EMIT_LOG`;
-T3's MIR correspondence is restricted to report-only reachability. The other
-five syscalls require a separately approved target/gate/lowering bridge before
-stateful MIR/VM trace correspondence can be claimed (trust-model §4.2).
+**Scope.** All rows below describe the VM host boundary. The v1 target has
+`has_system_calls = true`, and the gate/lowerer bridge is the closed §6.9
+`Intrinsic::SystemCall` allowlist (`report`, `rattle_gas_left`,
+`rattle_read_context`, `rattle_storage_read`, `rattle_storage_write`,
+`rattle_storage_scan_range`, `rattle_emit_log`, `rattle_storage_remove`), each
+lowered directly to its `SYSCALL` ID (1..=7). T3's MIR correspondence covers
+those allowlisted calls; host-limit statuses a valid MIR slice can hit (e.g.
+`report` above `max_log_bytes_per_call`) are explicit `AllowedVmEscape` entries
+(`VmEndsHostLimitTrap`), not MIR faults. Other target system-call names remain
+rejected and need an approved allowlist/ABI extension (trust-model §4.2).
 
 **Statement.** Give the six v1 syscalls (`vm_spec::syscalls::v1`: `GAS_LEFT` 1,
 `READ_CONTEXT` 2, `STORAGE_READ` 3, `STORAGE_WRITE` 4, `STORAGE_SCAN_RANGE` 5,
@@ -467,8 +475,9 @@ a reply that fills no buffer, such as an error"). Prove that:
 | `read_context` | — | `[out_ptr, out_len)` up to 169 B | encoded `ReadContextV1` ≤ `out_len`; or error (buffer too small) | context fields are `H` |
 | `storage_read` | `[key_ptr, key_ptr+key_len)` | `[out_ptr, out_ptr+out_len)` | value bytes ≤ `out_len`; 0 bytes if absent; or error | warm/cold is an *input* to the gas charge, not to the reply |
 | `storage_write` | `[key_ptr,…)`, `[val_ptr,…)` | — | 0; or error | effect on world is a receipt-style event, not an observable here (Rattle theorem limit: "describes the calls that a program makes and not their effect on the world", `rattle: compiler/backend/refinement/README.md`) |
-| `storage_scan_range` | `[prefix_ptr,…)` | `[out_ptr, out_ptr+out_len)` | ≤ `out_len` bytes of encoded entries; or error | bounded to `g/<hash>/` (abi-and-lifecycle §9) |
-| `emit_log` | `[topics_ptr,…)`, `[data_ptr,…)` | — | 0; or error | logs are observable; cap `MAX_LOG_BYTES_PER_CALL_V1` |
+| `storage_remove` | `[key_ptr, key_ptr+key_len)` | — | 0; or error | deletes key (absent no-op); 5xx in view (`ReadOnlyMode`) |
+| `storage_scan_range` | `[prefix_ptr,…)` | — | unsupported in v1: `UnsupportedHostOperation` (603), no charge entry | bounded to `0x01 ‖ program_id ‖` (abi-and-lifecycle §9); deferred to `gas-v2` |
+| `emit_log` | `[topics_ptr,…)`, `[data_ptr,…)` | — | 0; or error | buffered in VM memory, flushed only on normal return; cap `MAX_LOG_BYTES_PER_CALL_V1`; exceeding the cap is the named `VmEndsHostLimitTrap` escape |
 
 **Additional obligations:**
 
@@ -478,18 +487,27 @@ a reply that fills no buffer, such as an error"). Prove that:
   independent of NEAR caches/state (`syscalls-v1` §6). That classification is part
   of `H`/the exchange metadata, deterministic within a call. Prove: the VM never
   derives storage warmness itself, and the classified price depends only on `H`.
-- **Storage namespacing.** The adapter maps guest keys to `g/<hash>/`‖key; the
-  proof obligation is that host key construction is injective on guest keys and
-  disjoint from system prefixes (abi-and-lifecycle §9; security-review §E.1).
+- **Storage namespacing and I/O caps.** The adapter maps guest keys to
+  `0x01 ‖ program_id ‖ key` and control data to `0x00 ‖ program_id ‖ key`; the
+  proof obligation is injectivity on guest keys and disjointness from control
+  prefixes (abi-and-lifecycle §9; security-review §E.1). Per-call cumulative
+  storage I/O is capped at `MAX_STORAGE_IO_BYTES_PER_CALL_V1` (2 MiB), below
+  NEAR's 4 MB protocol-88 receipt proof limit. `READ_CONTEXT` is field-masked;
+  view mode forbids predecessor/signer/`prepaid_gas` (ProhibitedInView).
+- **Guest key encoding is the program's lemma.** The adapter prefix is
+  injective, but guest-chosen keys (e.g. `balance_key(acct)`) are opaque bytes:
+  the VM does not enforce disjointness between a user key and a `total` slot.
+  Contract proofs that depend on no aliasing carry that injectivity lemma with
+  the ghost-storage model (`syscalls-v1` §6.1).
 - **Atomic revert.** The host trace describes requests and replies, not what
   NEAR storage ends up containing; the statement "a failed call leaves no state"
   is an assumption about NEAR (architecture §6), listed in the TCB, not proved
-  here.
+  here. Logs are likewise buffered by the adapter so a failed call emits none.
 - **One-to-one syscall mapping.** Every VM syscall ID maps to exactly one
   platform row, and no platform row exists without a syscall (the v1 set is
-  closed: 1..=6; IDs 0, 7..=63, ≥64 reserved/illegal).
+  closed: 1..=7; IDs 0, 8..=63, ≥64 reserved/illegal).
 
-**Effort.** 2–4 weeks (defining six rows, footprint arithmetic, and the
+**Effort.** 2–4 weeks (defining seven rows, footprint arithmetic, and the
 validation-vs-footprint lemma; the platform file in Rattle is 75 lines, so the
 shape is known). **Depends on:** T1 (events occur inside the step).
 **Unlocks:** T3's `H` has a meaning; T6's syscall charges have a reference.
@@ -508,14 +526,14 @@ progress lemma that bounds it (trust-model §4.3).
 
 | # | Obligation | Statement | Why |
 |---|---|---|---|
-| G1 | **Every step priced, ≥ 1, no free path** | for every opcode in `vm_spec::opcodes::Opcode`, `schedule.opcode_cost > 0`; every syscall cost > 0; every memory access has a defined price; the cost function is total on decoded instructions | steps ≤ budget; no livelock outside the meter; "no free path" conformance audit (roadmap Phase 1 exit criteria) |
+| G1 | **Every step priced, ≥ 1, no free path** | for every opcode in `vm_spec::opcodes::Opcode`, `schedule.opcode_cost > 0`; every supported syscall cost > 0 (`STORAGE_SCAN_RANGE` is unsupported in v1, returns 603 and has no entry); every memory access/bulk copy/zero has a defined price; the cost function is total on decoded instructions | steps ≤ budget; no livelock outside the meter; "no free path" conformance audit (roadmap Phase 1 exit criteria) |
 | G2 | **Charge monotonicity / no wrap** | `s'.gas ≤ s.gas`; gas arithmetic is on `Nat` in T1 (checked `u64` in Rust); `GasOverflow` (402) unreachable for budgets ≤ `u64::MAX` and the step count bound | `OutOfGas` must be the only gas outcome; a wrap would let a run continue for free |
 | G3 | **Charge-before-effect** | (with T1) a step that ends `OutOfGas` has no effect on `mem`, `frames`, `host`; a syscall's charge is taken before the host is invoked | killed-run escape is a clean transition; no "spent gas after the write" |
-| G4 | **The MIR lift is a real upper bound** | define `MIRCharge(schedule, mirRun)` (per-statement/rvalue cost bounding its whole lowered instruction sequence, including predecode, + memory costs for the VM's fixed allocator, + the one-time per-call `mem_init` load term for `bytecode_len + statics_bytes + entry_frame_bytes`, `gas-v1` §3.4); prove prefix-cost bounds and `VMCost(vmRun) ≤ MIRCharge(mirRun)` for the finite run constructed by T2's budget-independent well-founded simulation | **This is what makes `progress` provable.** Direction matters: if the VM charged *more* than the lifted MIR accounting, a MIR run that fits budget `G` could be killed by the VM at `G`. Define the lifted table from the VM's charges per MIR op (the schedule is "priced per MIR operation", CONVENTIONS §9), and prove the VM never exceeds it. |
+| G4 | **The MIR lift is a real upper bound** | define `MIRCharge(schedule, mirRun)` (per-statement/rvalue cost bounding its whole lowered instruction sequence, including predecode, worst-case page overlay + bulk `mem_copy_per_32b`/`mem_zero_per_32b` for the VM's fixed allocator since MIR block placement is nondeterministic and has no 4 KiB pages, + the one-time per-call load term for canonical manifest-free container length + statics + entry frame, `gas-v1` §3.4); prove prefix-cost bounds and `VMCost(vmRun) ≤ MIRCharge(mirRun)` (upper bound, not equality) for the finite run constructed by T2's budget-independent well-founded simulation; model `GAS_LEFT` in MIR as a non-deterministic value `>= Budget - MIRCharge` | **This is what makes `progress` provable.** Direction matters: if the VM charged *more* than the lifted MIR accounting, a MIR run that fits budget `G` could be killed by the VM at `G`. Define the lifted table from the VM's charges per MIR op (the schedule is "priced per MIR operation", CONVENTIONS §9), and prove the VM never exceeds it. |
 | G5 | **Pricing overlay is observability-neutral** | page-table updates (warm, dirty), block first-touch and dirty-first-write costs change only `gas`, never memory contents, region rights, frames or pc | CONVENTIONS §4: "must not change observable program behavior (no faults introduced by pricing)"; MIR has blocks, not pages (`rattle: logic/semantics/README.md`: "A pointer reaches only the allocation, or block, that it came from") |
-| G6 | **Schedule is pinned and total** | manifest `gas_schedule_id ≡ "gas-v1"` checked against the interpreter's compiled-in id (else `401`); every opcode/syscall/memory/load charge has exactly one table entry (load-time `mem_init` is the `memory_costs.mem_init` entry); the JSON table and the compiled `const` tables are the same numbers (conformance test) | determinism and reproducibility (abi-and-lifecycle §12 item 7) |
-| G7 | **Load-time cost is charged** | `mem_init` per-byte load charge (`bytecode_len + statics_bytes + entry_frame_bytes`, checked, 1 cycle/byte) is taken from the call's `GasMeter` in `vm-interp::Interpreter::new_with_entry` before guest-memory allocation/copy and before the first instruction (`gas-v1` §3.4); charge failure is `OutOfGas` and leaves the meter unchanged; optional re-hash is charged only if enabled (not in v1); `MIRCharge` includes the same one-time term | otherwise the outer meter can cut off load work the inner budget says is affordable (abi-and-lifecycle §14 item 5; T8's two-meter invariant) |
-| G8 | **Declared-size charging** | syscall byte charges use declared `in_len`/`out_len`, not actual bytes; no refunds in v1; a declared size larger than the cap is a `501` before any host call | makes G4 possible (worst-case charge is a pure function of the request) and removes refund-abuse surface |
+| G6 | **Schedule is pinned and total** | manifest `gas_schedule_id ≡ "gas-v1"` checked against the interpreter's compiled-in id (else `401`); every opcode and every supported syscall/memory/load charge has exactly one table entry (load-time `mem_init` is the `memory_costs.mem_init` entry; unsupported `STORAGE_SCAN_RANGE` has none); the JSON table and the compiled `const` tables are the same numbers (conformance test) | determinism and reproducibility (abi-and-lifecycle §12 item 7) |
+| G7 | **Load-time cost is charged** | `mem_init` load charge uses the checked canonical **manifest-free** container length + statics at 1 cycle/byte plus `words32(entry_frame_bytes) * mem_zero_per_32b`, taken from the call's `GasMeter` in `vm-interp::Interpreter::new_with_entry` before guest-memory allocation/copy and before the first instruction (`gas-v1` §3.4); optional MANIFEST bytes cannot change this contract-visible charge (raw-container/State-mode read work is covered by the affine pinned overhead); charge failure is `OutOfGas` and leaves the meter unchanged; `MIRCharge` includes the same one-time term | otherwise the outer meter can cut off load work the inner budget says is affordable (abi-and-lifecycle §14 item 5; T8's two-meter invariant) |
+| G8 | **Declared-size charging** | syscall byte charges use declared input/output lengths plus worst-case storage value/eviction bounds and key bytes, not actual bytes; output pages are warmed/dirtied only over actual written bytes; no refunds in v1 (`GasMeter::refund` is test-only); a declared size larger than the cap is a `501` before any host call | makes G4 possible (worst-case charge is a pure function of the request) and removes refund-abuse surface |
 
 **The escape, stated exactly** (ties to T3's `allowed_escape`):
 
@@ -685,134 +703,5 @@ justification**:
   is the resource ceiling. Wasm gas ≠ VM gas, and undercharging in the mapping
   would make NEAR's outer meter cut off runs the VM says are affordable — a
   result that varies with the protocol version (Q4).
-- **Justification obligations** (documented, measured, re-pinned):
-  1. the inner charge of successful charged steps/syscalls is an upper bound on the outer cost
-     (wasm + host) divided by the scaling constant `k`: `outer(s) ≤ k · vm(s)`
-     for those steps — this is why charges use declared buffer sizes
-     (T6 G8) and every opcode costs ≥ 1 (G1);
-  2. `vm_budget` is derived only from deterministic consensus inputs
-     `vm_budget = floor((prepaid_gas - pinned overhead) / k)`, with `k > 0`
-     **outer-gas units per VM cycle**; reject prepaid below overhead before
-     subtraction. Pinned overhead is deterministic/prepaid-based, excluding
-     observed `env::used_gas()` (diagnostics only). It must also bound terminal
-     decode/validation/error-return work, including zero-inner-gas failed-charge
-     attempts and failures after prior successful charges. The call obligation
-     is `outer(call) ≤ pinned overhead + k · vm_spent(call)`;
-  3. the constants `(k, overhead, floor)` are pinned per (interpreter build,
-     NEAR protocol release) and re-measured on each protocol change (Phase 0
-     benchmark; roadmap risk table);
-  4. Phase 0 records min/median/max outer gas per VM cycle per opcode/syscall
-     (including cheap ops), plus absolute outer costs for failed-charge terminal
-     cases (zero inner charge has no finite ratio). Pin `k` from the worst case
-     with headroom and terminal overhead separately; keep the measured table
-     in the repo and check it in CI the way the gas JSON is.
-- **What it unlocks / what it admits:** the smallest work (1–3 weeks of
-  documentation + TCB audit after Phase 2, roadmap), the weakest claim.
-  `VerifiedRuntime` may be claimed only if policy accepts the published TCB
-  (trust-model §6: "with an explicit, published TCB for the remaining
-  artifact/WASM path"). Must never be shortened to "verified".
 
-### T8 comparison
-
-| | (a) verified Rattle→WASM | (b) AOT subset + refinement | (c) explicit TCB |
-|---|---|---|---|
-| Closes interpreter port (T4) | yes (no interpreter) | yes (compiler is the port) | no — named TCB |
-| Gas determinism | wasm model can include metering | only if instrumentation is proved to match `gas-v1`; else host-dependent | `gas-v1` stays deterministic *within a protocol version* |
-| Needs a wasm semantics model | yes (large) | yes | no |
-| Still trusts Wasmtime/NEAR | yes | yes | yes (plus port) |
-| Effort | 9+ months, multi-year risk | 3–9 months | 1–3 weeks after Phase 2 |
-| Verdict (Q7 default) | research aspiration | fallback if overhead/Gas demands | **shippable path** |
-
-T8 is a **decision obligation**: write the decision record, the TCB list, and
-the two-meter justification before claiming anything stronger than
-"verified source, unverified runtime" (and that label itself requires source
-attestation; otherwise use "unverified source, unverified runtime").
-
----
-
-## 11. **How T1–T7 compose into `IsRunByVm`**
-
-| `IsRunByVm` field | Discharged by | Notes |
-|---|---|---|
-| `is_for_vm` | definition of `wasm32_vm` target (T1) + `T7` gate/validator constants | no new proof |
-| `has_signature` | Rattle's frontend/typechecker + the manifest's entry point (T7 validates the index) | selected manifest entry's typed arguments and return obey abi-and-lifecycle §5 (not Linux's main signature) |
-| `is_lowered_from` | T2 (`LoweredTo`) | deterministic lowerer, translator version pinned |
-| `is_valid_bytecode` | T7(b) | **premise**: only bytecode that passed the validator; see security-review §J on-chain gap |
-| `refines` | T2 (completed cases) + T5 (host events are Platform exchanges) + T1 (outcome classes) | quantifies over gas-bounded runs |
-| `allowed_escape` | T6 (gas) + T1 (traps/aborts) + T5 (host failure) | list, not "something failed" |
-| `progress` | T2 well-founded completion/prefix simulation + T6 G3/G4 + T1 determinism | the non-vacuity clause |
-| preconditions | `HasNoMirFault`, `P ∈ S_proved` | honest hypotheses, as in Rattle's theorem ("only applies to programs whose MIR can't fault", `rattle: compiler/backend/refinement/README.md`) |
-
-Sequence: T7 + T1 (statements) → T6 (charge properties) → T5 (platform rows) →
-T2 (case-by-case simulation) → T3 (composition and statement review) → T4/T8
-(Phase 3 scope).
-
----
-
-## 12. **Order of attack and milestones**
-
-| Milestone | Work | Exit criterion |
-|---|---|---|
-| M0 (weeks 1–3) | Freeze T1's records on paper; write `VmStep`'s rule table (text) and `Observable`; freeze `S_proved` for T7 | T1/T2/T3 records type-check in AnTT (empty proofs allowed, `sorry`-free statements); T7's `GateAccept ⊆ S_proved` matches `mir-subset-v1.md` |
-| M1 (weeks 3–8) | T1 lemmas: determinism, totality, progress, slot invariant, memory safety, gas monotonicity; decoder/tables | T1 proved for the integer/control-flow + memory core; T6's G1/G2/G5 proved |
-| M2 (weeks 6–12) | T7(a)/(b) + lowering-preserves-validity; T5 rows | gate/validator soundness proved; platform rows type-check; `H` trace lemma |
-| M3 (months 3–5) | T2 for the core; T6 G4/G8; T3 assembled | `Simulates` proved for core statements; `refines` + `allowed_escape` + `progress` proved with T2's core fragment |
-| M4 (months 5–9) | T2 for aggregates, `WithStorage`, calls, layouts, all rvalues; T4 decision; T8 decision | full `S_proved` = gate's list (or the difference is documented and blocked from `VerifiedRuntime`); T4/T8 decision record; TCB published |
-| M5 (Phase 3) | T8 chosen path | `VerifiedRuntime` claim only for the tuple the TCB covers |
-
-Parallelisable: T7, T1's decoder, T5's platform rows and the Phase 0/1
-implementation are independent until M3.
-
----
-
-## 13. **Effort table (one experienced formal-methods engineer, full-time)**
-
-| Obligation | Effort | Variance / notes |
-|---|---|---|
-| T1 | 4–8 weeks | gas function first; page table is the fiddly part |
-| T2 | 6–12 weeks core + 4–8 weeks aggregates/calls/layouts | layout/niche agreement is the main unknown; lowerer bugs will surface |
-| T3 | days (statement) + ongoing sync | composition of others |
-| T4 | 2–4 weeks to decision + 2–9 months chosen path | Rust semantics dependency |
-| T5 | 2–4 weeks | platform shape is known (75-line Rattle file) |
-| T6 | 2–4 weeks | numbers are data; G4 is the proof |
-| T7 | 1–3 weeks | two checkers, one table |
-| T8 | (c) 1–3 weeks; (b) 3–9 months; (a) 9+ months | see roadmap Phase 3 |
-
-Total to phase-2 exit (T1–T7, core T2): in line with `docs/roadmap.md` "3–9
-months of proof engineering… high variance". Do not commit to a date until M0
-is done.
-
----
-
-## 14. **Risks and falsifiers**
-
-- **If T1's `charge` function is not separable** from the step (e.g., it reads
-  state the step mutates), G4/G5 become entangled and T6 explodes. Mitigation:
-  define `charge : GasSchedule → State → Instruction → ℕ` over the *pre*-state
-  only.
-- **If `TYPES` layouts are taken from anywhere but Rattle's `Layout`**, T2's
-  layout obligation fails silently (differential tests may not catch niche
-  choices). Mitigation: lowerer reads layouts from Rattle's layout code path
-  (`rattle: compiler/interpreter/README.md` does the same); a layout-equality
-  conformance corpus.
-- **If the gate accepts more than `S_proved`** (it does, today, if T2 is not
-  finished), `refines` is only stated for `P ∈ S_proved`; the manifest may not
-  claim `VerifiedRuntime`. Mitigation: `VerifiedRuntime` policy is gated on
-  `S_proved == gate list` in the dossier.
-- **If the chain runs unvalidated bytecode** (off-chain validation, Q5), the
-  `is_valid_bytecode` premise of T3 is not enforced by the chain. Mitigation: T1
-  hardened decode (defense in depth) and/or compile the validator into install
-  (security-review §J).
-- **If T4/T8 are skipped**, everything is "verified source, verified VM
-  semantics, trusted runtime" at best; the plan must not let the label slip
-  (trust-model §6's three prohibitions).
-- **If `gas-v1`'s outer-cost dominance is not measured per protocol**, the
-  two-meter guarantee fails silently on a NEAR upgrade. Mitigation: the Phase 0
-  benchmark and the CI outer-cost table (T8(c) obligation 4), plus the roadmap
-  re-pin rule.
-- **Falsifiers worth searching for early** (counterexamples that would kill a
-  lemma): a `SWITCH` with duplicate keys; `Exit` crossing a `WithStorage`;
-  aggregate `RETURN` from a recursive call (frame overlap); `Load` of an
-  aggregate whose source overlaps the temp block; `Switch` on a signed value
-  with a negative key (canonical slot); u32 address arithmetic at `4 GiB − 1`
-  with size 0; a `CONSTRUCT` whose `TYPES.size` exceeds `temp_bytes`.
+[Showing lines 1-705 of 717 (50.0KB limit). Use offset=706 to continue.]

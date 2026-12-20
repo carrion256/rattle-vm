@@ -35,10 +35,12 @@ stated as a theorem (`rattle: docs/THREAT_MODEL.md`). The cost moves from
 2. **The entry-point contracts** — especially that every externally callable
    function has `requires` it can actually meet from outside (`requires ≡ true`
    or a `Result`-style error in `ensures`).
-3. **The manifest** — `proof_status`, `rattle_commit`, `mir_encoding`,
-   `gas_schedule_id`, `translator_version`, `bytecode_hash`, `entry_points`.
-   These commit to bytecode and declared profile metadata, not proof identities
-   or a deployed interpreter build. Require an external attestation/reproducibility
+3. **The manifest** — `proof_status`, `allowed_axiom_profile`,
+   `axiom_manifest_hash`, `rattle_commit`, `mir_encoding`, `gas_schedule_id`,
+   `translator_version`, `bytecode_hash`, `entry_points`. These commit to
+   bytecode, declared profile metadata and the verdict's axiom boundary
+   (`NAME.verdict.axioms`; one false axiom voids all guarantees), not proof
+   identities or a deployed interpreter build. Require an external attestation/reproducibility
    dossier identifying source/MIR/proofs/verdict and the deployed interpreter
    commit and artifact hash for those conclusions.
 4. **The VM TCB, once per version**:
@@ -73,6 +75,7 @@ mir hash:       <hash of the .rtb bodies the lowerer consumed>
 bytecode hash:  <blake3 of .rvm>      (per manifest)
 profile:        rattle-vm-v1  abi=1  gas=gas-v1  translator=1
 proof_status:   VerifiedSource
+axiom profile:  syscalls-v1-pure  digest: <blake3 of sorted NAME.verdict.axioms>
 theorems:       main.ensures, withdraw.ensures, total(transfer), …
 assumptions:    (list: caller identity via read_context; storage keys unique;
                 oracle data outside the trusted boundary; gas limits)

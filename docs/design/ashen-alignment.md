@@ -22,7 +22,7 @@
 | `ashen: crates/vm-syscalls` | `vm-syscalls` | Stable syscall ABI, `SyscallHandler::ecall` | Same continuation-style trait and ID→cost-name mapping; v1 set is smaller (no call/static_call/precompiles), different numeric IDs |
 | `ashen: crates/vm-exec-core` | `vm-exec-core` | Decode + execute one instruction (`step`), `VmError`, state | Same `step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)` shape and Kani-in-CI pattern, but a stack machine interpreting `.rvm`, not RV64 decode/basic blocks |
 | `ashen: crates/vm-interpreter` | `vm-interp` | Reference interpreter library + future WASM wrapper | Same `Interpreter::new(program, memory_size, gas_limit)`/`step`/`gas_remaining` surface, `no_std`; ours compiles as a wasm32 `no_std` library; the deployable NEAR wrapper/cdylib is unimplemented Phase 0 work |
-| `ashen: crates/vm-elf-validate` | `vm-validate` | Deploy-time binary check + deployment manifest | Replaces ELF64 RV64 validation with `.rvm` container/subset validation; manifest same idea (`abi_version`, `gas_schedule_id`, `translator_version`) but adds `proof_status`, `rattle_commit`, `mir_encoding`, `bytecode_hash`, `entry_points`; little-endian fields instead of ashen's big-endian `NSDM` encoding |
+| `ashen: crates/vm-elf-validate` | `vm-validate` | Deploy-time binary check + deployment manifest | Replaces ELF64 RV64 validation with `.rvm` container/subset validation; manifest same idea (`abi_version`, `gas_schedule_id`, `translator_version`) but adds `proof_status`, axiom pinning (`allowed_axiom_profile`, `axiom_manifest_hash`), `rattle_commit`, `mir_encoding`, `bytecode_hash`, `entry_points`; little-endian fields instead of ashen's big-endian `NSDM` encoding |
 | `ashen: crates/vm-conformance` | `vm-conformance` | Deterministic corpora, differential tests, gas snapshots | Same corpus/snapshot/gas-equality idea and dev-dep on JSON; differential oracle is `rattle interpret --seed N` instead of ashen's interpreter/JIT/AOT tiers |
 | `ashen: crates/contract-rt` | *no crate; Rattle-side runtime* | Guest-side runtime shim (bump allocator, panic trap) | Not carried as a crate: the guest program is Rattle code linked by Rattle's frontend; we need an allocator over the `Heap` region (Rattle's `library/heap` uses `map_pages`, so use bump/arena equivalents) and a `report`/abort hook, not ashen's `ecall6` ABI |
 | `ashen: crates/vm-runtime`, `vm-tooling`, `vm-test-harness` | deploy tooling (not yet a crate) + `vm-conformance` | Orchestration, tooling, harness | Deferred; Phase 0 is a script, Phase 1 is `vm-validate` + `vm-conformance` |
@@ -103,7 +103,8 @@ the compiled wasm artifact nor NEAR's runtime).
   `ContractDeployManifestV1` committing to toolchain/ABI/gas schedule/translator.
   We keep the pattern: `vm-validate` re-checks the subset and ids, the manifest
   commits to `rattle_commit`, `mir_encoding`, `abi_version`, `gas_schedule_id`,
-  `translator_version`, `proof_status`, `bytecode_hash`, `entry_points`
+  `translator_version`, `proof_status`, `allowed_axiom_profile`,
+  `axiom_manifest_hash`, `bytecode_hash`, `entry_points`
   (`CONVENTIONS.md` §10). Deliberate difference: our manifest is little-endian
   (CONVENTIONS §2) whereas ashen's `NSDM` encodes fields big-endian in
   `encode_contract_deploy_manifest_v1`.

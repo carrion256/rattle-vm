@@ -145,7 +145,9 @@ Still no theorem: the manifest must say `Unproven`.
   construct, malformed sections, bad opcodes, wrong profile/ids) and accepts the
   positive corpus.
 - Manifest v1 round-trips; hash is stable across machines; `proof_status` is
-  `Unproven` in every generated manifest.
+  `Unproven` in every generated manifest (with `Unspecified` axiom profile and
+  all-zero `axiom_manifest_hash`); the axiom-pinning rules and encoded layout
+  are covered by tests.
 
 **Dependencies.** Phase 0 (MIR fixtures, NEAR measurement, toolchain access);
 `CONVENTIONS.md` §2–§10; agreement on the `.rvm` encoding. Needs Rattle
@@ -204,7 +206,8 @@ should be promised in a schedule until Phase 1's semantics are frozen.
   build) and mark which parts each theorem actually moves out of the trusted set.
 - Manifest `proof_status` can move from `Unproven` to `VerifiedSource` (when
   Rattle checked the MIR proofs) only with an attestation process binding the
-  verdict to the deployed bytes and agreed user-facing labeling; `VerifiedRuntime` is **not** reachable in Phase 2 alone because the
+  verdict (including the sorted `NAME.verdict.axioms` digest and
+  `allowed_axiom_profile`) to the deployed bytes and agreed user-facing labeling; `VerifiedRuntime` is **not** reachable in Phase 2 alone because the
   interpreter sits on unverified WASM/NEAR (see Phase 3).
 
 **Exit criteria**

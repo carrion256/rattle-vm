@@ -47,6 +47,20 @@ Rattle implementation and the mathematical definition agree. The twin does not
 need to be trusted as an implementation — a disagreement would fail to prove the
 contract (`rattle: examples/exprc/README.md`).
 
+### Decode raw entry bytes in verified MIR
+
+The proof above is only about values the entry function receives. To pull
+malformed-input handling into the same theorem, the `.rvm` entry ABI should hand
+the Rattle entry point the **raw argument bytes** (a guest-visible `(ptr, len)`
+buffer copied into linear memory by the interpreter) and let a total Rattle
+decoder turn them into `Policy`/`Request`. Decoding in verified MIR — with
+`ensures result ≡ twin.decode(bytes)` — rules out malformed enum discriminants,
+trailing bytes, non-canonical encodings and aliasing; decoding in an unverified
+host marshaler leaves those checks outside the proof. The current v1 draft
+(`abi-and-lifecycle.md` §5.2–§5.3) decodes canonical values into locals in the
+interpreter: that is trusted host-side marshalling and an open gap (Q12) until a
+raw-bytes entry mode lands.
+
 ---
 
 ## The kinds of predicates worth proving
@@ -73,9 +87,9 @@ contract (`rattle: examples/exprc/README.md`).
 | Piece | Usage |
 |---|---|
 | Target | single-threaded, `bits32`, no floats |
-| Entry points | usually one per predicate; arguments passed via the call entry selector + arg bytes and decoded into locals (the manifest lists entry indices) |
+| Entry points | usually one per predicate; selector + raw arg bytes (guest-visible buffer) decoded by a total verified Rattle decoder in MIR — the draft host-side decode into locals is a known gap (Q12); manifest lists entry indices |
 | Syscalls | `read_context` only when the predicate depends on caller identity; `emit_log` optional; no storage writes for pure predicates |
-| Types | `u64`/`i64`/`u32`, `bool`, enums, small structs — fits the v1 subset |
+| Types | `u64`/`i64`/`u32`, `bool`, enums, small structs — fits the v1 subset; 128-bit intermediate products via the pure-Rattle `wide_mul_div_u64` limb helper (Q2), no 128-bit opcodes |
 | Gas | `gas-v1` `assign`/`arith`/`compare`/`branch` categories; pure predicates have tiny gas profiles |
 | Conformance | ideal differential-testing material: pure `input bytes → output bytes` with a seeded reference interpreter (`rattle interpret --seed N`) |
 
@@ -96,10 +110,15 @@ match exhaustiveness.
 - **The inputs** — an oracle report is trusted data; the predicate proves "if the
   report is X then the filter accepts", not "the report is truthful". Staleness
   bounds and caller authentication are assumptions modeled as `requires` or inputs.
-- **Cross-contract consumption** — v1 has no synchronous cross-contract calls, so
-  a predicate contract is called directly by a transaction (or, later, by a
-  callback-style async promise — `docs/open-questions.md` Q8). A caller that
-  forgets to consult the predicate is not covered by any proof.
+- **Cross-contract consumption** — v1 has no synchronous cross-contract calls.
+  The recommended composition path (Q8) is **in-process embedding**: a NEAR Rust
+  contract links `vm-interp` (zero-dependency `#![no_std]`), pins the verified
+  `.rvm` policy by `bytecode_hash` in its own state or wasm data, and evaluates
+  `vm_interp::run(...)` synchronously right before the guarded state change or
+  promise. That avoids multi-receipt async latency, extra base TGas, and
+  time-of-check-to-time-of-use state drift between verdict and action. A
+  callback-style async promise is post-v1 and reintroduces all three costs. A
+  caller that forgets to consult the predicate is not covered by any proof.
 - **The VM runtime** until `IsRunByVm` lands.
 
 ---
@@ -110,19 +129,34 @@ match exhaustiveness.
   risk is arithmetic and logic, which is what Rattle proves best.
 - Small MIR after the specializer — no generics, no witness tables, no allocation
   in the pure cases, so the subset gate passes cleanly and the bytecode is tiny.
+  This assumes Rattle's specializer exhausts the closed generic call graph; the
+  gate fails closed (rejects leftover witness/generic constructs), so an
+  incomplete specializer blocks lowering rather than weakening soundness (Q6
+  carries the completeness/check-timing verification item).
 - Perfect differential oracle: pure function over inputs → run `rattle interpret`
   with many seeds and compare to VM output; conformance vectors are cheap to build.
 - Useful immediately even before `VerifiedRuntime`: a verified predicate published
   with `proof_status: VerifiedSource` and re-checkable off-chain is a public good.
+  Pin its axiom boundary (`allowed_axiom_profile: syscalls-v1-pure` or `empty`,
+  plus `axiom_manifest_hash`) so the label cannot be bought with a helper
+  `extern` axiom; a single false axiom voids every guarantee
+  (`validation-and-manifest.md` §5).
 
 ---
 
 ## Open questions this use case forces
 
-- **Q8** — how another contract consumes a predicate (async promise later; v1:
-  direct calls only).
+- **Q8** — how another contract consumes a predicate: in-process embedding of
+  `vm-interp` (synchronous, no receipt race) is the recommended path; async
+  promise callbacks are post-v1.
 - **Q4** — gas accounting for `storage_read` in read-only predicates (warm/cold
   pricing) and the wasm-gas mapping.
-- **Q2** — whether fixed-point needs 128-bit intermediate products; v1 forbids
-  128-bit, so tick math must be arranged in `u64` limbs or deferred.
-- **Q6** — pinning the Rattle commit that produced the twin-based proofs.
+- **Q2** — fixed-point `mul_div` intermediate products are resolved in guest
+  software with a pure-Rattle ~60-line `wide_mul_div_u64` over `u64` limbs (or
+  32-bit half-words), the same limb helpers as the `U128` vault prelude; no
+  128-bit opcodes are needed and tick math is not deferred.
+- **Q6** — pinning the Rattle commit, and verifying against it that the
+  specializer is complete/exhaustive and that AnTT checks MIR contracts on the
+  post-specialization MIR the verdict writes.
+- **Q12** — moving entry-argument decoding from the host marshaler into verified
+  Rattle MIR via a raw-bytes entry mode.

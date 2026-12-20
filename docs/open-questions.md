@@ -28,7 +28,16 @@ bytecode VM for NEAR?**
   overlays are settled (Q4); **floats** late, only if a target-specific
   float-semantics definition is accepted; **pointers-to-int/provenance** default
   to *never* — Rattle proofs quantify over addresses, and a VM that exposes
-  addresses would need a matching allocation model.
+  addresses would need a matching allocation model. Separately, the VM
+  deliberately does not maintain a per-block header or provenance table at
+  runtime: accesses are checked against region bounds, alignment and permissions
+  only, so cross-block arithmetic inside one region is not trapped dynamically
+  and relies on proved MIR lifetime discipline (`memory-model.md` §4.2/§5).
+  Adding runtime block tracking would charge every access and make the fixed
+  allocator part of guest-visible faults; it is not planned. Fixed-point
+  intermediate products and native yoctoNEAR amounts are **not** a subset
+  addition: solve them in guest software with two-limb `u64` helpers
+  (`wide_mul_div_u64`, `U128 { lo, hi }`), keeping bytecode-v1 strictly 64-bit.
 
 **Q3. Where does program bytecode live on NEAR — contract state or wasm data
 section — and what is the interpreter size budget?**
@@ -67,7 +76,11 @@ finite-wasm versions?**
   deterministic/prepaid-based; observed `used_gas` is diagnostics only and
   excluded from budget derivation. Formula fixed by abi-and-lifecycle §7.4;
   Q4 remains open for Phase 0 worst-case charged-step and failed-charge terminal measurements and re-pinning the
-  constants per interpreter build / NEAR protocol release.
+  constants per interpreter build / NEAR protocol release. `gas-v1` charges
+  per instruction (`gas-v1.md` §3.1, opcode + predecode per byte); charging at
+  basic-block headers/back-edges would change observable charge points and is at
+  most a `gas-v2` option if Phase 0 shows decode dominates, not a v1 schedule
+  edit.
 
 **Q5. Does deploy-time validation live in the interpreter contract or off-chain
 in the deploy tool, and who attests the manifest?**
@@ -82,8 +95,15 @@ in the deploy tool, and who attests the manifest?**
   before storing bytes. Only full opcode validation remains optional on-chain. No
   trusted attestor exists in v1; `proof_status` defaults to `Unproven`, and
   `VerifiedSource` requires an attestation process (who runs `rattle` and
-  records the verdict) that is not yet built. Open until Phase 1's deploy flow
-  is exercised (Q10).
+  records the verdict) that is not yet built. The attestation must also pin the
+  verdict's axiom list (`allowed_axiom_profile` + `axiom_manifest_hash` over
+  sorted `NAME.verdict.axioms`, since a false `extern` axiom voids all
+  guarantees; `validation-and-manifest.md` §5). The attestation must bind the
+  verdict to a digest of the MIR input and contract specification checked by a
+  clean, uncached AnTT run, not to surface `.rt` source or a user-supplied proof
+  cache. No MIR/spec digest field exists in the manifest yet; adding one bumps
+  `MANIFEST_SCHEMA_VERSION_V1`. Open until Phase 1's deploy flow is exercised
+  (Q10).
 
 **Q6. Which Rattle commit / MIR encoding do we pin, and how do we handle an
 unmaintained repo?**
@@ -99,7 +119,13 @@ unmaintained repo?**
   checked-in parser/fixtures and a documented Linux build container; mirror
   rather than upstream-fix; treat the repo as frozen, with a future fork policy
   only if the format must change. Re-check the commit before relying on any
-  detail noted in the research docs.
+  detail noted in the research docs. In particular, still to verify against the
+  checkout: whether `quick-specialize` exhaustively monomorphizes closed
+  non-recursive generic call graphs or bails out heuristically above a size
+  threshold, and whether AnTT checks MIR contract obligations on pre- or
+  post-specialization MIR. If obligations are checked before an unproved
+  specializer, that pass sits in the TCB; the subset gate rejects leftover
+  witness/generic constructs regardless, so it fails closed.
 
 **Q7. Which Phase 3 endgame is preferred: verified Rattle→WASM backend,
 AOT-compiled subset with refinement, or explicit TCB?**
@@ -125,9 +151,14 @@ AOT-compiled subset with refinement, or explicit TCB?**
   `rattle: logic/semantics/denotation/Coroutine`), the exec core (suspension
   state), the host boundary (promise lifecycle), the gas model (gas attribution
   across receipts), and the theorem (fairness across asynchronous steps).
-- *Default:* Not in v1 and not scheduled (`CONVENTIONS.md` §3, §13). If added,
-  model it explicitly as an asynchronous extension with a host-promise trace,
-  not as a synchronous syscall; start from Rattle's coroutine denotation once it
+- *Default:* Not in v1 and not scheduled as a VM surface (`CONVENTIONS.md`
+  §3, §13). For **consuming** a safety-critical predicate, do not wait for
+  promises: embed `vm-interp` as a `no_std` library in the co-hosted contract
+  and evaluate the pinned `.rvm` synchronously before acting — no receipt race,
+  no extra promise gas (see `examples/safety-critical-policy-predicates`). If
+  cross-contract calls are ever added, model them explicitly as an asynchronous
+  extension with a host-promise trace and the TOCTOU/latency/gas costs, not as a
+  synchronous syscall; start from Rattle's coroutine denotation once it
   stabilizes.
 
 **Q9. What are the recursion-depth limit and stack-abort semantics, given wasm's
@@ -165,3 +196,31 @@ registry contract, or something else?**
   authority, no on-chain attestation of `proof_status`. Revisit when Q5's
   attestation process exists and when multiple programs share a contract in
   production.
+
+**Q11. How does value leave a contract — transfer/promise syscall or post-commit
+outbox — and how are NEAR async-transfer refunds reconciled?**
+- *Why it matters:* syscalls-v1 has no transfer or promise syscall; a vault can
+  observe `attached_deposit` and debit balances in storage but cannot move
+  native NEAR out. If an outer wrapper sends
+  `Promise::new(to).transfer(amount)` after the call, the receipt is
+  asynchronous: a failed transfer (e.g. nonexistent or deleted named account)
+  refunds to the vault after `total` was decremented, breaking
+  `contract_balance >= total` unless in-flight payouts are tracked and refunded
+  through a callback.
+- *Default:* v1 contracts are **accounting/settlement ledgers**; no value leaves
+  the VM. A bounded post-commit effect outbox `(AccountId, U128)` consumed by
+  the host wrapper (with refund callback/reconciliation) is post-v1; its
+  invariants belong in the wrapper's trust model, not the MIR proof.
+
+**Q12. Should entry arguments be decoded by the host marshaler into locals (CVE)
+or handed to the entry function as raw bytes so decoding is verified MIR?**
+- *Why it matters:* `abi-and-lifecycle.md` §5.2–§5.3 currently decodes
+  canonical values into locals in `vm-interp`; that marshalling is trusted host
+  code. For predicates whose input handling is part of the spec, a total Rattle
+  decoder in verified MIR can rule out malformed discriminants, trailing bytes,
+  non-canonical encodings and aliasing
+  (`ensures result ≡ twin.decode(bytes)`).
+- *Default:* Keep the CVE host-side decode for the v1 draft, record it as a
+  trusted host-side gap, and prefer a raw-bytes entry mode (the interpreter
+  copies argument bytes into a guest-visible `(ptr, len)` buffer) for
+  proof-preserving predicates when the ABI next changes.

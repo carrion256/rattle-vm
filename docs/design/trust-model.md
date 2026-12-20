@@ -47,7 +47,9 @@ Its formal name is `IsCompiledFrom`, a `Program`/`main`/`File` record in
 `rattle: compiler/backend/refinement/linux/specs/Executable.antt:370`, and it is
 stated against Rattle's model of **x86-64 Linux** (`rattle: x86-model/`). It only
 applies to programs whose MIR cannot fault (what verifying establishes) and does
-not cover foreign code (whose contracts become axioms). Known limits include:
+not cover foreign code (whose contracts become axioms, recorded in
+`NAME.verdict.axioms`; a single false axiom voids all guarantees). Known limits
+include:
 overflow aborts (stack, or generic-code table room), Linux refusing memory/thread
 requests, signals killing the process, system calls described by their
 request/reply trace rather than their effect on the world, and no time bound.
@@ -104,8 +106,9 @@ the backend therefore voids the only bridge between "the proof is about MIR" and
 
 **VM refinement (`IsRunByVm`).** Let `P` be a MIR program with entry `main`
 whose declarations match the `rattle-vm-v1` target (32-bit pointers,
-little-endian, single-threaded, no mapping, no foreign system calls other than
-`report`, i.e. the `Target` in `CONVENTIONS.md` §3). Let `B` be a `.rvm` bytecode
+little-endian, single-threaded, `has_mapping = false`, and
+`has_system_calls = true` gated by the closed host-ABI allowlist of
+`mir-subset-v1.md` §6.9, i.e. the `Target` in `CONVENTIONS.md` §3). Let `B` be a `.rvm` bytecode
 container produced from `P` by `rattle-mir-lower` (the `LoweredTo` relation), with
 a manifest declaring profile, schedule `gas-v1` and bytecode version 1. Fix an
 input `I`, a host trace `H` (the sequence of responses to the program's host
@@ -122,8 +125,12 @@ under budget `G` either**
    that is explicitly listed as allowed — gas exhaustion (`OutOfGas`), a
    resource abort that mirrors a MIR `AbortKind` (`StackOverflow`,
    `HeapOverflow`, `TypeOverflow`, `TableOverflow`), `UserAbort`, `Unreachable`,
-   a host call the trace says failed, or a fault that a proved-safe MIR program
-   cannot reach and whose only role is the theorem's "unless killed" clause.
+   a host call the trace says failed, a host-imposed syscall-limit/status trap
+   (`BadSyscallArgument` 501, `HostError`/5xx passthrough, `ReadOnlyMode` 503,
+   `ContextFault` 600, `StorageFault` 601, `UnsupportedHostOperation` 603 — for
+   example `report` above `max_log_bytes_per_call`, which Rattle MIR itself does
+   not fault on), or a fault that a proved-safe MIR program cannot reach and
+   whose only role is the theorem's "unless killed" clause.
 
 The theorem must be *stated for the subset's MIR* — i.e. `P` is known to be in
 the subset accepted by the gate and has no MIR fault — and it must name the
@@ -201,6 +208,7 @@ pub record IsRunByVm (config : VmConfig) (program : Program) (main : FunctionId)
         ∨ (VmEndsVanillaAbort vmRun has_mir_abort)
         ∨ (VmEndsFaultUnreachableForProvedSafe vmRun)
         ∨ (VmEndsHostFailure vmRun host)
+        ∨ (VmEndsHostLimitTrap vmRun host)  -- 501/5xx/6xx host-imposed caps
   -- Progress: a completing MIR run inside the budget is not an escape.
   pub progress :
       ∀ (input : Input) (host : HostTrace) (budget : Gas) (mirRun : MirRun)
@@ -216,28 +224,37 @@ Notes on the shape:
 - `SelectsEntry input manifest program main bytecode` binds the selector through
   `manifest.entry_points` to the lowered MIR `main`; both `refines` and
   `progress` require it. A static entry signature alone does not bind an input.
-- **Host bridge scope: report only.** The accepted MIR target has
-  `has_system_calls = false`; the gate permits only `report`, planned to lower
-  to `EMIT_LOG` (mir-subset-v1 §6.9). The MIR refinement theorem is restricted
-  to that reachability. T5 may model all six VM syscalls as host `Platform`
-  rows, but rows alone do not create a MIR bridge for `GAS_LEFT`,
-  `READ_CONTEXT`, or `STORAGE_*`. Extending source reachability requires an
-  approved target/gate/lowering extension and its proof obligations.
-  Observations are calls/replies, not a claim about NEAR's final state.
+- **Host bridge scope: §6.9 allowlist.** The accepted MIR target has
+  `has_system_calls = true`, and the gate admits only the closed §6.9
+  `Intrinsic::SystemCall` allowlist, lowering each name to its `SYSCALL` ID
+  (1..=7). T5 models all seven VM syscalls as host `Platform` rows, so the MIR
+  refinement relation can cover every allowlisted call; `report` lowers to
+  `EMIT_LOG` with an empty topics blob. Host-limit statuses a valid MIR slice
+  can hit (for example `report` above `max_log_bytes_per_call`) are named
+  `AllowedVmEscape` entries, not MIR faults, and the progress lemma assumes the
+  host trace's replies stay within those caps. Observations are calls/replies,
+  not a claim about NEAR's final state.
 - **The target is in today's MIR semantics** (`wasm32_vm`: `pointer_size = bits32`,
   `endianness = little_endian`, `has_threads = false`, `has_thread_locals = false`,
-  `has_mapping = false`, `has_system_calls = false`), so the right-hand side is
-  an ordinary MIR run with no changes to MIR semantics definitions.
+  `has_mapping = false`, `has_system_calls = true`), so the right-hand side is
+  an ordinary MIR run with no changes to MIR semantics definitions; the gate's
+  closed allowlist restricts which system-call names are accepted.
 - **`HasNoMirFault`** (a proved program's MIR does not fault) is the precondition
   Rattle's theorem also relies on; a program that is not verified does not get
   the theorem.
 - **`MirCompletesWithin`** requires successful MIR return, resource-feasible
   execution (including stack/heap and successful host replies), and cost within
   budget under the same `gas-v1` schedule lifted to MIR operations. Matching
-  MIR aborts are covered by `refines`/`SameEnding`, not excluded by progress. This lifting — the exact cost of each MIR statement/rvalue in
-  `gas-v1`, plus the one-time per-call `mem_init` charge for program load
-  (`bytecode_len + statics_bytes + entry_frame_bytes`, `gas-v1` §3.4) — is part
-  of the theorem, not an afterthought.
+  MIR aborts are covered by `refines`/`SameEnding`, not excluded by progress. This lifting — a **worst-case upper bound** on each MIR statement/rvalue's
+  lowered `gas-v1` cost (MIR block placement is nondeterministic and has no
+  4 KiB pages, so `MIRCharge` assumes worst-case page overlay and
+  `VMCost(vmRun) <= MIRCharge(mirRun)`, not equality), plus the one-time
+  per-call load term for the canonical manifest-free container, statics and
+  entry frame (`gas-v1` §3.4) — is part of the theorem, not an afterthought.
+  `GAS_LEFT` in MIR is modeled as a non-deterministic value
+  `>= Budget - MIRCharge` (equivalently any value the VM remaining meter may
+  take), so a program branching on `GAS_LEFT` cannot diverge between MIR and
+  `vm-interp` when `VMCost < MIRCharge`.
 
 ### 4.3 Gas exhaustion = kill
 
@@ -285,6 +302,13 @@ deployed rattle-vm contract is:
 | Build/artifact pipeline | Compiler, LTO, `opt-level=z`, reproducible bytecode hash, manifest attestation | Standard build trust, same as Rattle's bootstrap/build trust |
 | Gas schedule (`gas-v1`) | The costs in `docs/gas-schedules/gas-v1.json` are the ones the theorem uses | Schedule correctness is a definition; compile-time JSON equality is checked by conformance |
 
+**Open verification item (Q6):** Rattle's README describes `quick-specialize`
+as proved, but if its exhaustiveness (does it monomorphize every closed
+non-recursive generic call graph?) or the timing of AnTT checks (pre- vs
+post-specialization MIR) is not what the docs say, that pass belongs in this
+TCB table alongside the lowerer. The subset gate fails closed on leftover
+witness/generic constructs either way.
+
 Kani harnesses (`vm-exec-core` style, mirroring `ashen: crates/vm-exec-core/src/kani.rs`)
 are complementary: they can prove properties of bounded Rust functions (decoder
 never panics, arithmetic transitions match a spec table) but they are **not** the
@@ -313,6 +337,16 @@ From `CONVENTIONS.md` §10, the manifest carries:
   (`IsRunByVm` including `progress`) covers this bytecode/profile/gas version,
   with an explicit, published TCB for the remaining artifact/WASM path. **Not
   achievable in v1**; no Phase 1/2 artifact may claim it.
+
+An axiom pin is part of the claim: Rattle records every `extern`/foreign
+declaration as an unchecked axiom in `NAME.verdict.axioms`, and one false axiom
+voids all guarantees, including memory safety. A non-`Unproven` manifest
+therefore carries `allowed_axiom_profile` and `axiom_manifest_hash` (blake3 of
+the canonical sorted axiom list; `Empty` must equal the pinned empty-list
+digest). The validator checks the structural coupling; the attestation must
+record the real axiom list so it can be re-hashed and re-checked off-chain
+(`validation-and-manifest.md` §5). For safety-critical policy predicates the
+expected profile is `empty` or `syscalls-v1-pure`.
 
 For attested `VerifiedSource` programs only, documentation and UI may use:
 
