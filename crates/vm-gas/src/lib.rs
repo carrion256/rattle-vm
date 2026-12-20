@@ -114,6 +114,7 @@ impl GasMeter {
     ///
     /// API parity only: v1 execution/charging must never call this method or
     /// otherwise add refunds (CONVENTIONS §15).
+    #[cfg(test)]
     pub fn refund(&mut self, amount: Gas) {
         let room = self.limit - self.remaining;
         if amount >= room {
@@ -171,6 +172,8 @@ pub enum GasCategory {
     DirtyPageFirstWrite,
     PredecodePerByte,
     MemInit,
+    MemCopyPer32b,
+    MemZeroPer32b,
 }
 
 impl GasCategory {
@@ -211,6 +214,8 @@ impl GasCategory {
             GasCategory::DirtyPageFirstWrite => "dirty_page_first_write",
             GasCategory::PredecodePerByte => "predecode_per_byte",
             GasCategory::MemInit => "mem_init",
+            GasCategory::MemCopyPer32b => "mem_copy_per_32b",
+            GasCategory::MemZeroPer32b => "mem_zero_per_32b",
         }
     }
 
@@ -251,6 +256,8 @@ impl GasCategory {
             "dirty_page_first_write" => Some(GasCategory::DirtyPageFirstWrite),
             "predecode_per_byte" => Some(GasCategory::PredecodePerByte),
             "mem_init" => Some(GasCategory::MemInit),
+            "mem_copy_per_32b" => Some(GasCategory::MemCopyPer32b),
+            "mem_zero_per_32b" => Some(GasCategory::MemZeroPer32b),
             _ => None,
         }
     }
@@ -321,6 +328,8 @@ pub const fn opcode_category(op: Opcode) -> GasCategory {
         Opcode::BinaryGt => GasCategory::Compare,
         Opcode::BinaryGe => GasCategory::Compare,
         Opcode::BinaryThreeWay => GasCategory::Compare,
+        Opcode::PtrEq => GasCategory::Compare,
+        Opcode::PtrNe => GasCategory::Compare,
         // 0x05xx casts
         Opcode::Cast => GasCategory::Cast,
         Opcode::TruncatingCast => GasCategory::Cast,
@@ -380,6 +389,8 @@ const MEM_PAGE_FAULT_FIRST_TOUCH: Gas = 50;
 const MEM_DIRTY_PAGE_FIRST_WRITE: Gas = 10;
 const MEM_PREDECODE_PER_BYTE: Gas = 1;
 const MEM_MEM_INIT: Gas = 1;
+const MEM_COPY_PER_32B: Gas = 2;
+const MEM_ZERO_PER_32B: Gas = 1;
 
 // Syscall dispatch base and entry costs (abstract cycles; transferred from
 // ashen gas-v1 and mapped onto per_32b_input/per_32b_output as documented).
@@ -389,21 +400,21 @@ pub const SYSCALL_DISPATCH_BASE_V1: Gas = 30;
 const SC_DISPATCH_BASE_BASE: Gas = 30;
 const SC_GAS_LEFT_BASE: Gas = 5;
 const SC_READ_CONTEXT_BASE: Gas = 20;
-const SC_STORAGE_READ_WARM_BASE: Gas = 200;
-const SC_STORAGE_READ_WARM_IN: Gas = 0;
+const SC_STORAGE_READ_WARM_BASE: Gas = 8_000;
+const SC_STORAGE_READ_WARM_IN: Gas = 4;
 const SC_STORAGE_READ_WARM_OUT: Gas = 4;
-const SC_STORAGE_READ_COLD_BASE: Gas = 600;
-const SC_STORAGE_READ_COLD_IN: Gas = 0;
+const SC_STORAGE_READ_COLD_BASE: Gas = 24_000;
+const SC_STORAGE_READ_COLD_IN: Gas = 8;
 const SC_STORAGE_READ_COLD_OUT: Gas = 8;
-const SC_STORAGE_WRITE_BASE: Gas = 400;
+const SC_STORAGE_WRITE_BASE: Gas = 32_000;
 const SC_STORAGE_WRITE_IN: Gas = 8;
 const SC_STORAGE_WRITE_OUT: Gas = 0;
-const SC_STORAGE_SCAN_RANGE_BASE: Gas = 800;
-const SC_STORAGE_SCAN_RANGE_IN: Gas = 4;
-const SC_STORAGE_SCAN_RANGE_OUT: Gas = 8;
-const SC_EMIT_LOG_BASE: Gas = 150;
-const SC_EMIT_LOG_IN: Gas = 20;
-const SC_EMIT_LOG_OUT: Gas = 4;
+const SC_STORAGE_REMOVE_BASE: Gas = 12_000;
+const SC_STORAGE_REMOVE_IN: Gas = 4;
+const SC_STORAGE_REMOVE_OUT: Gas = 0;
+const SC_EMIT_LOG_BASE: Gas = 6_000;
+const SC_EMIT_LOG_IN: Gas = 800;
+const SC_EMIT_LOG_OUT: Gas = 160;
 
 /// Syscall-specific cost entry: base charge plus per-32-byte-word input and
 /// output charges (`SyscallCost` shape fixed by the v1 API).
@@ -450,10 +461,10 @@ const SC_STORAGE_WRITE: SyscallCost = SyscallCost {
     per_32b_input: SC_STORAGE_WRITE_IN,
     per_32b_output: SC_STORAGE_WRITE_OUT,
 };
-const SC_STORAGE_SCAN_RANGE: SyscallCost = SyscallCost {
-    base: SC_STORAGE_SCAN_RANGE_BASE,
-    per_32b_input: SC_STORAGE_SCAN_RANGE_IN,
-    per_32b_output: SC_STORAGE_SCAN_RANGE_OUT,
+const SC_STORAGE_REMOVE: SyscallCost = SyscallCost {
+    base: SC_STORAGE_REMOVE_BASE,
+    per_32b_input: SC_STORAGE_REMOVE_IN,
+    per_32b_output: SC_STORAGE_REMOVE_OUT,
 };
 const SC_EMIT_LOG: SyscallCost = SyscallCost {
     base: SC_EMIT_LOG_BASE,
@@ -468,7 +479,7 @@ static SC_READ_CONTEXT_CELL: SyscallCost = SC_READ_CONTEXT;
 static SC_STORAGE_READ_WARM_CELL: SyscallCost = SC_STORAGE_READ_WARM;
 static SC_STORAGE_READ_COLD_CELL: SyscallCost = SC_STORAGE_READ_COLD;
 static SC_STORAGE_WRITE_CELL: SyscallCost = SC_STORAGE_WRITE;
-static SC_STORAGE_SCAN_RANGE_CELL: SyscallCost = SC_STORAGE_SCAN_RANGE;
+static SC_STORAGE_REMOVE_CELL: SyscallCost = SC_STORAGE_REMOVE;
 static SC_EMIT_LOG_CELL: SyscallCost = SC_EMIT_LOG;
 
 /// One row of the compiled `opcode_costs` table (mirrors the JSON entry).
@@ -622,10 +633,10 @@ pub const OPCODE_COST_TABLE_V1: [OpcodeCostEntry; 22] = [
     },
 ];
 
-/// Compiled `gas-v1` `tables.memory_costs` (12 entries: 11 numbers carried from
-/// ashen gas-v1, with pricing-overlay wording on the page notes, plus the
-/// rattle-vm load-time `mem_init` rate).
-pub const MEMORY_COST_TABLE_V1: [MemoryCostEntry; 12] = [
+/// Compiled `gas-v1` `tables.memory_costs` (14 entries: 11 numbers carried
+/// from ashen gas-v1, with pricing-overlay wording on the page notes, plus the
+/// rattle-vm load-time `mem_init` rate and per-32B copy/zero rates).
+pub const MEMORY_COST_TABLE_V1: [MemoryCostEntry; 14] = [
     MemoryCostEntry {
         name: "load_warm_stack_rodata_aligned",
         cost: MEM_LOAD_WARM_STACK_RODATA_ALIGNED,
@@ -684,12 +695,23 @@ pub const MEMORY_COST_TABLE_V1: [MemoryCostEntry; 12] = [
     MemoryCostEntry {
         name: "mem_init",
         cost: MEM_MEM_INIT,
-        notes: "per byte initialized/copied at program load: Executable copy, STATICS copy and entry-frame zeroing",
+        notes: "per byte copied at load: canonical manifest-free container copy + STATICS copy",
+    },
+    MemoryCostEntry {
+        name: "mem_copy_per_32b",
+        cost: MEM_COPY_PER_32B,
+        notes: "per 32B word copied by aggregate LOAD/STORE/SET_LOCAL/CONSTRUCT/EXTRACT/CALL/RETURN",
+    },
+    MemoryCostEntry {
+        name: "mem_zero_per_32b",
+        cost: MEM_ZERO_PER_32B,
+        notes: "per 32B word zero-filled by ALLOC_STORAGE, CONSTRUCT temp zeroing, CALL frame zeroing and load-time entry-frame zeroing",
     },
 ];
 
-/// Compiled `gas-v1` `tables.syscall_costs` (dispatch base + six v1 syscalls;
-/// `storage_read` has warm and cold entries).
+/// Compiled `gas-v1` `tables.syscall_costs` (dispatch base + six priced v1
+/// syscalls; `storage_read` has warm and cold entries; `storage_scan_range`
+/// is unsupported in v1 and returns 603 without a schedule entry).
 pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 8] = [
     SyscallCostEntry {
         name: "dispatch_base",
@@ -717,35 +739,35 @@ pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 8] = [
         base: SC_STORAGE_READ_WARM.base,
         per_32b_input: SC_STORAGE_READ_WARM.per_32b_input,
         per_32b_output: SC_STORAGE_READ_WARM.per_32b_output,
-        notes: "warm read; charged on declared out_len (per 32B output word); no refunds",
+        notes: "warm read; key_len (per 32B input word) + declared out_len + worst-case full-value bound (per 32B output word); no refunds",
     },
     SyscallCostEntry {
         name: "storage_read_cold",
         base: SC_STORAGE_READ_COLD.base,
         per_32b_input: SC_STORAGE_READ_COLD.per_32b_input,
         per_32b_output: SC_STORAGE_READ_COLD.per_32b_output,
-        notes: "cold read; charged on declared out_len (per 32B output word); no refunds",
+        notes: "cold read; key_len (per 32B input word) + declared out_len + worst-case full-value bound (per 32B output word); no refunds",
     },
     SyscallCostEntry {
         name: "storage_write",
         base: SC_STORAGE_WRITE.base,
         per_32b_input: SC_STORAGE_WRITE.per_32b_input,
         per_32b_output: SC_STORAGE_WRITE.per_32b_output,
-        notes: "charged on written value length (per 32B input word)",
+        notes: "charged on key_len + val_len + worst-case evicted prior value (budget-bounded, per 32B input word)",
     },
     SyscallCostEntry {
-        name: "storage_scan_range",
-        base: SC_STORAGE_SCAN_RANGE.base,
-        per_32b_input: SC_STORAGE_SCAN_RANGE.per_32b_input,
-        per_32b_output: SC_STORAGE_SCAN_RANGE.per_32b_output,
-        notes: "range scan; charged on declared prefix_len (input) + out_len (output); no refunds",
+        name: "storage_remove",
+        base: SC_STORAGE_REMOVE.base,
+        per_32b_input: SC_STORAGE_REMOVE.per_32b_input,
+        per_32b_output: SC_STORAGE_REMOVE.per_32b_output,
+        notes: "key delete; charged on key_len (per 32B input word), capped at MAX_STORAGE_KEY_BYTES_V1",
     },
     SyscallCostEntry {
         name: "emit_log",
         base: SC_EMIT_LOG.base,
         per_32b_input: SC_EMIT_LOG.per_32b_input,
         per_32b_output: SC_EMIT_LOG.per_32b_output,
-        notes: "topics (32B each, 20 per word) + data bytes (4 per 32B word); 30+150+topics*20+words32(data)*4",
+        notes: "declared topics blob bytes (input) + data bytes (output), each per 32B word; no refunds",
     },
 ];
 
@@ -822,6 +844,8 @@ impl GasSchedule {
             GasCategory::DirtyPageFirstWrite => MEM_DIRTY_PAGE_FIRST_WRITE,
             GasCategory::PredecodePerByte => MEM_PREDECODE_PER_BYTE,
             GasCategory::MemInit => MEM_MEM_INIT,
+            GasCategory::MemCopyPer32b => MEM_COPY_PER_32B,
+            GasCategory::MemZeroPer32b => MEM_ZERO_PER_32B,
         }
     }
 
@@ -840,6 +864,8 @@ impl GasSchedule {
             "dirty_page_first_write" => Some(MEM_DIRTY_PAGE_FIRST_WRITE),
             "predecode_per_byte" => Some(MEM_PREDECODE_PER_BYTE),
             "mem_init" => Some(MEM_MEM_INIT),
+            "mem_copy_per_32b" => Some(MEM_COPY_PER_32B),
+            "mem_zero_per_32b" => Some(MEM_ZERO_PER_32B),
             _ => None,
         }
     }
@@ -852,7 +878,7 @@ impl GasSchedule {
             .ok_or(ErrorCode::GasOverflow)
     }
 
-    /// Syscall-specific cost entry for a v1 syscall ID (1..=6), else `None`.
+    /// Syscall-specific cost entry for a v1 syscall ID (1..=7), else `None`.
     ///
     /// For `STORAGE_READ` (ID 3) this returns the **warm** entry
     /// (`storage_read_warm`); the host warm set selects warm vs cold, and the
@@ -865,7 +891,7 @@ impl GasSchedule {
             syscall_ids::READ_CONTEXT => Some(&SC_READ_CONTEXT_CELL),
             syscall_ids::STORAGE_READ => Some(&SC_STORAGE_READ_WARM_CELL),
             syscall_ids::STORAGE_WRITE => Some(&SC_STORAGE_WRITE_CELL),
-            syscall_ids::STORAGE_SCAN_RANGE => Some(&SC_STORAGE_SCAN_RANGE_CELL),
+            syscall_ids::STORAGE_REMOVE => Some(&SC_STORAGE_REMOVE_CELL),
             syscall_ids::EMIT_LOG => Some(&SC_EMIT_LOG_CELL),
             _ => None,
         }
@@ -886,7 +912,7 @@ impl GasSchedule {
             "storage_read_warm" => Some(&SC_STORAGE_READ_WARM_CELL),
             "storage_read_cold" => Some(&SC_STORAGE_READ_COLD_CELL),
             "storage_write" => Some(&SC_STORAGE_WRITE_CELL),
-            "storage_scan_range" => Some(&SC_STORAGE_SCAN_RANGE_CELL),
+            "storage_remove" => Some(&SC_STORAGE_REMOVE_CELL),
             "emit_log" => Some(&SC_EMIT_LOG_CELL),
             _ => None,
         }
@@ -1054,7 +1080,7 @@ mod tests {
             assert_eq!(schedule.opcode_cost_by_name(entry.name), Some(entry.cost));
         }
 
-        assert_eq!(schedule.memory_costs().len(), 12);
+        assert_eq!(schedule.memory_costs().len(), 14);
         for entry in schedule.memory_costs() {
             let category = GasCategory::from_name(entry.name).expect("category name");
             assert_eq!(category.as_str(), entry.name);
@@ -1081,7 +1107,7 @@ mod tests {
 
         assert_eq!(schedule.syscall(ids::GAS_LEFT).expect("gas_left").base, 5);
         assert_eq!(schedule.syscall(ids::READ_CONTEXT).expect("ctx").base, 20);
-        assert_eq!(schedule.syscall(ids::STORAGE_READ).expect("read").base, 200);
+        assert_eq!(schedule.syscall(ids::STORAGE_READ).expect("read").base, 8_000);
         assert_eq!(
             schedule
                 .syscall(ids::STORAGE_READ)
@@ -1090,8 +1116,15 @@ mod tests {
             4
         );
         assert_eq!(
+            schedule
+                .syscall(ids::STORAGE_READ)
+                .expect("read")
+                .per_32b_input,
+            4
+        );
+        assert_eq!(
             schedule.syscall(ids::STORAGE_WRITE).expect("write").base,
-            400
+            32_000
         );
         assert_eq!(
             schedule
@@ -1100,32 +1133,32 @@ mod tests {
                 .per_32b_input,
             8
         );
-        assert_eq!(
-            schedule
-                .syscall(ids::STORAGE_SCAN_RANGE)
-                .expect("scan")
-                .base,
-            800
-        );
-        assert_eq!(schedule.syscall(ids::EMIT_LOG).expect("log").base, 150);
+        // v1 does not schedule prefix scan: the adapter returns 603.
+        assert_eq!(schedule.syscall(ids::STORAGE_SCAN_RANGE), None);
+        assert_eq!(schedule.syscall(ids::EMIT_LOG).expect("log").base, 6_000);
         assert_eq!(
             schedule.syscall(ids::EMIT_LOG).expect("log").per_32b_input,
-            20
+            800
         );
         assert_eq!(
             schedule.syscall(ids::EMIT_LOG).expect("log").per_32b_output,
-            4
+            160
         );
 
         // Cold storage read is the second entry for ID 3.
         let cold = schedule.storage_read(false);
-        assert_eq!(cold.base, 600);
+        assert_eq!(cold.base, 24_000);
         assert_eq!(cold.per_32b_output, 8);
+        assert_eq!(cold.per_32b_input, 8);
         assert_eq!(schedule.syscall_by_name("storage_read_cold"), Some(cold));
-        assert_eq!(schedule.storage_read(true).base, 200);
+        assert_eq!(schedule.storage_read(true).base, 8_000);
 
+        let remove = schedule.syscall(ids::STORAGE_REMOVE).expect("remove");
+        assert_eq!(remove.base, 12_000);
+        assert_eq!(remove.per_32b_input, 4);
+        assert_eq!(remove.per_32b_output, 0);
         // Unassigned/reserved IDs have no cost entry.
-        for id in [0u32, 7, 8, 63, 64, 65, u32::MAX] {
+        for id in [0u32, 8, 9, 63, 64, 65, u32::MAX] {
             assert_eq!(schedule.syscall(id), None);
         }
         // Dispatch base matches the table entry.

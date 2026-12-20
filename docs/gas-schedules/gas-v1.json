@@ -2,7 +2,7 @@
   "id": "gas-v1",
   "version": 1,
   "schema_version": 1,
-  "notes": "Canonical gas schedule for rattle-vm v1 (abstract cycles). Opcode costs are per MIR-shaped bytecode instruction; memory costs are a 4 KiB logical-page pricing overlay on Rattle block/arena memory plus the per-byte load-time mem_init charge; syscall costs add dispatch_base 30 plus the syscall entry. Numbers carried from ashen gas-v1 and every divergence are recorded in docs/design/gas-v1.md.",
+  "notes": "Canonical gas schedule for rattle-vm v1 (abstract cycles). Opcode costs are per MIR-shaped bytecode instruction; memory costs are a 4 KiB logical-page pricing overlay on Rattle block/arena memory plus per-32B bulk copy/zero terms and the per-byte load-time mem_init charge; syscall costs add dispatch_base 30 plus the syscall entry (storage_scan_range is unsupported in v1 and returns 603 without a schedule entry). Numbers carried from ashen gas-v1, re-anchored host costs, and every divergence are recorded in docs/design/gas-v1.md.",
   "tables": {
     "opcode_costs": [
       {
@@ -175,7 +175,17 @@
       {
         "name": "mem_init",
         "cost": 1,
-        "notes": "per byte initialized/copied at program load: Executable copy, STATICS copy and entry-frame zeroing"
+        "notes": "per byte copied at load: canonical manifest-free container copy + STATICS copy"
+      },
+      {
+        "name": "mem_copy_per_32b",
+        "cost": 2,
+        "notes": "per 32B word copied by aggregate LOAD/STORE/SET_LOCAL/CONSTRUCT/EXTRACT/CALL/RETURN"
+      },
+      {
+        "name": "mem_zero_per_32b",
+        "cost": 1,
+        "notes": "per 32B word zero-filled by ALLOC_STORAGE, CONSTRUCT temp zeroing, CALL frame zeroing and load-time entry-frame zeroing"
       }
     ],
     "syscall_costs": [
@@ -202,38 +212,38 @@
       },
       {
         "name": "storage_read_warm",
-        "base": 200,
-        "per_32b_input": 0,
+        "base": 8000,
+        "per_32b_input": 4,
         "per_32b_output": 4,
-        "notes": "warm read; charged on declared out_len (per 32B output word); no refunds"
+        "notes": "warm read; key_len (per 32B input word) + declared out_len + worst-case full-value bound (per 32B output word); no refunds"
       },
       {
         "name": "storage_read_cold",
-        "base": 600,
-        "per_32b_input": 0,
+        "base": 24000,
+        "per_32b_input": 8,
         "per_32b_output": 8,
-        "notes": "cold read; charged on declared out_len (per 32B output word); no refunds"
+        "notes": "cold read; key_len (per 32B input word) + declared out_len + worst-case full-value bound (per 32B output word); no refunds"
       },
       {
         "name": "storage_write",
-        "base": 400,
+        "base": 32000,
         "per_32b_input": 8,
         "per_32b_output": 0,
-        "notes": "charged on written value length (per 32B input word)"
+        "notes": "charged on key_len + val_len + worst-case evicted prior value (budget-bounded, per 32B input word)"
       },
       {
-        "name": "storage_scan_range",
-        "base": 800,
+        "name": "storage_remove",
+        "base": 12000,
         "per_32b_input": 4,
-        "per_32b_output": 8,
-        "notes": "range scan; charged on declared prefix_len (input) + out_len (output); no refunds"
+        "per_32b_output": 0,
+        "notes": "key delete; charged on key_len (per 32B input word), capped at MAX_STORAGE_KEY_BYTES_V1"
       },
       {
         "name": "emit_log",
-        "base": 150,
-        "per_32b_input": 20,
-        "per_32b_output": 4,
-        "notes": "topics (32B each, 20 per word) + data bytes (4 per 32B word); 30+150+topics*20+words32(data)*4"
+        "base": 6000,
+        "per_32b_input": 800,
+        "per_32b_output": 160,
+        "notes": "declared topics blob bytes (input) + data bytes (output), each per 32B word; no refunds"
       }
     ]
   }
