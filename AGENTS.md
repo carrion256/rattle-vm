@@ -133,6 +133,17 @@ the same change**. Unverified claims are a bug.
   converts outer wasm gas to the VM budget conservatively; `gas-v1` stays in
   abstract cycles (`docs/open-questions.md` Q4).
 
+### Git and worktrees
+
+- **Never run `git worktree remove --force`** (or otherwise force worktree
+  removal). Check the worktree is clean first; if cleanup refuses, inspect and
+  preserve local changes instead of forcing deletion.
+- **Use Git porcelain heavily.** Prefer `git status --porcelain`, `git diff`,
+  `git log`, `git branch`, `git worktree list`, `git switch`, `git restore`,
+  `git add`, `git commit`, and `gh` for remote/PR work. Do not reach for raw
+  plumbing (`git update-ref`, `git commit-tree`, `git read-tree`, etc.) to
+  bypass a safe porcelain step unless porcelain genuinely cannot express it.
+
 ## 4. Crate map and where code belongs
 
 | Crate | Owns | Does not own |
