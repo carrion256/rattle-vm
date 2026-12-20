@@ -736,7 +736,7 @@ them:
 | `abi_version` | `CONTRACT_ABI_VERSION_V1` = 1 |
 | `gas_schedule_id` | `"gas-v1"` |
 | `translator_version` | `TRANSLATOR_VERSION_V1` = 1 |
-| `proof_status` | `Unproven` by default; `VerifiedSource` **only if** the Rattle verdict says the MIR is proved (`deploy::proof_status_for_verdict(true)`); never `VerifiedRuntime` in v1 (`build_manifest` rejects it) |
+| `proof_status` | `Unproven` by default; `VerifiedSource` **only if** the Rattle verdict is proved and an attestation is verified (`deploy::proof_status_for_verdict(true, true)`); never `VerifiedRuntime` in v1 (`build_manifest` rejects it) |
 | `allowed_axiom_profile` | `Unspecified` for `Unproven`; for `VerifiedSource`, the allowed `NAME.verdict.axioms` profile (`Empty`, `SyscallsV1Pure`, `SyscallsV1`) from the attestation; validated structurally |
 | `axiom_manifest_hash` | 32-byte blake3 of the canonical sorted `NAME.verdict.axioms` list (all-zero for `Unproven`; `Empty` must equal the pinned empty-list digest); supplied by the deploy tooling, `vm-spec` has no hash dependency |
 | `bytecode_hash` | 32-byte blake3 over `vm_validate::canonical_hash_bytes(bytecode)` (the reconstructed canonical `.rvm` container **without** `MANIFEST`; equivalent to manifest-less `ProgramImage::encode()`), computed by the deploy tooling and set with `deploy::set_bytecode_hash` (this crate has no hash dependency; `vm-spec` has none) |

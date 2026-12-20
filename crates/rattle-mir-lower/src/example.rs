@@ -129,7 +129,9 @@ pub fn add_container() -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::check::{gate_program, validate_limits};
-    use vm_spec::bytecode::{parse_container, parse_exports, section_slice, SectionTag, SubsetInfoV1};
+    use vm_spec::bytecode::{
+        parse_container, parse_exports, section_slice, SectionTag, SubsetInfoV1,
+    };
     use vm_spec::manifest::ProofStatus;
 
     #[test]
@@ -233,7 +235,7 @@ mod tests {
             "0123456789abcdef0123456789abcdef01234567",
             crate::MIR_ENCODING_V1,
             vec![0],
-            crate::deploy::proof_status_for_verdict(true),
+            crate::deploy::proof_status_for_verdict(true, true),
             vm_spec::manifest::AxiomProfile::Empty,
             vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1,
         )

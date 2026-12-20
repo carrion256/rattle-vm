@@ -20,11 +20,12 @@ use vm_spec::{
 use crate::error::LowerError;
 
 /// Honest `proof_status` for a Rattle verdict: `VerifiedSource` only when the
-/// verdict says the program is proved (Rattle checked the MIR contracts/proofs);
-/// otherwise `Unproven`. `VerifiedRuntime` is never returned — v1 cannot claim
-/// it (CONVENTIONS §10; `docs/design/trust-model.md`).
-pub fn proof_status_for_verdict(verdict_proved: bool) -> ProofStatus {
-    if verdict_proved {
+/// verdict is proved **and** an attestation was verified (clean uncached AnTT
+/// check, zero non-allowlisted axioms, bits32 target, attestor signature/key —
+/// `docs/design/trust-model.md` §6); otherwise `Unproven`. `VerifiedRuntime`
+/// is never returned — v1 cannot claim it (CONVENTIONS §10).
+pub fn proof_status_for_verdict(verdict_proved: bool, attestation_verified: bool) -> ProofStatus {
+    if verdict_proved && attestation_verified {
         ProofStatus::VerifiedSource
     } else {
         ProofStatus::Unproven
@@ -87,9 +88,20 @@ mod tests {
 
     #[test]
     fn proof_status_is_honest() {
-        assert_eq!(proof_status_for_verdict(false), ProofStatus::Unproven);
-        assert_eq!(proof_status_for_verdict(true), ProofStatus::VerifiedSource);
-        assert_ne!(proof_status_for_verdict(true), ProofStatus::VerifiedRuntime);
+        assert_eq!(
+            proof_status_for_verdict(false, false),
+            ProofStatus::Unproven
+        );
+        assert_eq!(proof_status_for_verdict(true, false), ProofStatus::Unproven);
+        assert_eq!(proof_status_for_verdict(false, true), ProofStatus::Unproven);
+        assert_eq!(
+            proof_status_for_verdict(true, true),
+            ProofStatus::VerifiedSource
+        );
+        assert_ne!(
+            proof_status_for_verdict(true, true),
+            ProofStatus::VerifiedRuntime
+        );
     }
 
     #[test]
