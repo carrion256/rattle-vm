@@ -15,12 +15,14 @@ use vm_spec::ErrorCode;
 
 /// Decoding arbitrary bytes at an in-range offset never panics and either
 /// yields an instruction of at least the 2-byte opcode or a `VmError`.
+/// The 32-byte buffer reaches PlaceEnc projections and multi-entry SWITCH
+/// tables as well as fixed-width instructions.
 #[kani::proof]
 #[kani::unwind(24)]
 fn decode_at_never_panics_on_short_input() {
-    let bytes: [u8; 8] = kani::any();
+    let bytes: [u8; 32] = kani::any();
     let offset: u32 = kani::any();
-    kani::assume(offset < 8);
+    kani::assume(offset < 32);
     let result = decode_at(&bytes, offset);
     if let Ok(op) = result {
         kani::assert(op.len >= 2, "decoded instruction has at least the opcode");

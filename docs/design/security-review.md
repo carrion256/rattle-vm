@@ -134,11 +134,13 @@ index that panics, an arithmetic overflow/truncation, a length treated as
 | C.9 | Native/wasm behaviour differences beyond `usize`: `HashMap` iteration (not used, C.2), endianness (all LE, explicit), panics from slicing, `#[cfg(target_arch)]` code | no architecture-conditional code in `vm-*`; run the whole test suite on both targets in CI; wasm32 memory is 32-bit so `u32` address checks are natural | proposed + test | P1 |
 | C.10 | Decode of the instruction stream trusting a length/offset | every read bounds-checked; pc kept in `u32` and compared with `code_len`; operand indices `u32` compared to table lengths before use; place evaluation in `u64` with `checked_add`; `code_offset + code_len` checked at load | design + test | P1 |
 
-Kani harnesses to write (ashen style): `decode_never_panics` (all opcodes/operand
-shapes), `arith_matches_table` (per `ArithType`/`ArithMode` on boundary inputs),
-`gas_charge_no_overflow`, `address_arith_no_wrap`, `frames_no_overflow`,
-`word_rounding` (`words32`). Complementary evidence, not the guarantee
-(`docs/design/ashen-alignment.md` §2).
+Kani harnesses (supplemental; ashen style): implemented `decode_at_never_panics`
+with a 32-byte arbitrary buffer covering fixed-width ops, `PlaceEnc` projections
+and `SWITCH` arm/table loops; `error_classification_preserves_code`; and
+`width_mask_is_total`. Still owed: `arith_matches_table` (per
+`ArithType`/`ArithMode` on boundary inputs), `gas_charge_no_overflow`,
+`address_arith_no_wrap`, `frames_no_overflow`, `word_rounding` (`words32`).
+Complementary evidence, not the guarantee (`docs/design/ashen-alignment.md` §2).
 
 ---
 

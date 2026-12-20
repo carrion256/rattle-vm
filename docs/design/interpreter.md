@@ -422,7 +422,8 @@ gate, validator and runtime decoder (`OperatorModeNotAllowed` /
 classification preserves the code; slot-width masking is total. They borrow
 the style of
 `ashen: crates/vm-exec-core/src/kani.rs`; CI integration and demonstrated Kani
-runs remain pending (the decoder harness uses eight arbitrary bytes). They
+runs remain pending (the decoder harness uses a 32-byte arbitrary buffer).
+They
 are **not** the
 refinement guarantee: `IsRunByVm` is an AnTT theorem about a whole run against
 MIR; Kani cannot prove the lowering, the MIR correspondence, or the compiled
