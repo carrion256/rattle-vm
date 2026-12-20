@@ -23,8 +23,21 @@
     }@inputs:
     let
       forEachSystem = nixpkgs.lib.genAttrs (import systems);
+      lib = nixpkgs.lib;
     in
     {
+      packages = forEachSystem (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        lib.optionalAttrs (system == "x86_64-linux") {
+          openrattle = import ./nix/openrattle.nix {
+            inherit pkgs lib;
+            rust-overlay = inputs.rust-overlay;
+          };
+        }
+      );
       devShells = forEachSystem (
         system:
         let

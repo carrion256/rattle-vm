@@ -1,6 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 #![cfg_attr(test, allow(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
 
 //! Linear guest memory for **rattle-vm v1** (`docs/design/CONVENTIONS.md` §4,
@@ -258,7 +261,9 @@ impl LinearMemory {
         len: usize,
         region: PageRegion,
     ) -> Result<(), ErrorCode> {
-        if !(addr as usize).is_multiple_of(LOGICAL_PAGE_BYTES) || !len.is_multiple_of(LOGICAL_PAGE_BYTES) {
+        if !(addr as usize).is_multiple_of(LOGICAL_PAGE_BYTES)
+            || !len.is_multiple_of(LOGICAL_PAGE_BYTES)
+        {
             return Err(ErrorCode::BadAddress);
         }
         if len == 0 {
@@ -660,6 +665,18 @@ impl LinearMemory {
         bit_set(&mut self.dirty_bits, page);
     }
 
+    /// Clear per-call warm/dirty bits and zero all writable regions, preserving `ReadOnly`.
+    pub fn reset_for_call(&mut self) {
+        self.warm_bits.fill(0);
+        self.dirty_bits.fill(0);
+        for page in 0..self.chunks.len() {
+            let addr = (page * LOGICAL_PAGE_BYTES) as GuestAddr;
+            if self.page_region(addr) != Some(PageRegion::ReadOnly) {
+                self.chunks[page] = None;
+            }
+        }
+    }
+
     /// Optional: mark every logical page intersecting `[addr, addr + len)` warm.
     ///
     /// Used, for example, when a `WithStorage` block allocation has already
@@ -766,14 +783,7 @@ impl LinearMemory {
         write_addr: GuestAddr,
         write_len: usize,
     ) -> Result<(AccessRecord, AccessRecord), ErrorCode> {
-        self.preview_copy_records_with(
-            read_addr,
-            read_len,
-            false,
-            write_addr,
-            write_len,
-            false,
-        )
+        self.preview_copy_records_with(read_addr, read_len, false, write_addr, write_len, false)
     }
 
     /// Same as [`Self::preview_copy_records`], with explicit VM-internal vs
@@ -807,8 +817,7 @@ impl LinearMemory {
             let overlap_start = write_start.max(read_start);
             let overlap_end = write_end.min(read_end);
             if overlap_start <= overlap_end {
-                let overlap_cold =
-                    count_unset_range(&self.warm_bits, overlap_start, overlap_end);
+                let overlap_cold = count_unset_range(&self.warm_bits, overlap_start, overlap_end);
                 write_record.newly_touched_pages = write_record
                     .newly_touched_pages
                     .saturating_sub(overlap_cold);
@@ -1227,8 +1236,16 @@ fn count_unset_range(bits: &[u64], start_page: u32, end_page: u32) -> u32 {
     let last_word = (end_page / 64) as usize;
     let mut word_idx = first_word;
     while word_idx <= last_word {
-        let lo = if word_idx == first_word { start_page % 64 } else { 0 };
-        let hi = if word_idx == last_word { end_page % 64 } else { 63 };
+        let lo = if word_idx == first_word {
+            start_page % 64
+        } else {
+            0
+        };
+        let hi = if word_idx == last_word {
+            end_page % 64
+        } else {
+            63
+        };
         let mask = word_mask(lo, hi);
         if let Some(word) = bits.get(word_idx) {
             count = count.saturating_add((!word & mask).count_ones());
@@ -1245,8 +1262,16 @@ fn set_range_count(bits: &mut [u64], start_page: u32, end_page: u32) -> u32 {
     let last_word = (end_page / 64) as usize;
     let mut word_idx = first_word;
     while word_idx <= last_word {
-        let lo = if word_idx == first_word { start_page % 64 } else { 0 };
-        let hi = if word_idx == last_word { end_page % 64 } else { 63 };
+        let lo = if word_idx == first_word {
+            start_page % 64
+        } else {
+            0
+        };
+        let hi = if word_idx == last_word {
+            end_page % 64
+        } else {
+            63
+        };
         let mask = word_mask(lo, hi);
         if let Some(word) = bits.get_mut(word_idx) {
             let newly = !*word & mask;
@@ -1344,10 +1369,7 @@ mod tests {
         // VM-internal only (guest Places/syscall buffers reject it).
         assert_eq!(memory.read_u8(0), Err(ErrorCode::OutOfRegion));
         assert!(memory.read_u8(4096).is_ok());
-        assert_eq!(
-            memory.write_u8(8192, 7),
-            Err(ErrorCode::AccessViolation)
-        );
+        assert_eq!(memory.write_u8(8192, 7), Err(ErrorCode::AccessViolation));
         memory
             .internal_copy_into(8192, &[7])
             .expect("internal stack write");
@@ -1357,23 +1379,21 @@ mod tests {
         assert!(memory.check_write(4096, 0).is_ok());
         assert!(memory.check_write(u32::MAX, 0).is_ok());
         assert!(memory.slice(u32::MAX, 0).expect("empty slice").is_empty());
-        memory
-            .copy_into(0, b"")
-            .expect("zero-length copy to Null");
+        memory.copy_into(0, b"").expect("zero-length copy to Null");
 
         assert_eq!(memory.write_u8(0, 1), Err(ErrorCode::OutOfRegion));
         assert_eq!(memory.write_u8(4096, 1), Err(ErrorCode::AccessViolation));
-        assert_eq!(
-            memory.copy_into(0, b"x"),
-            Err(ErrorCode::OutOfRegion)
-        );
+        assert_eq!(memory.copy_into(0, b"x"), Err(ErrorCode::OutOfRegion));
         assert_eq!(
             memory.copy_into(4096, b"x"),
             Err(ErrorCode::AccessViolation)
         );
         memory.internal_copy_into(8192, b"hi").expect("stack write");
         assert_eq!(
-            memory.internal_slice(8192, 2).expect("internal read").as_slice(),
+            memory
+                .internal_slice(8192, 2)
+                .expect("internal read")
+                .as_slice(),
             b"hi"
         );
         assert_eq!(
@@ -1404,7 +1424,9 @@ mod tests {
     #[test]
     fn null_page_is_unmapped_and_faults() {
         let mut memory = LinearMemory::new(8192);
-        memory.write_u32(4096, 0x1122_3344).expect("preload while heap");
+        memory
+            .write_u32(4096, 0x1122_3344)
+            .expect("preload while heap");
         memory
             .set_region(0, 4096, PageRegion::Null)
             .expect("null page");
@@ -1412,10 +1434,19 @@ mod tests {
         assert_eq!(memory.read_u32(0), Err(ErrorCode::OutOfRegion));
         assert_eq!(memory.write_u32(0, 0), Err(ErrorCode::OutOfRegion));
         assert_eq!(memory.slice(0, 4).unwrap_err(), ErrorCode::OutOfRegion);
-        assert_eq!(memory.check_write(0, 1).unwrap_err(), ErrorCode::OutOfRegion);
+        assert_eq!(
+            memory.check_write(0, 1).unwrap_err(),
+            ErrorCode::OutOfRegion
+        );
         assert_eq!(memory.copy_into(0, b"x"), Err(ErrorCode::OutOfRegion));
-        assert_eq!(memory.record_read(0, 1).unwrap_err(), ErrorCode::OutOfRegion);
-        assert_eq!(memory.preview_write(0, 1).unwrap_err(), ErrorCode::OutOfRegion);
+        assert_eq!(
+            memory.record_read(0, 1).unwrap_err(),
+            ErrorCode::OutOfRegion
+        );
+        assert_eq!(
+            memory.preview_write(0, 1).unwrap_err(),
+            ErrorCode::OutOfRegion
+        );
 
         // Page 1 (0x1000) is a normal mapped page.
         memory
@@ -1460,7 +1491,10 @@ mod tests {
         assert_eq!(memory.read_u8(0).expect("u8"), 0xAB);
 
         memory.write_u16(10, 0x0201).expect("u16");
-        assert_eq!(memory.slice(10, 2).expect("bytes").as_slice(), &[0x01, 0x02]);
+        assert_eq!(
+            memory.slice(10, 2).expect("bytes").as_slice(),
+            &[0x01, 0x02]
+        );
         assert_eq!(memory.read_u16(10).expect("u16"), 0x0201);
 
         memory.write_u32(20, 0x0403_0201).expect("u32");
@@ -1470,9 +1504,7 @@ mod tests {
         );
         assert_eq!(memory.read_u32(20).expect("u32"), 0x0403_0201);
 
-        memory
-            .write_u64(30, 0x0807_0605_0403_0201)
-            .expect("u64");
+        memory.write_u64(30, 0x0807_0605_0403_0201).expect("u64");
         assert_eq!(
             memory.slice(30, 8).expect("bytes").as_slice(),
             &[1, 2, 3, 4, 5, 6, 7, 8]
@@ -1508,7 +1540,10 @@ mod tests {
         );
         // Huge length must fail deterministically, never panic.
         assert_eq!(memory.slice(0, usize::MAX), Err(ErrorCode::BadAddress));
-        assert_eq!(memory.check_write(0, 5000).unwrap_err(), ErrorCode::OutOfBounds);
+        assert_eq!(
+            memory.check_write(0, 5000).unwrap_err(),
+            ErrorCode::OutOfBounds
+        );
     }
 
     #[test]
@@ -1516,7 +1551,10 @@ mod tests {
         let mut memory = LinearMemory::new(4096);
         memory.copy_into(100, b"rust").expect("write");
         assert_eq!(memory.slice(100, 4).expect("slice").as_slice(), b"rust");
-        assert_eq!(memory.read_u32(100).expect("word"), u32::from_le_bytes(*b"rust"));
+        assert_eq!(
+            memory.read_u32(100).expect("word"),
+            u32::from_le_bytes(*b"rust")
+        );
 
         memory.copy_into(200, b"hello").expect("copy");
         assert_eq!(memory.slice(200, 5).expect("slice").as_slice(), b"hello");
@@ -1707,11 +1745,25 @@ mod tests {
     }
 
     #[test]
+    fn reset_for_call_clears_writable_chunks_and_accounting() {
+        let mut memory = LinearMemory::new(8192);
+        memory.set_region(0, 8192, PageRegion::Heap).expect("heap");
+        memory.write_u8(10, 7).expect("write");
+        memory.mark_warm(0);
+        memory.mark_dirty(0);
+        assert!(memory.is_warm(0));
+        assert!(memory.is_dirty(0));
+        memory.reset_for_call();
+        assert_eq!(memory.read_u8(10), Ok(0));
+        assert!(!memory.is_warm(0));
+        assert!(!memory.is_dirty(0));
+        assert_eq!(memory.slice(4096, 1).expect("slice"), alloc::vec![0]);
+    }
+
+    #[test]
     fn compatibility_slice_mut_writes_within_one_page() {
         let mut memory = LinearMemory::new(8192);
-        memory
-            .set_region(0, 8192, PageRegion::Heap)
-            .expect("heap");
+        memory.set_region(0, 8192, PageRegion::Heap).expect("heap");
         let dst = memory.slice_mut(10, 4).expect("single page");
         dst.copy_from_slice(&[1, 2, 3, 4]);
         assert_eq!(memory.slice(10, 4).expect("read"), alloc::vec![1, 2, 3, 4]);
