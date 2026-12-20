@@ -415,6 +415,7 @@ impl Interpreter {
         if !input.is_empty() {
             self.memory.copy_into(ptr, input)?;
         }
+        self.state.heap_top = aligned as GuestAddr;
         self.state.heap_mark = aligned as GuestAddr;
         Ok((ptr, len))
     }
@@ -840,6 +841,7 @@ mod tests {
         assert_eq!(interp.state.locals[0], u64::from(ptr));
         assert_eq!(interp.state.locals[1], 5);
         assert_eq!(interp.state.heap_mark, ptr + 8); // align8(5) = 8
+        assert_eq!(interp.state.heap_top, ptr + 8);
         let mut syscalls = TestSyscallHandler::new();
         let reason = interp.run(&mut syscalls, 100).expect("run");
         assert_eq!(reason, ExitReason::Return(42));
