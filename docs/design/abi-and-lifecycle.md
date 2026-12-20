@@ -155,11 +155,18 @@ do not authenticate metadata or preserve selector meaning.
    it: trust-model §6); `Unproven` is the deployment-policy default without
    attestation; helpers can explicitly encode `VerifiedSource` metadata (with an
    `allowed_axiom_profile` + `axiom_manifest_hash`) but do not attest it.
-4. `blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash` — else `705 InstallRejected`.
+4. **Manifest-free bytes:** reject any container carrying the optional
+   embedded `MANIFEST` section (`vm_validate::validate_manifest_free`,
+   `BadManifest` 113 / `705`). Install requires the seven-section
+   `FUNCTIONS..EXPORTS` `.rvm`, so
+   `blake3(vm_validate::canonical_hash_bytes(bytecode))` hashes the exact
+   stored bytes and cannot disagree with an external manifest.
+   Then `blake3(... ) == manifest.bytecode_hash` — else `705 InstallRejected`.
    A zero `bytecode_hash` is rejected (it is the reserved "embedded" program id,
    §4).
-5. **Full canonical validation:** `vm_interp::validate_bytecode(bytecode)`
-   (`vm_validate::validate`, compiled into the contract because `vm-interp`
+5. **Full canonical validation:** `vm_interp::validate_bytecode_manifest_free(bytecode)`
+   (which first rejects embedded `MANIFEST` like step 4, then runs
+   `vm_validate::validate`; compiled into the contract because `vm-interp`
    depends on `vm-validate`) runs the complete container/opcode/EXPORTS check
    once — including `SUBSET`, layouts, branch targets at instruction boundaries
    with consistent stack depth, and mandatory `EXPORTS` (strictly increasing

@@ -46,9 +46,9 @@ use alloc::vec::Vec;
 
 use vm_spec::bytecode::{
     find_section, parse_directory, parse_exports, parse_header, read_u16_le, read_u32_le,
-    section_slice, ExportEntry, SectionEntry, SectionTag, SubsetInfoV1,
-    DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN, EXPORT_FLAGS_KNOWN_V1,
-    EXPORT_FLAG_ALLOW_DEPOSIT_V1, HEADER_LEN, MAX_SECTIONS_V1,
+    section_slice, ExportEntry, SectionEntry, SectionTag, SubsetInfoV1, DIRECTORY_ENTRIES_OFFSET,
+    DIRECTORY_ENTRY_LEN, EXPORT_FLAGS_KNOWN_V1, EXPORT_FLAG_ALLOW_DEPOSIT_V1, HEADER_LEN,
+    MAX_SECTIONS_V1,
 };
 use vm_spec::error::ErrorCode;
 use vm_spec::limits::ResourceLimits;
@@ -91,6 +91,18 @@ const MANDATORY_TAGS: [SectionTag; 7] = [
 /// for the error-code table and check order).
 pub fn validate(bytes: &[u8]) -> Result<ValidatedProgram<'_>, ErrorCode> {
     validate_with_limits(bytes, &ResourceLimits::default_limits())
+}
+
+/// On-chain install entry: validate a manifest-free .rvm (mandatory seven
+/// sections, no optional embedded MANIFEST) so blake3(canonical_hash_bytes)
+/// hashes the stored bytes and no embedded/external manifest split-brain is
+/// possible. Returns BadManifest (113) if an embedded MANIFEST is present.
+pub fn validate_manifest_free(bytes: &[u8]) -> Result<ValidatedProgram<'_>, ErrorCode> {
+    let program = validate(bytes)?;
+    if program.manifest_bytes.is_some() {
+        return Err(ErrorCode::BadManifest);
+    }
+    Ok(program)
 }
 
 /// Validate a `.rvm` container against caller-supplied resource limits.

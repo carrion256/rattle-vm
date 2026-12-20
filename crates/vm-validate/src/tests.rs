@@ -1,7 +1,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{canonical_hash_bytes, validate, validate_manifest, validate_manifest_for_program};
+use crate::{
+    canonical_hash_bytes, validate, validate_manifest, validate_manifest_for_program,
+    validate_manifest_free,
+};
 use vm_spec::bytecode::{
     find_section, parse_directory, profile_id_field, SectionTag, TypeKind,
     DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN, HEADER_LEN,
@@ -991,6 +994,28 @@ fn manifest_rejects_duplicate_and_unsorted_entry_points() {
         Some(raw),
     );
     assert_eq!(validate(&embedded).unwrap_err(), ErrorCode::BadManifest);
+}
+
+#[test]
+fn manifest_free_install_rejects_embedded_manifest() {
+    let base = valid_return_const();
+    assert!(validate_manifest_free(&base).is_ok());
+    let manifest = sample_manifest(vec![0], ProofStatus::Unproven)
+        .encode()
+        .expect("encodes");
+    let embedded = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[],
+        &[return_const_spec()],
+        code_return_const(0),
+        Some(manifest),
+    );
+    assert!(validate(&embedded).is_ok());
+    assert_eq!(
+        validate_manifest_free(&embedded).unwrap_err(),
+        ErrorCode::BadManifest
+    );
 }
 
 #[test]

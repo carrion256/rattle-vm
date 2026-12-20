@@ -275,12 +275,17 @@ Default (Q5/Q10, `CONVENTIONS.md` §14):
    `vm-validate::validate_manifest_for_program(&manifest, &hash, fn_count)`.
    The validator is a library (optionally a CLI) in the deploy tool.
 2. **On-chain install** (`__vm_install` / `__vm_validate`) runs the **same
-   canonical validator**: `vm-interp` depends on `vm-validate` and re-exports
-   `validate_bytecode` (`validate`/`validate_with_limits`), so install performs
-   the full container/opcode/EXPORTS validation once before storing
-   `(bytecode, manifest)` under the domain-separated control prefix
-   (`0x00 || program_id || key`) and checking
+   canonical validator** on a manifest-free seven-section `.rvm`:
+   `vm-interp` depends on `vm-validate` and re-exports
+   `validate_bytecode_manifest_free` (`validate_manifest_free`, which rejects
+   an embedded `MANIFEST` before hashing/storage; plain `validate` is for
+   off-chain/embedded inspection). Install performs the full container/opcode/
+   EXPORTS validation once before storing `(bytecode, manifest)` under the
+   domain-separated control prefix (`0x00 || program_id || key`) and checking
    `blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash`.
+   Rejecting embedded manifests prevents the embedded/external split-brain and
+   manifest front-running: the mandatory hashed `EXPORTS` table, not the
+   manifest, defines selectors at runtime.
    Zero per-step cost in `step()`; the interpreter need not trust an off-chain
    validator for State/Global modes (data-section mode validates at build time).
    Mid-instruction branch/operand-stack gadgets in unvalidated bytes are
