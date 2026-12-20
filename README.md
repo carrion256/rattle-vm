@@ -96,9 +96,11 @@ wrapper contract crate is Phase 0 work, not yet implemented.
 
 Parallel agent work uses Jujutsu (jj >= 0.46): the primary workspace stays
 colocated (`.jj` + `.git`), while child agent workspaces are created with
-`jj workspace add --no-colocate` so agents are VCS-blind. `devenv.nix` adds jj,
-`just`, Python, and Git; the workflow is exposed through `justfile` and
-`scripts/jj_swarm.py` (see `AGENTS.md` and `.agents/skills/jj-swarm/SKILL.md`).
+`jj workspace add --no-colocate` so agents are VCS-blind. Enter the dev shell
+with `direnv allow` or `nix develop --no-pure-eval .#default`;
+`flake.nix`/`devenv.nix` provide jj, `just`, Python, Git, and a Rust stable
+toolchain with the `wasm32-unknown-unknown` target. The workflow is exposed through `justfile` and `scripts/jj_swarm.py`
+(see `AGENTS.md` and `.agents/skills/jj-swarm/SKILL.md`).
 
 ```sh
 just jj-setup                       # one-time colocated init + guardrail config

@@ -4,6 +4,16 @@ set positional-arguments
 default:
 	@just --list
 
+# Verify workspace compilation and lint (devenv enterTest / CI gate).
+check:
+	cargo check --workspace
+	cargo clippy --workspace --all-targets
+
+# Run workspace tests and the wasm32 vm-interp build (devenv enterTest / CI gate).
+test:
+	cargo test --workspace --no-fail-fast
+	cargo build -p vm-interp --target wasm32-unknown-unknown --release
+
 # One-time: initialize colocated jj repo + set auto-track/snapshot guardrails.
 jj-setup:
 	python3 scripts/jj_swarm.py setup

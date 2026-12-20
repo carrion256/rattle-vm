@@ -38,7 +38,9 @@ just jj-check   # verify colocation and config
 `remotes.origin.auto-track-bookmarks=glob:*`, and sets
 `snapshot.max-new-file-size=1MiB` (run
 `python3 scripts/jj_swarm.py setup --max-new-file-size ""` to skip the last
-guardrail). Use `devenv shell` for jj/just/python/git; see `devenv.nix`.
+guardrail). Enter the flake dev shell with `direnv allow` or
+`nix develop --no-pure-eval .#default` for jj/just/python/git/Rust; see
+`flake.nix`/`devenv.nix`.
 
 ## Workflow commands
 
