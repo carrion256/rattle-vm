@@ -289,7 +289,8 @@ fn align_up_4(value: usize) -> Result<usize, ErrorCode> {
 
 /// The canonical bytes a manifest's `bytecode_hash` commits to:
 /// header + directory for the seven mandatory sections (FUNCTIONS..EXPORTS)
-/// + their payloads, canonically packed (4-byte aligned, zero padding, no
+///
+/// Plus their payloads, canonically packed (4-byte aligned, zero padding, no
 /// trailing bytes).
 ///
 /// A container with an embedded `MANIFEST` section has an 8-entry directory

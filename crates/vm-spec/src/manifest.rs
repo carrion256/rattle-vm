@@ -87,9 +87,10 @@ pub const RATTLE_COMMIT_HEX_LEN: usize = 40;
 
 /// Honest verification label carried in the manifest (`CONVENTIONS.md` §10).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ProofStatus {
     /// Nothing checked. Default.
+    #[default]
     Unproven = 0,
     /// Rattle checked MIR contracts/proofs for this source; VM refinement
     /// theorem does not cover execution here.
@@ -122,12 +123,6 @@ impl ProofStatus {
             ProofStatus::VerifiedSource => "VerifiedSource",
             ProofStatus::VerifiedRuntime => "VerifiedRuntime",
         }
-    }
-}
-
-impl Default for ProofStatus {
-    fn default() -> Self {
-        ProofStatus::Unproven
     }
 }
 
@@ -450,8 +445,7 @@ fn is_hex_commit(s: &str) -> bool {
         return false;
     }
     for b in s.as_bytes() {
-        let ok = matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F');
-        if !ok {
+        if !b.is_ascii_hexdigit() {
             return false;
         }
     }

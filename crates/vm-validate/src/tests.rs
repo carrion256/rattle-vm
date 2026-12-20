@@ -965,7 +965,7 @@ fn embedded_manifest_round_trip_and_canonical_hash() {
 fn exports_table_is_mandatory_and_validated() {
     let spec = return_const_spec();
     let sections: Vec<(SectionTag, Vec<u8>)> = vec![
-        (SectionTag::Functions, functions_body(&[spec.clone()])),
+        (SectionTag::Functions, functions_body(core::slice::from_ref(&spec))),
         (SectionTag::Types, types_body(&[int_type(8, false)])),
         (SectionTag::Consts, consts_body(&[(0, 7)])),
         (SectionTag::Statics, statics_body(&[])),

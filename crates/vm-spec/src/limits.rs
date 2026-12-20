@@ -229,19 +229,17 @@ impl ResourceLimits {
 
     /// Maximum number of wasm pages permitted by `max_memory_bytes`.
     pub const fn max_wasm_pages(&self) -> u64 {
-        if self.wasm_page_bytes == 0 {
-            0
-        } else {
-            self.max_memory_bytes / self.wasm_page_bytes
+        match self.max_memory_bytes.checked_div(self.wasm_page_bytes) {
+            Some(pages) => pages,
+            None => 0,
         }
     }
 
     /// Maximum number of logical pricing pages in the whole memory.
     pub const fn max_logical_pages(&self) -> u64 {
-        if self.logical_page_bytes == 0 {
-            0
-        } else {
-            self.max_memory_bytes / self.logical_page_bytes
+        match self.max_memory_bytes.checked_div(self.logical_page_bytes) {
+            Some(pages) => pages,
+            None => 0,
         }
     }
 

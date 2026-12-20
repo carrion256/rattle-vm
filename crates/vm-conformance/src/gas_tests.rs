@@ -153,11 +153,11 @@ fn gas_v1_json_matches_compiled_tables() {
             actual.base
         );
         assert_eq!(
-            actual.per_32b_input as u64, expected_in,
+            actual.per_32b_input, expected_in,
             "syscall cost `{name}` per_32b_input"
         );
         assert_eq!(
-            actual.per_32b_output as u64, expected_out,
+            actual.per_32b_output, expected_out,
             "syscall cost `{name}` per_32b_output"
         );
     }

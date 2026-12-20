@@ -1609,6 +1609,7 @@ fn signed_to_word(signed: i128, bits: u32, min: i128, max: i128) -> Result<Word,
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     extern crate alloc;
     extern crate std;
 
@@ -1909,8 +1910,7 @@ mod tests {
     }
 
     fn record_type(size: u32) -> TypeInfo {
-        let mut fields = Vec::new();
-        fields.push(FieldInfo { offset: 0, ty: 1 });
+        let fields = vec![FieldInfo { offset: 0, ty: 1 }];
         TypeInfo {
             kind: vm_spec::bytecode::TypeKind::Record,
             flags: 0,
@@ -1940,8 +1940,7 @@ mod tests {
                 local_bytes = end;
             }
         }
-        let mut functions = Vec::new();
-        functions.push(FunctionInfo {
+        let functions = vec![FunctionInfo {
             code_offset: 0,
             code_len,
             param_count: 0,
@@ -1952,7 +1951,7 @@ mod tests {
             max_storage_depth: 0,
             return_ty: 0,
             locals,
-        });
+        }];
         Program {
             functions,
             types,
@@ -3143,7 +3142,7 @@ mod tests {
             };
             let (result, state, _gas) = step_place(
                 Opcode::Load,
-                alloc_vec(&[bool_type.clone()]),
+                alloc_vec(core::slice::from_ref(&bool_type)),
                 alloc_vec(&[0]),
                 OperandRef::Const(0),
                 0,
@@ -3172,7 +3171,7 @@ mod tests {
             };
             let (result, _state, _gas) = step_place(
                 Opcode::Load,
-                alloc_vec(&[bool_type.clone()]),
+                alloc_vec(core::slice::from_ref(&bool_type)),
                 alloc_vec(&[0]),
                 OperandRef::Const(0),
                 0,
@@ -3198,7 +3197,7 @@ mod tests {
             };
             let (result, _state, _gas) = step_place(
                 Opcode::Store,
-                alloc_vec(&[bool_type.clone()]),
+                alloc_vec(core::slice::from_ref(&bool_type)),
                 alloc_vec(&[4096]),
                 OperandRef::Const(0),
                 0,
@@ -3325,8 +3324,7 @@ mod tests {
         enc_u16(&mut code, Opcode::PushStatic.to_u16());
         enc_u32(&mut code, 0);
         op_none(&mut code, Opcode::Return);
-        let mut functions = Vec::new();
-        functions.push(FunctionInfo {
+        let functions = vec![FunctionInfo {
             code_offset: 0,
             code_len: code.len() as u32,
             param_count: 0,
@@ -3337,14 +3335,13 @@ mod tests {
             max_storage_depth: 0,
             return_ty: 0,
             locals: Vec::new(),
-        });
-        let mut statics = Vec::new();
-        statics.push(StaticInfo {
+        }];
+        let statics = vec![StaticInfo {
             align: 4,
             offset: 16,
             size: 4,
             bytes: alloc_vec(&[1, 2, 3, 4]),
-        });
+        }];
         let program = Program {
             functions,
             types: Vec::new(),
@@ -3429,8 +3426,7 @@ mod tests {
         let mut code = Vec::new();
         op_const(&mut code, 0);
         op_const(&mut code, 0);
-        let mut functions = Vec::new();
-        functions.push(FunctionInfo {
+        let functions = vec![FunctionInfo {
             code_offset: 0,
             code_len: code.len() as u32,
             param_count: 0,
@@ -3441,7 +3437,7 @@ mod tests {
             max_storage_depth: 0,
             return_ty: 0,
             locals: Vec::new(),
-        });
+        }];
         let program = Program {
             functions,
             types: Vec::new(),
@@ -3472,10 +3468,7 @@ mod tests {
     }
 
     fn alloc_vec2(a: LocalInfo, b: LocalInfo) -> Vec<LocalInfo> {
-        let mut v = Vec::new();
-        v.push(a);
-        v.push(b);
-        v
+        vec![a, b]
     }
 
     #[test]

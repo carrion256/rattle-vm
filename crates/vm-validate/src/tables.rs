@@ -92,7 +92,7 @@ pub(crate) fn parse_statics(
         if !matches!(align, 1 | 2 | 4 | 8) {
             return Err(ErrorCode::BadStaticTable);
         }
-        if (offset as u64) % (align as u64) != 0 {
+        if !(offset as u64).is_multiple_of(align as u64) {
             return Err(ErrorCode::BadStaticTable);
         }
         let expected = align_up(running_end, align as u64, ErrorCode::BadStaticTable)?;
