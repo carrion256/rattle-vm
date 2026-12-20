@@ -5,9 +5,14 @@ conform. If a design decision here turns out wrong, change this file in the same
 change as the code that depends on it.
 
 This file is also the **authoring brief** for the initial documentation and crate
-skeletons. Facts about Rattle come from the checkout at
-`~/.hermes/profiles/mnemosyne/cache/scratch/rattle` (repo:
-`https://github.com/anthropics/rattle`, shallow clone). Facts about ashen come from
+skeletons. For development, use [OpenRattle](https://github.com/openrattleorg/rattle)
+at `163b03906d4975a2dda42ca4547afa9171dc39f6` (paths relative to `rattle/`).
+Cite the repository, revision and path inspected. Existing `rattle:`
+citations refer to the original `anthropics/rattle@3237c149` unless otherwise
+specified. Keep that baseline until Q6 compatibility checks pass.
+
+The original evidence came from
+`~/.hermes/profiles/mnemosyne/cache/scratch/rattle`. Facts about ashen come from
 `~/.hermes/profiles/mnemosyne/cache/scratch/ashen` (the user's own VM, a reference
 checkout of `common@lilith:/var/lib/hermes/projects/ashen`; it is **not vendored**
 here, so cite it as `ashen: crates/vm-gas/...` and note that).
@@ -307,7 +312,7 @@ Mirrors ashen `crates/vm-elf-validate/src/manifest.rs` but for `.rvm`:
 |---|---|---|
 | `schema_version` | `u16` | 1 |
 | `profile_id` | `String` | `"rattle-vm-v1"` |
-| `rattle_commit` | `String` | 40-hex commit of anthropics/rattle the MIR came from |
+| `rattle_commit` | `String` | 40-hex commit of the Rattle compiler that produced the MIR |
 | `mir_encoding` | `u16` | Rattle MIR encoding version (bump when MIR pack format changes) |
 | `abi_version` | `u16` | `CONTRACT_ABI_VERSION_V1` |
 | `gas_schedule_id` | `String` | `"gas-v1"` |

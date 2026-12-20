@@ -194,7 +194,7 @@ pub struct ContractDeployManifestV1 {
     pub schema_version: u16,
     /// Must equal [`PROFILE_ID_V1`] (`"rattle-vm-v1"`).
     pub profile_id: String,
-    /// 40-hex commit of `github.com/anthropics/rattle` the MIR came from.
+    /// 40-hex Rattle compiler commit the MIR came from.
     pub rattle_commit: String,
     /// Rattle MIR encoding version (bump when the MIR pack format changes).
     pub mir_encoding: u16,

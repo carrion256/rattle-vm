@@ -24,7 +24,8 @@ runtime assurance requires Phase 2's theorem and Phase 3's WASM/TCB path
 does one MIR op cost in Tgas?
 
 **Deliverables**
-- x86-64 Linux build of Rattle at the pinned commit `3237c149` (4–6 h build; 16 GiB
+- Build [OpenRattle](design/CONVENTIONS.md) `163b0390` for development and
+  compare against the pinned x86-64 Linux baseline `3237c149` (4–6 h build; 16 GiB
   RAM minimum, 32 GiB to build the compiler itself; `rattle: README.md`). Record
   the exact build commands, toolchain versions, and build time in a log.
 - One tiny proved/unproved Rattle program (e.g. an `add` or factorial; `main`
@@ -220,8 +221,8 @@ should be promised in a schedule until Phase 1's semantics are frozen.
 
 **Dependencies.** Phase 1 frozen semantics; AnTT experience (needed early — budget
 learning time); Rattle's MIR semantics (`rattle: logic/semantics/`) and x86
-refinement proof as templates; possibly upstream AnTT fixes (Rattle is
-unmaintained, so no reliance on upstream help).
+refinement proof as templates; possibly upstream AnTT fixes via OpenRattle
+(without depending on upstream acceptance).
 
 **Honest sizing.** 3–9 months of proof engineering for one experienced
 formal-methods engineer, with high variance. The lowering simulation for the
@@ -303,7 +304,7 @@ Explicitly out of scope (`CONVENTIONS.md` §13), with the reason:
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Rattle only builds on x86-64 Linux, 4–6 h build, unmaintained preview (`rattle: README.md`) | Blocks all MIR work; format may never change because no maintenance | Pin commit `3237c149`, check in fixtures, mirror the pack parser in tests; keep a documented Linux build container/VM; no upstream dependency |
+| Original Rattle preview requires x86-64 Linux and a 4–6 h build (`rattle: README.md`) | Slow builds; OpenRattle may change the MIR format | Pin commit `3237c149`, check in fixtures, mirror the pack parser in tests; keep a documented Linux build container/VM; verify updates per Q6 |
 | MIR pack format is internal and may be undocumented | Lowerer mis-parses fields | Phase 0 byte-level notes, round-trip fixtures, `mir_encoding` field in manifest, fuzz/parse tests |
 | Differential oracle is not proven faithful (`rattle: compiler/interpreter/README.md`) | Tests can agree on a wrong behavior | Treat oracle as evidence not proof; document its limits (x86-64 only, no foreign code, limited syscalls, random addresses); rely on Phase 2 theorem for guarantees |
 | Subset gate/lowerer bugs (two allowlists drift, layout/cast mistakes) | Deployed bytecode diverges from MIR; validator/exec disagreements | Same table in `vm-spec` or generated from one source; negative corpus; proptest; Phase 2 simulation theorem names every obligation |

@@ -168,6 +168,6 @@ isolation in storage (key prefixing), one interpreter version for all programs.
 - **Q10** — how bytecode/manifest actually gets on-chain (hash commitment in state,
   registry contract, upgrade policy).
 - **Q3** — state mode vs. data-section mode and bytecode size caps.
-- **Q6** — which Rattle commit / MIR encoding to pin and what happens when the
-  repo is unmaintained.
+- **Q6** — which Rattle commit / MIR encoding to pin and how to verify
+  OpenRattle updates.
 - **Q4** — how `gas-v1` maps to NEAR wasm gas for `install` and `call`.

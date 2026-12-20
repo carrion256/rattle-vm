@@ -135,7 +135,7 @@ behind far too many mainnet exploits.
   party?
 - **Q7** — which Phase-3 endgame makes the TCB smallest (explicit TCB vs AOT
   subset vs verified wasm backend).
-- **Q6** — pinning Rattle and stdlib versions for reproducible verdicts; the repo
-  is unmaintained and unaudited, so the pin is load-bearing.
+- **Q6** — pinning Rattle and stdlib versions for reproducible verdicts.
+  Recheck verdicts before adopting an OpenRattle update.
 - **Q4** — gas schedule determinism across NEAR's finite-wasm versions; any
   schedule change invalidates a prior audit.

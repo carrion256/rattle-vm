@@ -310,6 +310,9 @@ cargo build -p vm-interp --target wasm32-unknown-unknown --release
 
 ## 7. Documentation and evidence style
 
+- Use the OpenRattle development revision in `docs/design/CONVENTIONS.md`, not floating `main`.
+  Cite the exact revision inspected. Preserve historical citations to
+  `anthropics/rattle@3237c149`; verify MIR compatibility before repinning (Q6).
 - Cite evidence inline: `rattle: compiler/mir/src/body.rt`,
   `ashen: crates/vm-gas/src/lib.rs`, or a URL with version/date for external
   specs. No unverified claims.
