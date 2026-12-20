@@ -16,7 +16,7 @@ pub enum HostCode {
     UnknownProgram = 701,
     /// Entry selector is outside the manifest's entry points.
     BadSelector = 702,
-    /// Argument size mismatch or non-canonical scalar, enum, or padding.
+    /// Raw argument size over cap, input slice exceeds Heap, or entry signature mismatch.
     BadEntryArgs = 703,
     /// Stored bytecode/manifest/hash mismatch, incompatible manifest IDs, or embedded hash mismatch.
     ProgramMismatch = 704,

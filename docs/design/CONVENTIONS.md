@@ -60,7 +60,7 @@ Consequences that every crate must enforce:
 - `has_system_calls = true` lets Rattle MIR express `Intrinsic::SystemCall(name)`,
   but the v1 gate admits only the closed host-ABI allowlist in
   `mir-subset-v1.md` §6.9 and lowers those names to `SYSCALL` IDs 1..=7
-  (`report` maps to `EMIT_LOG` with an empty topics blob). Host syscalls remain
+  (`report` maps to `EMIT_LOG` with `(0, 0)` empty topics). Host syscalls remain
   modelled on the MIR side of Phase 2's `IsRunByVm` relation as axiomatized
   foreign-call trace transitions: events `(id, args, host_reply)` are observable
   on both sides, guest-slice writes
@@ -209,28 +209,33 @@ Stable numeric IDs in
 |---|---|---|---|
 | 1 | `GAS_LEFT` | `gas_left` | returns remaining gas (oracle in MIR refinement) |
 | 2 | `READ_CONTEXT` | `read_context` | field-selective mask `(mask, out_ptr, out_len)`; only selected host fields read |
-| 3 | `STORAGE_READ` | `storage_read_warm` / `storage_read_cold` | warm/cold decided by host warm-set; whole-key `storage_read`; charged on declared `out_len` + worst-case value bound |
-| 4 | `STORAGE_WRITE` | `storage_write` | charged on `val_len` + worst-case evicted prior value bound |
+| 3 | `STORAGE_READ` | `storage_read_warm` / `storage_read_cold` | warm/cold by host warm-set (absent reads never warm); whole-key `storage_read`; packed found/length result descriptor; charged on declared `key_len` + `out_len` + worst-case value bound |
+| 4 | `STORAGE_WRITE` | `storage_write` | charged on declared `key_len + val_len` + worst-case evicted prior value bound |
 | 5 | `STORAGE_SCAN_RANGE` | — (unsupported; 603) | deferred in v1: no prefix-scan host/index, no gas-v1 entry, returns `UnsupportedHostOperation` before charge/effect |
-| 6 | `EMIT_LOG` | `emit_log` | topics + data, charged per 32B; buffered, flushed via `log_utf8` on success |
+| 6 | `EMIT_LOG` | `emit_log` | topics (validated `topic_count * 32` input bytes) + declared data bytes; `topics_len == 0` = zero topics; buffered, flushed via `log_utf8` on success |
 | 7 | `STORAGE_REMOVE` | `storage_remove` | delete key (arity 2 -> 0); prevents storage-stake key bloat |
 
 IDs 0 and `>= 64` reserved. The MIR-side bridge is the closed
 `Intrinsic::SystemCall` allowlist in `mir-subset-v1.md` §6.9 (host-ABI names
-lower 1:1 to IDs 1..=7; `report` maps to `EMIT_LOG` with an empty topics blob).
-Host-imposed 5xx/6xx limits are explicit `AllowedVmEscape` entries. No
-`call`/`static_call`/`return`/`promise` syscalls in v1. Precompiles are **not** syscalls in v1 (post-v1; ashen has `keccak256`,
-`sha2_256`, `blake3`, `verify_sig`, …). The concrete host (NEAR) adapter maps
-`STORAGE_*` onto protocol-88 `storage_read`/`storage_write`/`storage_remove`
-(whole-key, no `storage_get_range`) and a bounded prefix-scan strategy; it owns
-per-call cumulative storage-I/O and log budgets and hard length caps
-(`ResourceLimits`). In view mode `STORAGE_WRITE`/`STORAGE_REMOVE` reject with
-`ReadOnlyMode` (503) and `READ_CONTEXT` rejects call-only fields.
+lower 1:1 to IDs 1..=7; `report` maps to `EMIT_LOG` with empty topics
+`(0, 0)`). Host-imposed 5xx/6xx limits are explicit `AllowedVmEscape` entries.
+No `call`/`static_call`/`return`/`promise` syscalls in v1. Precompiles are
+**not** syscalls in v1 (post-v1; ashen has `keccak256`, `sha2_256`, `blake3`,
+`verify_sig`, …). The concrete host (NEAR) adapter maps `STORAGE_*` onto
+protocol-88 `storage_read`/`storage_write`/`storage_remove` under the mandatory
+guest namespace `0x01 || program_id || key` (whole-key, no `storage_get_range`)
+and defers `STORAGE_SCAN_RANGE` (603, no schedule entry); it owns the
+two-phase per-call cumulative storage-I/O and log budgets and hard length caps
+(`ResourceLimits`, syscalls-v1 §3.4). In view mode `STORAGE_WRITE`/`STORAGE_REMOVE`
+reject with `ReadOnlyMode` (503) and `READ_CONTEXT` rejects call-only fields
+(predecessor, signer, attached_deposit) with `ContextFault` (600).
 
 The executor charges opcode + predecode once. Inside `ecall`, the handler
-validates arity/arguments/full declared buffer capacity, then charges dispatch +
-entry + declared-byte costs once before host effects (syscalls-v1 §3).
-Syscall error statuses are in the `ErrorCode` 5xx range.
+validates arity, static argument shape, pointer ranges, caps and budget
+availability, then charges dispatch + entry + declared-byte costs once before
+any budget commit or host effect (syscalls-v1 §3). Syscall error statuses are in
+the `ErrorCode` 4xx/5xx/6xx ranges (4xx from charging/gas, 5xx syscall faults,
+6xx host faults).
 
 ## 8. Error/status codes (`vm-spec::ErrorCode`, `u32`)
 
