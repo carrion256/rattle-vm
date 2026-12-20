@@ -12,7 +12,8 @@ contract (or any WASM chain, given a host adapter).
 
 ## The idea in one paragraph
 
-Rattle (Anthropic's verified systems language, `github.com/anthropics/rattle`) proves
+[Rattle](https://github.com/openrattleorg/rattle), a verified systems language
+originally developed by Anthropic, proves
 contracts about **MIR**, its intermediate representation, and proves each backend
 preserves MIR semantics down to x86-64 bytecode. Its compiler emits x86-64 Linux
 only, and its MIR interpreter is proven safe but not proven faithful to the
