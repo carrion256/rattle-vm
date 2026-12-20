@@ -14,6 +14,10 @@ test:
 	cargo test --workspace --no-fail-fast
 	cargo build -p vm-interp --target wasm32-unknown-unknown --release
 
+# Gate 2 artifact checks for a built NEAR contract wasm (docs/design/conformance.md (f)).
+gate2 path:
+	python3 scripts/wasm_gate.py "$@"
+
 # One-time: initialize colocated jj repo + set auto-track/snapshot guardrails.
 jj-setup:
 	python3 scripts/jj_swarm.py setup

@@ -261,7 +261,10 @@ Phase 1 exit criteria):
    non-test code).
 2. `wasm32-unknown-unknown` build of `vm-interp` (NEAR constraints: lean size,
    one memory, one table; `docs/research/near-constraints.md`), plus the
-   interpreter's no-std/no-unsafe policy.
+   interpreter's no-std/no-unsafe policy. Gate 2 artifact check:
+   `just gate2 <contract.wasm>` (`scripts/wasm_gate.py`) enforces <300 KiB,
+   `env` function imports only, exactly one memory and one table, and no
+   float types/instructions.
 3. `vm-validate` unit tests (valid/malformed containers, manifests) and a
    validator fuzz smoke run over mutated containers (never panics, never
    accepts out-of-profile bytes).
