@@ -28,21 +28,26 @@
 //! Reference checkout (not vendored): `ashen: crates/vm-syscalls/src/lib.rs`
 //! (`SyscallHandler`, `gas_cost_name_v1`).
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use vm_gas::{words32, GasMeter, GasSchedule, SyscallCost};
-use vm_memory::LinearMemory;
+use vm_memory::{LinearMemory, PageRegion};
 use vm_spec::limits::{
-    MAX_LOG_BYTES_PER_CALL_V1, MAX_LOG_DATA_BYTES_V1, MAX_LOG_TOPICS_BYTES_V1, MAX_LOG_TOPICS_V1,
-    MAX_LOG_TOPIC_BYTES_V1, MAX_STORAGE_KEY_BYTES_V1, MAX_STORAGE_SCAN_OUT_BYTES_V1,
-    MAX_STORAGE_VALUE_BYTES_V1,
+    ResourceLimits, LOGICAL_PAGE_BYTES_V1, MAX_LOG_BYTES_PER_CALL_V1, MAX_LOG_DATA_BYTES_V1,
+    MAX_LOG_TOPICS_BYTES_V1, MAX_LOG_TOPICS_V1, MAX_LOG_TOPIC_BYTES_V1,
+    MAX_READ_CONTEXT_OUT_BYTES_V1, MAX_STORAGE_IO_BYTES_PER_CALL_V1, MAX_STORAGE_KEY_BYTES_V1,
+    MAX_STORAGE_SCAN_OUT_BYTES_V1, MAX_STORAGE_VALUE_BYTES_V1,
 };
 use vm_spec::ErrorCode;
 use vm_types::{
-    AccountIdV1, ReadContextV1, SyscallId, READ_CONTEXT_BORSH_MAX_LEN, READ_CONTEXT_VERSION_V1,
+    AccountIdV1, ReadContextV1, SyscallId, READ_CONTEXT_BORSH_MAX_LEN,
+    READ_CONTEXT_FIELDS_KNOWN_V1, READ_CONTEXT_VERSION_V1,
 };
 
 /// Re-export of the stable v1 syscall ID table (`vm_spec::syscalls::v1`).
 ///
-/// IDs 1..=6 are assigned; `0` and `>= 64` are reserved; `7..=63` are
+/// IDs 1..=7 are assigned; `0` and `>= 64` are reserved; `8..=63` are
 /// unassigned in v1. IDs are fresh assignments for rattle-vm, not ashen's
 /// numeric values (`docs/design/CONVENTIONS.md` §14).
 pub mod v1 {
@@ -64,13 +69,13 @@ pub const MAX_SYSCALL_ARGS_V1: usize = 4;
 /// slot value on success (`Ok(result)` becomes the pushed stack slot,
 /// zero-extended to 64 bits by the handler).
 ///
-/// Errors must be `5xx` syscall faults (`IllegalSyscall` 500,
-/// `BadSyscallArgument` 501, `HostError` 502) or `6xx` host/runtime faults
+/// Errors may be `4xx` gas/schedule failures from the charging helpers
+/// (`OutOfGas` 400, `GasScheduleMismatch` 401, `GasOverflow` 402), `5xx`
+/// syscall faults (`IllegalSyscall` 500, `BadSyscallArgument` 501,
+/// `HostError` 502, `ReadOnlyMode` 503), or `6xx` host/runtime faults
 /// (`ContextFault` 600, `StorageFault` 601, `InternalError` 602,
 /// `UnsupportedHostOperation` 603); the interpreter traps with the returned
 /// code and the whole call fails (the NEAR host reverts atomically).
-/// Gas-charging helpers can also return `OutOfGas` (400) /
-/// `GasOverflow` (402) / `GasScheduleMismatch` (401).
 ///
 /// Evidence: `ashen: crates/vm-syscalls/src/lib.rs` (`SyscallHandler::ecall`,
 /// `gas_cost_name_v1`); `docs/design/bytecode-v1.md` §6.7.
@@ -87,8 +92,8 @@ pub trait SyscallHandler {
 
 /// Number of argument slots a v1 syscall pops from the value stack.
 ///
-/// Returns `None` for unassigned/reserved IDs (0, 7..=63, >= 64). The result
-/// is a `u8` because v1 arities are 0, 2 or 4 and never exceed
+/// Returns `None` for unassigned/reserved IDs (0, 8..=63, >= 64). The result
+/// is a `u8` because v1 arities are 0, 2, 3 or 4 and never exceed
 /// [`MAX_SYSCALL_ARGS_V1`].
 pub fn arity(id: SyscallId) -> Option<u8> {
     match vm_spec::syscalls::v1::arity(id) {
@@ -109,7 +114,9 @@ pub fn syscall_name_v1(id: SyscallId) -> Option<&'static str> {
 /// `STORAGE_READ` depends on warm/cold status and therefore maps to `None`
 /// here — callers select between [`storage_read_cost_name`]`(true)` and
 /// [`storage_read_cost_name`]`(false)` using their own deterministic warm set
-/// (`docs/design/syscalls-v1.md` §Gas).
+/// (`docs/design/syscalls-v1.md` §Gas). `STORAGE_SCAN_RANGE` also maps to
+/// `None`: v1 does not schedule it, and the NEAR adapter returns
+/// `UnsupportedHostOperation` (603) without charging.
 pub fn gas_cost_name_v1(id: SyscallId) -> Option<&'static str> {
     match id {
         v1::STORAGE_READ => None,
@@ -117,7 +124,7 @@ pub fn gas_cost_name_v1(id: SyscallId) -> Option<&'static str> {
         v1::EMIT_LOG => Some("emit_log"),
         v1::READ_CONTEXT => Some("read_context"),
         v1::GAS_LEFT => Some("gas_left"),
-        v1::STORAGE_SCAN_RANGE => Some("storage_scan_range"),
+        v1::STORAGE_REMOVE => Some("storage_remove"),
         _ => None,
     }
 }
@@ -189,26 +196,40 @@ pub fn charge_syscall_cost(
     gas.charge(total)
 }
 
-/// Validate a guest `(ptr, len)` argument pair and return the guest bytes.
+/// Validate a guest `(ptr, len)` input-buffer argument pair and return a
+/// copy of the guest bytes.
 ///
 /// `ptr` and `len` arrive as 64-bit slots; the canonical slot invariant says
 /// low 32 bits only (`vm_types::Value`), so a value above `u32::MAX` is a bad
-/// argument. Any memory fault (out-of-region, bounds, permission) or invalid
-/// argument maps to `ErrorCode::BadSyscallArgument` (501), per
-/// `docs/design/bytecode-v1.md` §6.7. A zero length yields an empty slice
-/// without touching memory.
-pub fn read_guest_bytes<'a>(
-    memory: &'a LinearMemory,
+/// argument. A nonzero range must lie in one readable guest region
+/// (`ReadOnly`, `Heap`, or `StorageStack`; VM frame `Stack` is never
+/// guest-addressable). A zero-length argument is valid only when `ptr == 0`
+/// or `ptr` lies in a mapped guest-readable region; any other raw pointer is
+/// a bad argument. Memory faults map to `ErrorCode::BadSyscallArgument`
+/// (501), per `docs/design/syscalls-v1.md` §2. This helper is pure (it does
+/// not mark pages warm); callers mark the actual read range warm after the
+/// gas charge succeeds via [`mark_guest_read_pages`].
+pub fn read_guest_bytes(
+    memory: &LinearMemory,
     ptr: u64,
     len: u64,
-) -> Result<&'a [u8], ErrorCode> {
+) -> Result<Vec<u8>, ErrorCode> {
     if ptr > u32::MAX as u64 || len > u32::MAX as u64 {
         return Err(ErrorCode::BadSyscallArgument);
     }
-    if len == 0 {
-        return Ok(&[]);
-    }
     let addr = ptr as u32;
+    if len == 0 {
+        if ptr == 0 {
+            return Ok(Vec::new());
+        }
+        if !memory
+            .page_region(addr)
+            .is_some_and(PageRegion::guest_allows_read)
+        {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        return Ok(Vec::new());
+    }
     let len_usize = len as usize;
     memory
         .slice(addr, len_usize)
@@ -217,12 +238,15 @@ pub fn read_guest_bytes<'a>(
 
 /// Validate a guest output-buffer argument pair and write `bytes` into it.
 ///
-/// Requires `bytes.len() <= len` (the caller-supplied buffer must be large
-/// enough; an undersized buffer is `BadSyscallArgument` 501 and **nothing**
-/// is written), `ptr`/`len` fit `u32`, and the guest memory write succeeds.
-/// Memory faults map to `BadSyscallArgument` 501 (bad pointer argument).
-/// The full declared capacity is checked even when the result is empty.
-/// Zero capacity performs no memory access.
+/// Writable syscall buffers are restricted to `Heap`/`StorageStack`:
+/// VM frame `Stack` is never a syscall output target (so `Unproven` bytecode
+/// cannot corrupt caller locals via `STORAGE_READ`/`READ_CONTEXT`).
+/// Requires `bytes.len() <= len` (the full declared capacity is validated even
+/// when the result is empty; an undersized buffer is 501 and **nothing** is
+/// written), `ptr`/`len` fit `u32`, and zero-capacity pointers must be `0`
+/// or lie inside `Heap`/`StorageStack`. On success only the
+/// `bytes.len()` actually-written range is marked warm (and dirty) in the
+/// logical-page overlay — never the unused declared capacity.
 pub fn write_guest_bytes(
     memory: &mut LinearMemory,
     ptr: u64,
@@ -239,31 +263,118 @@ pub fn write_guest_bytes(
     if bytes.is_empty() {
         return Ok(());
     }
+    let addr = ptr as u32;
     memory
-        .copy_into(ptr as u32, bytes)
+        .copy_into(addr, bytes)
         .map_err(|_| ErrorCode::BadSyscallArgument)?;
+    mark_guest_range(memory, addr, bytes.len(), true)?;
     Ok(())
 }
 
 fn validate_output_capacity(
-    memory: &mut LinearMemory,
+    memory: &LinearMemory,
     ptr: u64,
     len: u64,
 ) -> Result<(), ErrorCode> {
     if ptr > u32::MAX as u64 || len > u32::MAX as u64 {
         return Err(ErrorCode::BadSyscallArgument);
     }
-    if len != 0 {
+    let addr = ptr as u32;
+    if len == 0 {
+        if ptr == 0
+            || matches!(
+                memory.page_region(addr),
+                Some(PageRegion::Heap) | Some(PageRegion::StorageStack)
+            )
+        {
+            return Ok(());
+        }
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    if !matches!(
+        memory.page_region(addr),
+        Some(PageRegion::Heap) | Some(PageRegion::StorageStack)
+    ) {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    memory
+        .check_write(addr, len as usize)
+        .map_err(|_| ErrorCode::BadSyscallArgument)?;
+    Ok(())
+}
+
+/// Mark logical pages intersecting a guest read range warm (pricing overlay
+/// only, never a fault). Call after the syscall gas charge succeeds.
+pub fn mark_guest_read_pages(
+    memory: &mut LinearMemory,
+    addr: u32,
+    len: usize,
+) -> Result<(), ErrorCode> {
+    if len == 0 {
+        return Ok(());
+    }
+    mark_guest_range(memory, addr, len, false)
+}
+
+/// Mark logical pages intersecting a guest written range warm and dirty.
+/// Only the bytes actually written are marked, never the declared capacity.
+pub fn mark_guest_write_pages(
+    memory: &mut LinearMemory,
+    addr: u32,
+    len: usize,
+) -> Result<(), ErrorCode> {
+    if len == 0 {
+        return Ok(());
+    }
+    mark_guest_range(memory, addr, len, true)
+}
+
+fn mark_guest_range(
+    memory: &mut LinearMemory,
+    addr: u32,
+    len: usize,
+    dirty: bool,
+) -> Result<(), ErrorCode> {
+    if dirty {
         memory
-            .slice_mut(ptr as u32, len as usize)
+            .check_write(addr, len)
             .map_err(|_| ErrorCode::BadSyscallArgument)?;
+    } else {
+        memory
+            .check_read(addr, len)
+            .map_err(|_| ErrorCode::BadSyscallArgument)?;
+    }
+    let start = addr as u64 / LOGICAL_PAGE_BYTES_V1;
+    let end = ((addr as u64) + (len as u64) - 1) / LOGICAL_PAGE_BYTES_V1;
+    let mut page = start;
+    while page <= end {
+        if page <= u32::MAX as u64 {
+            let p = page as u32;
+            memory.mark_warm(p);
+            if dirty {
+                memory.mark_dirty(p);
+            }
+        }
+        page += 1;
     }
     Ok(())
 }
 
-/// Reject a storage key length above [`MAX_STORAGE_KEY_BYTES_V1`] (501).
+/// Reject an empty or oversized storage key (`key_len` outside
+/// 1..=MAX_STORAGE_KEY_BYTES_V1) with `BadSyscallArgument` (501).
+/// Empty storage keys are not part of v1 guest storage; empty scan prefixes
+/// remain allowed.
 pub fn validate_storage_key_len(key_len: u64) -> Result<(), ErrorCode> {
-    if key_len > MAX_STORAGE_KEY_BYTES_V1 {
+    if key_len == 0 || key_len > MAX_STORAGE_KEY_BYTES_V1 {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    Ok(())
+}
+
+/// Reject a declared `READ_CONTEXT` output length above
+/// [`MAX_READ_CONTEXT_OUT_BYTES_V1`] (501).
+pub fn validate_read_context_out_len(out_len: u64) -> Result<(), ErrorCode> {
+    if out_len > MAX_READ_CONTEXT_OUT_BYTES_V1 {
         return Err(ErrorCode::BadSyscallArgument);
     }
     Ok(())
@@ -277,12 +388,87 @@ pub fn validate_storage_value_len(value_len: u64) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+/// Charge input bytes for `STORAGE_WRITE`: declared key + value lengths plus
+/// the worst-case evicted prior value bound from `limits`.
+///
+/// NEAR's `storage_write` copies the evicted value and charges
+/// `storage_write_evicted_byte * old_len` plus trie-node touches; pricing
+/// only the written value would let a tiny overwrite burn unbounded outer gas
+/// against a fixed inner charge (architecture §5 gas inequality). The bound is
+/// deterministic and guest-independent so the outer/inner ratio stays pinned.
+pub fn storage_write_charge_bytes(
+    key_len: u64,
+    value_len: u64,
+    limits: &ResourceLimits,
+) -> Result<u64, ErrorCode> {
+    validate_storage_key_len(key_len)?;
+    if key_len > limits.max_storage_key_bytes || value_len > limits.max_storage_value_bytes {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    key_len
+        .checked_add(value_len)
+        .and_then(|bytes| bytes.checked_add(limits.max_storage_value_bytes))
+        .ok_or(ErrorCode::BadSyscallArgument)
+}
+
+/// Charge output bytes for `STORAGE_READ`: declared `out_len` plus the
+/// worst-case full-value read bound from `limits`.
+///
+/// NEAR protocol 88 exposes whole-key `storage_read` (no range read), so the
+/// host pulls the entire prior value before the guest sees it; charging only
+/// the declared capacity would underprice large stored values.
+pub fn storage_read_charge_bytes(
+    out_len: u64,
+    limits: &ResourceLimits,
+) -> Result<u64, ErrorCode> {
+    if out_len > limits.max_storage_value_bytes {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    out_len
+        .checked_add(limits.max_storage_value_bytes)
+        .ok_or(ErrorCode::BadSyscallArgument)
+}
+
 /// Reject a declared scan output capacity above [`MAX_STORAGE_SCAN_OUT_BYTES_V1`] (501).
+/// (`STORAGE_SCAN_RANGE` itself is unsupported in v1 NEAR and returns 603;
+/// the cap stays defined for the frozen ABI/other hosts.)
 pub fn validate_storage_scan_out_len(out_len: u64) -> Result<(), ErrorCode> {
     if out_len > MAX_STORAGE_SCAN_OUT_BYTES_V1 {
         return Err(ErrorCode::BadSyscallArgument);
     }
     Ok(())
+}
+
+/// `STORAGE_READ` result encoding: bit 63 is `found`; bits 0..=31 are the
+/// actual stored value length (zero-extended); bits 32..=62 are zero. Absent
+/// keys return `0`; present empty values return `1 << 63`. A value longer than
+/// `out_len` writes nothing and returns its descriptor instead of trapping 501,
+/// so callers can probe the exact length without allocating a worst-case 64 KiB
+/// buffer and retry with an exact-size buffer.
+pub const STORAGE_READ_FOUND_FLAG_V1: u64 = 1 << 63;
+/// Mask of the actual-length field in a `STORAGE_READ` result.
+pub const STORAGE_READ_LEN_MASK_V1: u64 = u32::MAX as u64;
+
+/// Encode a `STORAGE_READ` result descriptor.
+pub const fn storage_read_result(found: bool, actual_len: u32) -> u64 {
+    if found {
+        STORAGE_READ_FOUND_FLAG_V1 | (actual_len as u64)
+    } else {
+        0
+    }
+}
+
+/// Decode a `STORAGE_READ` result descriptor; `None` for a malformed
+/// descriptor (reserved bits set, or `found == false` with nonzero length).
+pub const fn decode_storage_read_result(result: u64) -> Option<(bool, u32)> {
+    let found = result & STORAGE_READ_FOUND_FLAG_V1 != 0;
+    let len = result & STORAGE_READ_LEN_MASK_V1;
+    let reserved = result & !(STORAGE_READ_FOUND_FLAG_V1 | STORAGE_READ_LEN_MASK_V1);
+    if reserved != 0 || (!found && len != 0) {
+        None
+    } else {
+        Some((found, len as u32))
+    }
 }
 
 fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Result<u32, ErrorCode> {
@@ -292,11 +478,17 @@ fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Result<u32, ErrorCode> {
     Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
-/// Validate the canonical topics blob: `u32 count`, then `count` pairs of
-/// `u32 len` + bytes, consuming the buffer exactly. Caps: at most
-/// [`MAX_LOG_TOPICS_V1`] topics of at most [`MAX_LOG_TOPIC_BYTES_V1`] bytes
-/// each; any violation is 501.
-pub fn validate_log_topics_blob(bytes: &[u8]) -> Result<(), ErrorCode> {
+/// Validate the canonical topics blob and return its topic count:
+/// `u32 count`, then `count` pairs of `u32 len` + bytes, consuming the
+/// buffer exactly. An empty blob (`topics_len == 0`) is accepted as zero
+/// topics so MIR `report(ptr, len)` lowers to `EMIT_LOG(0, 0, ptr, len)`
+/// without synthesizing a dummy static. Caps: at most [`MAX_LOG_TOPICS_V1`]
+/// topics of at most [`MAX_LOG_TOPIC_BYTES_V1`] bytes each; any violation
+/// is 501.
+pub fn validate_log_topics_blob_count(bytes: &[u8]) -> Result<u32, ErrorCode> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
     if bytes.len() as u64 > MAX_LOG_TOPICS_BYTES_V1 {
         return Err(ErrorCode::BadSyscallArgument);
     }
@@ -321,12 +513,21 @@ pub fn validate_log_topics_blob(bytes: &[u8]) -> Result<(), ErrorCode> {
     if pos != bytes.len() {
         return Err(ErrorCode::BadSyscallArgument);
     }
-    Ok(())
+    Ok(count)
 }
 
+/// Validate the canonical topics blob without exposing its count.
+pub fn validate_log_topics_blob(bytes: &[u8]) -> Result<(), ErrorCode> {
+    validate_log_topics_blob_count(bytes).map(|_| ())
+}
+
+
 /// Per-call cumulative log accounting owned by a syscall adapter.
-/// `account_log` validates per-event caps and the running sum before adding;
-/// failure is 501 and leaves the budget unchanged.
+///
+/// Two-phase: `check_log` validates per-event caps and the running sum in
+/// step 2 (before gas charging/host effects) without mutating; `commit_log`
+/// adds the running sum only after the step-3 gas charge succeeds. Failure is
+/// 501 and leaves the budget unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CumulativeLogBudget {
     used_bytes: u64,
@@ -341,13 +542,18 @@ impl CumulativeLogBudget {
         self.used_bytes
     }
 
-    pub fn account_log(&mut self, topics_len: u64, data_len: u64) -> Result<(), ErrorCode> {
+    fn event_bytes(topics_len: u64, data_len: u64) -> Result<u64, ErrorCode> {
         if topics_len > MAX_LOG_TOPICS_BYTES_V1 || data_len > MAX_LOG_DATA_BYTES_V1 {
             return Err(ErrorCode::BadSyscallArgument);
         }
-        let event = topics_len
+        topics_len
             .checked_add(data_len)
-            .ok_or(ErrorCode::BadSyscallArgument)?;
+            .ok_or(ErrorCode::BadSyscallArgument)
+    }
+
+    /// Check caps and available budget without mutating (step 2).
+    pub fn check_log(&self, topics_len: u64, data_len: u64) -> Result<(), ErrorCode> {
+        let event = Self::event_bytes(topics_len, data_len)?;
         let next = self
             .used_bytes
             .checked_add(event)
@@ -355,6 +561,75 @@ impl CumulativeLogBudget {
         if next > MAX_LOG_BYTES_PER_CALL_V1 {
             return Err(ErrorCode::BadSyscallArgument);
         }
+        Ok(())
+    }
+
+    /// Commit after the gas charge succeeded (step 3 -> step 4 boundary).
+    pub fn commit_log(&mut self, topics_len: u64, data_len: u64) -> Result<(), ErrorCode> {
+        self.check_log(topics_len, data_len)?;
+        let event = Self::event_bytes(topics_len, data_len)?;
+        let next = self
+            .used_bytes
+            .checked_add(event)
+            .ok_or(ErrorCode::BadSyscallArgument)?;
+        self.used_bytes = next;
+        Ok(())
+    }
+    /// Compatibility single-call helper: validate and commit atomically.
+    ///
+    /// Prefer the two-phase `check_log`/`commit_log` in new adapters so a
+    /// failed gas charge leaves the budget untouched; this wrapper preserves
+    /// the earlier `account_log` export for existing callers.
+    pub fn account_log(&mut self, topics_len: u64, data_len: u64) -> Result<(), ErrorCode> {
+        self.check_log(topics_len, data_len)?;
+        self.commit_log(topics_len, data_len)
+    }
+}
+
+/// Per-call cumulative storage I/O budget owned by a syscall adapter.
+///
+/// NEAR protocol 88 aborts a receipt with `RecordedStorageExceeded` once its
+/// cumulative trie/storage reads+writes cross 4 MB, independent of TGas
+/// (docs/design/architecture.md §5). Two-phase `check_io`/`commit_io`
+/// mirrors the log budget: check in step 2, commit only after step 3's gas
+/// charge succeeds, before any host effect. Failure is 501 and leaves the
+/// budget unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CumulativeStorageIoBudget {
+    used_bytes: u64,
+}
+
+impl CumulativeStorageIoBudget {
+    pub const fn new() -> Self {
+        Self { used_bytes: 0 }
+    }
+
+    pub const fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    /// Check the cumulative cap without mutating (step 2).
+    pub fn check_io(&self, bytes: u64) -> Result<(), ErrorCode> {
+        if bytes > MAX_STORAGE_IO_BYTES_PER_CALL_V1 {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        let next = self
+            .used_bytes
+            .checked_add(bytes)
+            .ok_or(ErrorCode::BadSyscallArgument)?;
+        if next > MAX_STORAGE_IO_BYTES_PER_CALL_V1 {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        Ok(())
+    }
+
+    /// Commit after the gas charge succeeded (step 3 -> step 4 boundary).
+    pub fn commit_io(&mut self, bytes: u64) -> Result<(), ErrorCode> {
+        self.check_io(bytes)?;
+        let next = self
+            .used_bytes
+            .checked_add(bytes)
+            .ok_or(ErrorCode::BadSyscallArgument)?;
         self.used_bytes = next;
         Ok(())
     }
@@ -393,13 +668,17 @@ impl SyscallHandler for NullSyscallHandler {
 /// and implements the two syscalls that need no host state:
 ///
 /// - `GAS_LEFT` (1): charges schedule cost, returns `gas.remaining()`.
-/// - `READ_CONTEXT` (2): encodes [`ReadContextV1`] from `self.context` and
-///   writes the Borsh bytes to `(out_ptr, out_len)`, returning the byte count;
-///   an empty predecessor/sender account (including the default context) is
-///   `ContextFault` (600) and an undersized buffer is `BadSyscallArgument` (501).
+/// - `READ_CONTEXT` (2, arity 3): validates static arguments (mask bits,
+///   `out_len` cap, declared output buffer), charges `out_len` declared
+///   bytes, then encodes the selected fields from `self.context` and writes
+///   the actual encoded bytes (marking only those pages warm/dirty). Unknown
+///   mask/undersized output is 501; a context/account encode failure is 600
+///   after the charge.
 ///
-/// `STORAGE_READ`/`STORAGE_WRITE`/`STORAGE_SCAN_RANGE`/`EMIT_LOG` charge their
-/// schedule cost and fail with `UnsupportedHostOperation` (603).
+/// `STORAGE_READ`/`STORAGE_WRITE`/`STORAGE_REMOVE`/`EMIT_LOG` perform static
+/// argument/cap validation and charge their declared schedule cost, then fail
+/// with `UnsupportedHostOperation` (603). `STORAGE_SCAN_RANGE` is unsupported
+/// in v1 and returns 603 without charging (no `gas-v1` entry).
 /// Unassigned/reserved IDs fail with `IllegalSyscall` (500).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TestSyscallHandler {
@@ -426,10 +705,16 @@ impl TestSyscallHandler {
             context: ReadContextV1 {
                 version: READ_CONTEXT_VERSION_V1,
                 predecessor_account_id: AccountIdV1::empty(),
-                sender_account_id: AccountIdV1::empty(),
+                signer_account_id: AccountIdV1::empty(),
                 attached_deposit: 0,
                 block_height: 0,
                 block_timestamp: 0,
+                block_index: 0,
+                epoch_height: 0,
+                random_seed: [0u8; 32],
+                current_account_id: AccountIdV1::empty(),
+                storage_usage: 0,
+                account_balance: 0,
             },
         }
     }
@@ -468,6 +753,11 @@ impl SyscallHandler for TestSyscallHandler {
         if !vm_spec::syscalls::v1::is_valid_id(id) {
             return Err(ErrorCode::IllegalSyscall);
         }
+        let expected_arity = vm_spec::syscalls::v1::arity(id).unwrap_or(0) as usize;
+        if args.len() != expected_arity {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        let limits = ResourceLimits::default_limits();
 
         match id {
             v1::GAS_LEFT => {
@@ -475,25 +765,88 @@ impl SyscallHandler for TestSyscallHandler {
                 Ok(gas.remaining())
             }
             v1::READ_CONTEXT => {
-                let out_ptr = arg(args, 0)?;
-                let out_len = arg(args, 1)?;
+                let field_mask = arg(args, 0)?;
+                let out_ptr = arg(args, 1)?;
+                let out_len = arg(args, 2)?;
+                if field_mask & !READ_CONTEXT_FIELDS_KNOWN_V1 != 0 {
+                    return Err(ErrorCode::BadSyscallArgument);
+                }
+                validate_read_context_out_len(out_len)?;
+                validate_output_capacity(memory, out_ptr, out_len)?;
+                // Charge before any host/context lookup (step 3 before step 4).
+                charge_syscall(gas, schedule, id, 0, out_len)?;
                 let mut buf = [0u8; READ_CONTEXT_BORSH_MAX_LEN];
                 let needed = self
                     .context
-                    .encode_borsh(&mut buf)
+                    .encode_selected(field_mask, &mut buf)
                     .map_err(|_| ErrorCode::ContextFault)?;
                 if out_len < needed as u64 {
                     return Err(ErrorCode::BadSyscallArgument);
                 }
-                validate_output_capacity(memory, out_ptr, out_len)?;
-                charge_syscall(gas, schedule, id, 0, out_len)?;
+                // write_guest_bytes marks only the actual written bytes warm
+                // and dirty; declared capacity is for validation/charging only.
                 write_guest_bytes(memory, out_ptr, out_len, &buf[..needed])?;
                 Ok(needed as u64)
             }
-            _ => {
-                charge_syscall(gas, schedule, id, 0, 0)?;
+            v1::STORAGE_READ => {
+                let key_ptr = arg(args, 0)?;
+                let key_len = arg(args, 1)?;
+                let out_ptr = arg(args, 2)?;
+                let out_len = arg(args, 3)?;
+                validate_storage_key_len(key_len)?;
+                let _ = read_guest_bytes(memory, key_ptr, key_len)?;
+                validate_output_capacity(memory, out_ptr, out_len)?;
+                let output = storage_read_charge_bytes(out_len, &limits)?;
+                let entry = schedule.storage_read(false);
+                charge_syscall_cost(gas, schedule, entry, key_len, output)?;
                 Err(ErrorCode::UnsupportedHostOperation)
             }
+            v1::STORAGE_WRITE => {
+                let key_ptr = arg(args, 0)?;
+                let key_len = arg(args, 1)?;
+                let val_ptr = arg(args, 2)?;
+                let val_len = arg(args, 3)?;
+                let input = storage_write_charge_bytes(key_len, val_len, &limits)?;
+                let _ = read_guest_bytes(memory, key_ptr, key_len)?;
+                let _ = read_guest_bytes(memory, val_ptr, val_len)?;
+                charge_syscall(gas, schedule, id, input, 0)?;
+                Err(ErrorCode::UnsupportedHostOperation)
+            }
+            v1::STORAGE_REMOVE => {
+                let key_ptr = arg(args, 0)?;
+                let key_len = arg(args, 1)?;
+                validate_storage_key_len(key_len)?;
+                let _ = read_guest_bytes(memory, key_ptr, key_len)?;
+                charge_syscall(gas, schedule, id, key_len, 0)?;
+                Err(ErrorCode::UnsupportedHostOperation)
+            }
+            v1::STORAGE_SCAN_RANGE => {
+                let prefix_ptr = arg(args, 0)?;
+                let prefix_len = arg(args, 1)?;
+                let out_ptr = arg(args, 2)?;
+                let out_len = arg(args, 3)?;
+                if prefix_len > MAX_STORAGE_KEY_BYTES_V1 {
+                    return Err(ErrorCode::BadSyscallArgument);
+                }
+                let _ = read_guest_bytes(memory, prefix_ptr, prefix_len)?;
+                validate_output_capacity(memory, out_ptr, out_len)?;
+                validate_storage_scan_out_len(out_len)?;
+                // v1 does not schedule/ship prefix scan; 603 before any charge.
+                Err(ErrorCode::UnsupportedHostOperation)
+            }
+            v1::EMIT_LOG => {
+                let topics_ptr = arg(args, 0)?;
+                let topics_len = arg(args, 1)?;
+                let data_ptr = arg(args, 2)?;
+                let data_len = arg(args, 3)?;
+                let topics = read_guest_bytes(memory, topics_ptr, topics_len)?;
+                let _ = validate_log_topics_blob_count(&topics)?;
+                let _ = read_guest_bytes(memory, data_ptr, data_len)?;
+                CumulativeLogBudget::new().check_log(topics_len, data_len)?;
+                charge_syscall(gas, schedule, id, topics_len, data_len)?;
+                Err(ErrorCode::UnsupportedHostOperation)
+            }
+            _ => Err(ErrorCode::IllegalSyscall),
         }
     }
 }
@@ -504,19 +857,21 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use alloc::vec;
     use alloc::vec::Vec;
     use vm_memory::PageRegion;
 
     #[test]
     fn arity_and_names_match_vm_spec() {
         assert_eq!(arity(v1::GAS_LEFT), Some(0));
-        assert_eq!(arity(v1::READ_CONTEXT), Some(2));
+        assert_eq!(arity(v1::READ_CONTEXT), Some(3));
         assert_eq!(arity(v1::STORAGE_READ), Some(4));
         assert_eq!(arity(v1::STORAGE_WRITE), Some(4));
         assert_eq!(arity(v1::STORAGE_SCAN_RANGE), Some(4));
         assert_eq!(arity(v1::EMIT_LOG), Some(4));
+        assert_eq!(arity(v1::STORAGE_REMOVE), Some(2));
         assert_eq!(arity(0), None);
-        assert_eq!(arity(7), None);
+        assert_eq!(arity(8), None);
         assert_eq!(arity(64), None);
         assert_eq!(syscall_name_v1(v1::GAS_LEFT), Some("GAS_LEFT"));
         assert_eq!(syscall_name_v1(9), None);
@@ -529,12 +884,13 @@ mod tests {
         assert_eq!(gas_cost_name_v1(v1::EMIT_LOG), Some("emit_log"));
         assert_eq!(gas_cost_name_v1(v1::READ_CONTEXT), Some("read_context"));
         assert_eq!(gas_cost_name_v1(v1::GAS_LEFT), Some("gas_left"));
+        assert_eq!(gas_cost_name_v1(v1::STORAGE_SCAN_RANGE), None);
         assert_eq!(
-            gas_cost_name_v1(v1::STORAGE_SCAN_RANGE),
-            Some("storage_scan_range")
+            gas_cost_name_v1(v1::STORAGE_REMOVE),
+            Some("storage_remove")
         );
         assert_eq!(gas_cost_name_v1(0), None);
-        assert_eq!(gas_cost_name_v1(7), None);
+        assert_eq!(gas_cost_name_v1(8), None);
         assert_eq!(gas_cost_name_v1(64), None);
         assert_eq!(storage_read_cost_name(true), "storage_read_warm");
         assert_eq!(storage_read_cost_name(false), "storage_read_cold");
@@ -570,27 +926,32 @@ mod tests {
 
     #[test]
     fn test_handler_read_context_writes_borsh_bytes() {
-        let mut memory = LinearMemory::new(512);
+        let mut memory = LinearMemory::new(4096);
         memory
-            .set_region(0, 512, PageRegion::Heap)
+            .set_region(0, 4096, PageRegion::Heap)
             .expect("set heap region");
         let mut gas = GasMeter::new(100_000);
         let schedule = GasSchedule::v1();
         let mut h = TestSyscallHandler::new();
         h.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
-        h.context.sender_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        h.context.signer_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        h.context.current_account_id = AccountIdV1::from_bytes(b"contract.near").expect("valid");
+        let mask = vm_types::READ_CONTEXT_FIELD_BLOCK_HEIGHT
+            | vm_types::READ_CONTEXT_FIELD_PREDECESSOR
+            | vm_types::READ_CONTEXT_FIELD_CURRENT_ACCOUNT;
         let result = h
             .ecall(
                 v1::READ_CONTEXT,
-                &[16, 169],
+                &[mask, 16, 169],
                 &mut memory,
                 &mut gas,
                 schedule,
             )
             .expect("read_context succeeds");
-        assert_eq!(result, h.context.borsh_len() as u64);
-        assert_eq!(h.last_args[0], 16);
-        assert_eq!(h.last_args[1], 169);
+        assert_eq!(result, h.context.encoded_len(mask) as u64);
+        assert_eq!(h.last_args[0], mask);
+        assert_eq!(h.last_args[1], 16);
+        assert_eq!(h.last_args[2], 169);
         let written: Vec<u8> = memory
             .slice(16, result as usize)
             .expect("slice output")
@@ -601,80 +962,91 @@ mod tests {
 
     #[test]
     fn test_handler_read_context_rejects_small_buffer() {
-        let mut memory = LinearMemory::new(512);
+        let mut memory = LinearMemory::new(4096);
         memory
-            .set_region(0, 512, PageRegion::Heap)
+            .set_region(0, 4096, PageRegion::Heap)
             .expect("set heap region");
         let mut gas = GasMeter::new(100_000);
         let schedule = GasSchedule::v1();
         let mut h = TestSyscallHandler::new();
         h.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
-        h.context.sender_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        h.context.signer_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        h.context.current_account_id = AccountIdV1::from_bytes(b"contract.near").expect("valid");
+        let mask = vm_types::READ_CONTEXT_ALL_FIELDS_V1;
         assert_eq!(
-            h.ecall(v1::READ_CONTEXT, &[0, 4], &mut memory, &mut gas, schedule),
+            h.ecall(
+                v1::READ_CONTEXT,
+                &[mask, 0, 4],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
             Err(ErrorCode::BadSyscallArgument)
         );
     }
 
     #[test]
     fn test_handler_read_context_rejects_empty_accounts_as_context_fault() {
-        let mut memory = LinearMemory::new(512);
+        let mut memory = LinearMemory::new(4096);
         memory
-            .set_region(0, 512, PageRegion::Heap)
+            .set_region(0, 4096, PageRegion::Heap)
             .expect("set heap region");
         let schedule = GasSchedule::v1();
         let mut h = TestSyscallHandler::new();
         let mut gas = GasMeter::new(100_000);
 
-        // Default context: both accounts empty.
+        let mask = vm_types::READ_CONTEXT_ALL_FIELDS_V1;
+        // Default context: all accounts empty.
         assert_eq!(
             h.ecall(
                 v1::READ_CONTEXT,
-                &[16, 169],
+                &[mask, 16, 169],
                 &mut memory,
                 &mut gas,
                 schedule
             ),
             Err(ErrorCode::ContextFault)
         );
-        assert_eq!(gas.consumed(), 0);
+        assert_eq!(gas.consumed(), 50);
         assert_eq!(memory.read_u8(16), Ok(0));
 
-        // Empty predecessor, valid sender.
-        h.context.sender_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        // Empty predecessor, valid other accounts.
+        h.context.signer_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        h.context.current_account_id = AccountIdV1::from_bytes(b"contract.near").expect("valid");
         assert_eq!(
             h.ecall(
                 v1::READ_CONTEXT,
-                &[16, 169],
+                &[mask, 16, 169],
                 &mut memory,
                 &mut gas,
                 schedule
             ),
             Err(ErrorCode::ContextFault)
         );
-        assert_eq!(gas.consumed(), 0);
+        assert_eq!(gas.consumed(), 100);
         assert_eq!(memory.read_u8(16), Ok(0));
 
-        // Valid predecessor, empty sender.
+        // Valid predecessor, empty signer.
         h.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
-        h.context.sender_account_id = AccountIdV1::empty();
+        h.context.signer_account_id = AccountIdV1::empty();
         assert_eq!(
             h.ecall(
                 v1::READ_CONTEXT,
-                &[16, 169],
+                &[mask, 16, 169],
                 &mut memory,
                 &mut gas,
                 schedule
             ),
             Err(ErrorCode::ContextFault)
         );
-        assert_eq!(gas.consumed(), 0);
+        assert_eq!(gas.consumed(), 150);
         assert_eq!(memory.read_u8(16), Ok(0));
     }
 
     #[test]
     fn test_handler_rejects_illegal_ids_and_unsupported_calls() {
-        let mut memory = LinearMemory::new(512);
+        let mut memory = LinearMemory::new(4096);
+        memory.set_region(0, 4096, PageRegion::Heap).unwrap();
         let mut gas = GasMeter::new(100_000);
         let schedule = GasSchedule::v1();
         let mut h = TestSyscallHandler::new();
@@ -682,16 +1054,42 @@ mod tests {
             h.ecall(0, &[], &mut memory, &mut gas, schedule),
             Err(ErrorCode::IllegalSyscall)
         );
+        // Empty keys are rejected (501) before the unsupported-host path.
         assert_eq!(
             h.ecall(
                 v1::STORAGE_WRITE,
-                &[0, 0, 0, 0],
+                &[8, 0, 16, 0],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        let before = gas.consumed();
+        assert_eq!(
+            h.ecall(
+                v1::STORAGE_WRITE,
+                &[8, 1, 16, 0],
                 &mut memory,
                 &mut gas,
                 schedule
             ),
             Err(ErrorCode::UnsupportedHostOperation)
         );
+        assert!(gas.consumed() > before);
+        // STORAGE_SCAN_RANGE returns 603 before any charge (no gas-v1 entry).
+        let before_scan = gas.consumed();
+        assert_eq!(
+            h.ecall(
+                v1::STORAGE_SCAN_RANGE,
+                &[0, 0, 16, 0],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::UnsupportedHostOperation)
+        );
+        assert_eq!(gas.consumed(), before_scan);
     }
 
     #[test]
@@ -702,6 +1100,19 @@ mod tests {
             write_guest_bytes(&mut memory, 4095, 2, &[9]),
             Err(ErrorCode::BadSyscallArgument)
         );
+        // VM-internal Stack is not guest-addressable for syscall buffers.
+        assert_eq!(
+            read_guest_bytes(&memory, 4096, 1),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(
+            write_guest_bytes(&mut memory, 4096, 1, &[9]),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        memory.set_region(4096, 4096, PageRegion::StorageStack).unwrap();
+        assert_eq!(read_guest_bytes(&memory, 4096, 1), Ok(vec![0]));
+        write_guest_bytes(&mut memory, 4096, 1, &[9]).expect("StorageStack write");
+        assert_eq!(read_guest_bytes(&memory, 4096, 1), Ok(vec![9]));
         memory.set_region(4096, 4096, PageRegion::ReadOnly).unwrap();
         assert_eq!(
             write_guest_bytes(&mut memory, 4096, 1, &[]),
@@ -714,12 +1125,14 @@ mod tests {
         assert_eq!(memory.read_u8(4095), Ok(0));
         let mut handler = TestSyscallHandler::new();
         handler.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
-        handler.context.sender_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        handler.context.signer_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        handler.context.current_account_id = AccountIdV1::from_bytes(b"contract.near").expect("valid");
         let mut gas = GasMeter::new(0);
+        let mask = vm_types::READ_CONTEXT_ALL_FIELDS_V1;
         assert_eq!(
             handler.ecall(
                 v1::READ_CONTEXT,
-                &[4095, 169],
+                &[mask, 4095, 313],
                 &mut memory,
                 &mut gas,
                 GasSchedule::v1()
@@ -731,14 +1144,11 @@ mod tests {
 
     #[test]
     fn guest_byte_helpers_validate_pointers() {
-        let mut memory = LinearMemory::new(256);
+        let mut memory = LinearMemory::new(4096);
         memory
-            .set_region(0, 256, PageRegion::Heap)
+            .set_region(0, 4096, PageRegion::Heap)
             .expect("set heap region");
-        assert_eq!(
-            read_guest_bytes(&memory, 1, 0).expect("empty"),
-            &[] as &[u8]
-        );
+        assert!(read_guest_bytes(&memory, 1, 0).expect("empty").is_empty());
         assert_eq!(
             read_guest_bytes(&memory, 1u64 << 33, 4),
             Err(ErrorCode::BadSyscallArgument)
@@ -748,34 +1158,48 @@ mod tests {
             Err(ErrorCode::BadSyscallArgument)
         );
         assert_eq!(
-            write_guest_bytes(&mut memory, 255, 2, &[9]),
+            write_guest_bytes(&mut memory, 4095, 2, &[9]),
             Err(ErrorCode::BadSyscallArgument)
         );
         assert_eq!(
-            write_guest_bytes(&mut memory, 255, 2, &[]),
+            write_guest_bytes(&mut memory, 4095, 2, &[]),
             Err(ErrorCode::BadSyscallArgument)
         );
-        assert_eq!(memory.read_u8(255), Ok(0));
+        assert_eq!(memory.read_u8(4095), Ok(0));
         write_guest_bytes(&mut memory, 8, 4, &[1, 2, 3, 4]).expect("write");
         assert_eq!(
-            read_guest_bytes(&memory, 8, 4).expect("read"),
+            read_guest_bytes(&memory, 8, 4).expect("read").as_slice(),
             &[1, 2, 3, 4]
         );
     }
 
     #[test]
-    fn zero_length_guest_buffers_are_noops() {
-        let mut memory = LinearMemory::new(256);
+    fn zero_length_guest_buffers_require_zero_or_valid_region() {
+        let mut memory = LinearMemory::new(8192);
         memory.write_u8(0, 0xAA).expect("preload");
-        memory
-            .set_region(0, 256, PageRegion::Executable)
-            .expect("set exec region");
-        for ptr in [0u64, 256, 4096, u32::MAX as u64] {
+        memory.set_region(0, 4096, PageRegion::ReadOnly).expect("ro");
+        memory.set_region(4096, 4096, PageRegion::Heap).expect("heap");
+
+        // Input len == 0: 0 or anywhere in a mapped readable region is valid;
+        // unmapped/past-end pointers are rejected.
+        for ptr in [0u64, 1, 4095, 4096, 8191] {
+            assert!(read_guest_bytes(&memory, ptr, 0).expect("empty read").is_empty());
+        }
+        for ptr in [8192u64, 8193, u32::MAX as u64] {
             assert_eq!(
-                read_guest_bytes(&memory, ptr, 0).expect("empty read"),
-                &[] as &[u8]
+                read_guest_bytes(&memory, ptr, 0),
+                Err(ErrorCode::BadSyscallArgument)
             );
+        }
+        // Output len == 0: 0 or inside Heap; ReadOnly/Stack/past-end invalid.
+        for ptr in [0u64, 4096, 8191] {
             write_guest_bytes(&mut memory, ptr, 0, &[]).expect("empty write");
+        }
+        for ptr in [1u64, 4095, 8192, u32::MAX as u64] {
+            assert_eq!(
+                write_guest_bytes(&mut memory, ptr, 0, &[]),
+                Err(ErrorCode::BadSyscallArgument)
+            );
         }
         // A pointer slot above u32::MAX is still a noncanonical argument.
         assert_eq!(
@@ -784,18 +1208,19 @@ mod tests {
         );
         // Nonzero accesses at/past the region end still fault.
         assert_eq!(
-            read_guest_bytes(&memory, 256, 1),
-            Err(ErrorCode::BadSyscallArgument)
+            read_guest_bytes(&memory, 4096, 1).expect("read heap")[0],
+            0
         );
         assert_eq!(
-            write_guest_bytes(&mut memory, 256, 1, &[1]),
+            write_guest_bytes(&mut memory, 8192, 1, &[1]),
             Err(ErrorCode::BadSyscallArgument)
         );
         assert_eq!(memory.read_u8(0), Ok(0xAA));
     }
 
+
     #[test]
-    fn storage_and_scan_caps_accept_exact_and_reject_plus_one() {
+    fn storage_and_scan_caps_accept_exact_and_reject_out_of_range() {
         for (validate, max) in [
             (
                 validate_storage_key_len as fn(u64) -> Result<(), ErrorCode>,
@@ -808,16 +1233,57 @@ mod tests {
             assert_eq!(validate(max + 1), Err(ErrorCode::BadSyscallArgument));
             assert_eq!(validate(u64::MAX), Err(ErrorCode::BadSyscallArgument));
         }
+        assert_eq!(
+            validate_storage_key_len(0),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(
+            validate_read_context_out_len(MAX_READ_CONTEXT_OUT_BYTES_V1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_read_context_out_len(MAX_READ_CONTEXT_OUT_BYTES_V1 + 1),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+    }
+
+    #[test]
+    fn storage_write_charge_includes_key_and_evicted_value() {
+        let limits = ResourceLimits::default_limits();
+        let key_len = 33u64;
+        let value_len = 64u64;
+        assert_eq!(
+            storage_write_charge_bytes(key_len, value_len, &limits),
+            Ok(key_len + value_len + limits.max_storage_value_bytes)
+        );
+        // Declared input covers key + value + worst-case eviction bound.
+        let schedule = GasSchedule::v1();
+        let entry = schedule.syscall(v1::STORAGE_WRITE).expect("entry");
+        let input = storage_write_charge_bytes(key_len, value_len, &limits).expect("bytes");
+        let mut gas = GasMeter::new(1_000_000);
+        charge_syscall_cost(&mut gas, schedule, entry, input, 0).expect("charge");
+        assert_eq!(
+            gas.consumed(),
+            30 + entry.base + words32(input) * entry.per_32b_input
+        );
+        assert_eq!(
+            storage_write_charge_bytes(0, value_len, &limits),
+            Err(ErrorCode::BadSyscallArgument)
+        );
     }
 
     #[test]
     fn log_topics_blob_validates_count_lengths_and_exact_consumption() {
-        let empty = [0u8; 4];
-        assert_eq!(validate_log_topics_blob(&empty), Ok(()));
+        // Empty topics are valid zero topics (MIR report(ptr,len) lowering).
+        assert_eq!(validate_log_topics_blob(&[]), Ok(()));
+        assert_eq!(validate_log_topics_blob_count(&[]), Ok(0));
         assert_eq!(
             validate_log_topics_blob(&[0, 0, 0]),
             Err(ErrorCode::BadSyscallArgument)
         );
+        let empty_header = [0u8; 4];
+        assert_eq!(validate_log_topics_blob(&empty_header), Ok(()));
+        assert_eq!(validate_log_topics_blob_count(&empty_header), Ok(0));
 
         let five = [5u8, 0, 0, 0];
         assert_eq!(
@@ -854,30 +1320,110 @@ mod tests {
         }
         assert_eq!(max_topics.len(), MAX_LOG_TOPICS_BYTES_V1 as usize);
         assert_eq!(validate_log_topics_blob(&max_topics), Ok(()));
+        assert_eq!(validate_log_topics_blob_count(&max_topics), Ok(4));
     }
 
     #[test]
-    fn cumulative_log_budget_enforces_per_event_and_call_caps() {
+    fn cumulative_log_budget_checks_before_commit_and_commits_after_charge() {
         let mut budget = CumulativeLogBudget::new();
-        assert_eq!(budget.account_log(4, 100), Ok(()));
+        // Check in step 2 does not mutate; commit after the step-3 charge does.
+        assert_eq!(budget.check_log(4, 100), Ok(()));
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.commit_log(4, 100), Ok(()));
         assert_eq!(budget.used_bytes(), 104);
 
         assert_eq!(
-            budget.account_log(4, MAX_LOG_DATA_BYTES_V1 + 1),
+            budget.check_log(4, MAX_LOG_DATA_BYTES_V1 + 1),
             Err(ErrorCode::BadSyscallArgument)
         );
         assert_eq!(budget.used_bytes(), 104);
         assert_eq!(
-            budget.account_log(u64::MAX, u64::MAX),
+            budget.check_log(u64::MAX, u64::MAX),
             Err(ErrorCode::BadSyscallArgument)
         );
         assert_eq!(budget.used_bytes(), 104);
 
         let mut full = CumulativeLogBudget::new();
         let remaining = MAX_LOG_BYTES_PER_CALL_V1 - MAX_LOG_TOPICS_BYTES_V1;
-        assert_eq!(full.account_log(MAX_LOG_TOPICS_BYTES_V1, remaining), Ok(()));
+        assert_eq!(full.check_log(MAX_LOG_TOPICS_BYTES_V1, remaining), Ok(()));
+        assert_eq!(full.commit_log(MAX_LOG_TOPICS_BYTES_V1, remaining), Ok(()));
         assert_eq!(full.used_bytes(), MAX_LOG_BYTES_PER_CALL_V1);
-        assert_eq!(full.account_log(4, 0), Err(ErrorCode::BadSyscallArgument));
+        assert_eq!(
+            full.check_log(4, 0),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(
+            full.commit_log(4, 0),
+            Err(ErrorCode::BadSyscallArgument)
+        );
         assert_eq!(full.used_bytes(), MAX_LOG_BYTES_PER_CALL_V1);
+    }
+
+    #[test]
+    fn cumulative_storage_io_budget_checks_before_commit() {
+        let mut budget = CumulativeStorageIoBudget::new();
+        assert_eq!(budget.check_io(MAX_STORAGE_IO_BYTES_PER_CALL_V1), Ok(()));
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.commit_io(MAX_STORAGE_IO_BYTES_PER_CALL_V1), Ok(()));
+        assert_eq!(budget.used_bytes(), MAX_STORAGE_IO_BYTES_PER_CALL_V1);
+        assert_eq!(budget.check_io(1), Err(ErrorCode::BadSyscallArgument));
+        assert_eq!(budget.commit_io(1), Err(ErrorCode::BadSyscallArgument));
+        assert_eq!(budget.used_bytes(), MAX_STORAGE_IO_BYTES_PER_CALL_V1);
+        assert_eq!(budget.check_io(u64::MAX), Err(ErrorCode::BadSyscallArgument));
+    }
+
+    #[test]
+    fn storage_read_result_descriptor_round_trips() {
+        assert_eq!(storage_read_result(false, 0), 0);
+        assert_eq!(decode_storage_read_result(0), Some((false, 0)));
+        assert_eq!(
+            storage_read_result(true, 0),
+            STORAGE_READ_FOUND_FLAG_V1
+        );
+        assert_eq!(
+            decode_storage_read_result(STORAGE_READ_FOUND_FLAG_V1),
+            Some((true, 0))
+        );
+        let desc = storage_read_result(true, 65_536);
+        assert_eq!(decode_storage_read_result(desc), Some((true, 65_536)));
+        assert_eq!(decode_storage_read_result(1), None);
+        assert_eq!(decode_storage_read_result(1 << 40), None);
+        assert_eq!(decode_storage_read_result(u64::MAX), None);
+    }
+
+    #[test]
+    fn write_guest_bytes_warms_and_dirties_only_written_bytes() {
+        let mut memory = LinearMemory::new(8192);
+        memory.set_region(0, 8192, PageRegion::Heap).unwrap();
+        // Declared capacity spans two pages, actual write stays in page 0.
+        write_guest_bytes(&mut memory, 3000, 4096, &[1u8; 10]).expect("write");
+        assert!(memory.is_warm(0));
+        assert!(memory.is_dirty(0));
+        assert!(!memory.is_warm(1));
+        assert!(!memory.is_dirty(1));
+
+        // A read helper call can mark read pages warm but never dirty.
+        mark_guest_read_pages(&mut memory, 4096, 10).expect("mark read");
+        assert!(memory.is_warm(1));
+        assert!(!memory.is_dirty(1));
+
+        // Empty writes mark nothing.
+        let mut memory2 = LinearMemory::new(8192);
+        memory2.set_region(0, 8192, PageRegion::Heap).unwrap();
+        write_guest_bytes(&mut memory2, 3000, 4096, &[]).expect("empty write");
+        assert!(!memory2.is_warm(0));
+        assert!(!memory2.is_dirty(0));
+    }
+
+    #[test]
+    fn account_log_compat_validates_and_commits_atomically() {
+        let mut budget = CumulativeLogBudget::new();
+        assert_eq!(budget.account_log(4, 10), Ok(()));
+        assert_eq!(budget.used_bytes(), 14);
+        assert_eq!(
+            budget.account_log(4, MAX_LOG_BYTES_PER_CALL_V1),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(budget.used_bytes(), 14);
     }
 }

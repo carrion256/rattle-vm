@@ -9,7 +9,7 @@ trait and helpers are in `crates/vm-syscalls/src/lib.rs`; this document owns the
 Evidence cited inline:
 - `ashen: crates/vm-syscalls/src/lib.rs` (`SyscallHandler::ecall`,
   `gas_cost_name_v1`, the `STORAGE_READ` warm/cold note)
-- `vm_spec::syscalls::v1` (IDs 1..=6, arities, `Sequence` of names)
+- `vm_spec::syscalls::v1` (IDs 1..=7, arities, `Sequence` of names)
 - `vm_types::ReadContextV1` (Borsh layout), `docs/design/bytecode-v1.md` §6.7–§6.8.
 
 ---
@@ -28,20 +28,31 @@ pub trait SyscallHandler {
   passes them as `args[0..arity]`; on `Ok(value)` the interpreter pushes **one**
   result slot holding `value` (64-bit, zero-extended by the handler per the
   canonical slot invariant, `vm_types::Value`). On `Err(code)` the call traps
-  with `code` (must be `5xx`/`6xx`), and the host reverts the whole call
-  atomically (`docs/design/architecture.md` §6).
+  with `code`, which may be `4xx` (gas/schedule failures from the charging
+  helpers: 400/401/402) or `5xx`/`6xx` (syscall/host faults), and the host
+  reverts the whole call atomically (`docs/design/architecture.md` §6).
 - **Single-threaded, synchronous, no reentrancy.** `ecall` runs to completion
   before the next instruction; there is no `call`/`static_call`/`return`/
   `promise`/`async`/precompile surface (`CONVENTIONS.md` §7, §13;
   `docs/design/ashen-alignment.md` §4). No threads, no shared state but host
   storage, one call at a time.
-- **No input syscall.** The host delivers call input before execution through
-  the contract's single wasm entry (`selector + argument bytes`, `CONVENTIONS.md`
-  §14, `docs/design/architecture.md` §5): the host adapter selects a manifest
-  `entry_points` index, marshals arguments into guest memory/parameter locals,
-  then calls `Interpreter::enter` / `run`. Programs read arguments from their
-  parameter locals/guest memory; there is no `input` host call. Time, block
-  metadata, deposit and account ids are only reachable via `READ_CONTEXT`.
+- **No input syscall: raw-bytes entry ABI.** The host delivers call input
+  before execution through the contract's single wasm entry (`selector +
+  argument bytes`, `CONVENTIONS.md` §14, `docs/design/architecture.md` §5):
+  the adapter selects an `EXPORTS` entry, copies the raw `args` bytes into a
+  guest **Heap** slice at `Heap.base`, and enters the entry point with the two
+  scalar parameters `(input_ptr, input_len)` (zero-extended `u32` slots). The
+  host **does not decode** argument bytes into typed Bool/Enum/Record locals
+  (no CVE host marshaler), so no untrusted bytes can construct an invalid
+  aggregate before instruction 0 and malformed-input handling stays in
+  verified MIR. There is no `input` host call. Time, block metadata, deposit
+  and account ids are only reachable via `READ_CONTEXT`. Variable-length
+  output uses the entry return convention: the depth-0 `RETURN` slot is a
+  packed `(out_ptr, out_len)` descriptor (`out_ptr` in bits 0..=31,
+  `out_len` in bits 32..=63) pointing to readable guest bytes; the host copies
+  exactly `out_len` bytes to NEAR `value_return` (see
+  `docs/design/abi-and-lifecycle.md` §5 and `docs/design/bytecode-v1.md`
+  §3.9).
 
 ### Error statuses
 
@@ -50,10 +61,11 @@ pub trait SyscallHandler {
 | 400 | `OutOfGas` | Gas meter exhausted while charging a syscall (or the opcode charge in `step`) |
 | 401 | `GasScheduleMismatch` | No schedule entry for an ID (`schedule.syscall(id)` is `None`) |
 | 402 | `GasOverflow` | Checked gas arithmetic overflowed (sane limits make this unreachable) |
-| 500 | `IllegalSyscall` | ID 0, 7..=63 (unassigned), or >= 64 (reserved) |
-| 501 | `BadSyscallArgument` | Pointer/length does not fit `u32`, out of region, out of bounds, wrong permission, output buffer too small, malformed topics blob, log over `max_log_bytes_per_call` |
+| 500 | `IllegalSyscall` | ID 0, 8..=63 (unassigned), or >= 64 (reserved) |
+| 501 | `BadSyscallArgument` | Pointer/length does not fit `u32`, out of region/out of bounds/null page, wrong permission, output buffer too small, malformed topics blob, unknown `READ_CONTEXT` mask bit, storage key/value/IO cap exceeded, log over `max_log_bytes_per_call` |
 | 502 | `HostError` | Host returned an error not attributable to the guest argument; status passed through in 5xx/6xx |
-| 600 | `ContextFault` | Host context unavailable or failed to encode (`READ_CONTEXT`) |
+| 503 | `ReadOnlyMode` | Mutating syscall (`STORAGE_WRITE`, `STORAGE_REMOVE`) attempted from the `view` entry point |
+| 600 | `ContextFault` | Host context unavailable or failed to encode (`READ_CONTEXT`, selected account id empty / call-only field in view mode) |
 | 601 | `StorageFault` | Host storage failure not attributable to the guest argument |
 | 602 | `InternalError` | Interpreter invariant violation |
 | 603 | `UnsupportedHostOperation` | Host adapter does not implement the requested syscall (e.g. prefix scan not configured) |
@@ -69,13 +81,31 @@ reverts on the trap anyway).
   `BadSyscallArgument` (501) when used as a pointer/length.
 - `(ptr, len)` pairs denote the guest byte range `[ptr, ptr + len)` and must be
   fully inside one readable region for inputs (`Executable`, `ReadOnly`, `Heap`,
-  `Stack`) or a writable region for outputs (`Heap`, `Stack`); any memory fault
-  (out-of-region, out-of-bounds, permission) maps to `501`. `len == 0` touches
-  no memory and is always valid (an output buffer of length 0 can never hold
-  bytes; see per-syscall rules).
-- `(out_ptr, out_len)` output buffers are caller-supplied. If the result bytes
-  do not fit `out_len`, the handler returns `501` and writes nothing. There is
-  no size-query syscall in v1: callers budget output buffers themselves.
+  or `Stack` for reading guest `WithStorage`/frame bytes) and inside
+  `PageRegion::Heap` for outputs. `Stack` is VM frame storage and is **never**
+  a syscall output target, so `Unproven` bytecode cannot corrupt caller locals
+  via `STORAGE_READ` or `READ_CONTEXT` (a future Rattle syscall intrinsic must
+  allocate its output buffer in `Heap`). A zero-length `(ptr, 0)` argument is
+  valid only when `ptr == 0` or `ptr` lies inside a valid mapped region of the
+  appropriate class (readable for inputs, `Heap` for outputs); any other
+  pointer is 501. Any nonzero memory fault (out-of-region, out-of-bounds,
+  wrong region/permission) maps to `501`.
+- `(out_ptr, out_len)` output buffers are caller-supplied. For handlers that
+  trap on undersized output (`READ_CONTEXT`), if the result bytes do not fit
+  `out_len` the handler returns `501` and writes nothing. `STORAGE_READ`
+  returns a packed found/actual-length descriptor instead of trapping (§4.3),
+  so a caller can size the buffer without a worst-case 64 KiB allocation.
+  `STORAGE_SCAN_RANGE` is unsupported in v1 NEAR (§4.5).
+- **Warm/dirty page overlay for syscalls.** Input buffers are read after the
+  step-3 gas charge and mark only the pages actually read warm
+  (`vm_syscalls::mark_guest_read_pages`). Output buffers are written after the
+  charge and mark only `[out_ptr, out_ptr + actual_written)` (the bytes actually
+  copied, e.g. `n` for a short read or `encoded_len` for `READ_CONTEXT`, never
+  the full declared `out_len`) warm **and** dirty via
+  `vm_syscalls::write_guest_bytes`. A failed charge or 501 flips no bits.
+  Syscall buffer accesses do not add `LOAD`/`STORE` opcode or page-overlay
+  charges on top of the declared-byte syscall price (`docs/design/gas-v1.md`
+  §3.2).
 - Byte keys/values/topics/data are opaque bytes (no UTF-8 requirement).
 - Results are non-negative `u64` counts or `0`; negative values never appear.
 
@@ -102,36 +132,57 @@ Inside `ecall`, the handler follows this order (production storage/context/log
 adapters remain unimplemented; `TestSyscallHandler` implements `READ_CONTEXT`):
 
 1. validate the ID (`IllegalSyscall` 500) and arity (`501`);
-2. validate arguments, pointer/length shape and the **full declared** readable/
-   writable buffer ranges and required capacity (`501`), even for short results;
+2. **static validation only** (no host lookup): validate argument shape,
+   pointer/length ranges, region/permission, zero-length pointer rule, empty-key
+   rule, declared length caps, `READ_CONTEXT` mask bits, and the topics-blob
+   format/count; check cumulative log/storage-I/O budget availability without
+   mutating it (`check_log` / `check_io`). Static violations are 501 here;
 3. charge the schedule cost using **declared** input/output lengths (worst
-   case), before host lookup or any effect; no refunds in v1 (CONVENTIONS §15,
-   abi-and-lifecycle §14). Warm/cold classification is supplied by the host
-   trace, not inferred by an uncharged value lookup;
-4. perform the host lookup/write/emit/storage mutation; reject an oversized
-   result before writing beyond the declared output buffer;
-5. return the result count.
+   case, including the storage value/eviction bounds) before any host lookup,
+   budget commit, guest write or host effect; no refunds in v1 (CONVENTIONS §15,
+   abi-and-lifecycle §14). Charge failures are 400/401/402 with budgets, memory
+   and host state untouched. Warm/cold classification comes from the host's own
+   trace/warm set, never from an uncharged value lookup;
+4. **commit** cumulative budgets (`commit_log` / `commit_io`) after step 3
+   succeeds, then perform the host lookup/encode/effect. A dynamic result that
+   is too large for the declared output (e.g. `READ_CONTEXT` `encoded_len >
+   out_len`) returns 501 with nothing written **after** the charge; therefore
+   insufficient gas on such a call traps 400 before the 501. Write only actual
+   result bytes and mark only `[out_ptr, out_ptr + actual_written)` warm/dirty;
+   `STORAGE_READ` never traps on undersize — it returns its descriptor (§4.3);
+5. return the result slot.
 
-Handlers must not emit logs or mutate storage before step 3 succeeds.
+Handlers must not emit logs, write guest memory, commit budgets or mutate
+storage before step 3 succeeds. Static 501s are decided before any guest-memory
+write or log/host mutation.
 
 | ID | Cost entry | `input_bytes` | `output_bytes` | Warm/cold |
 |---|---|---|---|---|
 | 1 `GAS_LEFT` | `gas_left` | 0 | 0 | — |
-| 2 `READ_CONTEXT` | `read_context` | 0 | declared `out_len` (rate is zero) | — |
-| 3 `STORAGE_READ` | `storage_read_warm` / `storage_read_cold` | declared `key_len` (rate is zero) | declared `out_len`, including absent/short values | host warm set |
-| 4 `STORAGE_WRITE` | `storage_write` | `val_len` | 0 | — |
-| 5 `STORAGE_SCAN_RANGE` | `storage_scan_range` | declared `prefix_len` | declared `out_len` | — |
-| 6 `EMIT_LOG` | `emit_log` | declared topic bytes (mapping gap in §4.6) | declared `data_len` (output-rate column is a pricing label, not a guest write) | — |
+| 2 `READ_CONTEXT` | `read_context` | 0 | declared `out_len` (rate is zero; capped at 1024) | — |
+| 3 `STORAGE_READ` | `storage_read_warm` / `storage_read_cold` | declared `key_len` (per-32B input rate) | declared `out_len` + worst-case full-value bound `limits.max_storage_value_bytes` (whole-key NEAR read) | host warm set |
+| 4 `STORAGE_WRITE` | `storage_write` | declared `key_len + val_len` + worst-case evicted bound `limits.max_storage_value_bytes` | 0 | — |
+| 7 `STORAGE_REMOVE` | `storage_remove` | declared `key_len` (per-32B input rate) | 0 | — |
+| 5 `STORAGE_SCAN_RANGE` | — (unsupported in v1; 603) | — | — | — |
+| 6 `EMIT_LOG` | `emit_log` | declared `topics_len` (length-prefixed blob bytes) | declared `data_len` (output-rate column is a pricing label, not a guest write) | — |
 
 `storage_read` is the only warm/cold-dependent entry; `gas_cost_name_v1(STORAGE_READ)`
 returns `None` (ashen parity) and handlers pick the entry via
-`vm_syscalls::storage_read_cost_name(warm)`.
+`vm_syscalls::storage_read_cost_name(warm)`. `gas_cost_name_v1(STORAGE_SCAN_RANGE)`
+also returns `None`: v1 has no schedule entry for it.
 
-**`STORAGE_WRITE` charging note (v1 default):** `CONVENTIONS.md` §7 says
-"charged on written value length", so `input_bytes = val_len` and the key bytes
-are covered only by the base entry. Whether key length should also contribute
-to per-32B input is recorded as an open question (§8); changing it is a gas
-schedule change.
+**`STORAGE_WRITE`/`STORAGE_READ` worst-case charging:** NEAR's `storage_write`
+evicts and copies the prior value, charging `storage_write_evicted_byte *
+old_len` plus trie-node touches, and protocol 88's whole-key `storage_read` pulls
+the full value before returning it. Pricing only `val_len`/`out_len` would
+violate `outer(s) <= k * vm(s)`. The handler therefore passes
+`vm_syscalls::storage_write_charge_bytes(key_len, val_len, &limits)` (`key_len +
+val_len + worst-case prior value`) and `vm_syscalls::storage_read_charge_bytes(out_len,
+&limits)` (`out_len + worst-case value`) as the declared byte counts (with
+`key_len` also passed as `input_bytes` for `STORAGE_READ`); this is
+deterministic, guest-independent, and bounded by
+`ResourceLimits::max_storage_value_bytes`. Key bytes are declared input, not
+free.
 
 ### 3.4 J.12 argument and cumulative-log caps
 
@@ -142,26 +193,45 @@ compiled into `vm-spec::limits`:
 
 | Input / event property | Cap |
 | --- | ---: |
-| `READ_STORAGE` / `STORAGE_EXISTS` key bytes | 1024 |
+| `STORAGE_READ` / `STORAGE_WRITE` / `STORAGE_REMOVE` key bytes | 1..=1024 (empty key rejected) |
+| `STORAGE_SCAN_RANGE` prefix bytes (if ever implemented; v1 returns 603) | 1024 |
+| `STORAGE_READ` declared `out_len` | 64 KiB (`MAX_STORAGE_READ_OUT_BYTES_V1`) |
 | `STORAGE_WRITE` value bytes | 64 KiB |
-| `STORAGE_SCAN_RANGE` declared output bytes | 64 KiB |
+| `STORAGE_SCAN_RANGE` declared output bytes (if ever implemented) | 64 KiB |
+| `READ_CONTEXT` declared `out_len` | 1024 bytes (`MAX_READ_CONTEXT_OUT_BYTES_V1`) |
 | `EMIT_LOG` topics per event | 4 |
 | `EMIT_LOG` bytes per topic | 32 |
-| Encoded `EMIT_LOG` topics blob | 148 bytes = `4 + 4 × (4 + 32)` |
+| Encoded `EMIT_LOG` topics blob | 148 bytes = `4 + 4 × (4 + 32)`; 0 bytes = zero topics |
 | `EMIT_LOG` opaque data bytes per event | 64 KiB |
-| Cumulative topics-blob + data bytes across one call | 64 KiB |
+| Cumulative topics-blob + data bytes across one call | 64 KiB (`MAX_LOG_BYTES_PER_CALL_V1`) |
+| Cumulative storage I/O bytes across one call | 2 MiB (`MAX_STORAGE_IO_BYTES_PER_CALL_V1`, below NEAR's 4 MB receipt proof limit) |
 
-The topics blob retains §4.6's exact-consumption encoding: `u32 count`, then
-count entries of `u32 len + len opaque bytes`; count above 4, a topic length
-above 32, a blob over 148 bytes, truncation or trailing bytes reject with 501.
-`vm_syscalls::validate_log_topics_blob` checks that format without allocating.
+The topics blob retains §4.6's exact-consumption encoding for nonempty blobs:
+`u32 count`, then count entries of `u32 len + len opaque bytes`; count above 4,
+a topic length above 32, a blob over 148 bytes, truncation or trailing bytes
+reject with 501. An empty blob (`topics_len == 0`) is valid zero topics, so
+MIR `report(ptr, len)` lowers to `EMIT_LOG(0, 0, ptr, len)` without a dummy
+static. `vm_syscalls::validate_log_topics_blob_count` checks the format and
+returns the count without allocating.
 
 The adapter owns a single `vm_syscalls::CumulativeLogBudget` starting at zero
-per contract call. `account_log(topics_len, data_len)` checks the per-event caps
-and checked running sum before any gas charge, guest write or host effect; a
-failure does not change the budget. There are no log-budget refunds in v1.
-These helpers establish bounds; they do not claim that concrete storage,
-scanning or production NEAR logging adapters are already implemented.
+per contract call. Its two-phase API enforces step ordering: `check_log(topics_len,
+data_len)` checks the per-event caps and checked running sum (`topics_len +
+data_len`, checked `u64` addition) in step 2 without mutating; `commit_log`
+adds the running sum only after the step-3 gas charge succeeds. A failed check
+or failed charge leaves the budget unchanged; there are no log-budget refunds
+in v1.
+
+It also owns a `vm_syscalls::CumulativeStorageIoBudget` (same two-phase
+`check_io` / `commit_io` ordering) accounting declared upper-bound bytes
+read/written per call — key bytes plus value/eviction/output bytes and any
+(if ever implemented) scan output — and rejecting the next syscall with 501
+once the cap would be crossed; this keeps the receipt below NEAR protocol 88's
+non-gas 4,000,000-byte `RecordedStorageExceeded` limit (4.5 MB in nearcore
+2.15 / protocol 89). The length caps above also bound worst-case evicted-value
+gas and value-read work. These helpers establish bounds; concrete storage or
+production NEAR logging adapters are still unimplemented, and
+`STORAGE_SCAN_RANGE` is deferred on NEAR in v1.
 
 ## 4. Per-syscall specification
 
@@ -173,117 +243,183 @@ scanning or production NEAR logging adapters are already implemented.
   budget is NEAR's `finite-wasm` accounting; `docs/design/architecture.md` §5).
 - Errors: `OutOfGas` if the charge itself fails.
 
-### 4.2 ID 2 — `READ_CONTEXT` (arity 2, cost `read_context`)
+### 4.2 ID 2 — `READ_CONTEXT` (arity 3, cost `read_context`)
 
-- Args: `a0 = out_ptr`, `a1 = out_len`.
-- Output: Borsh-compatible `ReadContextV1` bytes (`vm_types::ReadContextV1`,
+- Args: `a0 = field_mask` (`u64`), `a1 = out_ptr`, `a2 = out_len`.
+- Output: field-selective `ReadContextV1` bytes (`vm_types::ReadContextV1`,
   `docs/design/bytecode-v1.md` §6.8), little-endian:
 
-  | Order | Field | Encoding | Bytes |
-  |---|---|---|---|
-  | 1 | `version` | `u8` = 1 | 1 |
-  | 2 | `predecessor_account_id` | `u32` LE len + ASCII bytes (len <= 64) | 4 + pred |
-  | 3 | `sender_account_id` | `u32` LE len + ASCII bytes (len <= 64) | 4 + sender |
-  | 4 | `attached_deposit` | `u128` LE (yoctoNEAR) | 16 |
-  | 5 | `block_height` | `u64` LE | 8 |
-  | 6 | `block_timestamp` | `u64` LE (ns since Unix epoch) | 8 |
+  ```text
+  u8  version = 1
+  u32 field_mask                    // echoed request mask
+  for each selected field bit, in ascending bit order:
+    predecessor/signer/current_account_id: u32 len + bytes (len <= 64)
+    attached_deposit / account_balance:    u128 LE, 16 bytes
+    block_height / block_timestamp / block_index / epoch_height / storage_usage:
+                                           u64 LE, 8 bytes
+    random_seed:                           32 bytes
+  ```
 
-  Total `1 + 4+pred + 4+sender + 16 + 8 + 8 <= 169`
-  (`vm_types::READ_CONTEXT_BORSH_MAX_LEN`); no trailing padding. Account ids
-  follow NEAR rules (`vm_types::AccountIdV1`: length 2..=64, `a-z0-9._-`,
-  first/last alphanumeric).
+  Mask bits (`vm_types::READ_CONTEXT_FIELD_*`): predecessor (`env::predecessor_account_id`,
+  immediate caller), signer (`env::signer_account_id`, original transaction
+  signer — **not** the same as predecessor, and not an EVM-style `msg.sender`),
+  attached_deposit, block_height, block_timestamp, block_index, epoch_height,
+  random_seed, current_account, storage_usage, account_balance; unknown bits →
+  `501`. Predecessor, signer and attached_deposit are marked call-only
+  (`READ_CONTEXT_FIELDS_CALL_ONLY_V1`). Account ids are host-authenticated by
+  NEAR: the live adapter enforces only the v1 length bound (`1..=64` bytes,
+  `AccountIdV1::from_host_bytes`) and does not re-run the legacy charset regex,
+  so a future NEAR account-syntax extension cannot brick callers; strict
+  `AccountIdV1::from_bytes` regex validation remains for off-chain test
+  harnesses. `attached_deposit`/`account_balance` are u128 yoctoNEAR: MIR v1
+  has no 128-bit type or opcode, so guests decode the 16 little-endian bytes as
+  two `u64` limbs (`U128 { lo, hi }`, checked-limb prelude; see
+  `examples/high-assurance-value-logic`).
+- Semantics: the adapter calls **only** NEAR host imports for selected fields.
+  This avoids `ProhibitedInView` (predecessor/signer/attached_deposit panic or
+  are call-only in view calls): in `view` mode
+  `READ_CONTEXT_FIELDS_VIEW_ALLOWED_V1` excludes predecessor, signer and
+  attached_deposit; requesting a call-only bit in view mode returns
+  `ContextFault` (600) rather than panicking the host. nearcore 2.14.0 has no
+  `block_hash` import (so `current_account_id` is present but `block_hash` is
+  not part of v1).
 - Result: number of bytes written.
-- Errors: `501` if `out_len < encoded_len` (nothing written); `600`
-  `ContextFault` if the host cannot produce/encode the context.
+- Errors: static `501` before charge for unknown mask bit, `out_len >
+  MAX_READ_CONTEXT_OUT_BYTES_V1`, or bad output pointer/capacity; after the
+  charge, `501` if `out_len < encoded_len` (nothing written) and `600`
+  `ContextFault` if the host cannot produce/encode the context or a selected
+  account field is empty/call-only in view mode. Because encoding needs host
+  context imports, `out_len < encoded_len` is decided in step 4 (after charge),
+  so insufficient gas traps 400 before 501.
 - Gas: `output_bytes = out_len` (declared capacity; rate is zero).
 
 ### 4.3 ID 3 — `STORAGE_READ` (arity 4, cost `storage_read_warm`/`storage_read_cold`)
 
 - Args: `a0 = key_ptr`, `a1 = key_len`, `a2 = out_ptr`, `a3 = out_len`.
-- Key: `key_len` opaque bytes from guest memory.
+- Key: `key_len` opaque bytes from guest memory, `1..=1024`; an empty key is
+  `501`.
+- Result descriptor (all `STORAGE_READ` successes): `u64` with bit 63 =
+  `found` and bits 0..=31 = actual value length `n` (bits 32..=62 zero).
+  Absent → `0`. Present empty value → `1 << 63`. `vm_syscalls::storage_read_result`
+  / `decode_storage_read_result` provide the encoding.
 - Semantics: look up `key` in host storage. Absent → **nothing written**,
-  result `0` (no `501` even if `out_len == 0`). Present with value length `n`:
-  if `n > out_len` → `501` (no truncation, nothing written); else copy the `n`
-  value bytes to `out_ptr` and return `n`.
+  result `0` (valid even with `out_len == 0`). Present with value length `n`:
+  if `n > out_len`, write nothing and return the found/length descriptor — **no
+  `501`, no truncation** — so a caller can probe the exact length without
+  allocating a worst-case 64 KiB buffer and retry with an exact-size buffer;
+  if `n <= out_len`, copy the `n` value bytes to `out_ptr` and return the
+  descriptor.
 - Warm/cold: the handler decides with its deterministic warm set (§6). A key
-  touched by `STORAGE_READ`, `STORAGE_WRITE` or `STORAGE_SCAN_RANGE` in this
-  call becomes warm; the first touch is cold. The schedule entry selected is
+  with a present value touched by `STORAGE_READ` or `STORAGE_WRITE` becomes
+  warm (a write creates/updates the value; `STORAGE_SCAN_RANGE` entries if
+  implemented warm matching keys); the first touch is cold. **Absent reads do
+  not insert into the warm set**: repeated reads of absent keys remain cold,
+  preventing 1 KiB-key warm-set flooding in the WASM heap. `STORAGE_REMOVE`
+  drops the key from the warm set. The schedule entry selected is
   `storage_read_cold` for a cold key and `storage_read_warm` for a warm one.
-- Errors: `501` bad pointer/length or undersized buffer; `601` host storage
-  failure.
-- Gas: `input_bytes = key_len`, `output_bytes = out_len` (declared lengths,
-  even for absent/short values; no refunds).
+- Errors: `501` bad pointer/length, empty key, `out_len` above 64 KiB, or
+  cumulative storage-I/O cap; `601` host storage failure.
+- Gas: `input_bytes = key_len`, `output_bytes =
+  vm_syscalls::storage_read_charge_bytes(out_len, &limits) = out_len +
+  limits.max_storage_value_bytes` (declared lengths plus worst-case whole-key
+  value read bound; no refunds for absent/short/undersized values).
 
 ### 4.4 ID 4 — `STORAGE_WRITE` (arity 4, cost `storage_write`)
 
 - Args: `a0 = key_ptr`, `a1 = key_len`, `a2 = val_ptr`, `a3 = val_len`.
-- Semantics: write `key -> value` (opaque byte strings). **`val_len == 0`
-  writes an empty value, not deletion** (CONVENTIONS §15; abi-and-lifecycle
-  §9). No `storage_remove` in v1. Writes are visible to later
-  `STORAGE_READ`/`STORAGE_SCAN_RANGE` calls in the same run (host storage is
-  the single mutable host state). On trap/out-of-gas NEAR reverts all writes
-  atomically.
+- Semantics: write `key -> value` (opaque byte strings). `key_len` is
+  `1..=1024` (empty key rejected 501); `val_len` is `0..=64 KiB`. **`val_len
+  == 0` writes an empty value, not deletion** (use `STORAGE_REMOVE` to free
+  the key; CONVENTIONS §15; abi-and-lifecycle §9). Writes are visible to later
+  `STORAGE_READ` calls in the same run (host storage is the single mutable
+  host state). On trap/out-of-gas NEAR reverts all writes atomically.
+  **Read-only mode:** in `view` calls the handler returns `ReadOnlyMode` (503)
+  before any charge or effect.
 - Result: `0`.
-- Errors: `501` bad pointer/length; `601` host storage failure.
-- Gas: `input_bytes = val_len` (CONVENTIONS §7 "charged on written value
-  length"), `output_bytes = 0`. The key becomes part of the warm set.
+- Errors: `501` bad pointer/length, empty/oversized key, oversized value, or
+  cumulative storage-I/O cap; `503` in view mode; `601` host storage failure.
+- Gas: `input_bytes = vm_syscalls::storage_write_charge_bytes(key_len, val_len,
+  &limits) = key_len + val_len + limits.max_storage_value_bytes` (declared key
+  + written value plus worst-case eviction of the prior value, covering NEAR's
+  `storage_write_evicted_byte * old_len` plus trie touches), `output_bytes =
+  0`. The key becomes part of the warm set.
 
-### 4.5 ID 5 — `STORAGE_SCAN_RANGE` (arity 4, cost `storage_scan_range`)
+### 4.5 ID 5 — `STORAGE_SCAN_RANGE` (arity 4, unsupported in v1 NEAR)
 
-- Args: `a0 = prefix_ptr`, `a1 = prefix_len`, `a2 = out_ptr`, `a3 = out_len`.
-- Semantics: return every storage entry whose key starts with the `prefix_len`
-  bytes at `prefix_ptr`. Order is **strictly byte-lexicographic ascending on
-  key** (the NEAR storage key order, `docs/design/architecture.md` §5).
-  An empty prefix matches all entries.
-- Output encoding (all little-endian):
-
-  ```text
-  u32 entry_count                   // number of matching entries
-  repeated entry_count times:
-    u32 key_len, u32 value_len, key[key_len] bytes, value[value_len] bytes
-  ```
-
-- **All-or-nothing:** if the total encoded length exceeds `out_len`, the
-  handler returns `501` and writes nothing. (There is no cursor/resume argument
-  in v1; callers size the buffer and re-scan to resume from a later key only
-  by using a longer prefix or larger buffer — resumption is post-v1.)
-- Result: total bytes written (= encoded length).
-- Errors: `501` bad pointer/length/undersized buffer; `601` storage fault;
-  `603` `UnsupportedHostOperation` if the adapter has no prefix-scan strategy
-  configured.
-- Gas: `input_bytes = prefix_len`, `output_bytes = out_len` (declared
-  lengths); charge before scanning, no refunds for fewer results. Enumeration
-  must stop once overflow of the declared capacity is known, not scan an
-  unbounded result set first.
+- **Deferred in v1.** The ID remains assigned in the frozen ABI table (arity 4,
+  `(prefix_ptr, prefix_len, out_ptr, out_len)`), but the v1 NEAR adapter
+  returns `UnsupportedHostOperation` (603) before any charge or host effect and
+  `gas-v1` has **no schedule entry** for it (`gas_cost_name_v1` returns
+  `None`). No secondary key index is maintained or shipped in v1: an index
+  would add writes on every `STORAGE_WRITE`, unbounded index read cost, and a
+  flat per-call base price cannot cover multi-key NEAR reads (an earlier draft
+  priced a 1,400-entry scan at ~12 cycles/key).
+- Abstract semantics (kept for ABI documentation/future hosts, not exercised
+  on NEAR): return matching entries in strictly byte-lexicographic key order
+  as `u32 entry_count` followed by `u32 key_len, u32 value_len, key, value`
+  records; all-or-nothing against `out_len` (501 and nothing written on
+  overflow); prefix cap 1024 bytes, output cap 64 KiB; any host implementing it
+  must also strip the mandatory 33-byte `0x01 || program_id ||` prefix
+  (`abi-and-lifecycle.md` §9, §7 below). A future implementation requires a
+  new priced schedule (`gas-v2`) and a bounded scan strategy.
 
 ### 4.6 ID 6 — `EMIT_LOG` (arity 4, cost `emit_log`)
 
 - Args: `a0 = topics_ptr`, `a1 = topics_len`, `a2 = data_ptr`, `a3 = data_len`.
-- `topics` is a byte blob with this fixed layout (little-endian):
+- `topics` is a byte blob with this fixed layout (little-endian), or empty:
 
   ```text
   u32 topic_count
   repeated topic_count times: u32 len, topic[len] bytes
   ```
 
-  A blob whose header/lengths do not exactly consume `topics_len` is malformed
-  → `501`. `data` is opaque bytes.
-- Semantics: append one ordered log event `(topics: Vec<Vec<u8>>, data: bytes)`
-  to the host's observable log output for this call. Logs are observable
-  output of the run (included in the conformance state hash, `ashen:
-  crates/vm-conformance/src/corpus.rs` analogue); on trap/out-of-gas the host
-  discards them (NEAR reverts).
+  **`topics_len == 0` is valid and denotes zero topics** (so MIR
+  `report(ptr, len)` lowers to `EMIT_LOG(0, 0, ptr, len)` with no synthetic
+  static). A nonempty blob whose header/lengths do not exactly consume
+  `topics_len` is malformed → `501`. `data` is opaque bytes; `data_len <=
+  64 KiB` and the checked sum `topics_len + data_len` must fit
+  `ResourceLimits::max_log_bytes_per_call` (64 KiB default) and the per-call
+  cumulative log budget.
+- Semantics: append one ordered log event `(topics, data)` to the host's
+  observable log output for this call. Logs are observable output of the run
+  (included in the conformance state hash). **Buffering/atomicity:** NEAR keeps
+  `log_utf8` output emitted before a trap in `ExecutionOutcome.logs`, so the
+  NEAR adapter buffers encoded events in wasm memory (subject to
+  `CumulativeLogBudget`) and calls `log_utf8` only immediately before a
+  successful `value_return`; on trap/abort/out-of-gas buffered events are
+  discarded and no `log_utf8` call is made. NEAR has no `log_binary`; arbitrary
+  bytes are encoded into a canonical UTF-8-safe framing (e.g. `0x` hex) before
+  `log_utf8`, so invalid UTF-8 can never trigger an uncatchable host `BadUtf8`
+  trap.
 - Result: `0`.
-- Errors: `501` bad pointer/length, malformed topics blob, or
-  `topics_len + data_len > ResourceLimits::max_log_bytes_per_call` (default
-  64 KiB, `vm_spec::limits::MAX_LOG_BYTES_PER_CALL_V1`); `502`/`600` host log
-  failure.
-- Gas: the compiled schedule uses separate topic/data pricing columns:
-  `per_32b_input = 20` for topic bytes and `per_32b_output = 4` for declared
-  `data_len` (a pricing label, not an output buffer). The exact topic-byte
-  mapping remains unresolved: the blob above is length-prefixed, whereas
-  gas-v1 assumes 32-byte topics (`topics * 20`). Do not implement a handler
-  until the canonical topic representation and charge mapping agree.
+- Errors: `501` bad pointer/length, malformed nonempty topics blob, empty-key
+  caps, or checked `topics_len + data_len` over the per-event/per-call cap
+  (default 64 KiB, `MAX_LOG_BYTES_PER_CALL_V1`); `502`/`600` host log failure.
+- Gas: after validating the blob in step 2, the handler passes
+  `input_bytes = topics_len` (the declared length-prefixed blob byte length,
+  including its `u32` count and per-topic length prefixes; zero/empty blob
+  charges 0 input words) and `output_bytes = data_len`. `emit_log` therefore
+  charges `words32(topics_len) * 800 + words32(data_len) * 160` linearly in
+  declared blob and data bytes — no 32-byte-topic count conversion — matching
+  `gas-v1` and avoiding undercharging headers. `per_32b_output` prices the
+  declared `data_len` (a pricing label, not an output buffer). The budget is
+  checked in step 2 and committed only after the step-3 charge succeeds.
+
+### 4.7 ID 7 — `STORAGE_REMOVE` (arity 2, cost `storage_remove`)
+
+- Args: `a0 = key_ptr`, `a1 = key_len`.
+- Semantics: delete `key` from guest storage; absent key is a no-op. Result
+  `0`. `key_len` is `1..=1024` (empty key rejected 501). Prevents unbounded
+  key accumulation (each trie key locks storage stake; empty values still occupy
+  ~40 bytes), avoiding post-execution `LackBalanceForState` lockups. A present
+  key removal drops it from the warm set (absent removal is a no-op and does not
+  add it). Writes and removals are visible to later calls in the same run and
+  revert atomically on trap. **Read-only mode:** `ReadOnlyMode` (503) before
+  any charge/effect.
+- Errors: `501` bad pointer/length, empty/oversized key, or cumulative I/O cap;
+  `503` in view mode; `601` host storage failure.
+- Gas: `input_bytes = key_len` (per-32B input rate), `output_bytes = 0`;
+  `storage_remove` base covers trie work and the key cap bounds host work.
 
 ## 5. Deliberately absent from v1
 
@@ -294,43 +430,117 @@ scanning or production NEAR logging adapters are already implemented.
 - **No precompiles** (`keccak256`, `sha2_256`, `blake3`, `verify_sig`, ...):
   ashen has them; v1 does not (`docs/design/ashen-alignment.md` §4). They
   enlarge the TCB/gas surface and are post-v1.
-- **No input syscall** (see §1): arguments come from the single wasm entry
-  selector + argument bytes marshalled before the run.
-- **No randomness / clock / `block_hash` / `balance_of` / `gas_limit` /
-  `create` / access-list / prefetch syscalls.** Metadata a contract needs is in
-  `READ_CONTEXT`; anything nondeterministic (beacon, wall clock) is excluded
-  from v1 rather than exposed as a syscall that could diverge between replayers
-  (`docs/design/ashen-alignment.md` §4).
-- **No `storage_remove` in v1**: `STORAGE_WRITE` with `val_len == 0`
-  stores an empty value; it does not delete.
+- **No input syscall** (see §1): arguments are raw bytes copied into a guest
+  Heap slice; the entry point receives `(input_ptr, input_len)` and decodes
+  them in verified MIR (no host-side typed marshaler). Variable-length output
+  is returned via the packed `(out_ptr, out_len)` entry-return descriptor.
+- **No `STORAGE_SCAN_RANGE` in v1 NEAR** (§4.5): ID 5 is unsupported and
+  returns 603; no secondary key index is maintained or required.
+- **No `block_hash` / wall-clock / `balance_of` / `gas_limit` / `create` /
+  access-list / prefetch syscalls.** Metadata a contract needs is in the masked
+  `READ_CONTEXT` (including `block_index`, `block_timestamp`, `epoch_height`,
+  `random_seed`, `current_account_id`, `storage_usage`, `account_balance`).
+  nearcore 2.14.0 has no `block_hash` import. Wall clock and other host state
+  are excluded.
+- **No value-transfer / payout syscall** (`transfer`, `promise`). Native value
+  enters as `attached_deposit` via `READ_CONTEXT`, but value cannot leave
+  through the VM: v1 programs are accounting/settlement ledgers. A bounded
+  post-commit effect outbox consumed by the host wrapper is post-v1 (Q11), and
+  NEAR's asynchronous transfer receipt/refund caveat applies there.
 - **No async/continuations**: `ecall` is synchronous; the handler must not
   reenter the interpreter or call back into another contract.
 
 ## 6. Determinism notes
 
 - **Warm/cold** is decided by the handler from **access history within the
-  current interpreter call**: the warm set starts empty; any syscall that
-  touches a key (read, write, or a matching entry in a prefix scan) warms it;
-  the first touch is cold. The set is not derived from wall-clock, memory
-  addresses, or any nondeterministic input. The VM itself does not store the
-  warm set.
+  current interpreter call**: the warm set starts empty. A key with a present
+  value touched by `STORAGE_READ` or `STORAGE_WRITE` becomes warm (if a future
+  scan is implemented, its returned present entries also warm); the first touch
+  is cold. **Absent reads never insert** into the warm set, so repeated absent
+  reads stay cold and cannot flood the host warm set with 1 KiB keys;
+  `STORAGE_REMOVE` drops the key. The set is bounded by the cumulative
+  storage-I/O cap. It is not derived from wall-clock, memory addresses, or any
+  nondeterministic input. The VM itself does not store the warm set.
   - Open adapter question: NEAR's runtime meters its own storage operations and
     may keep storage caches across calls. The NEAR adapter must choose
     warm/cold from its own per-call trace (matching this definition) rather
     than from NEAR internal cache state if those differ, so that VM gas is a
-    function of the call's own syscall trace only. Verify NEAR's exact storage
-    gas model (cold/warm distinction and whether `storage_get_range` /
-    repeated reads are metered differently) against nearcore / near-sdk docs
-    for the pinned protocol version.
-- **Byte ordering** is NEAR's lexicographic key order for scans.
+    function of the call's own syscall trace only. Protocol 88 has whole-key
+    `storage_read` (no `storage_get_range`); re-check the pinned nearcore's
+    exact per-operation gas model before Phase 0 pinning.
+- **Byte ordering** is NEAR's lexicographic key order (relevant only if a
+  future scan host is enabled).
 - **No floats** anywhere in the ABI (no NaN/rounding questions); all counts and
-  results are integers zero-extended to 64 bits.
-- **Host trace**: the observable event sequence (ordered syscall requests +
-  results, logs, storage writes, return bytes) is what the Phase 2 theorem
-  quantifies over (`docs/design/trust-model.md` §4.1); syscall arguments and
-  output bytes are the trace events.
-- **No `u128` return values**: `attached_deposit` is carried as 16 Borsh bytes
-  inside `READ_CONTEXT`, not as a slot.
+  results are integers zero-extended to 64 bits. `STORAGE_READ` returns its
+  packed found/actual-length descriptor (§4.3).
+- **Host trace**: the observable event sequence `(id, args, host_reply)` —
+  ordered syscall requests + results, guest-slice writes, logs, storage
+  writes/removals, return bytes — is what Phase 2 `IsRunByVm` quantifies over
+  (`docs/design/trust-model.md` §4.1); the same events appear on the MIR side so
+  refinement is not vacuous. `GAS_LEFT` is a non-deterministic `u64` oracle in
+  the MIR trace; VM runs are deterministic for a fixed budget but proofs must
+  hold for any oracle value.
+- **Read-only mode**: the `view` entry derives its budget from a pinned view
+  ceiling (not `env::prepaid_gas()`, which panics `ProhibitedInView`), rejects
+  `STORAGE_WRITE`/`STORAGE_REMOVE` with `ReadOnlyMode` (503), and restricts
+  `READ_CONTEXT` to `READ_CONTEXT_FIELDS_VIEW_ALLOWED_V1` (no predecessor,
+  signer, or attached_deposit — all call-only).
+- **Guest logical-page overlay**: syscall input/output helpers mark only actual
+  read/written pages (inputs warm over declared in_len; outputs warm+dirty over
+  `[out_ptr, out_ptr + actual_written)`; zero bytes written marks nothing)
+  after the gas
+  charge succeeds; parity with `gas-v1` §3.2.
+- **Mandatory key namespace**: every NEAR `STORAGE_*` call addresses
+  `0x01 || program_id || guest_key` (33-byte prefix); controls live under
+  `0x00 || program_id || key`. Guest bytes can never name `.rvm` containers,
+  manifests, config keys, or another program's namespace (`abi-and-lifecycle.md`
+  §9).
+- **No `u128` return values**: `attached_deposit`/`account_balance` are carried
+  as 16 little-endian bytes inside `READ_CONTEXT`, not as slots.
+
+### 6.1 Ghost-storage model (for AnTT proofs)
+
+For proofs about contracts that use storage, model host storage during a call as
+a ghost functional map `Store : Bytes → Option<Bytes>` (`None` = absent; an
+empty value is `Some(empty)`, distinct from deletion; `STORAGE_REMOVE(k)` sets
+`None`). The initial map is the program's namespaced `0x01 || program_id || key`
+view (`abi-and-lifecycle.md` §9); the call trace (`verification-plan.md` T5)
+records every request/reply in order. What the syscall layer guarantees:
+
+- `STORAGE_WRITE(k, v)` sets `Store(k) = Some(v)`; `STORAGE_REMOVE(k)` sets
+  `Store(k) = None`; a later `STORAGE_READ(k)` in the same call observes exactly
+  the current value and returns its descriptor (absent → 0; present of length
+  `n` → bit 63 set, low 32 bits `n`, writing `n` bytes only if `n <= out_len`).
+- `STORAGE_SCAN_RANGE(prefix)` is not offered on NEAR in v1 (always 603); the
+  abstract ghost guarantee (matching entries in byte-lexicographic order,
+  all-or-nothing against `out_len`) is retained only for ABI/future hosts.
+- `warm` is the ghost set of keys with a present value touched in this call
+  (starts empty; writes and present reads warm, absent reads never insert, a
+  removal drops the key); warmness feeds pricing only, never the value reply.
+- A failed charge or a static `501` leaves `Store` unchanged and flips no page
+  bits; `400` precedes dynamic `501` because dynamic result length is checked
+  after the step-3 charge. On trap/out-of-gas NEAR reverts all writes atomically
+  (an assumption about NEAR in the TCB, not proved by the VM).
+
+Obligations the VM does **not** discharge, which the contract proof must supply:
+
+- **Key-encoding injectivity.** Storage keys are opaque bytes; the VM never
+  checks that `balance_key(alice) ≠ balance_key(bob)` or that no user key
+  aliases a system/`total` slot. A typed wrapper's serialization lemma must
+  prove injectivity and disjointness for every reachable key. Without it,
+  invariants like `total ≡ Σ balances` can be broken without any VM fault.
+- **Cross-call invariants.** The ghost map is per-call; `total ≡ Σ balances`
+  across transactions is proved by induction over entry points and the initial
+  state, not by the VM.
+- **O(1) per-account vs full-state snapshot.** Lazy per-account storage uses the
+  map directly; an eager "load all at entry, write all at exit" design relies on
+  a bound over the participant set (gas/heap griefing from dust accounts is a
+  liveness issue, not a soundness one).
+
+The task-level proof quantifies over all initial maps satisfying the entry
+point's inductive invariant (`total ≡ Σ balances`, etc.). Task-level
+definitions live in `docs/design/verification-plan.md` T5; byte-level semantics
+stay here.
 
 ## 7. NEAR host-adapter mapping
 
@@ -339,56 +549,51 @@ The ABI is host-agnostic; the NEAR adapter is a thin shim behind
 be verified against the near-sdk docs/source for the pinned protocol**
 (`docs/research/near-constraints.md`, 88 / nearcore 2.14.0).
 
-| VM syscall | NEAR host surface (verify names) | Adapter notes |
+| VM syscall | NEAR host surface (nearcore 2.14.0 / protocol 88) | Adapter notes |
 |---|---|---|
-| `GAS_LEFT` (1) | interpreter's `vm_gas::GasMeter::remaining()` | VM gas, not NEAR gas. Observed `env::used_gas()` / `gas_burnt` are diagnostics only, never inputs to VM budget derivation (§3; abi-and-lifecycle §7.4). |
-| `READ_CONTEXT` (2) | `env::predecessor_account_id()`, `env::signer_account_id()`, `env::attached_deposit()`, `env::block_height()`, `env::block_timestamp()` | Encode with `ReadContextV1::encode_borsh`. `current_account_id`, `block_hash` are not in `ReadContextV1` v1. Account ids must pass `AccountIdV1` validation (else `600`). |
-| `STORAGE_READ` (3) | `env::storage_read(key)` (returns `Option<Vec<u8>>`), optionally `env::storage_has_key(key)` | Absent → result 0. Adapter's warm set decides `storage_read_warm`/`storage_read_cold`. Near-sdk's `storage_read` returns the whole value; `storage_get_range` (if present in the pinned near-sdk) can bound reads to `out_len` — verify its existence, argument order and bounds. |
-| `STORAGE_WRITE` (4) | `env::storage_write(key, value)` | Empty value remains a value; no `storage_remove` mapping in v1 (CONVENTIONS §15). |
-| `STORAGE_SCAN_RANGE` (5) | **No native prefix-scan host function.** | Adapter strategy required; see below. If not configured → `603`. |
-| `EMIT_LOG` (6) | `env::log_str(&str)` / `env::log_utf8` / `log_binary` (verify which exist on the pinned near-sdk) | Emit the canonical encoding of `(topics_blob, data)` as one byte string. NEAR's `log_utf8` requires valid UTF-8; define a deterministic fallback encoding (e.g. hex/base64 framing) in the adapter so arbitrary bytes log identically on every replay. Enforce `max_log_bytes_per_call`. |
+| `GAS_LEFT` (1) | interpreter's `vm_gas::GasMeter::remaining()` | VM gas, not NEAR gas. Observed `env::used_gas()` / `gas_burnt` are diagnostics only, never inputs to VM budget derivation (§3; abi-and-lifecycle §7.4). In MIR refinement this is a non-deterministic oracle (§6). |
+| `READ_CONTEXT` (2) | field-mask selected: `env::current_account_id()`, `env::predecessor_account_id()`, `env::signer_account_id()`, `env::attached_deposit()`, `env::block_height()`, `env::block_timestamp()`, `env::block_index()`, `env::epoch_height()`, `env::random_seed()`, `env::storage_usage()`, `env::account_balance()` | Encode only selected fields (`encode_selected(mask)`); call only selected imports. `predecessor_account_id`/`signer_account_id`/`attached_deposit` are call-only: in view mode reject those mask bits (600), never call them. `prepaid_gas`/`used_gas` are never queried (also ProhibitedInView). No `block_hash` import exists in nearcore 2.14.0. Account ids are host-authenticated: live adapter enforces length 1..=64 bytes (`AccountIdV1::from_host_bytes`), not the legacy regex. |
+| `STORAGE_READ` (3) | `env::storage_read(0x01 || program_id || guest_key)` (whole value; protocol 88 has no `storage_get_range`) | Mandatory 33-byte guest prefix; absent → result descriptor 0; present descriptor (found,len) with no *501* on undersize. Adapter's warm set decides warm/cold; absent reads never insert warm. Charge `key_len` input + declared `out_len` + worst-case `max_storage_value_bytes` output; cap key/out/IO. |
+| `STORAGE_WRITE` (4) | `env::storage_write(0x01 || program_id || guest_key, value)` | Mandatory prefix; empty value remains an empty value (not delete); empty key rejected. NEAR evicts/copies the prior value and charges `storage_write_evicted_byte * old_len` + trie touches; VM charge covers `key_len + val_len + worst-case evicted bound`. Reject in view mode (503). Cap key/value/IO. |
+| `STORAGE_REMOVE` (7) | `env::storage_remove(0x01 || program_id || guest_key)` | Mandatory prefix; deletes key (absent no-op), drops warm-set entry. Prevents storage-stake key bloat and post-execution `LackBalanceForState`. Charge `key_len` input; reject in view mode (503). |
+| `STORAGE_SCAN_RANGE` (5) | **Deferred in v1 NEAR.** | No native prefix scan and no production index shipped: adapter returns `UnsupportedHostOperation` (603) before charge with no `gas-v1` entry. A future host must strip the 33-byte `0x01 || program_id ||` prefix and be priced under `gas-v2`. |
+| `EMIT_LOG` (6) | `env::log_utf8(&str)` (UTF-8 checked; `log_binary` unavailable) | Buffer canonical `(topics_blob, data)` events in wasm memory under `CumulativeLogBudget`, flush via `log_utf8` only immediately before a successful return (NEAR keeps pre-trap logs otherwise). Frame arbitrary bytes as canonical ASCII/hex so invalid UTF-8 never triggers an uncatchable `BadUtf8` host panic. Enforce `max_log_bytes_per_call`; empty topics valid. |
 
-### Prefix scan on NEAR — open adapter decision
+### Prefix scan on NEAR — deferred in v1
 
 NEAR's storage API is a key-value map with `storage_read`/`storage_write`/
 `storage_remove`/`storage_has_key`; it exposes **no key iteration / prefix
-scan** host function. Two adapter approaches are on the table and neither is
-committed in v1:
-
-1. **Prefix registry / ordered index in contract storage.** The adapter keeps
-   a secondary index of keys (e.g. one append-only, sorted, length-prefixed key
-   list or sharded buckets) maintained by `STORAGE_WRITE` under a
-   reserved key namespace not visible to the guest. A scan reads the index
-   (bounded chunks via `storage_get_range` if available, else whole-value
-   `storage_read` with size caps) and filters by prefix, then reads matching
-   values. Costs: extra writes on every `STORAGE_WRITE`, index read cost on
-   every scan, and a reserved-namespace convention that must be documented and
-   versioned.
-2. **Bounded key iteration via range reads.** If the pinned near-sdk exposes
-   `storage_get_range(key, start, len)` (a byte-range read of one value's
-   contents — **verify this exists and its exact signature/limits**), a sorted
-   key index stored as one value can be walked in bounded chunks without
-   reading it whole. Without such a host function the index must be read
-   whole, capped by the adapter's size/gas budget.
-
-**Open questions / to verify against near-sdk docs:**
-- Does the pinned NEAR/near-sdk version expose `storage_get_range` at all,
-  and with what `start`/`len` bounds and gas metering?
-- Which index encoding (sorted key list vs shard buckets) fits the 128 MiB
-  memory / storage-size and gas budget; how is index maintenance charged —
-  `STORAGE_WRITE`'s schedule entry must cover it or the VM gas undercharges.
-- Default for an adapter without a scan strategy: return
-  `UnsupportedHostOperation` (603), which is legal for a host that does not
-  implement the syscall. Whether v1 production supports prefix scan at all is
-  an adapter/product decision.
+scan** host function and protocol 88 has no `storage_get_range`. Maintaining a
+secondary ordered index would add writes on every `STORAGE_WRITE`, unbounded
+index-read cost, and cannot be priced honestly under a flat per-call base
+cost (a 1,400-key scan would otherwise bypass ~1,400 cold read charges). The
+v1 production adapter therefore **does not implement `STORAGE_SCAN_RANGE`**:
+it returns `UnsupportedHostOperation` (603) before any charge or host effect.
+The ABI ID stays assigned so a future `gas-v2` schedule can price a bounded
+scan without breaking deployed IDs.
 
 ## 8. Open questions
 
-- `STORAGE_WRITE` per-32B input: value length only (current, per
-  `CONVENTIONS.md` §7) vs `key_len + val_len`.
-- Prefix-scan adapter strategy and whether scan is supported in v1 production.
+- `STORAGE_WRITE` per-32B input is settled: `key_len + val_len + worst-case
+  evicted value bound`; `STORAGE_READ` input is `key_len` and output is
+  `out_len + worst-case value bound` (NEAR evicted-value gas and whole-key
+  reads; §3). No key-length pricing change remains open.
+- Prefix-scan is settled for v1: deferred on NEAR, always 603, no index, no
+  `gas-v1` entry (§4.5, §7).
 - Storage warmth is settled: the adapter set starts empty every call (§6),
-  independent of NEAR caches; it must not persist between calls.
-- Whether `EMIT_LOG`'s nested topic list is needed by any MIR `report` lowering
-  or whether a single data blob would suffice (the blob encoding is already
-  extensible via `topic_count`).
+  independent of NEAR caches; absent reads never insert, and it must not persist
+  between calls.
+- `EMIT_LOG` topics are settled for v1: nested topic blob preserves the MIR
+  `report` lowering channel; `topics_len == 0` means zero topics and gas uses
+  declared `topics_len` blob bytes (§4.6).
+- NEAR adapter view-mode ceiling numeric value and UTF-8-safe log framing bytes
+  must be pinned in Phase 0 (not consensus-affecting until deployed).
+- `READ_CONTEXT` field mask is settled (arity 3, `READ_CONTEXT_FIELD_*`);
+  view-allowed mask excludes the call-only predecessor, signer and
+  attached_deposit bits; `signer_account_id` names the transaction signer, not
+  the immediate predecessor.
+- The v1 MIR bridge is the closed host-ABI `Intrinsic::SystemCall` allowlist
+  (`mir-subset-v1.md` §6.9): `report` and the `rattle_*` names lower to
+  `SYSCALL` IDs 1..=7. Adding names beyond that allowlist is a
+  subset/versioning question (`mir-subset-v1.md` §15); other target
+  system-call intrinsics remain rejected.
