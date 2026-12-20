@@ -204,7 +204,7 @@ total = syscall_dispatch_base()                    // 30
   the call and commits no warm-set transition. `STORAGE_SCAN_RANGE` always
   returns 603 in v1 and warms nothing.
 - If the charge fails, the host function is not called (`OutOfGas`). A
-  non-zero host status traps with its `5xx`/`6xx` `ErrorCode`
+  non-zero host status traps with its `4xx`/`5xx`/`6xx` `ErrorCode`
   (`docs/design/bytecode-v1.md` §6.7).
 
 ### 3.3 Memory touch pricing (4 KiB logical-page overlay)

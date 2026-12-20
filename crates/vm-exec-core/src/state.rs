@@ -30,7 +30,7 @@ pub enum VmError {
     Memory(ErrorCode),
     /// Gas fault (`4xx`), e.g. `OutOfGas` 400.
     Gas(ErrorCode),
-    /// Syscall/host fault (`5xx`/`6xx`), e.g. `IllegalSyscall` 500.
+    /// Syscall/host fault (`4xx`/`5xx`/`6xx`), e.g. `IllegalSyscall` 500 or gas 400.
     Syscall(ErrorCode),
     /// Decode/validation-level fault (`1xx`), e.g. `BadOpcode` 107,
     /// `BadCode` 116.

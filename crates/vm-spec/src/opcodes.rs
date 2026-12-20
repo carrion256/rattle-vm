@@ -526,7 +526,7 @@ pub enum Opcode {
     // ---- 0x08xx: host / syscall ---------------------------------------------
     /// `SYSCALL` — encode: `syscall_id: u16` (valid IDs 1..=7). Stack: pops
     /// `arity(id)` argument slots, pushes 1 result slot on success; non-zero
-    /// host status traps with the `5xx`/`6xx` code.
+    /// host status traps with the `4xx`/`5xx`/`6xx` code.
     Syscall = 0x0800,
 }
 

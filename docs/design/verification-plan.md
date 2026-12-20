@@ -139,7 +139,7 @@ pub record VmState : Type 0 where
 pub data VmOutcome : Type 0 where
   returned   : (bytes : List ℕ) → VmOutcome
   aborted    : (kind : AbortKind) → VmOutcome
-  trapped    : (code : ErrorCode) → VmOutcome   -- 2xx/3xx/5xx/6xx
+  trapped    : (code : ErrorCode) → VmOutcome   -- 2xx/3xx/4xx/5xx/6xx
   out_of_gas : VmOutcome                        -- ErrorCode 400
 
 -- One instruction. Deterministic: for every running state exactly one successor.
@@ -332,7 +332,7 @@ pub record IsRunByVm (config : VmConfig) (program : Program) (main : FunctionId)
         ∨ (VmEndsVanillaAbort vmRun has_mir_abort)
         ∨ (VmEndsFaultUnreachableForProvedSafe vmRun)
         ∨ (VmEndsHostFailure vmRun host)
-        ∨ (VmEndsHostLimitTrap vmRun host)  -- 501/5xx/6xx host-imposed caps (e.g. log > 64 KiB)
+        ∨ (VmEndsHostLimitTrap vmRun host)  -- 4xx/5xx/6xx host-imposed caps (e.g. log > 64 KiB)
   -- T6 + T1 step progress: a completing MIR run inside the budget is not an escape
   pub progress :
       ∀ (input : Input) (host : HostTrace) (budget : Gas) (mirRun : MirRun) (vmRun : VmRun) →
@@ -442,9 +442,9 @@ those allowlisted calls; host-limit statuses a valid MIR slice can hit (e.g.
 (`VmEndsHostLimitTrap`), not MIR faults. Other target system-call names remain
 rejected and need an approved allowlist/ABI extension (trust-model §4.2).
 
-**Statement.** Give the six v1 syscalls (`vm_spec::syscalls::v1`: `GAS_LEFT` 1,
-`READ_CONTEXT` 2, `STORAGE_READ` 3, `STORAGE_WRITE` 4, `STORAGE_SCAN_RANGE` 5,
-`EMIT_LOG` 6) as rows of a Rattle-style `Platform` (`rattle:
+**Statement.** Give the seven v1 syscalls (`vm_spec::syscalls::v1`: `GAS_LEFT` 1,
+`READ_CONTEXT` 2, `STORAGE_READ` 3, `STORAGE_WRITE` 4, `STORAGE_SCAN_RANGE` 5
+(deferred 603 on NEAR), `EMIT_LOG` 6, `STORAGE_REMOVE` 7) as rows of a Rattle-style `Platform` (`rattle:
 logic/semantics/denotation/src/Platform.antt`; "How a platform describes its
 system calls"; `SystemRequest` = name + arguments + sent buffers; `Exchange` =
 request + received bytes in filled buffers + result; `Event` = requested/replied;
