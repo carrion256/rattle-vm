@@ -33,7 +33,7 @@ relate this lifecycle to Rattle's MIR semantics are in
       │  rattle build / verify       [trusted frontend, rattle: docs/THREAT_MODEL.md]
       │  verdict: proved | unproved  (rattle_commit = 3237c149)
       ▼
-  MIR bodies  (rattle bodies; packed MIR, mir_encoding = 1)
+  MIR file  (rattle verdict --mir MirFile primary; rattle bodies fallback; packed MIR, mir_encoding = 1)
       │  rattle-mir-lower            [subset gate, then lowering; CONVENTIONS §5]
       ▼
   program.rvm + manifest.json      [bytecode-v1 container; CONVENTIONS §10]
@@ -88,8 +88,8 @@ length or an optional embedded `MANIFEST` (§6; bytecode-v1 §3.9 hash invarianc
 | # | Stage | Producer | Input | Output | Failure is reported as |
 |---|---|---|---|---|---|
 | 1 | Rattle verify | pinned `rattle build` / AnTT with target-table patch `BuildTarget::RattleVmV1` (`rattle: docs/THREAT_MODEL.md`; architecture §3 Step 1) | Rattle source + proofs | 32-bit-layout MIR verdict; `rattle_commit` + target patch digest | not this project's error; recorded in the manifest as `proof_status` (at most `VerifiedSource`); stock `X64Linux` MIR rejected by lowerer |
-| 2 | MIR extraction | `rattle bodies ROOT` (`rattle: compiler/cli/src/arguments.rt`) | verified crate | packed MIR bodies | parse error in `rattle-mir-lower` |
-| 3 | Subset gate + lower | `rattle-mir-lower` | MIR bodies | `program.rvm` (with mandatory `EXPORTS`), manifest (CONVENTIONS §10) | gate rejects a construct by name (`docs/design/mir-subset-v1.md`) |
+| 2 | MIR extraction | `rattle verdict --mir` (primary, specialized `MirFile`; `rattle bodies ROOT` only as non-generic fallback; `rattle: compiler/cli/rattle/src/proved.rt`, `compiler/cli/src/arguments.rt`) | verified crate | packed MIR (`MirFile` primary; `bodies` fallback) | parse error in `rattle-mir-lower` |
+| 3 | Subset gate + lower | `rattle-mir-lower` | packed MIR (`MirFile` primary; `bodies` fallback) | `program.rvm` (with mandatory `EXPORTS`), manifest (CONVENTIONS §10) | gate rejects a construct by name (`docs/design/mir-subset-v1.md`) |
 | 4 | Validation | `vm-validate` | `.rvm`, manifest | `Valid` or the first `ErrorCode` 1xx (bytecode-v1 §12) | `1xx` codes, e.g. `107 BadOpcode`, `108 SubsetViolation`, `110 BadFunctionTable` (EXPORTS), `112 BadBranchTarget` |
 | 5 | Install (state/global mode) | `__vm_install` on the interpreter contract | `InstallRequestV1` (§3.2) | control keys `0x00 || hash32 || ...` in contract/account state | `RVM-HOST-ERR 705` or the canonical validator's `1xx` |
 | 5' | Install (data-section mode) | build tooling | `.rvm` + manifest | interpreter wasm with the bytes embedded | build failure |

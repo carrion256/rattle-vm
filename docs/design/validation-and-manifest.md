@@ -18,7 +18,7 @@ the manifest is verified relative to on-chain install, canonical encoding, the
 
 ```
 Rattle source + AnTT proofs        (trusted frontend, unproven; proofs are about MIR)
-        │  rattle bodies
+        │  rattle verdict --mir (primary; rattle bodies fallback)
         ▼
 MIR  ──► Layer 1: MIR subset gate (rattle-mir-lower, docs/design/mir-subset-v1.md)
         │            reject anything outside CONVENTIONS §5 with a named error
@@ -472,9 +472,6 @@ takes limits as a parameter so a host adapter can tighten them; the default
   acceptance of out-of-subset bytecode) is planned in `vm-conformance`/
   tooling per `docs/roadmap.md` Phase 1; the unit tests here cover hand-built
   valid and malformed cases.
-- `docs/design/mir-subset-v1.md` (layer 1 keep/reject table) is authored in
-  Phase 1; this document references it as the layer 1 authority per
-  `CONVENTIONS.md` §5.
 
 ---
 

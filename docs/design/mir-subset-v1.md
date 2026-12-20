@@ -629,10 +629,11 @@ The gate requires:
 
 **Driver wiring.** `quick-specialize` lives in
 `rattle: compiler/backend/passes/quick-specialize/`, not in the frontend
-`rattle bodies` dump path. The lowering driver must invoke it explicitly under
-`BuildTarget::RattleVmV1` (32-bit layout) and write the specialized `.rtb`
-bodies for `rattle-mir-lower`; fuel-exhausted generic functions may remain
-shared and are rejected by the gate above rather than silently lowered.
+`rattle bodies` dump path. The primary lowering driver runs `rattle verdict
+--mir` under `BuildTarget::RattleVmV1` (32-bit layout) and passes the
+specialized `MirFile` to `rattle-mir-lower`; `rattle bodies` is only a fallback
+for non-generic programs. Fuel-exhausted generic functions may remain shared and
+are rejected by the gate above rather than silently lowered.
 
 **To verify against the pinned Rattle commit (Q6).** The "proved specializer"
 claim is Rattle's README statement, not independently checked here. Confirm that

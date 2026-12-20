@@ -96,7 +96,7 @@ Still no theorem: the manifest must say `Unproven`.
   single source of truth is the opcode enum + `to_u16`): container sections,
   instruction encodings, stack/locals model, layouts, constant pool, `SUBSET`
   flags. Freeze `BYTECODE_VERSION_V1`; any later change is a new version.
-- **Subset gate + lowerer** in `rattle-mir-lower`: reads `rattle bodies` output;
+- **Subset gate + lowerer** in `rattle-mir-lower`: reads `rattle verdict --mir` `MirFile` (primary; `rattle bodies` fallback for non-generic programs);
   rejects every construct outside `CONVENTIONS.md` §5 with a named error;
   deterministic lowering for all kept statements (`Assign, Store, Cond, Switch,
   Block, Loop, Exit, Return, Label, Abort, WithStorage, Call(Function),

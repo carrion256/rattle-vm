@@ -172,6 +172,28 @@ the same change**. Unverified claims are a bug.
   and agent scratch files are covered by `.gitignore`; the swarm script copies
   `.env*` files only when Git reports each one ignored.
 
+### Covey task filing
+
+- **Never file repository tasks in the scratch todo store.** The `todo` tool
+  writes to the session scratch store (`/home/common/.pi/agent/covey-todos.db`),
+  not the profile Covey store, and those subtasks are invisible to workspace
+  entity checks. Do not use `todo add`/`todo set` (or any `todo` action) to
+  create or manage rattle-vm backlog, review, or roadmap tasks.
+- **File every rattle-vm task as a standalone Covey meta task in the profile
+  store, annotated `entity = "rattle-vm"`.** Use the session's configured
+  profile Covey store (e.g. `/var/lib/hermes/.hermes/profiles/lilith/covey.db`
+  in this workspace) through `covey_tasks({action:"create", title, prompt})` /
+  `covey meta submit`, then immediately
+  `covey_tasks({action:"annotate", handle, entity:"rattle-vm"})` /
+  `covey meta annotate --entity rattle-vm`. Put the actionable title in `title`
+  and the full report context/plan references in `prompt`. One finding per meta
+  task; do not bury findings as subtasks under a parent meta.
+- **Lifting legacy subtasks:** create and annotate the standalone meta task
+  first, then retire the source subtask; close an emptied parent meta. Verify
+  with `meta list --state open --exclude-tier pi-scratch` filtered to
+  `annotations.entity == "rattle-vm"`; the task must appear there, not in the
+  scratch todo store.
+
 ## 4. Crate map and where code belongs
 
 | Crate | Owns | Does not own |
@@ -185,7 +207,7 @@ the same change**. Unverified claims are a bug.
 | `vm-interp` | Reference interpreter library (future wrapper's core): `Interpreter`, entry points, loading into memory, step loop, `abi::HostCode`, host boundary via `vm_syscalls::SyscallHandler` (defined in `vm-syscalls`), `wasm32` build | NEAR-specific host functions, deploy-time validation |
 | `vm-validate` | Deploy-time structural validator + manifest checks + `canonical_hash_bytes`; off-chain tooling | Proving provenance from MIR, executing programs |
 | `vm-conformance` | Deterministic vectors, gas snapshot test, differential harness vs `rattle interpret` | Shipped artifact |
-| `rattle-mir-lower` | `rattle bodies` MIR decode, subset gate, layout/metadata, lowering to `.rvm` | Runtime execution, proving correctness (Phase 2) |
+| `rattle-mir-lower` | `rattle verdict --mir` `MirFile` (primary; `bodies` fallback for non-generic programs) decode, subset gate, layout/metadata, lowering to `.rvm` | Runtime execution, proving correctness (Phase 2) |
 
 Module docs (`//!`) state **what is trusted here** and link the relevant design
 doc. Keep them accurate when behavior changes.
@@ -344,3 +366,5 @@ cargo build -p vm-interp --target wasm32-unknown-unknown --release
       programs get "verified source, unverified runtime"; `Unproven` programs
       get "unverified source, unverified runtime"; never `VerifiedRuntime`
       until `IsRunByVm` + progress exist; `proof_status` not overstated.
+- [ ] Covey tasks (if any) were filed as standalone meta tasks in the profile
+      store annotated `entity = "rattle-vm"`; never as scratch `todo` items.

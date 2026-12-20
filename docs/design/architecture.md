@@ -35,9 +35,9 @@ Rattle source.
 
 ```
   Rattle source + AnTT proofs
-        │  rattle bodies (trusted frontend, unproven)
+        │  rattle verdict --mir (trusted frontend, unproven; bodies fallback)
         ▼
-  MIR  (rattle bodies: .rtb / packed bodies)
+  MIR  (MirFile primary; .rtb / packed bodies fallback)
         │  rattle-mir-lower   [subset gate + lowering]
         ▼
   .rvm bytecode  (v1 container, stack machine over MIR statements)
@@ -60,8 +60,9 @@ Three facts drive every decision below:
    Lowering x86-64 MIR onto `GuestAddr = u32` would invalidate usize/isize bounds,
    layout offsets, padding, enum niches and AnTT obligations already discharged
    under 64-bit layouts. The frontend therefore MUST run with a pinned target-table
-   patch registering `BuildTarget::RattleVmV1` (bits32) before `rattle bodies`/
-   proof checking; see §3 Step 1 and `docs/design/lowering.md`.
+   patch registering `BuildTarget::RattleVmV1` (bits32) before `rattle verdict
+   --mir`/proof checking (and the non-generic `bodies` fallback); see §3 Step 1
+   and `docs/design/lowering.md`.
 2. **NEAR runs WASM** (Wasmtime since protocol 84, gas by `finite-wasm`
    instrumentation; `docs/research/near-constraints.md`).
 3. **A MIR subset is small** — 17 statements (`rattle: compiler/mir/src/body.rt`)
@@ -105,7 +106,7 @@ rattle-mir-lower  (vm-spec, vm-types; std)
 | `vm-interp` | Reference interpreter library (basis for the future contract wrapper): entry points resolved from the mandatory `EXPORTS` table, program/bytecode loading into memory, the `step` loop, host-adapter trait, `wasm32` build. Depends on `vm-validate` and re-exports `validate_bytecode` for the one-time `__vm_install` path; the hot `step()` path does not re-validate. `no_std`. | The NEAR-specific host functions (those are a thin adapter behind the trait; see §5). |
 | `vm-validate` | Deploy-time checker for `.rvm` containers: header/ids, section bounds, mandatory `EXPORTS` table (selector ids, `func_idx`, view/deposit flags), declared metadata, opcode allowlist, subset flags, layout well-formedness, branch targets at instruction boundaries/stack heights, manifest decode/validation and `entry_points`-vs-`EXPORTS` mirror check. `#![no_std]`; shared with `vm-interp` so `__vm_install` runs the exact same parser/validator on-chain once per install (zero per-step cost). | Trusting the lowerer; running the program; treating the optional manifest as the runtime entry table. |
 | `vm-conformance` | Deterministic vectors, gas snapshot tests, differential harness against `rattle interpret --seed N`, JSON-vs-compiled gas-table equality test. | The shipped artifact; no runtime use. |
-| `rattle-mir-lower` | Reads `rattle bodies` MIR, applies the **subset gate** (same allowlist as `vm-validate`, enforced again here), lowers to `.rvm`. Determinism-affecting versioning lives in `vm-spec::TRANSLATOR_VERSION_V1`. | Any proof of correctness (theorems come in Phase 2); invoking Rattle at runtime (may shell out only in tools/tests). |
+| `rattle-mir-lower` | Reads Rattle `verdict --mir` `MirFile` (primary; `bodies` fallback for non-generic programs), applies the **subset gate** (same allowlist as `vm-validate`, enforced again here), lowers to `.rvm`. Determinism-affecting versioning lives in `vm-spec::TRANSLATOR_VERSION_V1`. | Any proof of correctness (theorems come in Phase 2); invoking Rattle at runtime (may shell out only in tools/tests). |
 
 Rules that hold across crates: `#![no_std]` + `#![forbid(unsafe_code)]` for every
 `vm-*` crate (tests excepted from panic/unwrap denies), little-endian everywhere,
@@ -117,9 +118,12 @@ no runtime JSON parsing, no external runtime dependencies (`CONVENTIONS.md` §12
 ## 3. Pipeline: Rattle source and proofs → deployed contract
 
 **Step 1 — Rattle frontend produces MIR (trusted, unproven).**
-`rattle bodies ROOT` checks a crate and writes its MIR
-(`rattle: compiler/cli/src/arguments.rt`, `rattle: compiler/backend/README.md`).
-Proofs are checked by AnTT and are **about MIR** (`rattle: docs/THREAT_MODEL.md`).
+`rattle verdict --mir` checks a crate, runs the proved specializer, and writes
+the specialized MIR it verified (`MirFile`, primary input); `rattle bodies ROOT`
+is a fallback only for non-generic programs
+(`rattle: compiler/cli/rattle/src/proved.rt`, `compiler/cli/src/arguments.rt`,
+`rattle: compiler/backend/README.md`). Proofs are checked by AnTT and are
+**about MIR** (`rattle: docs/THREAT_MODEL.md`).
 The pinned Rattle commit `3237c149` hard-codes `BuildTarget::X64Linux` in
 `compiler/resolve/src/collect/options.rt`; MIR and its discharged obligations
 therefore use 64-bit pointers, usize/isize bounds, padding, enum niches and page
@@ -134,18 +138,19 @@ via `rattle_commit` in the manifest (patch digest in the verification dossier).
 The frontend's source→MIR translation, the MIR semantics definitions, and the
 proof checker are in the trusted base; a bug there means we verify the wrong
 program (`docs/design/trust-model.md`). Inputs to the lowerer are the packed MIR
-bodies plus (for metadata only) the Rattle commit, target profile and program
-entry-point signature. The MIR encoding version is recorded in the manifest as
+(`MirFile` primary; `bodies` fallback) plus (for metadata only) the Rattle
+commit, target profile and program entry-point signature. The MIR encoding version is recorded in the manifest as
 `mir_encoding` and is bumped when the pack format changes.
 
 **Specialization status (verify, do not assume).** Rattle's proved specializer
 is a backend pipeline pass (`rattle: compiler/backend/passes/quick-specialize/`,
-`rattle: compiler/backend/README.md`); whether `rattle bodies ROOT` dumps
-frontend MIR *before* those passes is not verified at this commit. Until it is,
-lowering either invokes the backend specialization pipeline against the patched
-`BuildTarget::RattleVmV1` target, or the gate rejects generic/witness input
+`rattle: compiler/backend/README.md`). The primary `verdict --mir` path uses the
+specialized MIR after that pass; the `bodies` fallback dumps frontend MIR
+*before* specialization and is accepted only when no generic/witness constructs
+remain. Confirm the specializer is exhaustive and that AnTT's obligations cover
+the MIR it emits; otherwise the gate rejects generic/witness input
 unconditionally (`WithWitness`, `ReadConstant`, `GenericArg::{FromTable,
-TablePart}`); it never silently assumes specialization (`lowering.md`,
+TablePart}`) — it never silently assumes specialization (`lowering.md`,
 `docs/open-questions.md` Q6).
 
 **Step 2 — `rattle-mir-lower`: subset gate then lowering.**

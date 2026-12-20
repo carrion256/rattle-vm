@@ -90,7 +90,7 @@ Terms are alphabetical. Acronyms are spelled out on first use.
 *Defined in:* `docs/design/ashen-alignment.md` §2 ("Kani as the guarantee"); `docs/design/trust-model.md` §5; `docs/design/verification-plan.md` §6 (T4 option (c)).
 *See:* `docs/design/security-review.md` §C.8.
 
-**lowerer.** `rattle-mir-lower`: the std-side tool that reads `rattle bodies` MIR, applies the subset gate, and emits the `.rvm` container plus the manifest. Deterministic; its output is defined by `LoweredTo(P, B)`; it is trusted until T2's simulation theorem is proved. It is **not** the Rattle compiler and does not run on-chain (ships no code; may shell out only in tools/tests).
+**lowerer.** `rattle-mir-lower`: the std-side tool that reads Rattle `verdict --mir` `MirFile` (primary; `bodies` fallback only for non-generic programs), applies the subset gate, and emits the `.rvm` container plus the manifest. Deterministic; its output is defined by `LoweredTo(P, B)`; it is trusted until T2's simulation theorem is proved. It is **not** the Rattle compiler and does not run on-chain (ships no code; may shell out only in tools/tests).
 *Defined in:* `docs/design/architecture.md` §2–§3; `docs/design/CONVENTIONS.md` §5, §6; `docs/design/verification-plan.md` §4.
 *See:* "specializer"; "subset gate".
 

@@ -71,7 +71,7 @@ program:        treasury-escrow v0.3
 source hash:    <blake3 over the .rt/.antt files>
 rattle commit:  3237c149…             (pinned, per manifest)
 mir encoding:   1                      (per manifest)
-mir hash:       <hash of the .rtb bodies the lowerer consumed>
+mir hash:       <hash of the MirFile the lowerer consumed (bodies fallback for non-generic)>
 bytecode hash:  <blake3 of .rvm>      (per manifest)
 profile:        rattle-vm-v1  abi=1  gas=gas-v1  translator=1
 proof_status:   VerifiedSource
@@ -79,7 +79,7 @@ axiom profile:  syscalls-v1-pure  digest: <blake3 of sorted NAME.verdict.axioms>
 theorems:       main.ensures, withdraw.ensures, total(transfer), …
 assumptions:    (list: caller identity via read_context; storage keys unique;
                 oracle data outside the trusted boundary; gas limits)
-reproduce:      rattle build --verdict …  →   rattle bodies  →  rattle-mir-lower
+reproduce:      rattle build --verdict …  →   rattle verdict --mir  →  rattle-mir-lower
 tc:             vm-commit <hash>; NEAR protocol 88 / nearcore 2.14.0;
                 Wasmtime+Winch (NEAR-hosted)
 residual:       IsRunByVm refinement not yet proved (VM runtime is TCB);

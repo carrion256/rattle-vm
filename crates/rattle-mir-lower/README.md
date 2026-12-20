@@ -44,6 +44,8 @@ theorem exists.
   applies the closed §6.9 host-ABI name allowlist);
   `Layout.antt`, `Layout/{Scalars,Shapes,Rules}.antt` — layout rules.
 - `rattle: compiler/backend/passes/quick-specialize/README.md`,
-  `compiler/cli/rattle/src/bodies.rt`, `compiler/cli/src/exports.rt` — what
-  `rattle bodies` writes and what the specializer leaves.
+  `compiler/cli/rattle/src/proved.rt`, `compiler/cli/rattle/src/bodies.rt`,
+  `compiler/cli/src/exports.rt` — what `rattle verdict --mir` (`MirFile`,
+  primary) and the non-generic `rattle bodies` fallback write, and what the
+  specializer leaves.
 - `ashen: crates/vm-spec/src/lib.rs` — naming/style parity.

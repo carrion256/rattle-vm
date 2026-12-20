@@ -369,8 +369,9 @@ rattle-mir-lower (deps: vm-spec, vm-types; std)
 No floats, vectors, 128-bit ints, threads/atomics, witness tables/generics at
 runtime, dyn/function pointers, pointer provenance, cross-contract calls, promises,
 async, precompiles, AOT/JIT tiers, on-chain `rattle` compiler, JSON parsing at
-runtime, `rattle` CLI dependency (the lowerer reads `rattle bodies` output as an
-input file and can shell out only in tools/tests).
+runtime, `rattle` CLI dependency (the lowerer reads a Rattle `verdict --mir`
+`MirFile` — with `bodies` fallback only for non-generic programs — as an input
+file and can shell out only in tools/tests).
 
 ## 14. Addenda accepted at doc review (folded in from design docs)
 

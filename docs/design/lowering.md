@@ -26,12 +26,19 @@ makes the set of lowered programs small and explicit so that theorem has a
 finite target.
 
 `rattle-mir-lower` is a **std** crate; it reads files / in-memory bytes and
-never calls Rattle (CONVENTIONS §13: "the lowerer reads `rattle bodies` output
-as an input file and can shell out only in tools/tests").
+never calls Rattle (CONVENTIONS §13: "the lowerer reads a Rattle `verdict
+--mir` MirFile (primary) or a `bodies` export (fallback for non-generic
+programs) as an input file and can shell out only in tools/tests").
 
 ---
 
-## 2. Input: what `rattle bodies` actually emits
+## 2. Input: Rattle `verdict --mir` (primary) and `bodies` (fallback)
+
+**Decision (Q6).** The pipeline's primary input is the MIR file written by
+`rattle verdict --mir` (`MirFile`): the whole-program, already-specialized MIR
+that the verdict verified (format below). `rattle bodies` is a fallback **only**
+for programs with no generic/witness constructs (e.g. the Phase-0 spike); it is
+not the general pipeline input.
 
 `rattle bodies ROOT --crate-name NAME --output FILE` writes **one crate's
 checked MIR** as a *bodies export file* (`rattle:
@@ -106,10 +113,11 @@ contains those (the whole point of the subset gate).
 
 **Driver wiring.** `quick-specialize` lives under
 `rattle: compiler/backend/passes/quick-specialize/`, not in the frontend
-`rattle bodies` dump. The driver must invoke it explicitly under
-`BuildTarget::RattleVmV1` (32-bit layout) before writing `.rtb` bodies for
-`rattle-mir-lower`; fuel-exhausted or otherwise shared generic functions are
-rejected by the gate rather than lowered.
+`rattle bodies` dump. The primary driver path is `rattle verdict --mir` under
+`BuildTarget::RattleVmV1` (32-bit layout), which writes the specialized MIR it
+verified. The `bodies` fallback must not be used for generic/witness code;
+fuel-exhausted or otherwise shared generic functions are rejected by the gate
+rather than lowered.
 
 **Caveat to verify against the pinned Rattle checkout (Q6).** The claim that the
 specializer is *proved* and exhaustive comes from Rattle's backend README, not
@@ -122,8 +130,8 @@ an unproved specializer, that pass is in the TCB; if the specializer is
 incomplete, the gate rejects the leftover witness/generic constructs, so
 soundness fails closed while liveness of generic code depends on it.
 
-There is a second, better interface: a **verdict can write the MIR it
-verified**, which is the program after the proved specializer ran
+The primary interface is that a **verdict can write the MIR it verified**,
+which is the program after the proved specializer ran
 (`rattle: compiler/backend/README.md`: "A proved program is compiled whole, by
 its verdict"; `compiler/cli/rattle/src/proved.rt:87` `write_mir` called when
 `--mir` is passed to `verdict`, `compiler/cli/src/arguments.rt:66`
@@ -142,12 +150,13 @@ bytes as above, just at the whole-program, already-specialized MIR that the
 backend theorem covers. `write_mir` refuses a verdict with an `asm fn`
 (assembly not representable as MIR).
 
-**The lowerer should take the `--mir` verdict file as its primary input, and a
-`bodies` file only for programs with no generic/witness constructs** (e.g. the
-Phase-0 spike). Both use the same inner MIR packing; the outer container differs
-(`bodies`: `Bodies` + directory; `mir`: `MirFile` pair-of-tuples). The lowerer
-must implement the outer `encoding` decoder for both shapes (work item) and the
-inner `mir::Pack` decoder for `Function`/`Declaration`.
+**The lowerer takes the `--mir` verdict file (`MirFile`) as its primary input;
+a `bodies` file is accepted only as a fallback for programs with no
+generic/witness constructs** (e.g. the Phase-0 spike). Both use the same inner
+MIR packing; the outer container differs (`bodies`: `Bodies` + directory;
+`mir`: `MirFile` pair-of-tuples). The lowerer must implement the outer
+`encoding` decoder for both shapes (work item) and the inner `mir::Pack` decoder
+for `Function`/`Declaration`.
 
 ### 2.2 In-process route
 
@@ -202,8 +211,8 @@ hand-written mirror):
 
 | Stage | Input → Output | Real today? |
 |---|---|---|
-| S0 acquire | `rattle verdict --mir …` (specialized) or `rattle bodies` (non-generic) → file bytes | tooling |
-| S1 decode | outer `encoding` container → `Bodies`/`MirFile`; inner `mir::Pack` `Function`/`Declaration` → `MirProgram` | spec §2; `mir.rs` types exist |
+| S0 acquire | `rattle verdict --mir …` (`MirFile`, primary) or `rattle bodies` (non-generic fallback) → file bytes | tooling |
+| S1 decode | outer `encoding` container → `MirFile`/`Bodies`; inner `mir::Pack` `Function`/`Declaration` → `MirProgram` | spec §2; `mir.rs` types exist |
 | S2 prune & monomorphic check | `MirProgram` reachable, terms resolved | spec §3; prune tooling; contextual term checks in S3 |
 | S3 gate + limits | `validate_limits`, `gate_program` (incl. contextual generics resolution) | **real** (`src/check.rs`) |
 | S4 layout resolution | types → `TypeLayout` table, dependency order | spec §5; encoders real |
@@ -768,14 +777,15 @@ crate emits.)
 - CLI exit behaviour: tools surface `Display` of `LowerError` and exit non-zero
   (no partial `.rvm` written; write to a temp then rename).
 - Open items:
-  1. Outer `encoding` decoder for `Bodies` / `MirFile` and inner `mir::Pack`
-     `Function`/`Declaration` decoder (spec §2) — the main unimplemented piece;
+  1. Outer `encoding` decoder for `MirFile` (primary) / `Bodies` (fallback) and
+     inner `mir::Pack` `Function`/`Declaration` decoder (spec §2) — the main
+     unimplemented piece;
   2. layout re-implementation (§5) and the representability gate;
   3. host-ABI `SystemCall` emission (§7.2/§6.9): `report` uses `(0, 0)`
      zero topics (no synthetic static); `rattle_*` names map 1:1 to `SYSCALL`
      1..=7 (ID 5 returns 603 on NEAR v1); the `vm-syscalls` boundary is
      specified, code emission is stub work;
   4. `ConstValue` type inference restricted to `Assign` RHS (§7.2);
-  5. whether the pipeline input is `rattle verdict --mir` (specialized) or
-     `bodies` — recommended the former; record in the manifest's
-     `rattle_commit`/`mir_encoding`.
+  5. pipeline input is **decided**: `rattle verdict --mir` (`MirFile`) primary;
+     `rattle bodies` fallback only for non-generic programs. Record the source
+     commit and encoding in the manifest's `rattle_commit`/`mir_encoding`.
