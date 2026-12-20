@@ -127,3 +127,7 @@ ops (aggregates, `LOAD`/`STORE` projections, casts, `CALL`, `SWITCH`,
 `ALLOC_STORAGE`/`FREE_STORAGE`). Nothing here executes a real Rattle program yet;
 the only honest `proof_status` is `Unproven` (or `VerifiedSource` once Rattle has
 checked the MIR contracts — which no pipeline has done here yet).
+
+## License
+
+MIT + NO CLAUDE License (MITNC-1.0). See [LICENSE](LICENSE).
