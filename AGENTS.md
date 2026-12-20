@@ -70,9 +70,12 @@ the same change**. Unverified claims are a bug.
 - Little-endian everywhere.
 - Guest addresses are 32-bit (`GuestAddr = u32`); values are 64-bit slots
   (`Word = u64`), pointers stored zero-extended in the low 32 bits.
-- Logical pricing page = 4096 bytes; wasm page = 65536 bytes; NEAR max memory =
-  128 MiB (2048 wasm pages). `ResourceLimits::fits_near_v1` must check the
-  **sum** of all regions, not each individually (`CONVENTIONS.md` §15).
+- Logical pricing page = 4096 bytes; wasm page = 65536 bytes; NEAR memory is
+  64 MiB initial / 128 MiB max (2048 wasm pages). The default guest-memory cap is
+  64 MiB (`NEAR_INITIAL_MEMORY_BYTES_V1`) with lazy 4 KiB backing chunks; there
+  is no guest `Executable` region and `[0, 65536)` is unmapped `Null`.
+  `ResourceLimits::fits_near_v1` must check the **sum** of all regions, not each
+  individually (`CONVENTIONS.md` §15).
 - Single-threaded v1: no threads, atomics, floats, vectors, 128-bit ints,
   witness tables, function-pointer/indirect calls, pointer provenance,
   cross-contract calls, promises, async, or precompiles. `CONVENTIONS.md` §3/§5
@@ -175,7 +178,7 @@ the same change**. Unverified claims are a bug.
 |---|---|---|
 | `vm-types` | Primitive value types, `Gas`, `GuestAddr`, `Registers`, status carriers, context structs | Policy, limits, gas numbers, opcode numbers |
 | `vm-spec` | Single source of truth: identity constants, container layout, `Opcode` + `to_u16`, syscall IDs, `ErrorCode`, `ResourceLimits`, manifest schema | Decoding/execution semantics, gas costs |
-| `vm-memory` | One linear guest memory, page-aligned regions (`Executable`, `ReadOnly`, `Heap`, `Stack`), access rights, warm/dirty 4 KiB page accounting hooks | Heap allocation policy, syscall effects, gas charging decisions |
+| `vm-memory` | One linear guest memory, page-aligned regions (`Null`, `ReadOnly`, `Heap`, `StorageStack`, `Stack`), lazy 4 KiB backing chunks, region access rights, warm/dirty 4 KiB page accounting hooks, `BumpArena`/`ShadowStackArena` | Heap allocation policy, syscall effects, gas charging decisions |
 | `vm-gas` | Compiled `gas-v1` tables, `GasMeter` (`charge`, `refund`, `remaining`), `words32`, block/dirty pricing | Deciding when to charge (call sites are in exec/syscalls), runtime JSON |
 | `vm-syscalls` | Syscall ABI v1, `SyscallHandler::ecall(id, args, memory, gas, schedule)`, arg validation helpers, statuses | Concrete host implementations |
 | `vm-exec-core` | `step(state, memory, syscalls, gas, schedule)`: decode + one instruction, stack/locals/control/ALU/casts/aggregates/calls/memory; all charge sites | Program loading/validation, host I/O, NEAR |

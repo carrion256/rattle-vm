@@ -1,84 +1,40 @@
 # vm-memory
 
-Single linear guest memory for **rattle-vm v1** (`#![no_std]`,
-`#![forbid(unsafe_code)]`, deps: `vm-types`, `vm-spec`). Design authority:
-`docs/design/memory-model.md`, `docs/design/CONVENTIONS.md` §4,
-`docs/design/bytecode-v1.md` §4.
+Deterministic 32-bit guest linear memory with a 4 KiB logical-page pricing
+overlay (`docs/design/memory-model.md`). `no_std`, `#![forbid(unsafe_code)]`,
+`core`/`alloc` only.
 
-## What this crate guarantees
+- **Lazy backing.** `LinearMemory::new(size)` / `new_with_limits(size, limits)`
+  clamp `size` to `limits.max_memory_bytes` (default 64 MiB, `NEAR_INITIAL_MEMORY_BYTES_V1`
+  ceiling 128 MiB) and materialize 4 KiB chunks only on first write, so startup
+  does not allocate `mapped_size` bytes or touch pages. Reads of unmaterialized
+  pages are zero.
+- **Regions.** `PageRegion` has five variants: `Null` (reserved unmapped
+  `[0, 65536)`), `ReadOnly`, `Heap`, `StorageStack`, `Stack`. The bytecode
+  container is not mapped and there is no guest `Executable` region.
+  `set_region(addr, len, region)` works on 4 KiB logical pages and requires
+  both `addr` and `len` page-aligned (`BadAddress` 302 otherwise); spans are
+  stored as sorted disjoint `RegionSpan` descriptors. `page_region(addr)`
+  maps an address to its page's region.
+- **Access rights.** Internal VM operations may read every mapped region and
+  write `Heap`/`StorageStack`/`Stack`; guest `Place`/syscall accesses may
+  read `ReadOnly`/`Heap`/`StorageStack` and write `Heap`/`StorageStack` only
+  (`Stack` is VM-internal, so guest accesses reject it with 304/501). Scalar
+  `read_u*`/`write_u*`, `slice`/`slice_mut`, `read_bytes`, `copy_into`,
+  `check_read`/`check_write`, `zero_range`, and `internal_*` counterparts
+  enforce single-region containment and alignment. Zero-length accesses touch
+  no memory; syscall pointers are validated separately.
+- **Pricing overlay.** `record_read`/`record_write` (and `internal_*`,
+  `preview_read`/`preview_write`, `preview_copy_records*`) return an
+  `AccessRecord` over 4 KiB logical pages: warm/cold first touch, dirty first
+  write, and bounded multi-page copy/zero terms. These hooks never fault; they
+  only feed gas charging. The warm and dirty bitvectors are all-zero at
+  instruction 0 (loader copies into `ReadOnly` leave it cold).
+- **Arenas.** `BumpArena` (`alloc`, `restore`) backs `Heap`, and
+  `ShadowStackArena` (`alloc`, `free`, `mark`, `restore`, `depth`) backs
+  strict-LIFO `WithStorage` (`StorageStack`). Neither is guest-reachable via an
+  allocation opcode in v1; heap allocation policy lives outside this crate.
 
-- Guest addresses are 32-bit (`vm_types::GuestAddr`); one byte array of
-  `len()` bytes, zero-initialized, clamped to
-  `ResourceLimits::max_memory_bytes` (default 128 MiB) in `new_with_limits`.
-- Regions are page-granular (`Executable`, `ReadOnly`, `Heap`, `Stack`) and
-  tracked per **logical pricing page** of 4096 bytes
-  (`vm_spec::LOGICAL_PAGE_BYTES_V1`). New pages default to `Heap`. All regions
-  are readable; `Heap` and `Stack` are writable (`Executable`/`ReadOnly`
-  writes → `AccessViolation` 304).
-- All accesses are bounds- and permission-checked, returning `3xx`
-  `vm_spec::ErrorCode`s (`OutOfRegion` 300, `BadAddress` 302, `OutOfBounds`
-  303, `AccessViolation` 304). Scalar reads/writes are little-endian. A
-  zero-length access performs no memory access and never faults: the address
-  is not validated against memory/regions (it may be arbitrary, at/past
-  `len()`), and no bytes or warm/dirty bits are touched.
-- Warm/dirty state is two bit vectors indexed by logical page
-  (`logical_page(addr) = addr / 4096`). They are **pricing bookkeeping only**:
-  the overlay never changes whether an access succeeds (no guard pages, no
-  faults, no extra alignment constraints).
-
-## API (fixed surface)
-
-```text
-PageRegion { Executable, ReadOnly, Heap, Stack }
-LinearMemory::new(size) -> Self
-LinearMemory::new_with_limits(size, limits) -> Self
-len() -> usize ; limits() -> ResourceLimits
-set_region(addr, len, region) -> Result<(), ErrorCode>
-page_region(addr) -> Option<PageRegion>
-read_u8/u16/u32/u64(addr) -> Result<_, ErrorCode>
-write_u8/u16/u32/u64(addr, val) -> Result<(), ErrorCode>
-slice(addr, len) -> Result<&[u8], ErrorCode>
-check_write(addr, len) -> Result<(), ErrorCode>
-copy_into(addr, bytes) -> Result<(), ErrorCode>
-logical_page(addr) -> u32
-is_warm(page) -> bool ; mark_warm(page)
-is_dirty(page) -> bool ; mark_dirty(page)
-```
-
-Optional extras (not required by the fixed API):
-
-- `BumpArena` — monotonic aligned bump allocator for the `Heap` region
-  (`new(base, limit)`, `mark()`, `restore(mark)`, `alloc(size, align)` with
-  `HeapOverflow` 201 on exhaustion, `BadAddress` 302 on bad alignment/overflow).
-- `record_read` / `record_write` → `AccessRecord { is_cold,
-  crosses_page_boundary, newly_touched_pages, newly_dirty_pages }`; validate
-  the range, then flip warm (and dirty for writes) bits. Faulting accesses
-  touch nothing.
-- `mark_range_warm(addr, len)`, `page_count()`, `is_empty()`, and
-  `PageRegion::{allows_read, allows_write, is_read_only}`.
-
-## Conventions the caller must follow
-
-- **Accessors do not mark pages warm/dirty.** `vm-exec-core` checks
-  `is_warm`/`is_dirty` before the access to price the overlay, then calls
-  `mark_warm`/`mark_dirty` (or `record_read`/`record_write`). This separation
-  matches `ashen: crates/vm-memory/src/lib.rs` (`analyze_access`/`record_*`
-  separate from `slice`).
-- **Load before locking regions.** `copy_into` enforces write permission, so
-  copy the `.rvm` image and static initializers while pages are still the
-  default `Heap` region, then call `set_region` for `Executable`/`ReadOnly`.
-- **Region boundaries should be 4 KiB-aligned** (`CONVENTIONS.md` §4).
-  `set_region` assigns whole logical pages intersected by the range; the last
-  call for a page wins.
-- Per the NEAR memory model the backing wasm memory is 64 KiB pages; the 4 KiB
-  page is a logical pricing overlay only (`docs/design/memory-model.md`).
-
-## Tests
-
-`cargo test -p vm-memory` covers zero-fill/clamping, region permissions,
-little-endian scalar access, `3xx` bounds codes, slice/copy semantics, warm/dirty
-bit vectors across 64-bit word boundaries, `record_*` cold/boundary reports, and
-`BumpArena` alignment/LIFO/overflow.
-
-References: `ashen: crates/vm-memory/src/lib.rs` (reference checkout, not
-vendored); `rattle: logic/semantics/README.md`; `rattle: compiler/mir/src/body.rt`.
+Tests (`crates/vm-memory/src/lib.rs`) cover lazy backing, region permissions and
+boundaries, alignment, zero-length/zero-fill behavior, page pricing records,
+and arena rewind/overflow.

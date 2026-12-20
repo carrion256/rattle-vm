@@ -363,8 +363,8 @@ The interpreter creates the entry frame at the bottom of the `Stack` region
    the operand stack empty (depth 0), and `pc` = the entry function's
    `code_offset`. A function whose scalar signature does not match §5.1 fails
    `703` before execution.
-4. The `Executable` and `ReadOnly` regions are untouched; a run that traps at
-   instruction 0 still has well-defined raw input bytes in `Heap`.
+4. The `ReadOnly` region is untouched; a run that traps at instruction 0 still
+   has well-defined raw input bytes in `Heap`.
 
 ### 5.4 Return descriptor and NEAR `value_return`
 
@@ -489,8 +489,8 @@ and the WASM shadow stack (interpreter §9).
    sum(static bytes) at `mem_init` plus `words32(entry_frame_bytes) *
    mem_zero_per_32b` (`gas-v1` §3.4) **before** guest-memory allocation/copy;
    charge failure is `OutOfGas` (400) with the meter unchanged and no interpreter.
-3. Copy bytecode to `Executable`, statics to `ReadOnly` (only after the load
-   charge succeeds).
+3. Copy statics to `ReadOnly` (only after the load charge succeeds); the
+   bytecode remains in host memory and is decoded from there.
 4. Build the entry frame (§5.3): zero locals/temp/stack area, copy raw
    argument bytes into a zeroed Heap slice at `Heap.base`, and set parameter
    locals `(input_ptr, input_len)`.

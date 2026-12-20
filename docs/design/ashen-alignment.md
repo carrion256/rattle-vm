@@ -17,14 +17,14 @@
 |---|---|---|---|
 | `ashen: crates/vm-spec` | `vm-spec` | Canonical constants, error codes, syscall IDs, limits | Same shape (ids, `ErrorCode` ranges, `ResourceLimits`), new values: `PROFILE_ID_V1`, `BYTECODE_VERSION_V1`, `MANIFEST_SCHEMA_VERSION_V1`, new opcode/bytecode model, new syscall ID table (see §4) |
 | `ashen: crates/vm-types` | `vm-types` | `Gas`, `GuestAddr`, `Registers`, status carriers | `GuestAddr` becomes `u32` (wasm32), gas stays abstract cycles; registers are generic slots for the syscall ABI, not RV64 registers |
-| `ashen: crates/vm-memory` | `vm-memory` | Linear memory, page-region table, warm/cold accounting | Same `PageRegion` concept (`Executable`, `ReadOnly`, `HeapData`, `Stack`, `Guard`) and 4 KiB logical pages, but 32-bit address space, wasm-sized backing memory, regions fixed to Rattle's block layout; snapshot API not carried |
+| `ashen: crates/vm-memory` | `vm-memory` | Linear memory, page-region table, warm/cold accounting | Same 4 KiB logical-page pricing overlay, but our `PageRegion` is `Null`/`ReadOnly`/`Heap`/`StorageStack`/`Stack` (no guest `Executable` region), 32-bit address space, lazy 4 KiB backing chunks; snapshot API not carried |
 | `ashen: crates/vm-gas` | `vm-gas` | `gas-v1` schedule, `GasMeter`, `words32`, charge/refund | Same JSON schema and abstract-cycle denomination, but priced per **MIR operation** and per block/page overlay, compiled into `no_std` const tables (no runtime serde); profiling modules not in the runtime crate |
 | `ashen: crates/vm-syscalls` | `vm-syscalls` | Stable syscall ABI, `SyscallHandler::ecall` | Same continuation-style trait and ID→cost-name mapping; v1 set is smaller (no call/static_call/precompiles), different numeric IDs |
 | `ashen: crates/vm-exec-core` | `vm-exec-core` | Decode + execute one instruction (`step`), `VmError`, state | Same `step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)` shape and Kani-in-CI pattern, but a stack machine interpreting `.rvm`, not RV64 decode/basic blocks |
 | `ashen: crates/vm-interpreter` | `vm-interp` | Reference interpreter library + future WASM wrapper | Same `Interpreter::new(program, memory_size, gas_limit)`/`step`/`gas_remaining` surface, `no_std`; ours compiles as a wasm32 `no_std` library; the deployable NEAR wrapper/cdylib is unimplemented Phase 0 work |
 | `ashen: crates/vm-elf-validate` | `vm-validate` | Deploy-time binary check + deployment manifest | Replaces ELF64 RV64 validation with `.rvm` container/subset validation; manifest same idea (`abi_version`, `gas_schedule_id`, `translator_version`) but adds `proof_status`, axiom pinning (`allowed_axiom_profile`, `axiom_manifest_hash`), `rattle_commit`, `mir_encoding`, `bytecode_hash`, `entry_points`; little-endian fields instead of ashen's big-endian `NSDM` encoding |
 | `ashen: crates/vm-conformance` | `vm-conformance` | Deterministic corpora, differential tests, gas snapshots | Same corpus/snapshot/gas-equality idea and dev-dep on JSON; differential oracle is `rattle interpret --seed N` instead of ashen's interpreter/JIT/AOT tiers |
-| `ashen: crates/contract-rt` | *no crate; Rattle-side runtime* | Guest-side runtime shim (bump allocator, panic trap) | Not carried as a crate: the guest program is Rattle code linked by Rattle's frontend; we need an allocator over the `Heap` region (Rattle's `library/heap` uses `map_pages`, so use bump/arena equivalents) and a `report`/abort hook, not ashen's `ecall6` ABI |
+| `ashen: crates/contract-rt` | *no crate; Rattle-side runtime* | Guest-side runtime shim (panic trap) | Not carried as a crate: the guest program is Rattle code linked by Rattle's frontend; v1 gives guest code only lexical `WithStorage` blocks in `StorageStack` (no dynamic heap allocation opcode), plus a `report`/abort hook, not ashen's `ecall6` ABI |
 | `ashen: crates/vm-runtime`, `vm-tooling`, `vm-test-harness` | deploy tooling (not yet a crate) + `vm-conformance` | Orchestration, tooling, harness | Deferred; Phase 0 is a script, Phase 1 is `vm-validate` + `vm-conformance` |
 | `ashen: crates/vm-aot`, `vm-jit`, `vm-cranelift`, `vm-codecache` | — | Execution tiers | **Not carried** (§2) |
 | `ashen: crates/vm-precompiles` | — | Built-in hashes/signature verification | **Not carried in v1** (§4) |
@@ -37,7 +37,7 @@ ashen's target is `ashen: crates/vm-elf-validate/src/lib.rs` — ELF64 little-en
 RISC-V, `.text` restricted to RV64IMC + M + Zba + Zbb, rejecting CSR/atomic/
 FP/vector encodings, and `ashen: crates/vm-exec-core` decodes 16/32-bit RV64
 instructions and predecodes basic blocks. Its `GuestAddr` is 64-bit. None of that
-fits NEAR: wasm32 has 32-bit pointers, 64–128 MiB of linear memory, and no way
+fits NEAR: wasm32 has 32-bit pointers, a 64 MiB initial / 128 MiB max linear memory with a 64 MiB default guest cap, and no way
 to run an RV64 binary. Rattle MIR already fixes pointer width by `Target`
 (`rattle: logic/semantics/language/src/Target.antt`: `bits32`/`bits64`), so the
 VM target is `bits32` and the bytecode ISA is MIR-shaped, not a general-purpose
@@ -95,8 +95,8 @@ the compiled wasm artifact nor NEAR's runtime).
   `PAGE_SIZE_BYTES`, syscall `v1` module and `ErrorCode`/`ResourceLimits`. Our
   `vm-spec` mirrors this and adds profile/bytecode/manifest constants
   (`CONVENTIONS.md` §2). `ResourceLimits` style and the 1 MiB `max_code_size_bytes`
-  default are the model; our defaults are tuned to NEAR's 4 MiB code and 128 MiB
-  memory caps.
+  default are the model; our defaults are tuned to NEAR's 4 MiB code and
+  64 MiB initial / 128 MiB max memory caps (64 MiB guest-memory default).
 - **Validate + manifest at deploy.** `ashen: crates/vm-elf-validate/src/lib.rs`
   validates the container at deploy time (no relocations, no dynamic metadata,
   allowed instruction set) and `manifest.rs` carries a versioned
