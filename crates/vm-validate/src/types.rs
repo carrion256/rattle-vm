@@ -302,7 +302,7 @@ fn validate_fields(
         if end > container_size as u64 {
             return Err(ErrorCode::BadLayout);
         }
-        if start % field_ty.align as u64 != 0 {
+        if !start.is_multiple_of(field_ty.align as u64) {
             return Err(ErrorCode::BadLayout);
         }
         if let Some((tag_start, tag_end)) = tag_range {

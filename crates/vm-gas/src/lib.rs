@@ -60,7 +60,7 @@ use vm_types::{Gas, SyscallId};
 ///
 /// Matches `ashen: crates/vm-gas/src/lib.rs` `words32`.
 pub fn words32(bytes: u64) -> u64 {
-    (bytes / 32) + if bytes % 32 == 0 { 0 } else { 1 }
+    (bytes / 32) + if bytes.is_multiple_of(32) { 0 } else { 1 }
 }
 
 /// Tracks remaining gas for one VM execution call.

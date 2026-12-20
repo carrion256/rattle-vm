@@ -64,6 +64,7 @@
 
 extern crate alloc;
 
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 use vm_spec::limits::{ResourceLimits, MAX_GUEST_ADDRESSABLE_BYTES_V1};
@@ -211,14 +212,8 @@ impl LinearMemory {
         }
 
         let bit_words = bit_words_for_pages(page_count);
-        let mut warm_bits: Vec<u64> = Vec::with_capacity(bit_words);
-        for _ in 0..bit_words {
-            warm_bits.push(0u64);
-        }
-        let mut dirty_bits: Vec<u64> = Vec::with_capacity(bit_words);
-        for _ in 0..bit_words {
-            dirty_bits.push(0u64);
-        }
+        let warm_bits = vec![0u64; bit_words];
+        let dirty_bits = vec![0u64; bit_words];
 
         Self {
             virtual_len: len,
@@ -263,7 +258,7 @@ impl LinearMemory {
         len: usize,
         region: PageRegion,
     ) -> Result<(), ErrorCode> {
-        if (addr as usize) % LOGICAL_PAGE_BYTES != 0 || len % LOGICAL_PAGE_BYTES != 0 {
+        if !(addr as usize).is_multiple_of(LOGICAL_PAGE_BYTES) || !len.is_multiple_of(LOGICAL_PAGE_BYTES) {
             return Err(ErrorCode::BadAddress);
         }
         if len == 0 {
@@ -1196,7 +1191,7 @@ fn pages_for_len(len: usize) -> usize {
     if len == 0 {
         0
     } else {
-        len / LOGICAL_PAGE_BYTES + if len % LOGICAL_PAGE_BYTES != 0 { 1 } else { 0 }
+        len / LOGICAL_PAGE_BYTES + usize::from(!len.is_multiple_of(LOGICAL_PAGE_BYTES))
     }
 }
 
@@ -1205,7 +1200,7 @@ fn bit_words_for_pages(pages: usize) -> usize {
     if pages == 0 {
         0
     } else {
-        pages / 64 + if pages % 64 != 0 { 1 } else { 0 }
+        pages / 64 + usize::from(!pages.is_multiple_of(64))
     }
 }
 

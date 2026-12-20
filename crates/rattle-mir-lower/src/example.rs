@@ -4,14 +4,15 @@
 //!
 //! Nothing here is generated from a Rattle checkout: the MIR mirror is written
 //! by hand and the bytecode is assembled with `crate::encode`, so the tests
-//! pin the encoding (240-byte container, 30-byte `CODE`, offsets in
-//! `docs/design/lowering.md` §10) against `vm-spec`'s parser.
+//! pin the encoding (268-byte container, 30-byte `CODE`, offsets in
+//! `docs/design/lowering.md` §11) against `vm-spec`'s parser.
 
 use crate::encode::{ins_get_local, ins_return, ins_set_local, ins_ty_mode};
 use crate::layout::{subset_v1, FunctionMeta, LocalLayout, ProgramImage, TypeLayout};
 use crate::mir::{
     BinaryOp, Entry, Function, Generics, IntTy, MirProgram, Mode, Operand, Rvalue, Statement, Ty,
 };
+use vm_spec::bytecode::ExportEntry;
 use vm_spec::opcodes::{ArithMode, ArithType, Opcode};
 
 /// The `add` function as MIR (after specialization: no generics, no witness):
@@ -111,10 +112,15 @@ pub fn add_image() -> ProgramImage {
         statics: Vec::new(),
         code,
         subset: subset_v1(),
+        exports: vec![ExportEntry {
+            selector_id: 0,
+            func_idx: 0,
+            flags: 0,
+        }],
     }
 }
 
-/// The canonical 240-byte `.rvm` container for `add` (no `MANIFEST` section).
+/// The canonical 268-byte `.rvm` container for `add` (no `MANIFEST` section).
 pub fn add_container() -> Vec<u8> {
     add_image().encode()
 }
@@ -123,7 +129,7 @@ pub fn add_container() -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::check::{gate_program, validate_limits};
-    use vm_spec::bytecode::{parse_container, section_slice, SectionTag, SubsetInfoV1};
+    use vm_spec::bytecode::{parse_container, parse_exports, section_slice, SectionTag, SubsetInfoV1};
     use vm_spec::manifest::ProofStatus;
 
     #[test]
@@ -159,18 +165,19 @@ mod tests {
     #[test]
     fn example_container_layout() {
         let bytes = add_container();
-        assert_eq!(bytes.len(), 240);
+        assert_eq!(bytes.len(), 268);
         let (header, entries) = parse_container(&bytes).expect("canonical");
         assert_eq!(header.bytecode_version, 1);
         assert_eq!(header.abi_version, 1);
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 7);
         let expected = [
-            (SectionTag::Functions, 92u32, 76u32),
-            (SectionTag::Types, 168, 14),
-            (SectionTag::Consts, 184, 4),
-            (SectionTag::Statics, 188, 4),
-            (SectionTag::Code, 192, 30),
-            (SectionTag::Subset, 224, 16),
+            (SectionTag::Functions, 104u32, 76u32),
+            (SectionTag::Types, 180, 14),
+            (SectionTag::Consts, 196, 4),
+            (SectionTag::Statics, 200, 4),
+            (SectionTag::Code, 204, 30),
+            (SectionTag::Subset, 236, 16),
+            (SectionTag::Exports, 252, 16),
         ];
         for (entry, (tag, offset, len)) in entries.iter().zip(expected.iter()) {
             assert_eq!(entry.tag, *tag);
@@ -185,6 +192,16 @@ mod tests {
         assert_eq!(info.pointer_bits, 32);
         assert_eq!(info.page_size, 65_536);
         assert_eq!(info.flags, 0);
+
+        let exports_bytes = section_slice(&bytes, &entries, SectionTag::Exports).expect("exports");
+        assert_eq!(
+            parse_exports(exports_bytes).expect("exports parse"),
+            vec![ExportEntry {
+                selector_id: 0,
+                func_idx: 0,
+                flags: 0,
+            }]
+        );
 
         let functions = section_slice(&bytes, &entries, SectionTag::Functions).expect("fns");
         assert_eq!(&functions[0..4], &[1, 0, 0, 0]);
@@ -225,10 +242,10 @@ mod tests {
         assert_eq!(manifest.proof_status, ProofStatus::VerifiedSource);
         let with_manifest = image.encode_with_manifest(&manifest).expect("container");
         let (_, entries) = parse_container(&with_manifest).expect("canonical");
-        assert_eq!(entries.len(), 7);
-        assert_eq!(entries[6].tag, SectionTag::Manifest);
+        assert_eq!(entries.len(), 8);
+        assert_eq!(entries[7].tag, SectionTag::Manifest);
         assert_eq!(manifest.bytecode_hash, hash);
-        // The hash input is the 240-byte manifest-less container.
-        assert_eq!(image.encode().len(), 240);
+        // The hash input is the 268-byte manifest-less container.
+        assert_eq!(image.encode().len(), 268);
     }
 }

@@ -14,7 +14,7 @@ use crate::encode::{
 };
 use crate::error::LowerError;
 use vm_spec::bytecode::{
-    SectionTag, SubsetInfoV1, TypeKind, SUBSET_FLAGS_V1, SUBSET_PAGE_SIZE_V1,
+    ExportEntry, SectionTag, SubsetInfoV1, TypeKind, SUBSET_FLAGS_V1, SUBSET_PAGE_SIZE_V1,
     SUBSET_POINTER_BITS_V1, SUBSET_SECTION_LEN, TYPE_FLAG_SIGNED,
 };
 use vm_spec::manifest::ContractDeployManifestV1;
@@ -320,7 +320,7 @@ pub fn subset_v1() -> SubsetInfoV1 {
 
 /// A whole `.rvm` program image before the optional `MANIFEST` section
 /// (`docs/design/lowering.md` §6). Sections are emitted in the canonical order
-/// `FUNCTIONS, TYPES, CONSTS, STATICS, CODE, SUBSET`.
+/// `FUNCTIONS, TYPES, CONSTS, STATICS, CODE, SUBSET, EXPORTS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramImage {
     pub functions: Vec<FunctionMeta>,
@@ -330,11 +330,13 @@ pub struct ProgramImage {
     /// Concatenated per-function instruction streams, function-index order.
     pub code: Vec<u8>,
     pub subset: SubsetInfoV1,
+    /// Mandatory host-callable entry table; at least one entry.
+    pub exports: Vec<ExportEntry>,
 }
 
 impl ProgramImage {
-    /// Encode the six mandatory sections into a canonical `.rvm` container
-    /// (header + directory + `FUNCTIONS..SUBSET`), without a `MANIFEST` section.
+    /// Encode the seven mandatory sections into a canonical `.rvm` container
+    /// (header + directory + `FUNCTIONS..EXPORTS`), without a `MANIFEST` section.
     ///
     /// This byte string is exactly what `bytecode_hash` is computed over
     /// (`vm_spec::manifest` docs): blake3 of the container without `MANIFEST`.
@@ -342,8 +344,8 @@ impl ProgramImage {
         self.encode_sections(None)
     }
 
-    /// Encode with an embedded `MANIFEST` section (tag 7) appended after
-    /// `SUBSET`. The manifest is validated and encoded with
+    /// Encode with an embedded `MANIFEST` section (tag 8) appended after
+    /// `EXPORTS`. The manifest is validated and encoded with
     /// `vm_spec::manifest::ContractDeployManifestV1`; `bytecode_hash` is the
     /// caller's responsibility (deploy tooling computes blake3 over
     /// [`ProgramImage::encode`]).
@@ -405,6 +407,17 @@ impl ProgramImage {
         out
     }
 
+    fn encoded_exports(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_u32_le(&mut out, self.exports.len() as u32);
+        for entry in &self.exports {
+            write_u32_le(&mut out, entry.selector_id);
+            write_u32_le(&mut out, entry.func_idx);
+            write_u32_le(&mut out, entry.flags);
+        }
+        out
+    }
+
     fn encode_sections(&self, manifest: Option<&[u8]>) -> Vec<u8> {
         let mut payloads: Vec<(SectionTag, Vec<u8>)> = vec![
             (SectionTag::Functions, self.encoded_functions()),
@@ -413,6 +426,7 @@ impl ProgramImage {
             (SectionTag::Statics, self.encoded_statics()),
             (SectionTag::Code, self.code.clone()),
             (SectionTag::Subset, self.encoded_subset()),
+            (SectionTag::Exports, self.encoded_exports()),
         ];
         if let Some(bytes) = manifest {
             payloads.push((SectionTag::Manifest, bytes.to_vec()));
@@ -421,7 +435,7 @@ impl ProgramImage {
             .iter()
             .map(|(tag, bytes)| (*tag, bytes.len() as u32))
             .collect();
-        // At most 7 sections by construction (6 + optional MANIFEST).
+        // At most 8 sections by construction (7 + optional MANIFEST).
         let plans: Vec<SectionPlan> = match plan_sections(&lengths) {
             Some(plans) => plans,
             None => return Vec::new(),
@@ -502,6 +516,11 @@ mod tests {
             statics: Vec::new(),
             code,
             subset: subset_v1(),
+            exports: vec![ExportEntry {
+                selector_id: 0,
+                func_idx: 0,
+                flags: 0,
+            }],
         }
     }
 
@@ -692,35 +711,38 @@ mod tests {
     }
 
     #[test]
-    fn add_example_container_is_240_bytes_and_parses() {
+    fn add_example_container_is_268_bytes_and_parses() {
         let image = add_image();
         let bytes = image.encode();
-        assert_eq!(bytes.len(), 240);
+        assert_eq!(bytes.len(), 268);
         let (header, entries) = parse_container(&bytes).expect("canonical container");
         assert_eq!(header.bytecode_version, 1);
         assert_eq!(header.abi_version, 1);
         assert_eq!(&header.profile_id[..12], b"rattle-vm-v1");
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 7);
         assert_eq!(entries[0].tag, SectionTag::Functions);
-        assert_eq!(entries[0].offset, 92);
+        assert_eq!(entries[0].offset, 104);
         assert_eq!(entries[0].len, 76);
         assert_eq!(entries[1].tag, SectionTag::Types);
-        assert_eq!(entries[1].offset, 168);
+        assert_eq!(entries[1].offset, 180);
         assert_eq!(entries[1].len, 14);
         assert_eq!(entries[2].tag, SectionTag::Consts);
-        assert_eq!(entries[2].offset, 184);
+        assert_eq!(entries[2].offset, 196);
         assert_eq!(entries[2].len, 4);
         assert_eq!(entries[3].tag, SectionTag::Statics);
-        assert_eq!(entries[3].offset, 188);
+        assert_eq!(entries[3].offset, 200);
         assert_eq!(entries[3].len, 4);
         assert_eq!(entries[4].tag, SectionTag::Code);
-        assert_eq!(entries[4].offset, 192);
+        assert_eq!(entries[4].offset, 204);
         assert_eq!(entries[4].len, 30);
         assert_eq!(entries[5].tag, SectionTag::Subset);
-        assert_eq!(entries[5].offset, 224);
+        assert_eq!(entries[5].offset, 236);
         assert_eq!(entries[5].len, 16);
+        assert_eq!(entries[6].tag, SectionTag::Exports);
+        assert_eq!(entries[6].offset, 252);
+        assert_eq!(entries[6].len, 16);
         assert_eq!(
-            entries[5].offset as usize + entries[5].len as usize,
+            entries[6].offset as usize + entries[6].len as usize,
             bytes.len()
         );
 
@@ -769,8 +791,8 @@ mod tests {
             .expect("manifest container");
         let (header, entries) = parse_container(&bytes).expect("parses");
         assert_eq!(header.bytecode_version, 1);
-        assert_eq!(entries.len(), 7);
-        assert_eq!(entries[6].tag, SectionTag::Manifest);
+        assert_eq!(entries.len(), 8);
+        assert_eq!(entries[7].tag, SectionTag::Manifest);
         let manifest_bytes =
             section_slice(&bytes, &entries, SectionTag::Manifest).expect("manifest");
         let decoded = ContractDeployManifestV1::decode_valid(manifest_bytes).expect("decodes");
@@ -785,14 +807,14 @@ mod tests {
         assert_eq!(decoded.abi_version, vm_spec::CONTRACT_ABI_VERSION_V1);
         assert_eq!(decoded.profile_id, vm_spec::PROFILE_ID_V1);
         assert_eq!(decoded.gas_schedule_id, vm_spec::GAS_SCHEDULE_ID_V1);
-        // The manifest-less container has six sections and twice as little
+        // The manifest-less container has seven sections and a smaller
         // directory; with MANIFEST the directory grows by one 10-byte entry, so
         // the section offsets shift. `bytecode_hash` always covers the
         // manifest-less bytes (`image.encode()`), never this container.
         let plain = image.encode();
         assert!(bytes.len() > plain.len());
         let (_, plain_entries) = parse_container(&plain).expect("plain parses");
-        assert_eq!(plain_entries.len(), 6);
+        assert_eq!(plain_entries.len(), 7);
         assert_eq!(
             manifest_bytes.len(),
             manifest.encode().expect("manifest bytes").len()

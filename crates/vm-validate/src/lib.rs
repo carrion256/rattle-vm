@@ -30,8 +30,9 @@
 //!   [`canonical_hash_bytes`] and passes it to [`validate_manifest`].
 //!
 //! This crate is `no_std` + `alloc` (it can run in host tooling or inside a
-//! wasm contract for a cheap on-chain structural re-check) and is not compiled
-//! into the interpreter by default.
+//! wasm contract for a cheap on-chain structural re-check) and is compiled into
+//! `vm-interp` (re-exported as `validate_bytecode`) for the one-time on-chain
+//! install check.
 //!
 //! Authority: `crates/vm-spec/src/{bytecode,opcodes,limits,manifest,error}.rs`,
 //! `docs/design/bytecode-v1.md`. Style parity: `ashen: crates/vm-elf-validate`.
@@ -289,7 +290,8 @@ fn align_up_4(value: usize) -> Result<usize, ErrorCode> {
 
 /// The canonical bytes a manifest's `bytecode_hash` commits to:
 /// header + directory for the seven mandatory sections (FUNCTIONS..EXPORTS)
-/// + their payloads, canonically packed (4-byte aligned, zero padding, no
+///
+/// Plus their payloads, canonically packed (4-byte aligned, zero padding, no
 /// trailing bytes).
 ///
 /// A container with an embedded `MANIFEST` section has an 8-entry directory

@@ -109,13 +109,15 @@ pub mod v1 {
             }
         }
 
-        /// Stable `gas-v1` cost-table key (snake_case), or `None` for a v1
-        /// syscall with no schedule entry (`STORAGE_SCAN_RANGE`, unsupported).
+        /// Stable `gas-v1` cost-table key (snake_case), or `None` when a single
+        /// entry cannot name the cost: `STORAGE_READ` has warm/cold entries
+        /// selected by the host via `vm_syscalls::storage_read_cost_name`, and
+        /// `STORAGE_SCAN_RANGE` is unsupported in v1.
         pub const fn cost_name(self) -> Option<&'static str> {
             match self {
                 Syscall::GasLeft => Some("gas_left"),
                 Syscall::ReadContext => Some("read_context"),
-                Syscall::StorageRead => Some("storage_read"),
+                Syscall::StorageRead => None,
                 Syscall::StorageWrite => Some("storage_write"),
                 Syscall::StorageScanRange => None,
                 Syscall::EmitLog => Some("emit_log"),
@@ -215,6 +217,9 @@ mod tests {
         assert_eq!(name(64), None);
 
         assert_eq!(cost_name(1), Some("gas_left"));
+        assert_eq!(cost_name(2), Some("read_context"));
+        assert_eq!(cost_name(3), None);
+        assert_eq!(cost_name(4), Some("storage_write"));
         assert_eq!(cost_name(5), None);
         assert_eq!(cost_name(6), Some("emit_log"));
         assert_eq!(cost_name(7), Some("storage_remove"));

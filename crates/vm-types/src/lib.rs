@@ -228,12 +228,9 @@ impl AccountIdV1 {
 
     /// ASCII string of the identifier (empty when unset).
     pub fn as_str(&self) -> &str {
-        match core::str::from_utf8(self.as_bytes()) {
-            Ok(s) => s,
-            // Every byte was validated ASCII in `from_bytes`; the only
-            // non-ASCII case is the default empty value, which is valid UTF-8.
-            Err(_) => "",
-        }
+        // Every byte was validated ASCII in `from_bytes`; the only non-ASCII
+        // case is the default empty value, which is valid UTF-8.
+        core::str::from_utf8(self.as_bytes()).unwrap_or_default()
     }
 
     /// Length in bytes.

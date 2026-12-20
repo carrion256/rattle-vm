@@ -631,14 +631,15 @@ mod tests {
     fn minimal_container(extra_manifest: bool) -> alloc::vec::Vec<u8> {
         // Build a canonical empty-section container: FUNCTIONS/TYPES/.../SUBSET
         // (and optionally MANIFEST) with zero-length payloads.
-        let mut tags: alloc::vec::Vec<SectionTag> = alloc::vec::Vec::new();
-        tags.push(SectionTag::Functions);
-        tags.push(SectionTag::Types);
-        tags.push(SectionTag::Consts);
-        tags.push(SectionTag::Statics);
-        tags.push(SectionTag::Code);
-        tags.push(SectionTag::Subset);
-        tags.push(SectionTag::Exports);
+        let mut tags: alloc::vec::Vec<SectionTag> = alloc::vec![
+            SectionTag::Functions,
+            SectionTag::Types,
+            SectionTag::Consts,
+            SectionTag::Statics,
+            SectionTag::Code,
+            SectionTag::Subset,
+            SectionTag::Exports,
+        ];
         if extra_manifest {
             tags.push(SectionTag::Manifest);
         }
@@ -721,7 +722,7 @@ mod tests {
         assert_eq!(parse_directory(&bytes), Err(ErrorCode::BadSectionDirectory));
         // Nonzero padding.
         let bytes = minimal_container(false);
-        assert_eq!(parse_directory(&bytes).is_ok(), true);
+        assert!(parse_directory(&bytes).is_ok());
     }
 
     #[test]

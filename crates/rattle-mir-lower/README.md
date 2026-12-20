@@ -20,7 +20,7 @@ Authority: `docs/design/mir-subset-v1.md` (keep/reject table),
 | `layout` | `TypeLayout`/`TypeDetail`, `FunctionMeta`, `LocalLayout`, `ConstEntry`, `StaticEntry`, `ProgramImage` + section encoders | real, tested against `vm_spec::bytecode::parse_container` |
 | `encode` | LE writers for header (28 bytes), directory, `OperandRef` (5), `PlaceEnc` (11 + projections), instructions (all `0x00xx`–`0x08xx` encodings) | real, tested |
 | `deploy` | manifest helpers (`CONVENTIONS` §10): `build_manifest` (incl. axiom pin args), `proof_status_for_verdict`, `set_bytecode_hash` | real, tested |
-| `example` | `fn add(a: u32, b: u32) -> u32 { a + b }`: `MirProgram`, `ProgramImage`, canonical 240-byte container | real, tested |
+| `example` | `fn add(a: u32, b: u32) -> u32 { a + b }`: `MirProgram`, `ProgramImage`, canonical 268-byte container | real, tested |
 
 `lower(program)` runs `validate_limits` and `gate_program` (both real), then
 `todo!("SPEC: lowering.md §4-§7: …")`. Decoding Rattle's packed MIR, layout

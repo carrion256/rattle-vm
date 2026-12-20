@@ -21,10 +21,11 @@
 //! same parser as deploy tooling (architecture §5, checklist §4).
 //!
 //! Entry model (`docs/design/CONVENTIONS.md` §14): there is no one wasm export
-//! per MIR function; the host adapter picks an entry index from the manifest's
-//! `entry_points` and calls [`Interpreter::new_with_entry`] (or [`Interpreter::new`]
-//! for function 0) — [`Interpreter::enter`] restarts execution at an arbitrary
-//! entry with scalar argument slots placed in its parameter locals.
+//! per MIR function; the host adapter resolves a selector id in the container's
+//! mandatory `EXPORTS` table (never the manifest's off-chain mirror) and calls
+//! [`Interpreter::new_with_entry`] (or [`Interpreter::new`] for function 0) —
+//! [`Interpreter::enter`] restarts execution at an arbitrary entry with scalar
+//! argument slots placed in its parameter locals.
 
 pub mod abi;
 
@@ -216,7 +217,8 @@ impl Interpreter {
     /// `ResourceLimits` caps). Minimal checks performed here (all others are
     /// `vm-validate`'s job at deploy time): container header and canonical
     /// section directory (`vm_spec::bytecode::parse_container`), presence of
-    /// the six mandatory sections, `SUBSET` profile validation
+    /// the six program-table sections (mandatory `EXPORTS` is enforced by
+    /// `vm-validate` on the install path), `SUBSET` profile validation
     /// (`SubsetInfoV1::parse_valid`), section-body structure and counts against
     /// `ResourceLimits` defaults (`vm_exec_core::Program::parse`), code slices
     /// within `CODE`, local/return type indices in `TYPES`, statics within the
