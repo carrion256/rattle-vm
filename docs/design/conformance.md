@@ -253,8 +253,8 @@ the AnTT VM semantics. The guarantee is the Phase 2 AnTT theorem (`IsRunByVm` +
 
 ## (f) CI gates and what a green run does not prove
 
-**Planned gates** (all must be green for a merge; `docs/roadmap.md` Phase 1
-exit criteria):
+**Blocking merge gates** (all must be green for a merge; `docs/roadmap.md`
+Phase 1 exit criteria):
 
 1. `cargo check --workspace` and `cargo test --workspace` (rustfmt/clippy per
    `CONVENTIONS.md` §12: `forbid(unsafe_code)`, `no_std`, deny panic/unwrap in
@@ -271,7 +271,7 @@ exit criteria):
    exist): every seed in the sweep compares stdout/exit/fault class (and host
    trace/post-state for stateful programs) and `SweepReport::is_clean()`.
 6. Kani harnesses for decode safety and gas arithmetic no-overflow, as
-   scheduled regression checks (supplemental).
+   blocking regression checks (supplemental).
 7. Reproducible build + `bytecode_hash` manifest commitment checks
    (`vm-validate::validate_manifest_for_program` + `canonical_hash_bytes`).
 
