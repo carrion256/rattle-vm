@@ -467,10 +467,16 @@ takes limits as a parameter so a host adapter can tighten them; the default
   cycles to NEAR wasm gas) is open: the conversion layer may change with NEAR
   protocol releases, while the contract-visible `gas-v1` schedule and its
   executable results must not.
-- **Bytecode hash commitments** make the installed bytes identifiable; an
-  upgrade replaces `(bytecode, manifest)` atomically under the keyed program
-  prefix (Q10 default), with the re-check of the new hash/structure before
-  storing. No upgrade authority / registry in v1.
+- **Bytecode hash commitments** make the installed bytes identifiable.
+  State-mode control keys are **write-once content-addressed** under
+  `0x00 || bytecode_hash || ...`: installing a program never overwrites an
+  existing record; re-installing identical bytes+manifest is an idempotent
+  no-op, and any differing bytes/manifest for an existing `bytecode_hash` is
+  rejected (`705 InstallRejected`). A new program is a new hash/prefix, not an
+  in-place upgrade. On a single-program contract, install requires
+  `predecessor_account_id == current_account_id` (multi-tenant registries
+  must apply their own owner/deposit policy in §2.3). No upgrade authority or
+  registry in v1.
 
 ---
 
