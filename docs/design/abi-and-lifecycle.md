@@ -120,7 +120,7 @@ branch targets) while still enforcing every dynamic trap (bytecode-v1 §0).
   truncation), avoiding self-reference (bytecode-v1 §3.10). The hash is also
   the **program id** used in `call`/`view` requests and state prefixes (§4, §9).
 - **What the hash does and does not commit to.** It binds the exact bytes that
-  will execute to the manifest that names the profile/AIB/gas/translator versions
+  will execute to the manifest that names the profile/ABI/gas/translator versions
   and the `proof_status` label. It does **not** make `proof_status` true; the
   label is metadata, not an on-chain proof (trust-model §6, Q5). It also does not
   name the interpreter build; that is the NEAR contract's code hash, recorded in
@@ -188,7 +188,8 @@ the same `vm-validate` and embedded; the contract's code hash commits to them.
 ## 3. **The on-chain surface (contract ABI v1)**
 
 NEAR dispatches a transaction to a wasm export by its **method name**. The
-interpreter exports at most three names; the set is fixed by
+interpreter exports the method names in the table below (the two optional
+diagnostic exports may be omitted); the required set is fixed by
 `CONTRACT_ABI_VERSION_V1`. Every request is hand-decoded (no serde/JSON in the
 runtime, CONVENTIONS §13); every integer is little-endian; every variable-length
 byte string is `u32` length + bytes (Borsh-compatible).
@@ -291,11 +292,12 @@ Rules:
   - manifest `bytecode_hash` must equal
     `blake3(vm_validate::canonical_hash_bytes(bytecode))` for the stored control
     key bytes (`0x00 || program_id || ..`; reconstructing the canonical
-    manifest-less container over tags 1..=7). v1 policy: hash is verified at
-    install; at call time a cheap header/directory/`EXPORTS`/`SUBSET` re-parse is
-    mandatory and a full re-hash is performed only if the deployer enabled
-    `c/verify_hash_on_call` (it costs O(len) inner gas; see security-review
-    §A.11).
+    manifest-less container over tags 1..=7). v1 policy: the hash is verified at
+    install only; call time performs a cheap header/directory/`EXPORTS`/`SUBSET`
+    re-parse and **no full re-hash** (`c/verify_hash_on_call` is dropped from
+    v1; it would add an O(len) inner-gas path and is unnecessary because only
+    the install path can write control keys — security-review §A.11). Inner
+    `GAS_LEFT` stays deterministic and corresponds to the compiled gas-v1 budget.
 
 ---
 
@@ -735,14 +737,13 @@ Rules:
    writes the empty value (NEAR `storage_write` accepts empty values);
    `STORAGE_REMOVE` deletes the key (absent no-op) to avoid storage-stake key
    bloat and post-execution `LackBalanceForState`.
-3. **`STORAGE_SCAN_RANGE`** is confined to `0x01 || program_id ||`: the host
-   scans the host range `[0x01 || program_id || prefix, …)` with a bound derived
-   from the fixed 33-byte prefix (never by incrementing the guest prefix, which
-   can overflow/unboundedly spill), stops when the result would exceed `out_len`
-   or the per-call scan budget, and **strips exactly 33 bytes** from each
-   returned key. Returned keys are in NEAR's lexicographic byte order, which
-   equals the order on the stripped suffix within the namespace. An empty guest
-   prefix scans its whole namespace.
+3. **`STORAGE_SCAN_RANGE` is unsupported in v1.** NEAR protocol 88 has no
+   native lexicographic prefix scan, and emulating one over whole-key reads
+   would be unbounded and leak other programs' trie population into outer cost.
+   Syscall ID 5 therefore returns `UnsupportedHostOperation` (603) before any
+   charge or host effect, has no gas-v1 schedule entry, and is never advertised
+   as an emulated scan. `STORAGE_READ`/`STORAGE_WRITE`/`STORAGE_REMOVE` remain
+   confined to `0x01 || program_id || guest_key`.
 4. **Content addressing.** A program is
    `(0x00 || hash || 0x01.., 0x00 || hash || 0x02..)`; `<hash>` =
    `manifest.bytecode_hash` = `blake3(vm_validate::canonical_hash_bytes(bytecode))`. Swapping
