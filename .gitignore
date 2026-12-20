@@ -1,5 +1,15 @@
 target/
 **/target/
+.jj/
+.jj-swarms/
+.devenv/
+.direnv/
+result
+result-*
+.ruff_cache/
+__pycache__/
+*.pyc
+devenv.lock
 .DS_Store
 *.swp
 /spec-build/
