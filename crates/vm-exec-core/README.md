@@ -26,7 +26,7 @@ aggregate), `SWITCH`, `LOAD`/`STORE`/`ADDRESS_OF`/`VARIANT_AT` (place projection
 alignment/region/permission faults, zero-size and address-0 rules, aggregate copy,
 enum tags), all 0x04xx unary/binary integer ops, the four casts, `SIZE_OF`,
 `ALIGN_OF`, `ABORT`/`UNREACHABLE` traps, and `SYSCALL` wiring.
-`todo!("SPEC: ...")` stubs: `CALL`, `ALLOC_STORAGE`/`FREE_STORAGE`,
+`todo!("SPEC: ...")` stubs: `CALL`,
 `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`.
 
 What is trusted here: the interpreter step is trusted to implement the VM semantics (the

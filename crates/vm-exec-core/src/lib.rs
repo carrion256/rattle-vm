@@ -890,6 +890,16 @@ fn overlay_cost_from_record(
         .ok_or(ErrorCode::GasOverflow)
 }
 
+/// Per-32B cost for zero-fills (gas-v1 memory cost `mem_zero_per_32b`).
+fn bulk_zero_cost(schedule: &GasSchedule, size: u32) -> Result<u64, ErrorCode> {
+    let rate = schedule
+        .memory("mem_zero_per_32b")
+        .ok_or(ErrorCode::GasScheduleMismatch)?;
+    vm_gas::words32(u64::from(size))
+        .checked_mul(rate)
+        .ok_or(ErrorCode::GasOverflow)
+}
+
 /// Per-32B cost for aggregate copies (gas-v1 memory cost `mem_copy_per_32b`).
 fn bulk_copy_cost(schedule: &GasSchedule, size: u32) -> Result<u64, ErrorCode> {
     schedule
@@ -1200,6 +1210,85 @@ fn exec_set_local(
     Ok(())
 }
 
+fn exec_alloc_storage(
+    state: &mut VmState,
+    memory: &mut LinearMemory,
+    gas: &mut GasMeter,
+    schedule: &GasSchedule,
+    ty: u32,
+    local_index: u32,
+) -> Result<(), VmError> {
+    let function = state
+        .program
+        .function(state.fn_index)
+        .ok_or(ErrorCode::InternalError)?;
+    let local = function
+        .locals
+        .get(local_index as usize)
+        .ok_or(ErrorCode::InvalidOperand)?;
+    let local_meta = state
+        .program
+        .type_info(local.ty)
+        .ok_or(ErrorCode::BadLayout)?;
+    if local_meta.kind != TypeKind::Ref {
+        return Err(ErrorCode::InvalidOperand.into());
+    }
+    let meta = state.program.type_info(ty).ok_or(ErrorCode::BadLayout)?;
+    if state.storage_marks.len() as u64 >= u64::from(function.max_storage_depth) {
+        return Err(ErrorCode::StackOverflow.into());
+    }
+    let align = meta.align;
+    if align == 0 || !align.is_power_of_two() {
+        return Err(ErrorCode::BadAddress.into());
+    }
+    let cursor = u64::from(state.storage_arena.cursor());
+    let aligned = cursor
+        .checked_add(u64::from(align) - 1)
+        .ok_or(ErrorCode::BadAddress)?
+        & !(u64::from(align) - 1);
+    let end = aligned
+        .checked_add(u64::from(meta.size))
+        .ok_or(ErrorCode::BadAddress)?;
+    if end > vm_spec::limits::MAX_GUEST_ADDRESSABLE_BYTES_V1 {
+        return Err(ErrorCode::BadAddress.into());
+    }
+    if end > u64::from(state.storage_arena.limit()) {
+        return Err(ErrorCode::HeapOverflow.into());
+    }
+    let addr = aligned as GuestAddr;
+    let size = meta.size as usize;
+    let record = memory.preview_write(addr, size)?;
+    let overlay = overlay_cost_from_record(memory, schedule, addr, true, &record)?;
+    let zero_cost = bulk_zero_cost(schedule, meta.size)?;
+    let total = overlay
+        .checked_add(zero_cost)
+        .ok_or(ErrorCode::GasOverflow)?;
+    gas.charge(total)?;
+    let allocated = state.storage_arena.alloc(meta.size, align)?;
+    if allocated != addr {
+        return Err(ErrorCode::InternalError.into());
+    }
+    if size > 0 {
+        memory.record_write(allocated, size)?;
+        memory.internal_zero_range(allocated, size)?;
+    }
+    state.storage_marks.push(allocated);
+    let slot = state
+        .locals
+        .get_mut(local_index as usize)
+        .ok_or(ErrorCode::InvalidOperand)?;
+    *slot = Word::from(allocated);
+    Ok(())
+}
+
+fn exec_free_storage(state: &mut VmState) -> Result<(), VmError> {
+    if state.storage_marks.pop().is_none() {
+        return Err(ErrorCode::InternalError.into());
+    }
+    state.storage_arena.free()?;
+    Ok(())
+}
+
 // ---- syscall wiring ---------------------------------------------------------
 
 fn exec_syscall<H: SyscallHandler>(
@@ -1480,8 +1569,15 @@ fn execute<H: SyscallHandler>(
             let place = operand_place(op)?;
             exec_variant_at(state, memory, gas, schedule, place)?;
         }
-        Opcode::AllocStorage | Opcode::FreeStorage => {
-            todo!("SPEC: docs/design/bytecode-v1.md §4.4 WithStorage arena bump blocks (ALLOC_STORAGE/FREE_STORAGE)")
+        Opcode::AllocStorage => {
+            let (ty, local_index) = match op.operand {
+                Operand::AllocStorage { ty, local } => (ty, local),
+                _ => return Err(ErrorCode::InvalidOperand.into()),
+            };
+            exec_alloc_storage(state, memory, gas, schedule, ty, local_index)?;
+        }
+        Opcode::FreeStorage => {
+            exec_free_storage(state)?;
         }
         Opcode::Construct | Opcode::Extract | Opcode::VariantOf => {
             todo!("SPEC: docs/design/bytecode-v1.md §6.6 aggregate CONSTRUCT/EXTRACT/VARIANT_OF using TYPES layouts and the temp block")
@@ -2325,6 +2421,72 @@ mod tests {
         let mut state = VmState::new(program, 0, layout).expect("state");
         let err = run_steps(&mut state, &mut memory, &mut gas, schedule).unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidOperand);
+    }
+
+    #[test]
+    fn alloc_and_free_storage_use_lifo_arena() {
+        let mut ref_ty = scalar_u64_type();
+        ref_ty.kind = vm_spec::bytecode::TypeKind::Ref;
+        ref_ty.size = 4;
+        ref_ty.align = 4;
+        let mut code = Vec::new();
+        enc_u16(&mut code, Opcode::AllocStorage.to_u16());
+        enc_u32(&mut code, 0);
+        enc_u32(&mut code, 0);
+        enc_u16(&mut code, Opcode::FreeStorage.to_u16());
+        op_const(&mut code, 0);
+        op_none(&mut code, Opcode::Return);
+        let locals = alloc_vec(&[LocalInfo {
+            offset: 0,
+            size: 8,
+            ty: 1,
+        }]);
+        let mut program = program_with(
+            code,
+            alloc_vec(&[7]),
+            alloc_vec(&[scalar_u64_type(), ref_ty]),
+            locals,
+        );
+        program.functions[0].max_storage_depth = 1;
+        let schedule = GasSchedule::v1();
+        let mut memory = LinearMemory::new(16384);
+        memory
+            .set_region(4096, 4096, PageRegion::StorageStack)
+            .expect("storage region");
+        let layout = MemoryLayout {
+            storage_base: 4096,
+            storage_limit: 8192,
+            stack_base: 8192,
+            stack_limit: 12288,
+            ..test_layout()
+        };
+        let mut gas = GasMeter::new(1_000_000);
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        let reason = run_steps(&mut state, &mut memory, &mut gas, schedule).expect("run");
+        assert_eq!(reason, ExitReason::Return(7));
+        assert_eq!(state.locals[0], 4096);
+        assert!(state.storage_marks.is_empty());
+        assert_eq!(state.storage_arena.cursor(), 4096);
+
+        // FREE_STORAGE without a live block traps deterministically.
+        let mut underflow = Vec::new();
+        enc_u16(&mut underflow, Opcode::FreeStorage.to_u16());
+        op_const(&mut underflow, 0);
+        op_none(&mut underflow, Opcode::Return);
+        let program = program_with(
+            underflow,
+            alloc_vec(&[7]),
+            alloc_vec(&[scalar_u64_type()]),
+            Vec::new(),
+        );
+        let mut memory = LinearMemory::new(16384);
+        memory
+            .set_region(4096, 4096, PageRegion::StorageStack)
+            .expect("storage region");
+        let mut gas = GasMeter::new(1_000_000);
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        let err = run_steps(&mut state, &mut memory, &mut gas, schedule).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InternalError);
     }
 
     #[test]

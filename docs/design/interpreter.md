@@ -213,28 +213,32 @@ call reclamation tests are required before claiming the protocol complete.
 
 ## 5. `WithStorage`: `ALLOC_STORAGE` / `FREE_STORAGE` (arena blocks)
 
-`ALLOC_STORAGE ty, local` (0x0304, **todo in the skeleton**), from MIR
+`ALLOC_STORAGE ty, local` (0x0304, **implemented**), from MIR
 `WithStorage(Local, Ty, body)`:
 
-1. `size = TYPES[ty].size`, `align = TYPES[ty].align` (≤ 8).
-2. `addr = align_up(heap_top, align)`; if `addr + size > heap_limit` (or over
-   `u32::MAX`) trap `HeapOverflow` (201).
-3. Zero-fill `size` bytes at `addr` (arena reuse after a free may hold stale
-   bytes; zeroing is mandatory for determinism).
-4. If `storage_marks.len() >= max_storage_depth_per_frame` trap
-   `StackOverflow` (200). Push the previous `heap_top` mark onto
-   `storage_marks`; set `heap_top = addr + size`.
-5. Store `addr` (a `u32` pointer slot) into `local` (a scalar/pointer local).
-   Stack: 0→0.
+1. Validate the destination `local` is a scalar `Ref` (else `InvalidOperand`
+   209) and `size = TYPES[ty].size`, `align = TYPES[ty].align`.
+2. If `storage_marks.len() >= function.max_storage_depth` trap
+   `StackOverflow` (200). Compute `addr = align_up(storage_arena.cursor(),
+   align)`; overflow over `u32::MAX` is `BadAddress` (302), past
+   `storage_limit` is `HeapOverflow` (201).
+3. Price and charge the combined write-page overlay (first-touch/dirty) plus
+   `mem_zero_per_32b * words32(size)` before mutating memory.
+4. Allocate the block in the strict-LIFO `ShadowStackArena` (`StorageStack`
+   region), record/mark its pages, zero-fill `size` bytes, and push `addr`
+   onto `storage_marks`.
+5. Store `addr` into `local`. Stack: 0→0.
 
-`FREE_STORAGE` (0x0305, todo): pop the most recent mark and restore `heap_top`
-to it (LIFO; the lowerer must preserve balance — bytecode-v1 §8.4;
-validator balance checking is enforced). On `RETURN`/trap the frame `heap_mark` restores the
-arena to its state at frame entry, releasing all remaining blocks of the frame.
+`FREE_STORAGE` (0x0305, **implemented**): pop the most recent
+`storage_marks` entry and restore the arena cursor exactly (LIFO; the lowerer
+must preserve balance — bytecode-v1 §8.4; validator balance checking is
+enforced). An empty `storage_marks` traps `InternalError` (602). On
+`RETURN`/trap the frame's `storage_mark` restores the arena to its entry
+state, releasing all remaining blocks of the frame.
 
-The arena is the `Heap` region `[heap_base, heap_limit)`; `VmState::heap_mark`
-starts at `layout.heap_base`. There is no per-block header: blocks are bump
-allocated and freed LIFO only.
+`WithStorage` blocks live in the dedicated `StorageStack` region
+`[storage_base, storage_limit)` (separate from dynamic `Heap`); there is no
+per-block header.
 
 ## 6. Memory ops: `LOAD` / `STORE` / `ADDRESS_OF` / `VARIANT_AT` and projections
 
@@ -411,7 +415,8 @@ Halt conditions (`Interpreter::run`):
 | `SIZE_OF`, `ALIGN_OF` | implemented, tested |
 | `SYSCALL` wiring | implemented, tested (`TestSyscallHandler` / `NullSyscallHandler`) |
 | `LOAD`, `STORE`, `ADDRESS_OF`, `VARIANT_AT` | implemented, tested (place projections/errors, alignment → region/bounds → permission order, zero-size and address-0 rules, scalar/aggregate copy, enum tags) |
-| `CALL`, `ALLOC_STORAGE`, `FREE_STORAGE`, `CONSTRUCT`, `EXTRACT`, `VARIANT_OF` | decoder complete + tested; execute arm is `todo!("SPEC: ...")` pointing at the section above / bytecode-v1 §6 |
+| `ALLOC_STORAGE`, `FREE_STORAGE` | implemented, tested (strict-LIFO StorageStack arena, zeroing/overlay gas, underflow trap) |
+| `CALL`, `CONSTRUCT`, `EXTRACT`, `VARIANT_OF` | decoder complete + tested; execute arm is `todo!("SPEC: ...")` pointing at the section above / bytecode-v1 §6 |
 
 Assumptions recorded for the implemented arithmetic (bytecode-v1 §6.4):
 `UNARY_NEG` on unsigned types is strict mathematical negation (only `0` fits;
