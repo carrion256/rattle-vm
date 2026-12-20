@@ -53,7 +53,7 @@ relate this lifecycle to Rattle's MIR semantics are in
 
   call tx     ──► interpreter contract   call(CallRequestV1)
                      ├─ select program   (state: p/<hash>, m/<hash>; data-section: embedded)
-                     ├─ init VM           (regions Executable|ReadOnly|Heap|Stack, gas-v1 budget)
+                     ├─ init VM           (regions Null|ReadOnly|Heap|StorageStack|Stack, gas-v1 budget)
                      ├─ step loop         vm-exec-core::step (one instruction per iteration)
                      │     ├─ charge gas-v1 BEFORE the instruction's effects
                      │     ├─ on SYSCALL: SyscallHandler::ecall -> NEAR host adapter
@@ -74,8 +74,10 @@ Three modes for holding the program (Q3, CONVENTIONS §14):
 The interpreter binary is identical in all three modes except for the loader it
 is built with; `call`/`view` request format is the same (§4). Guest addresses
 never depend on where the bytecode came from: in every mode the loader copies
-the canonical container into the fixed `Executable` region starting at `0x1000`
-(logical page 0 is reserved `Null`/unmapped, §6).
+the bytecode stays in ordinary host memory / host storage and is decoded from
+host bytes, not mapped into guest memory; the guest layout starts at
+`NULL_PAGE_BYTES_V1 = 0x10000` (`ReadOnly.base`), independent of the container
+length or an optional embedded `MANIFEST` (§6; bytecode-v1 §3.9 hash invariance).
 
 ---
 
@@ -413,42 +415,52 @@ All of these are terminal for the call; none can leave state behind (§11).
 Layout follows `vm-interp::compute_layout` (memory-model §2.1):
 
 ```text
-Executable: base 0; size = round_up(container_bytes, 64 KiB)
-ReadOnly:   base = end Executable; size = round_up(statics_total, 64 KiB)
-remaining = caller_memory_size - end ReadOnly  // reject if negative
-Stack.size = min(max_stack_bytes, remaining)   // reserve first
-Heap.size  = min(max_heap_bytes, remaining - Stack.size)
-Heap.base  = end ReadOnly
-Stack.base = end Heap
-stack_limit = Stack.base + Stack.size
+NULL_PAGE_BYTES_V1 = 65536
+align64k(x) = ceil(x / 65536) * 65536
+Null [0, 65536)                            // unmapped
+ReadOnly.base   = 65536
+ReadOnly.size   = align64k(statics_total_bytes)
+Heap.base       = ReadOnly.base + ReadOnly.size
+usable          = round_down(caller_memory_size, 4096)
+remaining       = usable - Heap.base        // reject if negative
+Stack.size      = round_down(min(max_stack_bytes, remaining), 4096)
+StorageStack.size = round_down(min(max_storage_bytes, remaining - Stack.size), 4096)
+Heap.size       = round_down(min(max_heap_bytes,
+                                 remaining - Stack.size - StorageStack.size), 4096)
+StorageStack.base = Heap.base + Heap.size
+Stack.base      = StorageStack.base + StorageStack.size
+stack_limit     = Stack.base + Stack.size
 ```
 
-Backing memory ends at `stack_limit`; unused caller capacity is unmapped.
-Executable/ReadOnly are 64 KiB-rounded. Heap/Stack use the exact remaining
-capacity without another rounding pass. Default totals give aligned bases;
-arbitrary caller totals can give a non-page-aligned Stack base, whose
-page-granular isolation remains an integration obligation (memory-model §2.1).
-The 4 KiB pricing overlay is distinct from this layout. The default region
-sum fits NEAR's 64 MiB initial / 128 MiB maximum, but metadata and scratch
-allocations also consume wasm memory (interpreter §9).
+Virtual memory ends at `stack_limit`; unused caller capacity is unmapped.
+Every region is 4 KiB-page aligned and twice-disjoint (the container length
+and embedded `MANIFEST` never shift any base). The first wasm page
+`[0, 0x10000)` is `Null` (unmapped); the bytecode container is not mapped
+into guest memory and has no `Executable` region. Backing chunks are
+allocated lazily on first write; the default region sum is 64 MiB, leaving
+headroom in NEAR's 128 MiB ceiling for interpreter Vecs, the `.rvm` buffer,
+and the WASM shadow stack (interpreter §9).
 
-- **Logical page 0 `[0, 0x1000)` is `Null` (unmapped); `Executable.base =
-  0x1000`.** A nonzero access at address 0 (or anywhere in page 0) traps
-  `OutOfRegion` (300), so null pointers are caught with a `3xx` fault and
+- **Logical page 0 `[0, 0x10000)` is `Null` (unmapped); `ReadOnly.base =
+  0x1_0000`.** A nonzero access at address 0 (or anywhere in the null page)
+  traps `OutOfRegion` (300), so null pointers are caught with a `3xx` fault and
   `Option<&T>` niche invariants hold. The maximum addressable guest byte is
   `0x7FFF_FFFF` (`i32::MAX`; exclusive end `0x8000_0000`), avoiding signed
   `isize` pointer-offset wraparound; accesses beyond fault `BadAddress` (302).
-- Rights: `Null` unmapped; `Executable` read-only; `ReadOnly` read-only
-  (`STORE` → `304 AccessViolation`); `Heap` and `Stack` read-write. `LOAD` may
-  read `Executable`/`ReadOnly`/`Heap`/`Stack` (not `Null`; bytecode-v1 §6.1).
-  `UNALIGNED` projections bypass the alignment check only (bytecode-v1 §6.1).
-- Loading: copy the `.rvm` bytes into `Executable` at base `0x1000` (in
-  data-section mode from the embedded static — *copy*, not slice: guest
-  addresses must not depend on where wasm put the static); copy each `STATICS`
-  entry to `ReadOnly.base + offset` **before** installing ReadOnly permissions
-  (bytecode-v1 §3.6). `Heap` and `Stack` are zero; **every frame/`WithStorage`
-  block is re-zeroed on entry** (`LinearMemory::zero_range`), so reused stack
-  pages never expose stale bytes.
+- Rights: `Null` unmapped; `ReadOnly` read-only (`STORE` → `304
+  AccessViolation`); `Heap` and `StorageStack` read-write and guest-accessible;
+  `Stack` is VM-internal only (guest `LOAD`/`STORE`/syscall access traps
+  `304`/syscall `501`). Guest `LOAD` reads `ReadOnly`/`Heap`/`StorageStack`
+  and guest `STORE` writes `Heap`/`StorageStack`; only VM-internal aggregate
+  copies touch `Stack` (bytecode-v1 §6.1/§6.3). `UNALIGNED` projections bypass
+  the alignment check only.
+- Loading: the canonical container is decoded from host bytes (embedded static
+  or storage) and never copied into guest memory, so guest addresses do not
+  depend on where wasm put the static or on container/manifest length; copy
+  each `STATICS` entry to `ReadOnly.base + offset` **before** installing
+  ReadOnly permissions (bytecode-v1 §3.6). `Heap`, `StorageStack` and
+  `Stack` are lazily zero; **every frame/`WithStorage` block is re-zeroed on
+  entry** (`LinearMemory::zero_range`), so reused pages never expose stale bytes.
 - The page table (warm/dirty bits per logical page) starts **all cold/clean**;
   the interpreter's own pre-guest copies do not warm pages (pricing overlay
   only; CONVENTIONS §4 "must not change observable program behavior").
@@ -463,8 +475,8 @@ allocations also consume wasm memory (interpreter §9).
    region layout (above); if any layout size would exceed
    `limits.max_memory_bytes` or the `0x8000_0000` address ceiling →
    `MalformedContainer` (100). Implemented via `layout_fits_for`: checked null
-   page (4 KiB) + aligned Executable + aligned ReadOnly + heap cap + stack cap,
-   before guest memory allocation (zero page size or overflow also rejects).
+   page (64 KiB) + aligned ReadOnly + heap/storage/stack caps, before virtual
+   memory creation (zero page size or overflow also rejects).
 2. Derive `vm_budget` only from the call's deterministic inputs: in `call` mode
    `prepaid_gas` minus the deterministic affine overhead
    `O(code_len, input_len, memory_size)` and scaled by a pinned conversion (§7.4;
@@ -500,7 +512,7 @@ loop:
     Ok(())   -> continue                       (pc already advanced / frame changed)
     Err(code)-> terminal outcome = Trap(code)  (state is discarded; §11)
   // within a step:
-  //   decode at pc (Executable region, instruction boundary guaranteed for
+  //   decode at pc from host bytecode buffer (instruction boundary guaranteed for
   //   validated bytecode; dynamic re-checks map failures to 1xx)
   //   charge = schedule.cost(instr, memory touches, syscall args)   [vm-gas]
   //   if gas < charge: terminal OutOfGas (400), BEFORE any effect
