@@ -236,8 +236,7 @@ allocated and freed LIFO only.
 
 All four take a `PlaceEnc` (decoded to `PlaceEnc { ptr: OperandRef, ty: u32,
 projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
-§6.6 (`LOAD`/`STORE`/`ADDRESS_OF` are implemented and tested; `VARIANT_AT`
-remains **`todo!("SPEC: ...")`**; the decoder is complete and tested):
+§6.6 (all four operations are implemented and tested):
 
 1. **Place evaluation** (inline operands only): resolve `ptr` (local slot or
    const) to a `u64` value; `> u32::MAX` → `BadAddress` (302); `addr = value as
@@ -395,8 +394,8 @@ Halt conditions (`Interpreter::run`):
 | `0x04xx` unary/binary integer ops | implemented, tested (including `BIT_DEPOSIT`, `BIT_EXTRACT`, `CARRYLESS_MUL`) |
 | `SIZE_OF`, `ALIGN_OF` | implemented, tested |
 | `SYSCALL` wiring | implemented, tested (`TestSyscallHandler` / `NullSyscallHandler`) |
-| `LOAD`, `STORE`, `ADDRESS_OF` | implemented, tested (place projections/errors, alignment → region/bounds → permission order, zero-size and address-0 rules, scalar/aggregate copy; `VARIANT_AT` still `todo!`) |
-| `SWITCH`, `CALL`, `VARIANT_AT`, `ALLOC_STORAGE`, `FREE_STORAGE`, `CONSTRUCT`, `EXTRACT`, `VARIANT_OF`, `CAST`, `TRUNCATING_CAST`, `SATURATING_CAST`, `BIT_CAST` | decoder complete + tested; execute arm is `todo!("SPEC: ...")` pointing at the section above / bytecode-v1 §6 |
+| `LOAD`, `STORE`, `ADDRESS_OF`, `VARIANT_AT` | implemented, tested (place projections/errors, alignment → region/bounds → permission order, zero-size and address-0 rules, scalar/aggregate copy, enum tags) |
+| `CALL`, `ALLOC_STORAGE`, `FREE_STORAGE`, `CONSTRUCT`, `EXTRACT`, `VARIANT_OF` | decoder complete + tested; execute arm is `todo!("SPEC: ...")` pointing at the section above / bytecode-v1 §6 |
 
 Assumptions recorded for the implemented arithmetic (bytecode-v1 §6.4):
 `UNARY_NEG` on unsigned types is strict mathematical negation (only `0` fits;

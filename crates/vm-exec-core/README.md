@@ -22,12 +22,12 @@ Decode + execute one `.rvm` v1 instruction per call (`docs/design/interpreter.md
 
 Real, tested semantics: `RETURN`, `JUMP`, `JUMP_IF_ZERO`, `EXIT` (alias of `JUMP`), `LABEL`,
 `PUSH_CONST`, `PUSH_STATIC`, `POP`, `DUP`, `SWAP`, `GET_LOCAL`, `SET_LOCAL` (scalar and
-aggregate), `LOAD`/`STORE`/`ADDRESS_OF` (place projections, alignment/region/permission
-faults, zero-size and address-0 rules, aggregate copy), all 0x04xx unary/binary integer
-ops except `BIT_DEPOSIT`/`BIT_EXTRACT`/`CARRYLESS_MUL`, `SIZE_OF`, `ALIGN_OF`,
-`ABORT`/`UNREACHABLE` traps, and `SYSCALL` wiring.
-`todo!("SPEC: ...")` stubs: `SWITCH`, `CALL`, `VARIANT_AT`,
-`ALLOC_STORAGE`/`FREE_STORAGE`, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`, the four casts.
+aggregate), `SWITCH`, `LOAD`/`STORE`/`ADDRESS_OF`/`VARIANT_AT` (place projections,
+alignment/region/permission faults, zero-size and address-0 rules, aggregate copy,
+enum tags), all 0x04xx unary/binary integer ops, the four casts, `SIZE_OF`,
+`ALIGN_OF`, `ABORT`/`UNREACHABLE` traps, and `SYSCALL` wiring.
+`todo!("SPEC: ...")` stubs: `CALL`, `ALLOC_STORAGE`/`FREE_STORAGE`,
+`CONSTRUCT`/`EXTRACT`/`VARIANT_OF`.
 
 What is trusted here: the interpreter step is trusted to implement the VM semantics (the
 AnTT refinement theorem is Phase 2's guarantee, not this crate's). Kani harnesses are

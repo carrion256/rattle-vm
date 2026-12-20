@@ -33,7 +33,7 @@
 //! `ADDRESS_OF` (place projections, alignment/region/permission checks,
 //! zero-size and address-0 rules); all 0x04xx integer unary/binary ops except
 //! `BIT_DEPOSIT`/`BIT_EXTRACT`/`CARRYLESS_MUL`; `SIZE_OF`, `ALIGN_OF`;
-//! `SYSCALL` wiring. `todo!("SPEC: ...")` stubs: `SWITCH`, `CALL`, `VARIANT_AT`,
+//! `SYSCALL` wiring. `todo!("SPEC: ...")` stubs: `SWITCH`, `CALL`,
 //! `ALLOC_STORAGE`/`FREE_STORAGE`, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`, all
 //! four casts.
 //!
@@ -63,7 +63,9 @@ pub mod state;
 mod kani;
 
 pub use crate::decode::decode_at;
-pub use crate::op::{DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchEntry, SwitchTable};
+pub use crate::op::{
+    DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchEntry, SwitchTable,
+};
 pub use crate::program::{
     FieldInfo, FunctionInfo, LocalInfo, Program, StaticInfo, TypeInfo, VariantInfo,
 };
@@ -880,7 +882,6 @@ fn bulk_copy_cost(schedule: &GasSchedule, size: u32) -> Result<u64, ErrorCode> {
         .ok_or(ErrorCode::GasOverflow)
 }
 
-
 /// Guest Place/syscall accesses must never target the VM-internal Stack
 /// region (valid MIR Place pointers live in Heap/ReadOnly).
 fn reject_stack_place(memory: &LinearMemory, addr: GuestAddr) -> Result<(), VmError> {
@@ -1063,6 +1064,51 @@ fn exec_store(
     };
     memory.copy_into(addr, payload)?;
     let _ = pop_slot(state)?;
+    Ok(())
+}
+
+fn exec_variant_at(
+    state: &mut VmState,
+    memory: &mut LinearMemory,
+    gas: &mut GasMeter,
+    schedule: &GasSchedule,
+    place: &PlaceEnc,
+) -> Result<(), VmError> {
+    let (addr, cur_ty, unaligned) = eval_place(state, place)?;
+    let meta = state
+        .program
+        .type_info(cur_ty)
+        .ok_or(ErrorCode::BadLayout)?;
+    if meta.kind != TypeKind::Enum {
+        return Err(ErrorCode::BadLayout.into());
+    }
+    let tag_size = meta.tag_size;
+    if !matches!(tag_size, 0 | 1 | 2 | 4 | 8) {
+        return Err(ErrorCode::BadLayout.into());
+    }
+    if tag_size == 0 {
+        if meta.tag_offset != 0 {
+            return Err(ErrorCode::BadLayout.into());
+        }
+        push_slot(state, 0)?;
+        return Ok(());
+    }
+    check_place_alignment(addr, meta, unaligned)?;
+    let tag_addr = addr
+        .checked_add(meta.tag_offset)
+        .ok_or(ErrorCode::BadAddress)?;
+    reject_stack_place(memory, tag_addr)?;
+    let tag_len = usize::from(tag_size);
+    let record = memory.preview_read(tag_addr, tag_len)?;
+    let cost = overlay_cost_from_record(memory, schedule, tag_addr, false, &record)?;
+    gas.charge(cost)?;
+    memory.record_read(tag_addr, tag_len)?;
+    let bytes = memory.slice(tag_addr, tag_len)?;
+    let mut raw = [0u8; 8];
+    raw.get_mut(..tag_len)
+        .ok_or(ErrorCode::BadLayout)?
+        .copy_from_slice(&bytes);
+    push_slot(state, u64::from_le_bytes(raw))?;
     Ok(())
 }
 
@@ -1408,7 +1454,8 @@ fn execute<H: SyscallHandler>(
             push_slot(state, addr as Word)?;
         }
         Opcode::VariantAt => {
-            todo!("SPEC: docs/design/bytecode-v1.md §6.6 VARIANT_AT on an Enum place (place evaluation, tag alignment/region checks)")
+            let place = operand_place(op)?;
+            exec_variant_at(state, memory, gas, schedule, place)?;
         }
         Opcode::AllocStorage | Opcode::FreeStorage => {
             todo!("SPEC: docs/design/bytecode-v1.md §4.4 WithStorage arena bump blocks (ALLOC_STORAGE/FREE_STORAGE)")
@@ -1421,13 +1468,19 @@ fn execute<H: SyscallHandler>(
                 Operand::Cast { from_ty, to_ty } => (from_ty, to_ty),
                 _ => return Err(ErrorCode::InvalidOperand.into()),
             };
-            let (source, target) = match (state.program.type_info(from_ty), state.program.type_info(to_ty)) {
+            let (source, target) = match (
+                state.program.type_info(from_ty),
+                state.program.type_info(to_ty),
+            ) {
                 (Some(source), Some(target)) => (source, target),
                 _ => return Err(ErrorCode::BadLayout.into()),
             };
-            let value = cast_result(op.opcode, source, target, *state.stack.last().ok_or(
-                ErrorCode::InternalError,
-            )?)?;
+            let value = cast_result(
+                op.opcode,
+                source,
+                target,
+                *state.stack.last().ok_or(ErrorCode::InternalError)?,
+            )?;
             state.stack.pop();
             push_slot(state, value)?;
         }
@@ -1619,7 +1672,11 @@ mod tests {
         enc_u32(code, otherwise);
     }
 
-    fn switch_step(arms: &[(&[u64], u32)], otherwise: u32, test: Word) -> (Result<StepOutcome, VmError>, u32, usize) {
+    fn switch_step(
+        arms: &[(&[u64], u32)],
+        otherwise: u32,
+        test: Word,
+    ) -> (Result<StepOutcome, VmError>, u32, usize) {
         let mut code = Vec::new();
         op_switch(&mut code, arms, otherwise);
         let body_start = code.len() as u32;
@@ -1643,7 +1700,13 @@ mod tests {
         let mut memory = LinearMemory::new(64);
         let mut gas = GasMeter::new(1_000_000);
         let mut syscalls = vm_syscalls::NullSyscallHandler;
-        let result = step(&mut state, &mut memory, &mut syscalls, &mut gas, GasSchedule::v1());
+        let result = step(
+            &mut state,
+            &mut memory,
+            &mut syscalls,
+            &mut gas,
+            GasSchedule::v1(),
+        );
         (result, state.pc, state.stack.len())
     }
 
@@ -1690,8 +1753,17 @@ mod tests {
         let mut memory = LinearMemory::new(64);
         let mut gas = GasMeter::new(1_000_000);
         let mut syscalls = vm_syscalls::NullSyscallHandler;
-        let result = step(&mut state, &mut memory, &mut syscalls, &mut gas, GasSchedule::v1());
-        assert!(matches!(result, Err(VmError::Decode(ErrorCode::BadBranchTarget))));
+        let result = step(
+            &mut state,
+            &mut memory,
+            &mut syscalls,
+            &mut gas,
+            GasSchedule::v1(),
+        );
+        assert!(matches!(
+            result,
+            Err(VmError::Decode(ErrorCode::BadBranchTarget))
+        ));
     }
 
     fn enc_operand_ref(code: &mut Vec<u8>, operand: OperandRef) {
@@ -1752,6 +1824,22 @@ mod tests {
             variants: Vec::new(),
             elem_ty: 0,
             count: 0,
+            elem_stride: 0,
+        }
+    }
+
+    fn enum_type(size: u32, align: u32, tag_offset: u32, tag_size: u8) -> TypeInfo {
+        TypeInfo {
+            kind: vm_spec::bytecode::TypeKind::Enum,
+            flags: 0,
+            size,
+            align,
+            fields: Vec::new(),
+            tag_offset,
+            tag_size,
+            variants: Vec::new(),
+            elem_ty: 0,
+            count: 2,
             elem_stride: 0,
         }
     }
@@ -2322,7 +2410,9 @@ mod tests {
                 }]),
             );
             let mut memory = LinearMemory::new(8192);
-            memory.set_region(0, 4096, PageRegion::StorageStack).unwrap();
+            memory
+                .set_region(0, 4096, PageRegion::StorageStack)
+                .unwrap();
             memory.set_region(4096, 4096, PageRegion::Stack).unwrap();
             memory
                 .internal_copy_into(0, &[1, 2, 3, 4, 5, 6, 7, 8])
@@ -2908,6 +2998,121 @@ mod tests {
     }
 
     #[test]
+    fn variant_at_reads_tag_and_prices_overlay() {
+        let types = alloc_vec(&[enum_type(8, 4, 4, 1)]);
+        let mut memory = LinearMemory::new(8192);
+        memory.write_u8(16 + 4, 2).expect("preload tag");
+        memory
+            .set_region(0, 4096, PageRegion::ReadOnly)
+            .expect("data");
+        memory
+            .set_region(4096, 4096, PageRegion::Stack)
+            .expect("stack");
+        let layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 8192,
+            ..MemoryLayout::default()
+        };
+        let mut code = Vec::new();
+        op_place(&mut code, Opcode::VariantAt, OperandRef::Const(0), 0, &[]);
+        let code_len = code.len() as u32;
+        let program = program_with(code, alloc_vec(&[16]), types, Vec::new());
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        let outcome =
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("variant_at");
+        assert_eq!(outcome, StepOutcome::Continue);
+        assert_eq!(state.stack, alloc_vec(&[2]));
+        assert_eq!(state.pc, code_len);
+        assert!(memory.is_warm(0));
+        assert!(!memory.is_dirty(0));
+        assert!(gas.consumed() > 0);
+
+        let mut state_oog = VmState::new(
+            program_with(
+                {
+                    let mut code = Vec::new();
+                    op_place(&mut code, Opcode::VariantAt, OperandRef::Const(0), 0, &[]);
+                    code
+                },
+                alloc_vec(&[16]),
+                alloc_vec(&[enum_type(8, 4, 4, 1)]),
+                Vec::new(),
+            ),
+            0,
+            layout,
+        )
+        .expect("state");
+        let total = gas.consumed();
+        let mut gas_oog = GasMeter::new(total - 1);
+        let mut memory_oog = LinearMemory::new(8192);
+        memory_oog
+            .set_region(0, 4096, PageRegion::ReadOnly)
+            .expect("data");
+        memory_oog
+            .set_region(4096, 4096, PageRegion::Stack)
+            .expect("stack");
+        let err = step(
+            &mut state_oog,
+            &mut memory_oog,
+            &mut syscalls,
+            &mut gas_oog,
+            schedule,
+        )
+        .expect_err("overlay charge must fail");
+        assert_eq!(err.code(), ErrorCode::OutOfGas);
+        assert!(state_oog.stack.is_empty());
+        assert_eq!(state_oog.pc, 0);
+    }
+
+    #[test]
+    fn variant_at_rejects_wrong_kind_and_unaligned_tag() {
+        let layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 8192,
+            ..MemoryLayout::default()
+        };
+        let mut memory = LinearMemory::new(8192);
+        memory
+            .set_region(0, 4096, PageRegion::ReadOnly)
+            .expect("data");
+        memory
+            .set_region(4096, 4096, PageRegion::Stack)
+            .expect("stack");
+        let schedule = GasSchedule::v1();
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+
+        let mut code = Vec::new();
+        op_place(&mut code, Opcode::VariantAt, OperandRef::Const(0), 0, &[]);
+        let wrong = program_with(
+            code.clone(),
+            alloc_vec(&[16]),
+            alloc_vec(&[int_type(8, 4)]),
+            Vec::new(),
+        );
+        let mut state = VmState::new(wrong, 0, layout).expect("state");
+        let mut gas = GasMeter::new(1_000_000);
+        let err =
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect_err("non-enum");
+        assert_eq!(err.code(), ErrorCode::BadLayout);
+
+        let unaligned = program_with(
+            code,
+            alloc_vec(&[17]),
+            alloc_vec(&[enum_type(8, 8, 4, 2)]),
+            Vec::new(),
+        );
+        let mut state = VmState::new(unaligned, 0, layout).expect("state");
+        let mut gas = GasMeter::new(1_000_000);
+        let err = step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
+            .expect_err("unaligned tag");
+        assert_eq!(err.code(), ErrorCode::UnalignedAccess);
+        assert!(state.stack.is_empty());
+    }
+
+    #[test]
     fn load_bool_rejects_non_canonical_byte() {
         let bool_type = TypeInfo {
             kind: vm_spec::bytecode::TypeKind::Bool,
@@ -3180,7 +3385,8 @@ mod tests {
         let mut syscalls = TestSyscallHandler::new();
         syscalls.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
         syscalls.context.signer_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
-        syscalls.context.current_account_id = AccountIdV1::from_bytes(b"contract.near").expect("valid");
+        syscalls.context.current_account_id =
+            AccountIdV1::from_bytes(b"contract.near").expect("valid");
         let mut n = 0u32;
         let mut reason = None;
         while n < 100 {
@@ -3542,27 +3748,63 @@ mod tests {
     #[test]
     fn bit_deposit_extract_and_carryless_mul() {
         assert_eq!(
-            binary_result(Opcode::BinaryBitDeposit, ArithType::U8, ArithMode::Strict, 0x0B, 0x55),
+            binary_result(
+                Opcode::BinaryBitDeposit,
+                ArithType::U8,
+                ArithMode::Strict,
+                0x0B,
+                0x55
+            ),
             Ok(0x45)
         );
         assert_eq!(
-            binary_result(Opcode::BinaryBitExtract, ArithType::U8, ArithMode::Strict, 0x45, 0x55),
+            binary_result(
+                Opcode::BinaryBitExtract,
+                ArithType::U8,
+                ArithMode::Strict,
+                0x45,
+                0x55
+            ),
             Ok(0x0B)
         );
         assert_eq!(
-            binary_result(Opcode::BinaryBitDeposit, ArithType::U8, ArithMode::Strict, 0xFF, 0),
+            binary_result(
+                Opcode::BinaryBitDeposit,
+                ArithType::U8,
+                ArithMode::Strict,
+                0xFF,
+                0
+            ),
             Ok(0)
         );
         assert_eq!(
-            binary_result(Opcode::BinaryBitExtract, ArithType::U8, ArithMode::Strict, 0xFF, 0),
+            binary_result(
+                Opcode::BinaryBitExtract,
+                ArithType::U8,
+                ArithMode::Strict,
+                0xFF,
+                0
+            ),
             Ok(0)
         );
         assert_eq!(
-            binary_result(Opcode::BinaryCarrylessMul, ArithType::U8, ArithMode::Strict, 3, 3),
+            binary_result(
+                Opcode::BinaryCarrylessMul,
+                ArithType::U8,
+                ArithMode::Strict,
+                3,
+                3
+            ),
             Ok(5)
         );
         assert_eq!(
-            binary_result(Opcode::BinaryCarrylessMul, ArithType::U8, ArithMode::Strict, 0x80, 2),
+            binary_result(
+                Opcode::BinaryCarrylessMul,
+                ArithType::U8,
+                ArithMode::Strict,
+                0x80,
+                2
+            ),
             Ok(0)
         );
     }
@@ -3798,11 +4040,35 @@ mod tests {
     fn cast_exec_converts_and_replaces_one_stack_slot() {
         for (opcode, from_signed, from_size, to_signed, to_size, value, expected) in [
             (Opcode::Cast, false, 8, true, 8, 0x7f, Ok(0x7f)),
-            (Opcode::Cast, false, 8, true, 8, 0x80, Err(ErrorCode::Overflow)),
-            (Opcode::Cast, true, 8, false, 8, 0x80, Err(ErrorCode::Overflow)),
+            (
+                Opcode::Cast,
+                false,
+                8,
+                true,
+                8,
+                0x80,
+                Err(ErrorCode::Overflow),
+            ),
+            (
+                Opcode::Cast,
+                true,
+                8,
+                false,
+                8,
+                0x80,
+                Err(ErrorCode::Overflow),
+            ),
             (Opcode::TruncatingCast, false, 8, true, 8, 0x80, Ok(0x80)),
             (Opcode::SaturatingCast, true, 8, false, 8, 0x80, Ok(0)),
-            (Opcode::SaturatingCast, false, 64, true, 64, u64::MAX, Ok(0x7fff_ffff_ffff_ffff)),
+            (
+                Opcode::SaturatingCast,
+                false,
+                64,
+                true,
+                64,
+                u64::MAX,
+                Ok(0x7fff_ffff_ffff_ffff),
+            ),
             (Opcode::BitCast, true, 64, false, 64, u64::MAX, Ok(u64::MAX)),
         ] {
             let mut source = int_type(from_size / 8, from_size / 8);
