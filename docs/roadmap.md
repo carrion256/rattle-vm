@@ -107,7 +107,7 @@ Still no theorem: the manifest must say `Unproven`.
 - **Exec core + interpreter** (`vm-exec-core`, `vm-interp`, plus `vm-memory`,
   `vm-gas`, `vm-syscalls`): implement `step`, frame/call/return, heap/stack
   accounting (bump/arena allocator over the fixed region layout, no `map_pages`),
-  syscall ABI v1 (IDs 1–6 only), status codes; `vm-interp` builds for `wasm32`,
+  syscall ABI v1 (IDs 1–7), status codes; `vm-interp` builds for `wasm32`,
   has the host adapter trait, and a std test host.
 - **Differential harness** (`vm-conformance`): run the same lowered programs
   through `vm-interp` and `rattle interpret --seed N` (with a determinism note:

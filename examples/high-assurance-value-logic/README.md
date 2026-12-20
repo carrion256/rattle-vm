@@ -103,7 +103,7 @@ model, not in the verified program; it is not the default.
 
 ### Payout: v1 is an accounting ledger (no transfer syscall)
 
-Syscalls-v1 (IDs 1..=6) has no transfer/promise syscall. `deposit` can observe
+Syscalls-v1 (IDs 1..=7) has no transfer/promise syscall. `deposit` can observe
 `attached_deposit`, and `withdraw` can debit `balances`/`total` in storage,
 but nothing in the VM moves native value out of the contract. In v1 this contract
 is therefore an **accounting/settlement ledger**: an external host wrapper or

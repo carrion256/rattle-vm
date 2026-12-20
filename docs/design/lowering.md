@@ -239,7 +239,7 @@ lowerer re-implements these rules in Rust (≈400 lines) with `int_max_align = 8
 | `Int(t)` | `t.width()/8` | `int_align(size) = min(size, 8)` → size | `Int`, flags bit0 = signed |
 | `Usize` → `u32`, `Isize` → `i32` | 4 | 4 | `Int` (unsigned/signed) |
 | `RawPointer`, `NonNull` | `word_bytes = 4` | `pointer_align = 4` | `Ref` |
-| `Float`/`MaybeNan`, `Int::{U128,I128}`, `Ty::Term` | — | — | rejected (§7 of subset doc) |
+| `Float`/`MaybeNan`, `Int::{U128,I128}` | — | — | rejected (§7 of subset doc); `Ty::Term` resolves contextually through `Generics` (§7.4) |
 
 Pointer layouts have a niche (addresses below `lowest`: 0 for `RawPointer`, 1
 for `NonNull`), `bool` has the niche 2..=254; these niches are used by Rattle's
@@ -363,8 +363,9 @@ emit callee types before their uses (post-order). Index 0..N-1; count ≤
   lowerer keeps this numbering: local `i` is the `i`-th entry, 0..`param_count-1`
   are parameters. Unknown locals cannot appear (gate checks index <
   `local_count`).
-- Each local's `TYPES` index comes from its declared `Ty` (resolved; `Ty::Term`
-  rejected at gate).
+- Each local's `TYPES` index comes from its declared `Ty` after contextual
+  generic resolution (`Ty::Term` resolves through `Generics`; unresolved terms
+  reject `GenericNotEliminated` at gate, §7.4).
 - Storage span: **8 bytes** for scalar/Unit/Ref locals (the 8-byte slot word),
   `align_up(TYPES[ty].size, 8)` for aggregate locals (Record/Enum/Array).
 - Locals are packed in index order from offset 0: `offset[i] = running`,
