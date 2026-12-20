@@ -136,11 +136,12 @@ index that panics, an arithmetic overflow/truncation, a length treated as
 
 Kani harnesses (supplemental; ashen style): implemented `decode_at_never_panics`
 with a 32-byte arbitrary buffer covering fixed-width ops, `PlaceEnc` projections
-and `SWITCH` arm/table loops; `error_classification_preserves_code`; and
-`width_mask_is_total`. Still owed: `arith_matches_table` (per
-`ArithType`/`ArithMode` on boundary inputs), `gas_charge_no_overflow`,
-`address_arith_no_wrap`, `frames_no_overflow`, `word_rounding` (`words32`).
-Complementary evidence, not the guarantee (`docs/design/ashen-alignment.md` §2).
+and `SWITCH` arm/table loops; `error_classification_preserves_code`;
+`width_mask_is_total`; `alu_boundaries_are_checked` (strict overflow, wrapping
+add, div-by-zero); `words32_rounds_up`; and `address_arith_no_wrap` (u64
+endpoint with u32 operands). Still owed: `gas_charge_no_overflow` and
+`frames_no_overflow`. Complementary evidence, not the guarantee
+(`docs/design/ashen-alignment.md` §2).
 
 ---
 

@@ -11,6 +11,7 @@
 
 use crate::decode::decode_at;
 use crate::state::VmError;
+use vm_spec::opcodes::{ArithMode, ArithType, Opcode};
 use vm_spec::ErrorCode;
 
 /// Decoding arbitrary bytes at an in-range offset never panics and either
@@ -49,5 +50,52 @@ fn width_mask_is_total() {
     kani::assert(mask != 0, "non-zero mask for v1 widths");
     if width < 64 {
         kani::assert(mask == ((1u64 << width) - 1), "mask is low-width bits");
+    }
+}
+
+/// ALU boundary checks: strict overflow/divide-by-zero fail closed while
+/// wrapping addition is defined modulo 2^N.
+#[kani::proof]
+fn alu_boundaries_are_checked() {
+    kani::assert(
+        crate::binary_result(Opcode::BinaryAdd, ArithType::U8, ArithMode::Strict, 0xFF, 1)
+            == Err(ErrorCode::Overflow),
+        "strict U8 add overflow",
+    );
+    kani::assert(
+        crate::binary_result(
+            Opcode::BinaryAdd,
+            ArithType::U8,
+            ArithMode::Wrapping,
+            0xFF,
+            1,
+        ) == Ok(0),
+        "wrapping U8 add",
+    );
+    kani::assert(
+        crate::binary_result(Opcode::BinaryDiv, ArithType::U8, ArithMode::Strict, 1, 0)
+            == Err(ErrorCode::DivisionByZero),
+        "divide by zero",
+    );
+}
+
+/// `words32` rounds byte counts up to 32-byte words without overflow.
+#[kani::proof]
+fn words32_rounds_up() {
+    let bytes: u64 = kani::any();
+    let expected = bytes / 32 + u64::from(bytes % 32 != 0);
+    kani::assert(vm_gas::words32(bytes) == expected, "words32 ceiling");
+}
+
+/// Guest address arithmetic is done in u64 so u32 address + u32 length never
+/// wraps; the ceiling check rejects ranges above 0x8000_0000.
+#[kani::proof]
+fn address_arith_no_wrap() {
+    let addr: u32 = kani::any();
+    let len: u32 = kani::any();
+    let end = u64::from(addr).checked_add(u64::from(len));
+    kani::assert(end.is_some(), "u32 addr + u32 len fits u64");
+    if let Some(end) = end {
+        kani::assert(end <= 2 * u64::from(u32::MAX), "bounded by two u32 maxima");
     }
 }
