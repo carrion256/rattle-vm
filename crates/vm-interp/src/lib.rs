@@ -375,6 +375,7 @@ impl Interpreter {
             }
             state.locals[i] = *arg;
         }
+        self.memory.reset_for_call();
         self.state = state;
         Ok(())
     }
@@ -822,6 +823,57 @@ mod tests {
         // Program needs 2 steps; budget 1 is exhausted before the RETURN step.
         let err = interp.run(&mut syscalls, 1).expect_err("step budget");
         assert_eq!(err, RunError::StepLimit);
+    }
+
+    #[test]
+    fn enter_resets_stack_heap_storage_and_memory_page_state() {
+        let bytes = build_container_with_locals(42, &[], None, &[(0, 8, 0), (8, 8, 0)]);
+        let mut interp = Interpreter::new(&bytes, 4_194_304, 1_000_000).expect("load");
+        let layout = interp.state.layout;
+        interp.enter(0, &[1, 2]).expect("first enter");
+        let initial_stack_top = interp.state.stack_top;
+        let initial_heap_mark = interp.state.heap_mark;
+        let initial_frame_base = interp.state.frame_base;
+
+        // Dirty all per-frame and memory state, then re-enter with new args.
+        interp.memory.copy_into(layout.heap_base, b"dirty!").expect("dirty heap");
+        interp.memory.mark_range_warm(layout.heap_base, 6).expect("warm");
+        let heap_page = (layout.heap_base as usize / vm_memory::LOGICAL_PAGE_BYTES) as u32;
+        interp.memory.mark_dirty(heap_page);
+        interp.state.heap_arena.restore(layout.heap_base + 32);
+        interp.state.heap_mark = layout.heap_base + 32;
+        interp.state.storage_arena.alloc(8, 8).expect("storage push");
+        interp.state.storage_marks.push(layout.storage_base);
+        interp.state.stack_top = layout.stack_base + 64;
+        interp.state.stack.push(0x55);
+        interp.state.pc = 7;
+        interp.state.halted = Some(ExitReason::Return(9));
+        interp.state.frames.push(vm_exec_core::Frame {
+            fn_index: 0,
+            pc: 7,
+            locals: alloc::vec![9],
+            stack: alloc::vec![9],
+            frame_base: layout.stack_base,
+            heap_mark: layout.stack_base,
+            storage_mark: (layout.storage_base, 1),
+            storage_marks: alloc::vec![layout.storage_base],
+        });
+
+        interp.enter(0, &[7, 8]).expect("re-enter");
+        assert_eq!(interp.state.pc, 0);
+        assert_eq!(interp.state.locals, alloc::vec![7, 8]);
+        assert!(interp.state.stack.is_empty());
+        assert!(interp.state.frames.is_empty());
+        assert!(!interp.state.is_halted());
+        assert_eq!(interp.state.frame_base, initial_frame_base);
+        assert_eq!(interp.state.stack_top, initial_stack_top);
+        assert_eq!(interp.state.heap_mark, initial_heap_mark);
+        assert_eq!(interp.state.heap_arena.cursor(), initial_heap_mark);
+        assert!(interp.state.storage_marks.is_empty());
+        assert_eq!(interp.state.storage_arena.mark(), (layout.storage_base, 0));
+        assert_eq!(interp.memory.read_bytes(layout.heap_base, 6).expect("read"), [0u8; 6]);
+        assert!(!interp.memory.is_warm(heap_page));
+        assert!(!interp.memory.is_dirty(heap_page));
     }
 
     #[test]
