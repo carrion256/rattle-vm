@@ -31,7 +31,9 @@ pub mod abi;
 
 /// Deploy/install-time validation using the canonical `vm-validate` parser
 /// (re-exported so `__vm_install` can run it on-chain before storing bytes).
-pub use vm_validate::{validate as validate_bytecode, validate_with_limits as validate_bytecode_with_limits};
+pub use vm_validate::{
+    validate as validate_bytecode, validate_with_limits as validate_bytecode_with_limits,
+};
 
 use vm_exec_core::{
     step as core_step, ExitReason, MemoryLayout, Program, StepOutcome, VmError, VmState,
@@ -39,9 +41,8 @@ use vm_exec_core::{
 use vm_gas::{words32, GasMeter, GasSchedule};
 use vm_memory::{LinearMemory, PageRegion};
 use vm_spec::limits::{
-    ResourceLimits, LOGICAL_PAGE_BYTES_V1, MAX_CALL_ARGS_BYTES_V1,
-    MAX_GUEST_ADDRESSABLE_BYTES_V1, NEAR_INITIAL_MEMORY_BYTES_V1,
-    NULL_PAGE_BYTES_V1,
+    ResourceLimits, LOGICAL_PAGE_BYTES_V1, MAX_CALL_ARGS_BYTES_V1, MAX_GUEST_ADDRESSABLE_BYTES_V1,
+    NEAR_INITIAL_MEMORY_BYTES_V1, NULL_PAGE_BYTES_V1,
 };
 use vm_spec::ErrorCode;
 use vm_syscalls::SyscallHandler;
@@ -145,11 +146,9 @@ fn compute_layout(
         .ok_or(ErrorCode::MalformedContainer)?;
     if fixed > usable {
         // The caller-provided memory_size cannot host the fixed regions.
-        return Err(ErrorCode::InternalError);
+        return Err(ErrorCode::MalformedContainer);
     }
-    let remaining = usable
-        .checked_sub(fixed)
-        .ok_or(ErrorCode::InternalError)?;
+    let remaining = usable.checked_sub(fixed).ok_or(ErrorCode::InternalError)?;
     // Stack gets its cap first (it hosts frames and aggregate locals), then
     // the dedicated StorageStack for WithStorage blocks, then dynamic Heap
     // takes the remainder up to its cap. Each size is rounded down to the
@@ -269,8 +268,7 @@ impl Interpreter {
                 .checked_add(s.bytes.len() as u64)
                 .ok_or(ErrorCode::GasOverflow)?;
         }
-        let canonical_bytecode_bytes =
-            vm_spec::bytecode::canonical_manifest_free_len(bytecode)?;
+        let canonical_bytecode_bytes = vm_spec::bytecode::canonical_manifest_free_len(bytecode)?;
         let load_cost = load_mem_init_cost(
             canonical_bytecode_bytes,
             statics_bytes,
@@ -496,7 +494,7 @@ mod tests {
         assert_eq!(round_up(0, 0), None);
         assert_eq!(
             compute_layout(1, 0, NULL_PAGE_BYTES_V1 - 1, limits).unwrap_err(),
-            ErrorCode::InternalError
+            ErrorCode::MalformedContainer
         );
         assert!(compute_layout(1, 0, NULL_PAGE_BYTES_V1, limits).is_ok());
         // Caller memory sizes are rounded down to the 4 KiB logical page and
@@ -535,7 +533,6 @@ mod tests {
     fn build_container_with_static(const_value: u64, data: &[u8]) -> Vec<u8> {
         build_container_full(const_value, data, None)
     }
-
 
     fn build_container_full(const_value: u64, data: &[u8], manifest: Option<&[u8]>) -> Vec<u8> {
         build_container_with_locals(const_value, data, manifest, &[])
@@ -659,14 +656,9 @@ mod tests {
 
     fn expected_load_cost(bytes: &[u8]) -> Gas {
         let program = Program::parse(bytes).expect("parse container");
-        let statics_bytes: u64 = program
-            .statics
-            .iter()
-            .map(|s| s.bytes.len() as u64)
-            .sum();
-        let frame_bytes = vm_exec_core::frame_bytes_for(
-            program.function(0).expect("entry function"),
-        ) as u64;
+        let statics_bytes: u64 = program.statics.iter().map(|s| s.bytes.len() as u64).sum();
+        let frame_bytes =
+            vm_exec_core::frame_bytes_for(program.function(0).expect("entry function")) as u64;
         let canonical = vm_spec::bytecode::canonical_manifest_free_len(bytes)
             .expect("canonical manifest-free length");
         load_mem_init_cost(canonical, statics_bytes, frame_bytes).expect("load cost")
@@ -710,7 +702,7 @@ mod tests {
 
         let good = build_container(1);
         let err2 = expect_new_err(Interpreter::new(&good, 1024, 1_000));
-        assert_eq!(err2.code(), ErrorCode::InternalError);
+        assert_eq!(err2.code(), ErrorCode::MalformedContainer);
     }
 
     #[test]
@@ -746,7 +738,9 @@ mod tests {
         assert_eq!(exact.gas.consumed(), expected_load);
         assert_eq!(exact.gas_remaining(), 0);
         let mut syscalls = TestSyscallHandler::new();
-        let err = exact.run(&mut syscalls, 100).expect_err("zero execution budget");
+        let err = exact
+            .run(&mut syscalls, 100)
+            .expect_err("zero execution budget");
         assert_eq!(err.code(), ErrorCode::OutOfGas);
         assert_eq!(exact.gas_remaining(), 0);
         let short = expect_new_err(Interpreter::new(&bytes, 131_072, expected_load - 1));
@@ -857,9 +851,9 @@ mod tests {
     #[test]
     fn operand_stack_reservation_enforces_frame_boundary() {
         let bytes = build_container(1); // max_stack = 4: 32 logical bytes
-        // Container layout: unmapped null page (64 KiB), no Executable region.
-        // Caller memory is rounded down to the 4 KiB logical page, so the
-        // smallest usable Stack region is one page (4096 bytes).
+                                        // Container layout: unmapped null page (64 KiB), no Executable region.
+                                        // Caller memory is rounded down to the 4 KiB logical page, so the
+                                        // smallest usable Stack region is one page (4096 bytes).
         let fixed: GuestAddr = NULL_PAGE_BYTES_V1 as GuestAddr;
         for capacity in [0u32, 4095] {
             let err = expect_new_err(Interpreter::new(&bytes, fixed + capacity, 1_000));
