@@ -68,6 +68,17 @@ impl HostCode {
     }
 }
 
+/// Pack the v1 raw-bytes entry return descriptor: `out_ptr` in bits 0..=31
+/// and `out_len` in bits 32..=63 (little-endian halves).
+pub const fn encode_return_descriptor(out_ptr: u32, out_len: u32) -> u64 {
+    (out_ptr as u64) | ((out_len as u64) << 32)
+}
+
+/// Unpack a v1 return descriptor into `(out_ptr, out_len)`.
+pub const fn decode_return_descriptor(word: u64) -> (u32, u32) {
+    (word as u32, (word >> 32) as u32)
+}
+
 impl core::fmt::Display for HostCode {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.name())
@@ -99,6 +110,18 @@ mod tests {
             assert_eq!(std::format!("{code}"), name);
             assert_eq!(vm_spec::ErrorCode::from_u32(number), None);
         }
+    }
+
+    #[test]
+    fn return_descriptor_round_trips() {
+        for (ptr, len) in [(0u32, 0u32), (0x1000, 8), (u32::MAX, u32::MAX)] {
+            let word = super::encode_return_descriptor(ptr, len);
+            assert_eq!(super::decode_return_descriptor(word), (ptr, len));
+        }
+        assert_eq!(
+            super::encode_return_descriptor(0x1234, 0x56),
+            0x0000_0056_0000_1234
+        );
     }
 
     #[test]

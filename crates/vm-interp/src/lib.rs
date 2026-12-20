@@ -38,8 +38,9 @@ use vm_exec_core::{
 use vm_gas::{words32, GasMeter, GasSchedule};
 use vm_memory::{LinearMemory, PageRegion};
 use vm_spec::limits::{
-    ResourceLimits, LOGICAL_PAGE_BYTES_V1, MAX_GUEST_ADDRESSABLE_BYTES_V1,
-    NEAR_INITIAL_MEMORY_BYTES_V1, NULL_PAGE_BYTES_V1,
+    ResourceLimits, LOGICAL_PAGE_BYTES_V1, MAX_CALL_ARGS_BYTES_V1,
+    MAX_GUEST_ADDRESSABLE_BYTES_V1, NEAR_INITIAL_MEMORY_BYTES_V1,
+    NULL_PAGE_BYTES_V1,
 };
 use vm_spec::ErrorCode;
 use vm_syscalls::SyscallHandler;
@@ -366,6 +367,46 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Enter `fn_index` through the v1 raw-bytes entry ABI
+    /// (`docs/design/abi-and-lifecycle.md` §5.2–§5.3): copy `input` verbatim
+    /// into a zeroed guest `Heap` slice at `Heap.base`, set the entry
+    /// function's two scalar parameter locals to `(ptr, len)`, and advance
+    /// `heap_mark` past the input buffer. Returns `(ptr, len)` on success.
+    ///
+    /// The entry function must have exactly two scalar parameters; aggregate
+    /// entry parameters are not decoded by the host. Capacity/arity failures
+    /// are reported as `VmError` codes (`HeapOverflow`, `InvalidOperand`).
+    pub fn enter_raw_bytes(
+        &mut self,
+        fn_index: u32,
+        input: &[u8],
+    ) -> Result<(GuestAddr, u32), VmError> {
+        let input_len = input.len() as u64;
+        if input_len > MAX_CALL_ARGS_BYTES_V1 || input_len > u32::MAX as u64 {
+            return Err(ErrorCode::InvalidOperand.into());
+        }
+        let layout = self.state.layout;
+        let ptr = layout.heap_base;
+        let end = u64::from(ptr)
+            .checked_add(input_len)
+            .ok_or(ErrorCode::BadAddress)?;
+        let aligned = end
+            .checked_add(7)
+            .map(|v| v & !7u64)
+            .ok_or(ErrorCode::BadAddress)?;
+        if aligned > u64::from(layout.heap_limit) || aligned > u32::MAX as u64 {
+            return Err(ErrorCode::HeapOverflow.into());
+        }
+        let len = input_len as u32;
+        self.enter(fn_index, &[u64::from(ptr), u64::from(len)])?;
+        self.memory.zero_range(ptr, input.len())?;
+        if !input.is_empty() {
+            self.memory.copy_into(ptr, input)?;
+        }
+        self.state.heap_mark = aligned as GuestAddr;
+        Ok((ptr, len))
+    }
+
     /// Execute one VM instruction. `Ok(())` on `Continue` or on a clean halt
     /// (check `self.state.is_halted()` / use [`Interpreter::run`] to observe
     /// the return value); traps return `Err(VmError)`.
@@ -495,17 +536,34 @@ mod tests {
 
 
     fn build_container_full(const_value: u64, data: &[u8], manifest: Option<&[u8]>) -> Vec<u8> {
+        build_container_with_locals(const_value, data, manifest, &[])
+    }
+
+    fn build_container_with_locals(
+        const_value: u64,
+        data: &[u8],
+        manifest: Option<&[u8]>,
+        locals: &[(u32, u32, u32)],
+    ) -> Vec<u8> {
         let mut functions = Vec::new();
         put_u32(&mut functions, 1); // function_count
         put_u32(&mut functions, 0); // code_offset
         put_u32(&mut functions, 8); // code_len
-        put_u32(&mut functions, 0); // param_count
-        put_u32(&mut functions, 0); // local_count
-        put_u32(&mut functions, 0); // local_bytes
+        put_u32(&mut functions, locals.len() as u32); // param_count
+        put_u32(&mut functions, locals.len() as u32); // local_count
+        put_u32(
+            &mut functions,
+            locals.iter().map(|(_, size, _)| *size).sum::<u32>(),
+        ); // local_bytes
         put_u32(&mut functions, 0); // temp_bytes
         put_u32(&mut functions, 4); // max_stack
         put_u32(&mut functions, 0); // max_storage_depth
         put_u32(&mut functions, 0); // return_ty
+        for (offset, size, ty) in locals.iter() {
+            put_u32(&mut functions, *offset);
+            put_u32(&mut functions, *size);
+            put_u32(&mut functions, *ty);
+        }
 
         let mut types = Vec::new();
         put_u32(&mut types, 1); // type_count
@@ -752,6 +810,30 @@ mod tests {
         // Wrong arity is rejected.
         assert!(interp.enter(0, &[1, 2]).is_err());
         assert!(interp.enter(9, &[]).is_err());
+    }
+
+    #[test]
+    fn enter_raw_bytes_copies_input_to_heap_and_sets_params() {
+        let bytes = build_container_with_locals(42, &[], None, &[(0, 8, 0), (8, 8, 0)]);
+        let mut interp = Interpreter::new(&bytes, 4_194_304, 1_000_000).expect("load");
+        let input = b"hello";
+        let (ptr, len) = interp.enter_raw_bytes(0, input).expect("raw enter");
+        assert_eq!(len, 5);
+        assert_eq!(ptr, interp.state.layout.heap_base);
+        assert_eq!(interp.memory.slice(ptr, 5).expect("slice"), input);
+        assert_eq!(interp.state.locals[0], u64::from(ptr));
+        assert_eq!(interp.state.locals[1], 5);
+        assert_eq!(interp.state.heap_mark, ptr + 8); // align8(5) = 8
+        let mut syscalls = TestSyscallHandler::new();
+        let reason = interp.run(&mut syscalls, 100).expect("run");
+        assert_eq!(reason, ExitReason::Return(42));
+
+        let zero_param = build_container(42);
+        let mut interp2 = Interpreter::new(&zero_param, 4_194_304, 1_000_000).expect("load");
+        assert_eq!(
+            interp2.enter_raw_bytes(0, b"x").unwrap_err().code(),
+            ErrorCode::InvalidOperand
+        );
     }
 
     #[test]
