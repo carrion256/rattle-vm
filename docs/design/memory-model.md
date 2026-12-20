@@ -143,6 +143,7 @@ also asserted by its tests):
 | `max_storage_io_bytes_per_call` (`MAX_STORAGE_IO_BYTES_PER_CALL_V1`) | 2 MiB | 2,097,152 | — | — |
 | `max_exports` (`MAX_EXPORTS_V1`) | 256 | — | — | — |
 | `MAX_SWITCH_ENTRIES_V1` | 4096 | — | — | — |
+| `MAX_SWITCH_TOTAL_KEYS_V1` | 1024 per function | — | — | — |
 | `MAX_GUEST_ADDR_V1` / addressable bytes | `0x7FFF_FFFF` / `0x8000_0000` | 2 GiB | — | — |
 
 Arithmetic checks (all exact):

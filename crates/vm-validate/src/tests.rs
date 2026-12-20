@@ -159,10 +159,43 @@ fn shape_switch_container(entries: u16) -> Vec<u8> {
 
 #[test]
 fn shape_caps_switch_entries() {
-    use vm_spec::limits::MAX_SWITCH_ENTRIES_V1;
-    assert!(validate(&shape_switch_container(MAX_SWITCH_ENTRIES_V1)).is_ok());
+    use vm_spec::limits::MAX_SWITCH_TOTAL_KEYS_V1;
+    let cap = MAX_SWITCH_TOTAL_KEYS_V1 as u16;
+    assert!(validate(&shape_switch_container(cap)).is_ok());
     assert_eq!(
-        validate(&shape_switch_container(MAX_SWITCH_ENTRIES_V1 + 1)).unwrap_err(),
+        validate(&shape_switch_container(cap + 1)).unwrap_err(),
+        ErrorCode::BadCode
+    );
+}
+
+#[test]
+fn shape_caps_total_switch_keys_per_function() {
+    fn two_switches(first: u16, second: u16) -> Vec<u8> {
+        let mut code = Vec::new();
+        let target = 28 + 12 * u32::from(first) + 12 * u32::from(second);
+        let emit_switch = |code: &mut Vec<u8>, entries: u16| {
+            push_u16(code, 0x0003); // SWITCH
+            push_u16(code, entries);
+            for key in 0..entries {
+                push_u64(code, u64::from(key));
+                push_u32(code, target);
+            }
+            push_u32(code, target);
+        };
+        push_u16(&mut code, 0x0100); // PUSH_CONST for first switch
+        push_u32(&mut code, 0);
+        emit_switch(&mut code, first);
+        push_u16(&mut code, 0x0100); // PUSH_CONST for second switch
+        push_u32(&mut code, 0);
+        emit_switch(&mut code, second);
+        code.extend(code_return_const(0));
+        let mut spec = return_const_spec();
+        spec.code_len = code.len() as u32;
+        build(&[int_type(8, false)], &[(0, 7)], &[], &[spec], code, None)
+    }
+    assert!(validate(&two_switches(512, 512)).is_ok());
+    assert_eq!(
+        validate(&two_switches(513, 512)).unwrap_err(),
         ErrorCode::BadCode
     );
 }
@@ -197,13 +230,39 @@ fn shape_caps_place_projections() {
         push_u16(&mut code, 0); // RETURN
         let mut spec = return_const_spec();
         spec.code_len = code.len() as u32;
-        let bytes = build(&[int_type(4, false)], &[(0, 0)], &[], &[spec], code, None);
+        let bytes = build(&[ref_type()], &[(0, 0)], &[], &[spec], code, None);
         if count == MAX_PROJECTIONS_PER_PLACE_V1 {
             assert!(validate(&bytes).is_ok());
         } else {
             assert_eq!(validate(&bytes).unwrap_err(), ErrorCode::BadCode);
         }
     }
+}
+
+#[test]
+fn place_pointer_operand_must_be_ref() {
+    let mut code = Vec::new();
+    push_u16(&mut code, 0x0300); // LOAD
+    code.push(1); // Const pointer
+    push_u32(&mut code, 0);
+    push_u32(&mut code, 0);
+    push_u16(&mut code, 0);
+    push_u16(&mut code, 0x0000); // RETURN
+    let mut spec = return_const_spec();
+    spec.code_len = code.len() as u32;
+    spec.max_stack = 1;
+    // u32-sized Int constants are not valid PlaceEnc pointers; only Ref is.
+    let bytes = build(
+        &[int_type(4, false)],
+        &[(0, 0)],
+        &[],
+        &[spec.clone()],
+        code.clone(),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadOpcode));
+    let bytes = build(&[ref_type()], &[(0, 0)], &[], &[spec], code, None);
+    assert!(validate(&bytes).is_ok());
 }
 
 fn push_u16(out: &mut Vec<u8>, value: u16) {
@@ -264,9 +323,9 @@ fn build_container_raw(sections: &[(SectionTag, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-fn int_type(size: u32, signed: bool) -> Vec<u8> {
+fn scalar_type(kind: TypeKind, size: u32, signed: bool) -> Vec<u8> {
     let mut entry: Vec<u8> = Vec::new();
-    entry.push(TypeKind::Int.as_u8());
+    entry.push(kind.as_u8());
     entry.push(if signed {
         vm_spec::bytecode::TYPE_FLAG_SIGNED
     } else {
@@ -275,6 +334,14 @@ fn int_type(size: u32, signed: bool) -> Vec<u8> {
     push_u32(&mut entry, size);
     push_u32(&mut entry, size);
     entry
+}
+
+fn ref_type() -> Vec<u8> {
+    scalar_type(TypeKind::Ref, 4, false)
+}
+
+fn int_type(size: u32, signed: bool) -> Vec<u8> {
+    scalar_type(TypeKind::Int, size, signed)
 }
 
 fn record_type(size: u32, align: u32, fields: &[(u32, u32)]) -> Vec<u8> {

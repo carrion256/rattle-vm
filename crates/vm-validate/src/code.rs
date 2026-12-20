@@ -22,7 +22,9 @@ use alloc::vec::Vec;
 
 use vm_spec::bytecode::TypeKind;
 use vm_spec::error::ErrorCode;
-use vm_spec::limits::{MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ENTRIES_V1};
+use vm_spec::limits::{
+    MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ENTRIES_V1, MAX_SWITCH_TOTAL_KEYS_V1,
+};
 use vm_spec::opcodes::{AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag};
 use vm_spec::syscalls::v1::Syscall;
 
@@ -68,11 +70,7 @@ fn is_terminator(op: Opcode) -> bool {
 }
 
 fn is_pointer_slot_type(meta: &TypeMeta) -> bool {
-    match meta.kind {
-        TypeKind::Ref => true,
-        TypeKind::Int => meta.size == 4,
-        _ => false,
-    }
+    meta.kind == TypeKind::Ref
 }
 
 /// Decode one `OperandRef` (5 bytes) and return its `TYPES` index.
@@ -238,6 +236,7 @@ pub(crate) fn validate_function(
     let mut rd = Reader::new(code);
     let mut instrs: Vec<Instr> = Vec::new();
     let mut max_temp_needed: u64 = 0;
+    let mut total_switch_keys: u32 = 0;
     let mut last_op: Option<Opcode> = None;
 
     while !rd.is_exhausted() {
@@ -270,6 +269,12 @@ pub(crate) fn validate_function(
                 // strictly increasing key, then otherwise_target: u32.
                 let n_entries = rd.read_u16(ErrorCode::BadCode)?;
                 if n_entries > MAX_SWITCH_ENTRIES_V1 {
+                    return Err(ErrorCode::BadCode);
+                }
+                total_switch_keys = total_switch_keys
+                    .checked_add(u32::from(n_entries))
+                    .ok_or(ErrorCode::BadCode)?;
+                if total_switch_keys > MAX_SWITCH_TOTAL_KEYS_V1 {
                     return Err(ErrorCode::BadCode);
                 }
                 if n_entries as usize > rd.remaining() / 12 {

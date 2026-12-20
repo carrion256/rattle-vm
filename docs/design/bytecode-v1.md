@@ -652,7 +652,7 @@ prefix is invalid (`BadOpcode`). Numbers are never reused.
 ### 6.1 Place evaluation (used by `LOAD`, `STORE`, `ADDRESS_OF`, `VARIANT_AT`)
 
 1. Read `ptr` operand (`OperandRef`): `Local` → slot word (aggregate local
-   invalid; validator checks pointer/`u32`-compatible operand); `Const` → const
+   invalid; validator requires a `Ref`-typed pointer operand); `Const` → const
    slot word. If value > `u32::MAX` → `BadAddress` (302). `addr = value as u32`.
    The first wasm page `[0, 0x10000)` is reserved `Null` (unmapped);
    `ReadOnly.base = NULL_PAGE_BYTES_V1 = 0x1_0000`. The bytecode container is

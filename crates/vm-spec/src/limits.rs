@@ -121,6 +121,11 @@ pub const MAX_RETURN_BYTES_V1: u64 = 1024 * 1024;
 /// docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
 pub const MAX_SWITCH_ENTRIES_V1: u16 = 4096;
 
+/// Maximum flattened SWITCH entries across all reachable switch instructions
+/// in one function, checked before allocation (security-review J.5; validation-
+/// and-manifest.md §9).
+pub const MAX_SWITCH_TOTAL_KEYS_V1: u32 = 1024;
+
 /// Maximum projections in a PlaceEnc, checked before allocation/iteration (security-review J.5).
 /// See docs/design/abi-and-lifecycle.md §14 and validation-and-manifest.md §9.
 pub const MAX_PROJECTIONS_PER_PLACE_V1: u16 = 16;
@@ -385,6 +390,7 @@ mod tests {
         assert_eq!(MAX_EXPORTS_V1, 256);
         assert_eq!(MAX_STORAGE_IO_BYTES_PER_CALL_V1, 2 * 1024 * 1024);
         assert_eq!(MAX_SWITCH_ENTRIES_V1, 4096);
+        assert_eq!(MAX_SWITCH_TOTAL_KEYS_V1, 1024);
         assert_eq!(MAX_PROJECTIONS_PER_PLACE_V1, 16);
         assert_eq!(MAX_FIELDS_PER_TYPE_V1, 1024);
         assert_eq!(MAX_PARAMS_PER_FUNCTION_V1, 1024);
