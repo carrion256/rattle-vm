@@ -177,7 +177,7 @@ pub mod v1 {
         id >= MIN_SYSCALL_ID_V1 && id <= MAX_SYSCALL_ID_V1
     }
 
-    /// True when `id` is reserved (0 or >= 64) or unassigned (7..=63).
+    /// True when `id` is reserved (0 or >= 64) or unassigned (8..=63).
     pub const fn is_unassigned_id(id: SyscallId) -> bool {
         !is_valid_id(id)
     }
