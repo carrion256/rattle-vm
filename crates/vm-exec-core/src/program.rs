@@ -34,7 +34,7 @@ pub struct FieldInfo {
 /// One `Enum` variant: discriminant and ordered fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantInfo {
-    pub discriminant: u32,
+    pub discriminant: u64,
     pub fields: Vec<FieldInfo>,
 }
 
@@ -56,7 +56,7 @@ pub struct TypeInfo {
     pub fields: Vec<FieldInfo>,
     /// `Enum` discriminant offset.
     pub tag_offset: u32,
-    /// `Enum` discriminant size in bytes ({1,2,4}).
+    /// `Enum` discriminant size in bytes ({0,1,2,4,8}).
     pub tag_size: u8,
     /// `Enum` variants.
     pub variants: Vec<VariantInfo>,
@@ -394,7 +394,7 @@ fn parse_types(data: &[u8], limits: ResourceLimits) -> Result<Vec<TypeInfo>, Err
                 let variant_count = r.u32()?;
                 let mut vi = 0u32;
                 while vi < variant_count {
-                    let discriminant = r.u32()?;
+                    let discriminant = r.u64()?;
                     let field_count = r.u32()?;
                     if field_count > MAX_FIELDS_PER_TYPE_V1 {
                         return Err(ErrorCode::BadLayout);
@@ -503,7 +503,7 @@ mod tests {
                 data.extend_from_slice(&0u32.to_le_bytes()); // tag offset
                 data.push(1);
                 data.extend_from_slice(&1u32.to_le_bytes()); // variants
-                data.extend_from_slice(&0u32.to_le_bytes()); // discriminant
+                data.extend_from_slice(&0u64.to_le_bytes()); // discriminant
             }
             data.extend_from_slice(&(MAX_FIELDS_PER_TYPE_V1 + 1).to_le_bytes());
             // No field payload: the shape error must precede a truncated read.

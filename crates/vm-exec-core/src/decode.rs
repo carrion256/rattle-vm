@@ -14,7 +14,7 @@
 //!   `ErrorCode::BadCode` (116).
 //!
 //! `SYSCALL` ids are decoded syntactically (any `u16`); the *validity* of the
-//! id (1..=6) is checked at execution time (`IllegalSyscall` 500) and by
+//! id (1..=7) is checked at execution time (`IllegalSyscall` 500) and by
 //! `vm-validate` at deploy time (`docs/design/bytecode-v1.md` §6.7: "illegal/
 //! unassigned ID → IllegalSyscall (500) (also rejected by validation)").
 
@@ -23,12 +23,10 @@ use alloc::vec::Vec;
 use vm_spec::bytecode::read_u64_le;
 use vm_spec::bytecode::{read_u16_le, read_u32_le};
 use vm_spec::error::ErrorCode;
-use vm_spec::limits::{
-    MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ARMS_V1, MAX_SWITCH_KEYS_PER_ARM_V1,
-};
+use vm_spec::limits::{MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ENTRIES_V1};
 use vm_spec::opcodes::{AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag};
 
-use crate::op::{DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchArm, SwitchTable};
+use crate::op::{DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchEntry, SwitchTable};
 use crate::state::VmError;
 
 /// Bounds-checked little-endian cursor over an instruction stream.
@@ -40,6 +38,10 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
     }
 
     fn u8(&mut self) -> Result<u8, ErrorCode> {
@@ -112,30 +114,33 @@ impl<'a> Cursor<'a> {
 }
 
 fn decode_switch(cur: &mut Cursor<'_>) -> Result<SwitchTable, ErrorCode> {
-    let n_arms = cur.u16()?;
-    if n_arms > MAX_SWITCH_ARMS_V1 {
+    let n_entries = cur.u16()?;
+    if n_entries > MAX_SWITCH_ENTRIES_V1 {
         return Err(ErrorCode::BadCode);
     }
-    let mut arms: Vec<SwitchArm> = Vec::new();
+    // Bound allocation by the bytes still available (12 bytes per entry + the
+    // 4-byte otherwise target, already accounted for by Cursor).
+    if (n_entries as usize) > cur.remaining() / 12 {
+        return Err(ErrorCode::BadCode);
+    }
+    let mut entries: Vec<SwitchEntry> = Vec::with_capacity(n_entries as usize);
     let mut i: u32 = 0;
-    while i < n_arms as u32 {
-        let n_keys = cur.u16()?;
-        if n_keys > MAX_SWITCH_KEYS_PER_ARM_V1 {
-            return Err(ErrorCode::BadCode);
-        }
-        let mut keys: Vec<u64> = Vec::new();
-        let mut k: u32 = 0;
-        while k < n_keys as u32 {
-            keys.push(cur.u64()?);
-            k += 1;
-        }
+    let mut prev: Option<u64> = None;
+    while i < n_entries as u32 {
+        let key = cur.u64()?;
         let target = cur.u32()?;
-        arms.push(SwitchArm { keys, target });
+        if let Some(p) = prev {
+            if key <= p {
+                return Err(ErrorCode::BadCode);
+            }
+        }
+        prev = Some(key);
+        entries.push(SwitchEntry { key, target });
         i += 1;
     }
     let otherwise_target = cur.u32()?;
     Ok(SwitchTable {
-        arms,
+        entries,
         otherwise_target,
     })
 }
@@ -159,7 +164,9 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
         | Opcode::Pop
         | Opcode::Dup
         | Opcode::Swap
-        | Opcode::FreeStorage => Operand::None,
+        | Opcode::FreeStorage
+        | Opcode::PtrEq
+        | Opcode::PtrNe => Operand::None,
         Opcode::Jump | Opcode::JumpIfZero | Opcode::Exit => Operand::Target(cur.u32()?),
         Opcode::Label => Operand::Label(cur.u32()?),
         Opcode::Abort => {
@@ -186,9 +193,10 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
             Operand::AllocStorage { ty, local }
         }
 
-        // 0x04xx integer arithmetic / logic
+        // 0x04xx integer arithmetic / logic: all unary ops are `ty: u8, mode: u8`
         Opcode::UnaryNeg
         | Opcode::UnaryNot
+        | Opcode::UnaryAbs
         | Opcode::UnaryLeadingZeros
         | Opcode::UnaryTrailingZeros
         | Opcode::UnaryCountOnes
@@ -196,14 +204,9 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
         | Opcode::UnaryReverseBits => {
             let raw_ty = cur.u8()?;
             let ty = ArithType::from_u8(raw_ty).ok_or(ErrorCode::BadOpcode)?;
-            Operand::UnaryArith { ty }
-        }
-        Opcode::UnaryAbs => {
-            let raw_ty = cur.u8()?;
-            let ty = ArithType::from_u8(raw_ty).ok_or(ErrorCode::BadOpcode)?;
             let raw_mode = cur.u8()?;
             let mode = ArithMode::from_u8(raw_mode).ok_or(ErrorCode::BadOpcode)?;
-            Operand::UnaryAbs { ty, mode }
+            Operand::UnaryArith { ty, mode }
         }
         Opcode::BinaryAdd
         | Opcode::BinarySub
@@ -301,14 +304,11 @@ mod tests {
         }
     }
 
-    fn switch_bytes(arms: u16, keys: u16) -> Vec<u8> {
+    fn switch_bytes(entries: u16) -> Vec<u8> {
         let mut bytes = Opcode::Switch.to_u16().to_le_bytes().to_vec();
-        bytes.extend_from_slice(&le16(arms));
-        for arm in 0..arms {
-            bytes.extend_from_slice(&le16(keys));
-            for key in 0..keys {
-                bytes.extend_from_slice(&le64(u64::from(arm) * u64::from(keys) + u64::from(key)));
-            }
+        bytes.extend_from_slice(&le16(entries));
+        for key in 0..entries {
+            bytes.extend_from_slice(&le64(u64::from(key)));
             bytes.extend_from_slice(&le32(0));
         }
         bytes.extend_from_slice(&le32(0));
@@ -316,10 +316,10 @@ mod tests {
     }
 
     #[test]
-    fn shape_caps_switch_arms() {
-        assert!(decode_at(&switch_bytes(MAX_SWITCH_ARMS_V1, 1), 0).is_ok());
+    fn shape_caps_switch_entries() {
+        assert!(decode_at(&switch_bytes(MAX_SWITCH_ENTRIES_V1), 0).is_ok());
         assert_eq!(
-            decode_at(&switch_bytes(MAX_SWITCH_ARMS_V1 + 1, 1), 0)
+            decode_at(&switch_bytes(MAX_SWITCH_ENTRIES_V1 + 1), 0)
                 .unwrap_err()
                 .code(),
             ErrorCode::BadCode
@@ -327,14 +327,15 @@ mod tests {
     }
 
     #[test]
-    fn shape_caps_switch_keys() {
-        assert!(decode_at(&switch_bytes(1, MAX_SWITCH_KEYS_PER_ARM_V1), 0).is_ok());
-        assert_eq!(
-            decode_at(&switch_bytes(1, MAX_SWITCH_KEYS_PER_ARM_V1 + 1), 0)
-                .unwrap_err()
-                .code(),
-            ErrorCode::BadCode
-        );
+    fn switch_rejects_unsorted_or_duplicate_keys() {
+        let mut bytes = Opcode::Switch.to_u16().to_le_bytes().to_vec();
+        bytes.extend_from_slice(&le16(2));
+        bytes.extend_from_slice(&le64(5));
+        bytes.extend_from_slice(&le32(0));
+        bytes.extend_from_slice(&le64(5));
+        bytes.extend_from_slice(&le32(0));
+        bytes.extend_from_slice(&le32(0));
+        assert_eq!(decode_at(&bytes, 0).unwrap_err().code(), ErrorCode::BadCode);
     }
 
     fn le16(v: u16) -> [u8; 2] {
@@ -447,7 +448,7 @@ mod tests {
         assert_eq!(op.len, 4);
         assert_eq!(
             op.operand,
-            Operand::UnaryAbs {
+            Operand::UnaryArith {
                 ty: ArithType::I64,
                 mode: ArithMode::Saturating
             }
@@ -458,24 +459,22 @@ mod tests {
     }
 
     #[test]
-    fn decodes_switch_arm_table() {
-        // 1 arm with 1 key (5) -> target 36; otherwise -> 40.
+    fn decodes_switch_entry_table() {
+        // One flattened entry: key 5 -> target 36; otherwise -> 40.
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&le16(Opcode::Switch.to_u16()));
-        bytes.extend_from_slice(&le16(1)); // n_arms
-        bytes.extend_from_slice(&le16(1)); // n_keys
+        bytes.extend_from_slice(&le16(1)); // n_entries
         bytes.extend_from_slice(&le64(5)); // key
-        bytes.extend_from_slice(&le32(36)); // arm target
+        bytes.extend_from_slice(&le32(36)); // entry target
         bytes.extend_from_slice(&le32(40)); // otherwise target
         let op = decode_at(&bytes, 0).expect("switch");
         assert_eq!(op.opcode, Opcode::Switch);
-        assert_eq!(op.len, 22);
+        assert_eq!(op.len, 20);
         match &op.operand {
             Operand::Switch(table) => {
-                assert_eq!(table.arms.len(), 1);
-                assert_eq!(table.arms[0].keys.len(), 1);
-                assert_eq!(table.arms[0].keys[0], 5u64);
-                assert_eq!(table.arms[0].target, 36);
+                assert_eq!(table.entries.len(), 1);
+                assert_eq!(table.entries[0].key, 5u64);
+                assert_eq!(table.entries[0].target, 36);
                 assert_eq!(table.otherwise_target, 40);
             }
             other => panic!("expected switch, got {:?}", other),
@@ -657,8 +656,8 @@ mod tests {
             Err(err) => assert_eq!(err.code(), ErrorCode::BadOpcode),
             Ok(op) => panic!("unexpected decode of {:?}", op),
         }
-        // Invalid ArithType 8.
-        let bad_ty = [0x10, 0x04, 0x08, 0x00];
+        // Invalid ArithType 9.
+        let bad_ty = [0x10, 0x04, 0x09, 0x00];
         match decode_at(&bad_ty, 0) {
             Err(err) => assert_eq!(err.code(), ErrorCode::BadOpcode),
             Ok(op) => panic!("unexpected decode of {:?}", op),

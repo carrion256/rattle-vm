@@ -130,7 +130,8 @@ Counterexample tests for these cases are pending.
 **Corpus generation (Phase 1/2).** Source crates covering every kept MIR
 construct (`CONVENTIONS.md` §5): each statement/rvalue/type in
 `docs/design/mir-subset-v1.md`, plus VM-level stateful fixtures (storage
-read/write/scan, logs, `READ_CONTEXT`; a MIR bridge beyond `report` is pending), fault cases (overflow, div-by-zero,
+read/write/scan, logs, `READ_CONTEXT`, reachable through the closed §6.9
+`SystemCall` host-ABI allowlist in `mir-subset-v1.md`), fault cases (overflow, div-by-zero,
 unreachable, aborts), recursion/`Exit`/`WithStorage`, aggregates, casts, and
 `Switch`. A deterministic generator (fixed seed; same shape as
 `ashen: crates/vm-conformance/src/corpus.rs` ChaCha20-seeded scenarios) can

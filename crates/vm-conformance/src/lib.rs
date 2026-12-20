@@ -114,7 +114,11 @@ pub struct SyscallCall {
 pub struct TestSyscallHost {
     strategy: SyscallStrategy,
     calls: Vec<SyscallCall>,
+    /// Keys with a present value touched in this call (writes only in this
+    /// mock; absent reads never insert, docs/design/syscalls-v1.md section 4.3).
     warm_keys: Vec<Vec<u8>>,
+    log_budget: vm_syscalls::CumulativeLogBudget,
+    storage_io_budget: vm_syscalls::CumulativeStorageIoBudget,
 }
 
 impl TestSyscallHost {
@@ -124,6 +128,8 @@ impl TestSyscallHost {
             strategy,
             calls: Vec::new(),
             warm_keys: Vec::new(),
+            log_budget: vm_syscalls::CumulativeLogBudget::new(),
+            storage_io_budget: vm_syscalls::CumulativeStorageIoBudget::new(),
         }
     }
 
@@ -153,20 +159,62 @@ impl SyscallHandler for TestSyscallHost {
         if args.len() != usize::from(arity) {
             return Err(ErrorCode::BadSyscallArgument);
         }
-        // Declared capacities, not the empty mock result's length, are priced.
-        let (input, output) = match id {
-            v1::GAS_LEFT => (0, 0),
-            v1::READ_CONTEXT => (0, args[1]),
-            v1::STORAGE_WRITE => (args[3], 0),
-            _ => (args[1], args[3]),
+        let limits = vm_spec::limits::ResourceLimits::default();
+
+        // STORAGE_SCAN_RANGE is unsupported in v1 NEAR: 603, no charge, no
+        // schedule entry.
+        if id == v1::STORAGE_SCAN_RANGE {
+            return Err(ErrorCode::UnsupportedHostOperation);
+        }
+
+        // Step 2: static argument/cap validation and guest-pointer checks.
+        let (input, output, key, topics) = match id {
+            v1::GAS_LEFT => (0, 0, None, None),
+            v1::READ_CONTEXT => {
+                vm_syscalls::validate_read_context_out_len(args[2])?;
+                (0, args[2], None, None)
+            }
+            v1::STORAGE_READ => {
+                vm_syscalls::validate_storage_key_len(args[1])?;
+                let key = vm_syscalls::read_guest_bytes(memory, args[0], args[1])?;
+                let output = vm_syscalls::storage_read_charge_bytes(args[3], &limits)?;
+                self.storage_io_budget
+                    .check_io(args[1] + limits.max_storage_value_bytes)?;
+                (args[1], output, Some(key), None)
+            }
+            v1::STORAGE_WRITE => {
+                let input =
+                    vm_syscalls::storage_write_charge_bytes(args[1], args[3], &limits)?;
+                let key = vm_syscalls::read_guest_bytes(memory, args[0], args[1])?;
+                let _ = vm_syscalls::read_guest_bytes(memory, args[2], args[3])?;
+                self.storage_io_budget.check_io(input)?;
+                (input, 0, Some(key), None)
+            }
+            v1::STORAGE_REMOVE => {
+                vm_syscalls::validate_storage_key_len(args[1])?;
+                let key = vm_syscalls::read_guest_bytes(memory, args[0], args[1])?;
+                self.storage_io_budget
+                    .check_io(args[1] + limits.max_storage_value_bytes)?;
+                (args[1], 0, Some(key), None)
+            }
+            v1::EMIT_LOG => {
+                let topics = vm_syscalls::read_guest_bytes(memory, args[0], args[1])?;
+                let _ = vm_syscalls::validate_log_topics_blob_count(&topics)?;
+                let _ = vm_syscalls::read_guest_bytes(memory, args[2], args[3])?;
+                self.log_budget.check_log(args[1], args[3])?;
+                let input = args[1];
+                (input, args[3], None, Some(topics))
+            }
+            _ => return Err(ErrorCode::IllegalSyscall),
         };
-        let key = if matches!(id, v1::STORAGE_READ | v1::STORAGE_WRITE) {
-            Some(vm_syscalls::read_guest_bytes(memory, args[0], args[1])?)
-        } else {
-            None
-        };
-        let warm = key.is_some_and(|key| self.warm_keys.iter().any(|seen| seen.as_slice() == key));
+
+        // Step 3: charge declared bytes before any host lookup/effect.
         if id == v1::STORAGE_READ {
+            let warm = key.as_ref().is_some_and(|key| {
+                self.warm_keys
+                    .iter()
+                    .any(|seen| seen.as_slice() == key.as_slice())
+            });
             vm_syscalls::charge_syscall_cost(
                 gas,
                 schedule,
@@ -177,16 +225,48 @@ impl SyscallHandler for TestSyscallHost {
         } else {
             vm_syscalls::charge_syscall(gas, schedule, id, input, output)?;
         }
-        // Successful reads and writes warm their key; empty scans touch none.
-        if let Some(key) = key {
-            if !warm {
-                self.warm_keys.push(key.to_vec());
+
+        // Commit budgets only after the charge succeeded.
+        match id {
+            v1::STORAGE_READ | v1::STORAGE_REMOVE => {
+                self.storage_io_budget
+                    .commit_io(args[1] + limits.max_storage_value_bytes)?;
             }
+            v1::STORAGE_WRITE => {
+                let bytes =
+                    vm_syscalls::storage_write_charge_bytes(args[1], args[3], &limits)?;
+                self.storage_io_budget.commit_io(bytes)?;
+            }
+            v1::EMIT_LOG => {
+                self.log_budget.commit_log(args[1], args[3])?;
+            }
+            _ => {}
         }
-        if id == v1::GAS_LEFT {
-            Ok(gas.remaining())
-        } else {
-            Ok(0)
+
+        // Step 4: host effect. The mock has no value map: reads are absent and
+        // never insert into the warm set; writes warm their key; removes drop
+        // it. (The frozen result for absent reads is descriptor 0.)
+        match id {
+            v1::STORAGE_WRITE => {
+                if let Some(key) = key {
+                    if !self.warm_keys.iter().any(|seen| seen.as_slice() == key.as_slice()) {
+                        self.warm_keys.push(key);
+                    }
+                }
+                Ok(0)
+            }
+            v1::STORAGE_REMOVE => {
+                if let Some(key) = key.as_ref() {
+                    self.warm_keys.retain(|seen| seen.as_slice() != key.as_slice());
+                }
+                Ok(0)
+            }
+            v1::EMIT_LOG => {
+                let _ = topics;
+                Ok(0)
+            }
+            v1::GAS_LEFT => Ok(gas.remaining()),
+            _ => Ok(0),
         }
     }
 }
@@ -243,6 +323,14 @@ pub fn run_vector(vector: &ConformanceVector) -> Result<RunResult, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vm_gas::words32;
+
+    fn syscall_total(schedule: &GasSchedule, entry: &vm_gas::SyscallCost, input: u64, output: u64) -> u64 {
+        schedule.syscall_dispatch_base()
+            + entry.base
+            + words32(input) * entry.per_32b_input
+            + words32(output) * entry.per_32b_output
+    }
 
     #[test]
     fn host_charges_declared_lengths_and_gas_left_before_return() {
@@ -261,16 +349,64 @@ mod tests {
             Err(ErrorCode::OutOfGas)
         );
         assert_eq!(gas.remaining(), 34);
-        for (id, args, cost) in [
-            (v1::READ_CONTEXT, [0, 64, 0, 0], 50),
-            (v1::STORAGE_WRITE, [1, 1, 32, 33], 446),
-            (v1::STORAGE_SCAN_RANGE, [0, 33, 64, 65], 862),
-            (v1::EMIT_LOG, [0, 32, 64, 33], 208),
-            (v1::STORAGE_READ, [0, 1, 64, 33], 646),
-            (v1::STORAGE_READ, [0, 1, 64, 33], 238),
-            (v1::STORAGE_READ, [1, 1, 64, 33], 238), // prior write warmed this key
-        ] {
-            let mut gas = GasMeter::new(1000);
+        let limits = vm_spec::limits::ResourceLimits::default_limits();
+        let read_out_cold = vm_syscalls::storage_read_charge_bytes(33, &limits).unwrap();
+        let read_out_warm = read_out_cold;
+        let write_in = vm_syscalls::storage_write_charge_bytes(1, 33, &limits).unwrap();
+        let remove_in = 1u64;
+
+        let cases: [(SyscallId, [u64; 4], u64); 8] = [
+            (
+                v1::READ_CONTEXT,
+                [0, 64, 0, 0],
+                syscall_total(schedule, schedule.syscall(v1::READ_CONTEXT).unwrap(), 0, 0),
+            ),
+            (
+                v1::STORAGE_WRITE,
+                [1, 1, 32, 33],
+                syscall_total(schedule, schedule.syscall(v1::STORAGE_WRITE).unwrap(), write_in, 0),
+            ),
+            (
+                v1::STORAGE_SCAN_RANGE,
+                [0, 33, 64, 65],
+                0,
+            ),
+            (
+                v1::EMIT_LOG,
+                [0, 0, 64, 33],
+                syscall_total(schedule, schedule.syscall(v1::EMIT_LOG).unwrap(), 0, 33),
+            ),
+            (
+                v1::STORAGE_READ,
+                [0, 1, 64, 33],
+                syscall_total(schedule, schedule.storage_read(false), 1, read_out_cold),
+            ),
+            (
+                v1::STORAGE_READ,
+                [0, 1, 64, 33],
+                syscall_total(schedule, schedule.storage_read(false), 1, read_out_cold),
+            ),
+            (
+                v1::STORAGE_READ,
+                [1, 1, 64, 33],
+                syscall_total(schedule, schedule.storage_read(true), 1, read_out_warm),
+            ),
+            (
+                v1::STORAGE_REMOVE,
+                [1, 1, 0, 0],
+                syscall_total(schedule, schedule.syscall(v1::STORAGE_REMOVE).unwrap(), remove_in, 0),
+            ),
+        ];
+        for (id, args, cost) in cases {
+            let mut gas = GasMeter::new(1_000_000);
+            if id == v1::STORAGE_SCAN_RANGE {
+                assert_eq!(
+                    host.ecall(id, &args[..4], &mut memory, &mut gas, schedule),
+                    Err(ErrorCode::UnsupportedHostOperation)
+                );
+                assert_eq!(gas.consumed(), 0);
+                continue;
+            }
             let arity = vm_syscalls::arity(id).unwrap() as usize;
             assert_eq!(
                 host.ecall(id, &args[..arity], &mut memory, &mut gas, schedule),
@@ -281,30 +417,46 @@ mod tests {
     }
 
     #[test]
-    fn failed_storage_read_does_not_warm_key() {
+    fn failed_storage_read_and_absent_reads_do_not_warm_key() {
+        let schedule = GasSchedule::v1();
+        let limits = vm_spec::limits::ResourceLimits::default_limits();
+        let read_out = vm_syscalls::storage_read_charge_bytes(0, &limits).unwrap();
+        let cold_cost = syscall_total(schedule, schedule.storage_read(false), 1, read_out);
         let mut host = TestSyscallHost::new(SyscallStrategy::DeterministicTestHost);
         let mut memory = LinearMemory::new(256);
-        let mut gas = GasMeter::new(629);
+        let mut gas = GasMeter::new(cold_cost - 1);
         assert_eq!(
             host.ecall(
                 v1::STORAGE_READ,
                 &[0, 1, 0, 0],
                 &mut memory,
                 &mut gas,
-                GasSchedule::v1()
+                schedule
             ),
             Err(ErrorCode::OutOfGas)
         );
-        let mut gas = GasMeter::new(1000);
+        assert_eq!(gas.consumed(), 0);
+        let mut gas = GasMeter::new(cold_cost);
         host.ecall(
             v1::STORAGE_READ,
             &[0, 1, 0, 0],
             &mut memory,
             &mut gas,
-            GasSchedule::v1(),
+            schedule,
         )
         .unwrap();
-        assert_eq!(gas.consumed(), 630);
+        assert_eq!(gas.consumed(), cold_cost);
+        // A second absent read stays cold: absent reads never enter warm_keys.
+        let mut gas = GasMeter::new(cold_cost);
+        host.ecall(
+            v1::STORAGE_READ,
+            &[0, 1, 0, 0],
+            &mut memory,
+            &mut gas,
+            schedule,
+        )
+        .unwrap();
+        assert_eq!(gas.consumed(), cold_cost);
     }
 
     #[test]

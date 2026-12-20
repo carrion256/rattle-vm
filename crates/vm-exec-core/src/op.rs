@@ -58,21 +58,22 @@ pub struct PlaceEnc {
     pub projections: Vec<Projection>,
 }
 
-/// One `SWITCH` arm: a list of 64-bit test keys and a byte-offset target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SwitchArm {
-    /// Test keys matched by raw 64-bit slot equality.
-    pub keys: Vec<u64>,
+/// One flattened `SWITCH` entry: a 64-bit test key and its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchEntry {
+    /// Test key matched by raw 64-bit slot equality.
+    pub key: u64,
     /// Target byte offset within the function's `CODE` slice.
     pub target: u32,
 }
 
-/// Decoded `SWITCH` operand table (`docs/design/bytecode-v1.md` §5.1).
+/// Decoded `SWITCH` operand table (`docs/design/bytecode-v1.md` §5.1):
+/// strictly ascending keys, binary-searched in O(log K) comparisons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchTable {
-    /// Arms in table order; the first arm containing the test key wins.
-    pub arms: Vec<SwitchArm>,
-    /// Target when no arm matches.
+    /// Entries sorted by strictly increasing key.
+    pub entries: Vec<SwitchEntry>,
+    /// Target when no entry matches.
     pub otherwise_target: u32,
 }
 
@@ -101,12 +102,9 @@ pub enum Operand {
     Place(PlaceEnc),
     /// `ty: u32, local: u32` — `ALLOC_STORAGE`.
     AllocStorage { ty: u32, local: u32 },
-    /// `ty: u8` — `UNARY_NEG`, `UNARY_NOT`, `UNARY_LEADING_ZEROS`,
-    /// `UNARY_TRAILING_ZEROS`, `UNARY_COUNT_ONES`, `UNARY_SWAP_BYTES`,
-    /// `UNARY_REVERSE_BITS`.
-    UnaryArith { ty: ArithType },
-    /// `ty: u8, mode: u8` — `UNARY_ABS`.
-    UnaryAbs { ty: ArithType, mode: ArithMode },
+    /// `ty: u8, mode: u8` — every `0x04xx` unary op (`0x0400..=0x0407`).
+    /// Mode-less MIR operators carry mode 0 (`Strict`).
+    UnaryArith { ty: ArithType, mode: ArithMode },
     /// `ty: u8, mode: u8` — every `BINARY_*` (0x0410..=0x0428).
     BinaryArith { ty: ArithType, mode: ArithMode },
     /// `from_ty: u32, to_ty: u32` — `CAST`, `TRUNCATING_CAST`,

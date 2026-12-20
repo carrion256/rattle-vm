@@ -108,6 +108,14 @@ fn build_rvm(types: &[Vec<u8>], consts: &[(u32, u64)], specs: &[FnSpec], code: V
     push_u32(&mut subset_body, 65_536); // page_size
     push_u32(&mut subset_body, 0); // reserved
 
+    let mut exports_body: Vec<u8> = Vec::new();
+    push_u32(&mut exports_body, specs.len() as u32);
+    for (index, _) in specs.iter().enumerate() {
+        push_u32(&mut exports_body, index as u32); // selector
+        push_u32(&mut exports_body, index as u32); // func_idx
+        push_u32(&mut exports_body, 0); // flags
+    }
+
     let sections: Vec<(u16, Vec<u8>)> = vec![
         (
             vm_spec::bytecode::SectionTag::Functions.as_u16(),
@@ -121,6 +129,10 @@ fn build_rvm(types: &[Vec<u8>], consts: &[(u32, u64)], specs: &[FnSpec], code: V
         ),
         (vm_spec::bytecode::SectionTag::Code.as_u16(), code),
         (vm_spec::bytecode::SectionTag::Subset.as_u16(), subset_body),
+        (
+            vm_spec::bytecode::SectionTag::Exports.as_u16(),
+            exports_body,
+        ),
     ];
 
     // Header + directory + canonically packed sections.
@@ -174,8 +186,9 @@ fn load_cost(bytecode: &[u8]) -> Gas {
         .map(|s| s.bytes.len() as u64)
         .sum();
     let frame_bytes = frame_bytes_for(program.function(0).expect("entry function 0")) as u64;
-    vm_interp::load_mem_init_cost(bytecode.len() as u64, statics_bytes, frame_bytes)
-        .expect("load cost")
+    let canonical = vm_spec::bytecode::canonical_manifest_free_len(bytecode)
+        .expect("canonical manifest-free length");
+    vm_interp::load_mem_init_cost(canonical, statics_bytes, frame_bytes).expect("load cost")
 }
 
 /// `PUSH_CONST 0; RETURN` (8 bytes).
@@ -262,8 +275,8 @@ fn gas_left_vector() -> ConformanceVector {
         build_rvm(&[int_type(8, false)], &[], &[spec], code),
         DEFAULT_GAS_LIMIT,
         ExpectedExit::Ok,
-        Some(999_765),
-    ); // Load 188; SYSCALL 1+4, handler 30+5, RETURN 5+2.
+        Some(999_744),
+    ); // Load 209 (canonical container + entry frame word); SYSCALL 1+4, handler 30+5, RETURN 5+2.
     result.syscall_strategy = SyscallStrategy::DeterministicTestHost;
     result
 }
@@ -357,21 +370,21 @@ pub fn vectors_v1() -> Vec<ConformanceVector> {
             return_const_bytecode(),
             DEFAULT_GAS_LIMIT,
             ExpectedExit::Ok,
-            Some(999_786), // Load 200; bases 1 + 5; predecode 6 + 2 bytes.
+            Some(999_765), // Load 221; bases 1 + 5; predecode 6 + 2 bytes.
         ),
         vector(
             "add_two_u64_locals",
             add_bytecode(),
             DEFAULT_GAS_LIMIT,
             ExpectedExit::Ok,
-            Some(999_726), // Load 248; bases 1 + 1 + 1 + 5; predecode 18 bytes.
+            Some(999_729), // Load 245; bases 1 + 1 + 1 + 5; predecode 18 bytes.
         ),
         vector(
             "abort_user",
             abort_bytecode(),
             DEFAULT_GAS_LIMIT,
             ExpectedExit::Trap(vm_spec::ErrorCode::UserAbort),
-            Some(999_820), // Load 176; ABORT base 1 + 3 bytes before trap.
+            Some(999_792), // Load 204; ABORT base 1 + 3 bytes before trap.
         ),
         vector(
             "out_of_gas_zero_budget",
@@ -385,7 +398,7 @@ pub fn vectors_v1() -> Vec<ConformanceVector> {
             div_by_zero_bytecode(),
             DEFAULT_GAS_LIMIT,
             ExpectedExit::Trap(vm_spec::ErrorCode::DivisionByZero),
-            Some(999_730), // Load 232; bases 1 + 1 + 20; 16 bytes; RETURN never executes.
+            Some(999_717), // Load 245; bases 1 + 1 + 20; 16 bytes; RETURN never executes.
         ),
     ]
 }

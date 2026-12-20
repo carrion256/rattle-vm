@@ -142,6 +142,7 @@ dependencies = [
  "vm-spec",
  "vm-syscalls",
  "vm-types",
+ "vm-validate",
 ]
 
 [[package]]

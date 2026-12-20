@@ -12,3 +12,4 @@ vm-memory = { path = "../vm-memory" }
 vm-gas = { path = "../vm-gas" }
 vm-syscalls = { path = "../vm-syscalls" }
 vm-exec-core = { path = "../vm-exec-core" }
+vm-validate = { path = "../vm-validate" }

@@ -11,6 +11,7 @@
 
 use alloc::vec::Vec;
 
+use vm_memory::{BumpArena, ShadowStackArena};
 use vm_spec::ErrorCode;
 use vm_types::{GuestAddr, Word};
 
@@ -96,17 +97,23 @@ impl core::fmt::Display for VmError {
 }
 
 /// Guest address bounds of the fixed linear-memory regions
-/// (`docs/design/CONVENTIONS.md` §4: regions in order `Executable`, `ReadOnly`,
-/// `Heap`, `Stack`, page-aligned). Values are byte addresses; `heap_limit` and
-/// `stack_limit` are exclusive ends.
+/// (`docs/design/CONVENTIONS.md` §4: `Null`, `ReadOnly`, `Heap`,
+/// `StorageStack`, `Stack`, page-aligned). Values are byte addresses; all
+/// `*_limit` fields are exclusive ends. `Heap` and `StorageStack` are disjoint:
+/// frame `heap_mark` restores only dynamic Heap allocations while
+/// `WithStorage` blocks live in their own LIFO `StorageStack` arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MemoryLayout {
     /// Base of the `ReadOnly` region (statics live at `readonly_base + STATICS[i].offset`).
     pub readonly_base: GuestAddr,
-    /// Base of the `Heap` arena (bump-allocated `WithStorage` blocks).
+    /// Base of the dynamic `Heap` region (bump-allocated guest allocations).
     pub heap_base: GuestAddr,
-    /// Exclusive end of the `Heap` region (= `ResourceLimits::max_heap_bytes` cap).
+    /// Exclusive end of the dynamic `Heap` region.
     pub heap_limit: GuestAddr,
+    /// Base of the `StorageStack` region (strict LIFO `WithStorage` blocks).
+    pub storage_base: GuestAddr,
+    /// Exclusive end of the `StorageStack` region.
+    pub storage_limit: GuestAddr,
     /// Base of the `Stack` region (frames allocated upward from here).
     pub stack_base: GuestAddr,
     /// Exclusive end of the `Stack` region (= `ResourceLimits::max_stack_bytes` cap).
@@ -130,10 +137,13 @@ pub struct Frame {
     pub stack: Vec<Word>,
     /// Caller's frame base in the Stack region (aggregate local/temp storage).
     pub frame_base: GuestAddr,
-    /// Heap arena bump pointer at caller entry; restored when the caller
-    /// itself returns (frees every `WithStorage` block of that frame).
+    /// Dynamic Heap bump-arena mark at caller entry; restored when the caller
+    /// returns (frees dynamic guest allocations only — never `WithStorage`).
     pub heap_mark: GuestAddr,
-    /// `WithStorage` arena marks pushed by `ALLOC_STORAGE` in the caller.
+    /// `StorageStack` shadow-stack mark `(cursor, depth)` at caller entry;
+    /// restored on return to pop every `WithStorage` block of that frame.
+    pub storage_mark: (GuestAddr, usize),
+    /// `WithStorage` block-start marks pushed by `ALLOC_STORAGE` in the caller.
     pub storage_marks: Vec<GuestAddr>,
 }
 
@@ -192,11 +202,18 @@ pub struct VmState {
     pub halted: Option<ExitReason>,
     /// Current frame's base address in the `Stack` region (local/temp storage).
     pub frame_base: GuestAddr,
+    /// Dynamic Heap bump arena for guest allocations (separate from
+    /// `WithStorage`; frame `heap_mark` restores only this arena).
+    pub heap_arena: BumpArena,
+    /// Dedicated strict-LIFO `StorageStack` arena for `WithStorage` blocks.
+    pub storage_arena: ShadowStackArena,
     /// Heap arena bump pointer at current frame entry.
     pub heap_mark: GuestAddr,
-    /// `WithStorage` marks for the current frame (`ALLOC_STORAGE` pushes,
-    /// `FREE_STORAGE` pops).
+    /// `WithStorage` block-start marks for the current frame
+    /// (`ALLOC_STORAGE` pushes, `FREE_STORAGE` pops `storage_arena`).
     pub storage_marks: Vec<GuestAddr>,
+    /// `StorageStack` mark at current frame entry (for frame teardown).
+    pub storage_mark: (GuestAddr, usize),
     /// Next free byte of the `Stack` region (grows upward per frame).
     pub stack_top: GuestAddr,
     /// Bounds of the fixed guest regions.
@@ -248,8 +265,11 @@ impl VmState {
             frames: Vec::new(),
             halted: None,
             frame_base,
+            heap_arena: BumpArena::new(layout.heap_base, layout.heap_limit),
+            storage_arena: ShadowStackArena::new(layout.storage_base, layout.storage_limit),
             heap_mark: layout.heap_base,
             storage_marks: Vec::new(),
+            storage_mark: (layout.storage_base, 0),
             stack_top,
             layout,
             max_frames: vm_spec::limits::ResourceLimits::default().max_frames,

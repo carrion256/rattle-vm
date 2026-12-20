@@ -47,7 +47,7 @@ extern crate alloc;
 extern crate std;
 
 use vm_gas::{GasCategory, GasMeter, GasSchedule};
-use vm_memory::LinearMemory;
+use vm_memory::{LinearMemory, PageRegion};
 use vm_spec::bytecode::TypeKind;
 use vm_spec::opcodes::{AbortKind, ArithMode, ArithType, Opcode};
 use vm_spec::ErrorCode;
@@ -63,7 +63,7 @@ pub mod state;
 mod kani;
 
 pub use crate::decode::decode_at;
-pub use crate::op::{DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchArm, SwitchTable};
+pub use crate::op::{DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchEntry, SwitchTable};
 pub use crate::program::{
     FieldInfo, FunctionInfo, LocalInfo, Program, StaticInfo, TypeInfo, VariantInfo,
 };
@@ -162,16 +162,15 @@ fn operand_type_index(op: &DecodedOp) -> Result<u32, ErrorCode> {
 /// `ty` operand of a unary 0x04xx opcode (`UnaryArith` or `UnaryAbs`).
 fn operand_unary_type(op: &DecodedOp) -> Result<ArithType, ErrorCode> {
     match &op.operand {
-        Operand::UnaryArith { ty } => Ok(*ty),
-        Operand::UnaryAbs { ty, .. } => Ok(*ty),
+        Operand::UnaryArith { ty, .. } => Ok(*ty),
         _ => Err(ErrorCode::InvalidOperand),
     }
 }
 
-/// `mode` operand of `UNARY_ABS` (`Strict` for the mode-less unary ops).
+/// `mode` operand of every `0x04xx` unary op.
 fn operand_unary_mode(op: &DecodedOp) -> ArithMode {
     match &op.operand {
-        Operand::UnaryAbs { mode, .. } => *mode,
+        Operand::UnaryArith { mode, .. } => *mode,
         _ => ArithMode::Strict,
     }
 }
@@ -412,23 +411,53 @@ fn unary_result(
     let signed = ty.is_signed();
     match opcode {
         Opcode::UnaryNeg => {
-            if !signed {
-                // Strict mathematical negation: only 0 negates into range.
-                if bits == 0 {
-                    return Ok(0);
-                }
-                return Err(ErrorCode::Overflow);
-            }
-            let v = sign_extend(bits, width) as i128;
+            let (lo, hi) = if signed {
+                (signed_min(width), signed_max(width))
+            } else {
+                (0, mask as i128)
+            };
+            let v = if signed {
+                sign_extend(bits, width) as i128
+            } else {
+                bits as i128
+            };
             let neg = -v;
-            let lo = signed_min(width);
-            let hi = signed_max(width);
-            if neg < lo || neg > hi {
-                return Err(ErrorCode::Overflow);
+            match mode {
+                ArithMode::Strict => {
+                    if neg < lo || neg > hi {
+                        Err(ErrorCode::Overflow)
+                    } else {
+                        Ok(encode_i128(neg, width))
+                    }
+                }
+                ArithMode::Wrapping => Ok(encode_i128(neg, width)),
+                ArithMode::Saturating => {
+                    let clamped = if neg < lo {
+                        lo
+                    } else if neg > hi {
+                        hi
+                    } else {
+                        neg
+                    };
+                    Ok(encode_i128(clamped, width))
+                }
             }
-            Ok(encode_i128(neg, width))
         }
-        Opcode::UnaryNot => Ok((!bits) & mask),
+        Opcode::UnaryNot => {
+            if ty == ArithType::Bool {
+                if mode != ArithMode::Strict {
+                    return Err(ErrorCode::InvalidOperand);
+                }
+                if a > 1 {
+                    return Err(ErrorCode::InvalidOperand);
+                }
+                return Ok(if a == 0 { 1 } else { 0 });
+            }
+            if mode != ArithMode::Strict {
+                return Err(ErrorCode::InvalidOperand);
+            }
+            Ok((!bits) & mask)
+        }
         Opcode::UnaryAbs => {
             if !signed {
                 return Err(ErrorCode::InvalidOperand);
@@ -449,12 +478,20 @@ fn unary_result(
             }
         }
         Opcode::UnaryLeadingZeros => {
+            if mode != ArithMode::Strict || ty == ArithType::Bool {
+                return Err(ErrorCode::InvalidOperand);
+            }
             // bits is masked to `width` bits, so at least (64 - width) upper
             // bits are zero; subtract them to count over the type's width.
+            // Zero inputs yield exactly `width`.
             let lz = bits.leading_zeros() - (64 - width);
             Ok((lz as Word) & mask)
         }
         Opcode::UnaryTrailingZeros => {
+            if mode != ArithMode::Strict || ty == ArithType::Bool {
+                return Err(ErrorCode::InvalidOperand);
+            }
+            // Zero inputs yield exactly `width`.
             let tz = if bits == 0 {
                 width
             } else {
@@ -462,8 +499,16 @@ fn unary_result(
             };
             Ok((tz as Word) & mask)
         }
-        Opcode::UnaryCountOnes => Ok((bits.count_ones() as Word) & mask),
+        Opcode::UnaryCountOnes => {
+            if mode != ArithMode::Strict || ty == ArithType::Bool {
+                return Err(ErrorCode::InvalidOperand);
+            }
+            Ok((bits.count_ones() as Word) & mask)
+        }
         Opcode::UnarySwapBytes => {
+            if mode != ArithMode::Strict || ty == ArithType::Bool {
+                return Err(ErrorCode::InvalidOperand);
+            }
             let nbytes = width / 8;
             let mut out: Word = 0;
             let mut i: u32 = 0;
@@ -475,6 +520,9 @@ fn unary_result(
             Ok(out & mask)
         }
         Opcode::UnaryReverseBits => {
+            if mode != ArithMode::Strict || ty == ArithType::Bool {
+                return Err(ErrorCode::InvalidOperand);
+            }
             let mut out: Word = 0;
             let mut i: u32 = 0;
             while i < width {
@@ -494,6 +542,22 @@ fn binary_result(
     left: Word,
     right: Word,
 ) -> Result<Word, ErrorCode> {
+    if ty == ArithType::Bool {
+        // Bool slots are canonical {0, 1}. Only boolean forms are encodable
+        // (validation rejects the others); non-canonical slots trap.
+        if left > 1 || right > 1 || mode != ArithMode::Strict {
+            return Err(ErrorCode::InvalidOperand);
+        }
+        return match opcode {
+            Opcode::BinaryBitAnd => Ok(left & right),
+            Opcode::BinaryBitOr => Ok(left | right),
+            Opcode::BinaryBitXor => Ok(left ^ right),
+            Opcode::BinaryBitNand => Ok(if (left & right) == 0 { 1 } else { 0 }),
+            Opcode::BinaryEq => Ok(if left == right { 1 } else { 0 }),
+            Opcode::BinaryNe => Ok(if left != right { 1 } else { 0 }),
+            _ => Err(ErrorCode::InvalidOperand),
+        };
+    }
     let width = ty.width_bits();
     let mask = width_mask(width);
     let a = left & mask;
@@ -625,9 +689,14 @@ fn binary_result(
         Opcode::BinaryBitXor => Ok((a ^ b) & mask),
         Opcode::BinaryBitNand => Ok((!(a & b)) & mask),
         Opcode::BinaryShl | Opcode::BinaryShr => {
-            // reduced = (low byte of b) & (N - 1); strict requires b == reduced.
-            let reduced = ((b & 0xFF) as u32) & (width - 1);
-            if matches!(mode, ArithMode::Strict) && b != reduced as Word {
+            if mode == ArithMode::Saturating {
+                return Err(ErrorCode::InvalidOperand);
+            }
+            // reduced = (low byte of b) & (N - 1); strict compares the full
+            // 64-bit slot value `right` (not masked to the operand width) with
+            // the reduced amount, so e.g. u8 << 256 traps ShiftOutOfRange.
+            let reduced = ((right & 0xFF) as u32) & (width - 1);
+            if matches!(mode, ArithMode::Strict) && right != reduced as Word {
                 return Err(ErrorCode::ShiftOutOfRange);
             }
             if opcode == Opcode::BinaryShl {
@@ -760,35 +829,22 @@ fn exec_get_local(state: &mut VmState, local_index: u32) -> Result<(), VmError> 
     Ok(())
 }
 
-// Price one validated, nonempty access (gas-v1 §3.3). For a copy's write,
-// pages in the preceding read range are already logically warm, even though
-// bookkeeping is committed only after the combined charge succeeds.
-fn memory_overlay_cost(
+/// Price one validated, nonempty access from a precomputed `AccessRecord`
+/// (gas-v1 §3.3). Bitmap page accounting in `vm-memory` scans 64 pages per
+/// word, so this is O(pages/64) not O(pages).
+fn overlay_cost_from_record(
     memory: &LinearMemory,
     schedule: &GasSchedule,
     addr: GuestAddr,
-    size: u32,
     write: bool,
-    preceding_read: Option<(u32, u32)>,
+    record: &vm_memory::AccessRecord,
 ) -> Result<u64, ErrorCode> {
     use vm_memory::PageRegion;
-    let last = addr.checked_add(size - 1).ok_or(ErrorCode::BadAddress)?;
-    let first_page = memory.logical_page(addr);
-    let last_page = memory.logical_page(last);
-    let mut cold_pages = 0u64;
-    let mut dirty_pages = 0u64;
-    for page in first_page..=last_page {
-        let read_warmed =
-            matches!(preceding_read, Some((first, last)) if page >= first && page <= last);
-        if !memory.is_warm(page) && !read_warmed {
-            cold_pages += 1;
-        }
-        if write && !memory.is_dirty(page) {
-            dirty_pages += 1;
-        }
-    }
-    let heap = memory.page_region(addr) == Some(PageRegion::Heap);
-    let category = match (write, heap, cold_pages != 0) {
+    let heap = matches!(
+        memory.page_region(addr),
+        Some(PageRegion::Heap) | Some(PageRegion::StorageStack)
+    );
+    let category = match (write, heap, record.is_cold) {
         (false, false, false) => GasCategory::LoadWarmStackRodataAligned,
         (false, false, true) => GasCategory::LoadColdStackRodata,
         (false, true, false) => GasCategory::LoadWarmHeapData,
@@ -797,13 +853,13 @@ fn memory_overlay_cost(
         (true, true, false) => GasCategory::StoreWarmHeapData,
         (true, true, true) => GasCategory::StoreColdHeapData,
     };
-    let touch = cold_pages
+    let touch = u64::from(record.newly_touched_pages)
         .checked_mul(schedule.category(GasCategory::PageFaultFirstTouch))
         .ok_or(ErrorCode::GasOverflow)?;
-    let dirty = dirty_pages
+    let dirty = u64::from(record.newly_dirty_pages)
         .checked_mul(schedule.category(GasCategory::DirtyPageFirstWrite))
         .ok_or(ErrorCode::GasOverflow)?;
-    let boundary = if first_page != last_page {
+    let boundary = if record.crosses_page_boundary {
         schedule.category(GasCategory::PageBoundaryCrossPenalty)
     } else {
         0
@@ -814,6 +870,24 @@ fn memory_overlay_cost(
         .and_then(|cost| cost.checked_add(dirty))
         .and_then(|cost| cost.checked_add(boundary))
         .ok_or(ErrorCode::GasOverflow)
+}
+
+/// Per-32B cost for aggregate copies (gas-v1 memory cost `mem_copy_per_32b`).
+fn bulk_copy_cost(schedule: &GasSchedule, size: u32) -> Result<u64, ErrorCode> {
+    schedule
+        .category(GasCategory::MemCopyPer32b)
+        .checked_mul(vm_gas::words32(size as u64))
+        .ok_or(ErrorCode::GasOverflow)
+}
+
+
+/// Guest Place/syscall accesses must never target the VM-internal Stack
+/// region (valid MIR Place pointers live in Heap/ReadOnly).
+fn reject_stack_place(memory: &LinearMemory, addr: GuestAddr) -> Result<(), VmError> {
+    if memory.page_region(addr) == Some(PageRegion::Stack) {
+        return Err(ErrorCode::AccessViolation.into());
+    }
+    Ok(())
 }
 
 /// `LOAD place` (bytecode-v1 §6.1–§6.2): scalar/Unit read or aggregate copy
@@ -867,34 +941,39 @@ fn exec_load(
             .checked_add(function.local_bytes)
             .ok_or(ErrorCode::BadAddress)?;
         check_place_alignment(addr, meta, unaligned)?;
-        memory.slice(addr, size_usize)?;
-        memory.slice_mut(temp, size_usize)?;
-        let read_cost = memory_overlay_cost(memory, schedule, addr, size, false, None)?;
-        let last = addr.checked_add(size - 1).ok_or(ErrorCode::BadAddress)?;
-        let read_pages = (memory.logical_page(addr), memory.logical_page(last));
-        let write_cost = memory_overlay_cost(memory, schedule, temp, size, true, Some(read_pages))?;
+        reject_stack_place(memory, addr)?;
+        let (read_record, write_record) =
+            memory.preview_copy_records_with(addr, size_usize, false, temp, size_usize, true)?;
+        let read_cost = overlay_cost_from_record(memory, schedule, addr, false, &read_record)?;
+        let write_cost = overlay_cost_from_record(memory, schedule, temp, true, &write_record)?;
+        let copy_cost = bulk_copy_cost(schedule, size)?;
         let total = read_cost
             .checked_add(write_cost)
+            .and_then(|cost| cost.checked_add(copy_cost))
             .ok_or(ErrorCode::GasOverflow)?;
         gas.charge(total)?;
         memory.record_read(addr, size_usize)?;
-        memory.record_write(temp, size_usize)?;
-        let bytes = memory.slice(addr, size_usize)?.to_vec();
-        memory.copy_into(temp, &bytes)?;
+        memory.internal_record_write(temp, size_usize)?;
+        let bytes = memory.slice(addr, size_usize)?;
+        memory.internal_copy_into(temp, &bytes)?;
         push_slot(state, temp as Word)?;
         return Ok(());
     }
     let _ = scalar_size(meta)?;
     check_place_alignment(addr, meta, unaligned)?;
-    memory.slice(addr, size_usize)?;
-    let cost = memory_overlay_cost(memory, schedule, addr, size, false, None)?;
+    reject_stack_place(memory, addr)?;
+    let record = memory.preview_read(addr, size_usize)?;
+    let cost = overlay_cost_from_record(memory, schedule, addr, false, &record)?;
     gas.charge(cost)?;
     memory.record_read(addr, size_usize)?;
     let bytes = memory.slice(addr, size_usize)?;
     let value = match kind {
         TypeKind::Bool => {
             let byte = bytes.first().copied().ok_or(ErrorCode::BadLayout)?;
-            u64::from(byte & 1)
+            if byte > 1 {
+                return Err(ErrorCode::InvalidOperand.into());
+            }
+            u64::from(byte)
         }
         TypeKind::Int | TypeKind::Ref => {
             let mut value = 0u64;
@@ -944,31 +1023,35 @@ fn exec_store(
         }
     }
     check_place_alignment(addr, meta, unaligned)?;
+    reject_stack_place(memory, addr)?;
     if meta.is_aggregate() {
         if value > u32::MAX as Word {
             return Err(ErrorCode::BadAddress.into());
         }
         let src = value as GuestAddr;
-        memory.slice(src, size_usize)?;
-        memory.slice_mut(addr, size_usize)?;
-        let read_cost = memory_overlay_cost(memory, schedule, src, size, false, None)?;
-        let last = src.checked_add(size - 1).ok_or(ErrorCode::BadAddress)?;
-        let read_pages = (memory.logical_page(src), memory.logical_page(last));
-        let write_cost = memory_overlay_cost(memory, schedule, addr, size, true, Some(read_pages))?;
+        let (read_record, write_record) =
+            memory.preview_copy_records_with(src, size_usize, true, addr, size_usize, false)?;
+        let read_cost = overlay_cost_from_record(memory, schedule, src, false, &read_record)?;
+        let write_cost = overlay_cost_from_record(memory, schedule, addr, true, &write_record)?;
+        let copy_cost = bulk_copy_cost(schedule, size)?;
         let total = read_cost
             .checked_add(write_cost)
+            .and_then(|cost| cost.checked_add(copy_cost))
             .ok_or(ErrorCode::GasOverflow)?;
         gas.charge(total)?;
-        memory.record_read(src, size_usize)?;
+        memory.internal_record_read(src, size_usize)?;
         memory.record_write(addr, size_usize)?;
-        let bytes = memory.slice(src, size_usize)?.to_vec();
+        let bytes = memory.internal_slice(src, size_usize)?;
         memory.copy_into(addr, &bytes)?;
         let _ = pop_slot(state)?;
         return Ok(());
     }
     let _ = scalar_size(meta)?;
-    memory.slice_mut(addr, size_usize)?;
-    let cost = memory_overlay_cost(memory, schedule, addr, size, true, None)?;
+    if kind == TypeKind::Bool && value > 1 {
+        return Err(ErrorCode::InvalidOperand.into());
+    }
+    let record = memory.preview_write(addr, size_usize)?;
+    let cost = overlay_cost_from_record(memory, schedule, addr, true, &record)?;
     gas.charge(cost)?;
     memory.record_write(addr, size_usize)?;
     let encoded = value.to_le_bytes();
@@ -1017,27 +1100,26 @@ fn exec_set_local(
             .frame_base
             .checked_add(local.offset)
             .ok_or(ErrorCode::BadAddress)?;
-        // Validate both ranges before charging or touching bookkeeping.
-        memory.slice(src, size as usize)?;
-        memory.slice_mut(dst, size as usize)?;
-        let read_cost = memory_overlay_cost(memory, schedule, src, size, false, None)?;
-        let read_pages = (
-            memory.logical_page(src),
-            memory.logical_page(src.checked_add(size - 1).ok_or(ErrorCode::BadAddress)?),
-        );
-        let write_cost = memory_overlay_cost(memory, schedule, dst, size, true, Some(read_pages))?;
+        // Validate both ranges and compute their overlays in one combined
+        // pre-effect charge; shared pages are warmed/dirtied once.
+        let (read_record, write_record) =
+            memory.preview_copy_records_with(src, size as usize, true, dst, size as usize, true)?;
+        let read_cost = overlay_cost_from_record(memory, schedule, src, false, &read_record)?;
+        let write_cost = overlay_cost_from_record(memory, schedule, dst, true, &write_record)?;
+        let copy_cost = bulk_copy_cost(schedule, size)?;
         gas.charge(
             read_cost
                 .checked_add(write_cost)
+                .and_then(|cost| cost.checked_add(copy_cost))
                 .ok_or(ErrorCode::GasOverflow)?,
         )?;
         pop_slot(state)?;
-        memory.record_read(src, size as usize)?;
-        memory.record_write(dst, size as usize)?;
+        memory.internal_record_read(src, size as usize)?;
+        memory.internal_record_write(dst, size as usize)?;
         // Copy through a temporary so overlapping source/destination (e.g.
         // copying aggregate local 0 onto aggregate local 1) is safe.
-        let bytes = memory.slice(src, size as usize)?.to_vec();
-        memory.copy_into(dst, &bytes)?;
+        let bytes = memory.internal_slice(src, size as usize)?;
+        memory.internal_copy_into(dst, &bytes)?;
     } else {
         let slot = state
             .locals
@@ -1247,6 +1329,19 @@ fn execute<H: SyscallHandler>(
             push_slot(state, result)?;
         }
 
+        // ---- 0x04xx pointer equality --------------------------------------
+        Opcode::PtrEq | Opcode::PtrNe => {
+            let right = pop_slot(state)?;
+            let left = pop_slot(state)?;
+            let equal = left == right;
+            let result = if op.opcode == Opcode::PtrEq {
+                equal
+            } else {
+                !equal
+            };
+            push_slot(state, if result { 1 } else { 0 })?;
+        }
+
         // ---- type layout queries ------------------------------------------
         Opcode::SizeOf | Opcode::AlignOf => {
             let index = operand_type_index(op)?;
@@ -1276,15 +1371,23 @@ fn execute<H: SyscallHandler>(
                 _ => return Err(ErrorCode::InvalidOperand.into()),
             };
             let test = pop_slot(state)?;
-            let mut target = table.otherwise_target;
-            'arms: for arm in &table.arms {
-                for key in &arm.keys {
-                    if *key == test {
-                        target = arm.target;
-                        break 'arms;
-                    }
+            // Binary search over strictly ascending keys: <= 16 comparisons
+            // for the full u16 entry count (bounds the outer-meter ratio k).
+            let mut lo = 0usize;
+            let mut hi = table.entries.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if table.entries[mid].key < test {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
                 }
             }
+            let target = if lo < table.entries.len() && table.entries[lo].key == test {
+                table.entries[lo].target
+            } else {
+                table.otherwise_target
+            };
             state.pc = check_target(state, target)?;
             return Ok(());
         }
@@ -1314,7 +1417,19 @@ fn execute<H: SyscallHandler>(
             todo!("SPEC: docs/design/bytecode-v1.md §6.6 aggregate CONSTRUCT/EXTRACT/VARIANT_OF using TYPES layouts and the temp block")
         }
         Opcode::Cast | Opcode::TruncatingCast | Opcode::SaturatingCast | Opcode::BitCast => {
-            todo!("SPEC: docs/design/bytecode-v1.md §6.5 integer casts (strict/truncating/saturating/bit cast)")
+            let (from_ty, to_ty) = match op.operand {
+                Operand::Cast { from_ty, to_ty } => (from_ty, to_ty),
+                _ => return Err(ErrorCode::InvalidOperand.into()),
+            };
+            let (source, target) = match (state.program.type_info(from_ty), state.program.type_info(to_ty)) {
+                (Some(source), Some(target)) => (source, target),
+                _ => return Err(ErrorCode::BadLayout.into()),
+            };
+            let value = cast_result(op.opcode, source, target, *state.stack.last().ok_or(
+                ErrorCode::InternalError,
+            )?)?;
+            state.stack.pop();
+            push_slot(state, value)?;
         }
     }
 
@@ -1362,6 +1477,83 @@ pub fn step<H: SyscallHandler>(
     }
 }
 
+fn cast_result(
+    opcode: Opcode,
+    source: &TypeInfo,
+    target: &TypeInfo,
+    value: Word,
+) -> Result<Word, ErrorCode> {
+    if opcode == Opcode::BitCast {
+        if source.size != target.size {
+            return Err(ErrorCode::BadLayout);
+        }
+        if source.kind == TypeKind::Ref && target.kind == TypeKind::Ref {
+            return Ok(value & u64::from(u32::MAX));
+        }
+        if source.kind != TypeKind::Int || target.kind != TypeKind::Int {
+            return Err(ErrorCode::BadLayout);
+        }
+        return Ok(value);
+    }
+    if source.kind == TypeKind::Bool && target.kind == TypeKind::Int {
+        // Bool -> Int widening: {0,1} fits every integer target width.
+        if value > 1 {
+            return Err(ErrorCode::InvalidOperand);
+        }
+        return Ok(value);
+    }
+    if source.kind != TypeKind::Int || target.kind != TypeKind::Int {
+        return Err(ErrorCode::BadLayout);
+    }
+    let source_bits = source.size.checked_mul(8).ok_or(ErrorCode::BadLayout)?;
+    let target_bits = target.size.checked_mul(8).ok_or(ErrorCode::BadLayout)?;
+    if !matches!(source_bits, 8 | 16 | 32 | 64) || !matches!(target_bits, 8 | 16 | 32 | 64) {
+        return Err(ErrorCode::BadLayout);
+    }
+    let source_signed = source.flags & 1 != 0;
+    let target_signed = target.flags & 1 != 0;
+    let (min, max) = signed_bounds(target_signed, target_bits);
+    if source_signed {
+        let shift = 128 - source_bits;
+        let signed = ((value as i128) << shift) >> shift;
+        match opcode {
+            Opcode::TruncatingCast => Ok(signed as u64 & width_mask(target_bits)),
+            Opcode::SaturatingCast => Ok(signed.clamp(min, max) as u64 & width_mask(target_bits)),
+            Opcode::Cast => signed_to_word(signed, target_bits, min, max),
+            _ => Err(ErrorCode::BadOpcode),
+        }
+    } else {
+        let unsigned = value as i128;
+        match opcode {
+            Opcode::TruncatingCast => Ok(value & width_mask(target_bits)),
+            Opcode::SaturatingCast => Ok(value.min(max as u64) & width_mask(target_bits)),
+            Opcode::Cast => {
+                if unsigned < min || unsigned > max {
+                    return Err(ErrorCode::Overflow);
+                }
+                Ok(value & width_mask(target_bits))
+            }
+            _ => Err(ErrorCode::BadOpcode),
+        }
+    }
+}
+
+fn signed_bounds(signed: bool, bits: u32) -> (i128, i128) {
+    if signed {
+        let max = (1i128 << (bits - 1)) - 1;
+        (-(max + 1), max)
+    } else {
+        (0, ((1u128 << bits) - 1) as i128)
+    }
+}
+
+fn signed_to_word(signed: i128, bits: u32, min: i128, max: i128) -> Result<Word, ErrorCode> {
+    if signed < min || signed > max {
+        return Err(ErrorCode::Overflow);
+    }
+    Ok(signed as u64 & width_mask(bits))
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -1397,19 +1589,32 @@ mod tests {
         code.push(mode.as_u8());
     }
 
+    fn op_cast(code: &mut Vec<u8>, opcode: Opcode, from: u32, to: u32) {
+        enc_u16(code, opcode.to_u16());
+        enc_u32(code, from);
+        enc_u32(code, to);
+    }
+
     fn op_none(code: &mut Vec<u8>, opcode: Opcode) {
         enc_u16(code, opcode.to_u16());
     }
 
     fn op_switch(code: &mut Vec<u8>, arms: &[(&[u64], u32)], otherwise: u32) {
-        enc_u16(code, Opcode::Switch.to_u16());
-        enc_u16(code, arms.len() as u16);
+        // Flatten arms into strictly ascending keys, keeping the first arm's
+        // target for duplicate keys (matching the lowerer's stable sort+dedup).
+        let mut entries: Vec<(u64, u32)> = Vec::new();
         for (keys, target) in arms {
-            enc_u16(code, keys.len() as u16);
             for key in *keys {
-                code.extend_from_slice(&key.to_le_bytes());
+                entries.push((*key, *target));
             }
-            enc_u32(code, *target);
+        }
+        entries.sort_by_key(|entry| entry.0);
+        entries.dedup_by_key(|entry| entry.0);
+        enc_u16(code, Opcode::Switch.to_u16());
+        enc_u16(code, entries.len() as u16);
+        for (key, target) in entries {
+            code.extend_from_slice(&key.to_le_bytes());
+            enc_u32(code, target);
         }
         enc_u32(code, otherwise);
     }
@@ -1446,7 +1651,7 @@ mod tests {
     fn switch_first_arm_wins_for_duplicate_keys() {
         let (result, pc, depth) = switch_step(&[(&[20], 0), (&[20], 2)], 4, 20);
         assert!(matches!(result, Ok(StepOutcome::Continue)));
-        assert_eq!(pc, 36);
+        assert_eq!(pc, 20);
         assert_eq!(depth, 0);
     }
 
@@ -1454,7 +1659,7 @@ mod tests {
     fn switch_later_arm_matches() {
         let (result, pc, depth) = switch_step(&[(&[1], 0), (&[2], 2)], 4, 2);
         assert!(matches!(result, Ok(StepOutcome::Continue)));
-        assert_eq!(pc, 38);
+        assert_eq!(pc, 34);
         assert_eq!(depth, 0);
     }
 
@@ -1462,7 +1667,7 @@ mod tests {
     fn switch_unmatched_uses_otherwise() {
         let (result, pc, depth) = switch_step(&[(&[1], 0)], 4, 99);
         assert!(matches!(result, Ok(StepOutcome::Continue)));
-        assert_eq!(pc, 26);
+        assert_eq!(pc, 24);
         assert_eq!(depth, 0);
     }
 
@@ -1471,7 +1676,7 @@ mod tests {
         let key = 0x8000_0000_0000_0001u64;
         let (result, pc, _) = switch_step(&[(&[key], 0)], 4, key);
         assert!(matches!(result, Ok(StepOutcome::Continue)));
-        assert_eq!(pc, 22);
+        assert_eq!(pc, 20);
     }
 
     #[test]
@@ -2000,8 +2205,8 @@ mod tests {
     #[test]
     fn aggregate_copy_overlay_cold_warm_and_out_of_gas() {
         for (warm, budget, expected_cost, succeeds) in [
-            (false, 1_000, 129, true),
-            (true, 1_000, 13, true),
+            (false, 1_000, 131, true),
+            (true, 1_000, 15, true),
             (false, 128, 7, false),
             (true, 12, 7, false),
         ] {
@@ -2029,7 +2234,7 @@ mod tests {
             state.stack.push(0);
             if warm {
                 memory.record_read(0, 8).unwrap();
-                memory.record_write(4096, 8).unwrap();
+                memory.internal_record_write(4096, 8).unwrap();
             }
             let state_before = state.clone();
             let memory_before = memory.clone();
@@ -2043,7 +2248,10 @@ mod tests {
             );
             if succeeds {
                 assert_eq!(result, Ok(StepOutcome::Continue));
-                assert_eq!(memory.read_u64(4096), Ok(42));
+                assert_eq!(
+                    memory.internal_slice(4096, 8).unwrap(),
+                    42u64.to_le_bytes().to_vec()
+                );
                 assert!(state.stack.is_empty());
                 assert!(memory.is_warm(0));
                 assert!(memory.is_warm(1));
@@ -2055,7 +2263,10 @@ mod tests {
                 assert_eq!(state, state_before);
                 assert_eq!(memory, memory_before);
                 assert!(!memory.is_dirty(0));
-                assert_eq!(memory.read_u64(4096), Ok(0));
+                assert_eq!(
+                    memory.internal_slice(4096, 8).unwrap(),
+                    0u64.to_le_bytes().to_vec()
+                );
                 assert_eq!(memory.is_warm(0), warm);
                 assert_eq!(memory.is_warm(1), warm);
                 assert_eq!(memory.is_dirty(1), warm);
@@ -2089,8 +2300,8 @@ mod tests {
         state.stack.push(0);
         let mut gas = GasMeter::new(1000);
         exec_set_local(&mut state, &mut memory, 0, &mut gas, GasSchedule::v1()).unwrap();
-        assert_eq!(gas.consumed(), 240); // read 10+4+100; write 2+4+100+20
-        assert_eq!(memory.read_u8(12288), Ok(42));
+        assert_eq!(gas.consumed(), 498); // read 114 + write 126 + copy 258
+        assert_eq!(memory.internal_slice(12288, 1).unwrap(), alloc_vec(&[42]));
         for page in 0..4 {
             assert!(memory.is_warm(page));
             assert_eq!(memory.is_dirty(page), page >= 2);
@@ -2110,26 +2321,35 @@ mod tests {
                     ty: 0,
                 }]),
             );
-            let mut memory = LinearMemory::new(4096);
-            memory.set_region(0, 4096, PageRegion::Stack).unwrap();
-            memory.copy_into(0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+            let mut memory = LinearMemory::new(8192);
+            memory.set_region(0, 4096, PageRegion::StorageStack).unwrap();
+            memory.set_region(4096, 4096, PageRegion::Stack).unwrap();
+            memory
+                .internal_copy_into(0, &[1, 2, 3, 4, 5, 6, 7, 8])
+                .unwrap();
             let layout = MemoryLayout {
-                stack_base: 4,
-                stack_limit: 4096,
+                stack_base: 4096,
+                stack_limit: 8192,
                 ..MemoryLayout::default()
             };
             let mut state = VmState::new(program, 0, layout).unwrap();
             state.stack.push(if size == 0 { u64::MAX } else { 0 });
-            let mut gas = GasMeter::new(100);
+            let mut gas = GasMeter::new(200);
             exec_set_local(&mut state, &mut memory, 0, &mut gas, GasSchedule::v1()).unwrap();
             assert!(state.stack.is_empty());
             if size == 0 {
-                assert_eq!(memory.slice(0, 8).unwrap(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+                assert_eq!(
+                    memory.internal_slice(0, 8).unwrap(),
+                    &[1, 2, 3, 4, 5, 6, 7, 8]
+                );
                 assert_eq!(gas.consumed(), 0);
                 assert!(!memory.is_warm(0));
             } else {
-                assert_eq!(memory.slice(4, 8).unwrap(), &[1, 2, 3, 4, 5, 6, 7, 8]);
-                assert_eq!(gas.consumed(), 68);
+                assert_eq!(
+                    memory.internal_slice(4096, 8).unwrap(),
+                    &[1, 2, 3, 4, 5, 6, 7, 8]
+                );
+                assert_eq!(gas.consumed(), 124);
             }
         }
     }
@@ -2139,7 +2359,7 @@ mod tests {
         let mut memory = LinearMemory::new(8192);
         memory.write_u32(0, 0x1122_3344).expect("preload");
         memory
-            .set_region(0, 4096, PageRegion::Executable)
+            .set_region(0, 4096, PageRegion::ReadOnly)
             .expect("exec");
         memory
             .set_region(4096, 4096, PageRegion::Stack)
@@ -2185,7 +2405,7 @@ mod tests {
         let mut memory = LinearMemory::new(8192);
         memory.write_u8(0, 0xAA).expect("preload");
         memory
-            .set_region(0, 4096, PageRegion::Executable)
+            .set_region(0, 4096, PageRegion::ReadOnly)
             .expect("exec");
         memory
             .set_region(4096, 4096, PageRegion::Stack)
@@ -2376,7 +2596,7 @@ mod tests {
         let mut memory = LinearMemory::new(8192);
         memory.write_u32(0, 0x1122_3344).expect("preload");
         memory
-            .set_region(0, 4096, PageRegion::Executable)
+            .set_region(0, 4096, PageRegion::ReadOnly)
             .expect("exec");
         memory
             .set_region(4096, 4096, PageRegion::Stack)
@@ -2603,9 +2823,6 @@ mod tests {
     fn nonzero_place_access_at_region_end_and_address_overflow_faults() {
         let types = alloc_vec(&[int_type(4, 4)]);
         let mut memory = LinearMemory::new(4095);
-        memory
-            .set_region(0, 4095, PageRegion::Stack)
-            .expect("stack");
         let layout = MemoryLayout {
             stack_base: 0,
             stack_limit: 4095,
@@ -2681,13 +2898,119 @@ mod tests {
         assert_eq!(reason, ExitReason::Return(0));
         assert_eq!(memory.slice(16, 8).expect("dst"), &[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(
-            memory.slice(4096, 8).expect("temp"),
+            memory.internal_slice(4096, 8).expect("temp"),
             &[1, 2, 3, 4, 5, 6, 7, 8]
         );
         assert!(memory.is_warm(0));
         assert!(memory.is_warm(1));
         assert!(memory.is_dirty(0));
         assert!(memory.is_dirty(1));
+    }
+
+    #[test]
+    fn load_bool_rejects_non_canonical_byte() {
+        let bool_type = TypeInfo {
+            kind: vm_spec::bytecode::TypeKind::Bool,
+            flags: 0,
+            size: 1,
+            align: 1,
+            fields: Vec::new(),
+            tag_offset: 0,
+            tag_size: 0,
+            variants: Vec::new(),
+            elem_ty: 0,
+            count: 0,
+            elem_stride: 0,
+        };
+        for byte in [0u8, 1] {
+            let mut memory = LinearMemory::new(8192);
+            memory.write_u8(0, byte).expect("preload");
+            memory
+                .set_region(0, 4096, PageRegion::ReadOnly)
+                .expect("data");
+            memory
+                .set_region(4096, 4096, PageRegion::Stack)
+                .expect("stack");
+            let layout = MemoryLayout {
+                stack_base: 4096,
+                stack_limit: 8192,
+                ..MemoryLayout::default()
+            };
+            let (result, state, _gas) = step_place(
+                Opcode::Load,
+                alloc_vec(&[bool_type.clone()]),
+                alloc_vec(&[0]),
+                OperandRef::Const(0),
+                0,
+                &[],
+                None,
+                &mut memory,
+                layout,
+                1_000_000,
+            );
+            assert!(result.is_ok(), "byte {byte}");
+            assert_eq!(state.stack, alloc_vec(&[byte as Word]));
+        }
+        for byte in [2u8, 0xFF] {
+            let mut memory = LinearMemory::new(8192);
+            memory.write_u8(0, byte).expect("preload");
+            memory
+                .set_region(0, 4096, PageRegion::ReadOnly)
+                .expect("data");
+            memory
+                .set_region(4096, 4096, PageRegion::Stack)
+                .expect("stack");
+            let layout = MemoryLayout {
+                stack_base: 4096,
+                stack_limit: 8192,
+                ..MemoryLayout::default()
+            };
+            let (result, _state, _gas) = step_place(
+                Opcode::Load,
+                alloc_vec(&[bool_type.clone()]),
+                alloc_vec(&[0]),
+                OperandRef::Const(0),
+                0,
+                &[],
+                None,
+                &mut memory,
+                layout,
+                1_000_000,
+            );
+            assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidOperand);
+        }
+
+        // STORE of Bool likewise refuses a non-canonical slot value.
+        for (value, expected_ok) in [(2u64, false), (1, true)] {
+            let mut memory = LinearMemory::new(8192);
+            memory
+                .set_region(4096, 4096, PageRegion::Heap)
+                .expect("heap");
+            let layout = MemoryLayout {
+                stack_base: 4096,
+                stack_limit: 8192,
+                ..MemoryLayout::default()
+            };
+            let (result, _state, _gas) = step_place(
+                Opcode::Store,
+                alloc_vec(&[bool_type.clone()]),
+                alloc_vec(&[4096]),
+                OperandRef::Const(0),
+                0,
+                &[],
+                Some(value),
+                &mut memory,
+                layout,
+                1_000_000,
+            );
+            if expected_ok {
+                assert!(result.is_ok());
+                assert_eq!(memory.read_u8(4096), Ok(1));
+            } else {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidOperand);
+                assert_eq!(memory.read_u8(4096), Ok(0));
+            }
+        }
     }
 
     #[test]
@@ -2710,7 +3033,7 @@ mod tests {
             .set_region(0, 4096, PageRegion::Stack)
             .expect("stack region");
         memory
-            .write_u64(2048, 0x1122_3344_5566_7788)
+            .internal_copy_into(2048, &0x1122_3344_5566_7788u64.to_le_bytes())
             .expect("write src");
         let layout = MemoryLayout {
             stack_base: 1024,
@@ -2723,8 +3046,8 @@ mod tests {
         let reason = run_steps(&mut state, &mut memory, &mut gas, schedule).expect("run");
         assert_eq!(reason, ExitReason::Return(1024));
         assert_eq!(
-            memory.read_u64(1024).expect("read dst"),
-            0x1122_3344_5566_7788
+            memory.internal_slice(1024, 8).expect("read dst"),
+            0x1122_3344_5566_7788u64.to_le_bytes().to_vec()
         );
     }
 
@@ -2838,13 +3161,15 @@ mod tests {
 
     #[test]
     fn syscall_wiring_pops_args_and_pushes_result() {
+        let mask = vm_types::READ_CONTEXT_ALL_FIELDS_V1;
         let mut code = Vec::new();
-        op_const(&mut code, 0); // a0 = out_ptr 1024
-        op_const(&mut code, 1); // a1 = out_len 169
+        op_const(&mut code, 0); // a0 = field_mask
+        op_const(&mut code, 1); // a1 = out_ptr 1024
+        op_const(&mut code, 2); // a2 = out_len 313
         enc_u16(&mut code, Opcode::Syscall.to_u16());
         enc_u16(&mut code, 2u16); // READ_CONTEXT
         op_none(&mut code, Opcode::Return);
-        let program = program_with(code, alloc_vec(&[1024, 169]), Vec::new(), Vec::new());
+        let program = program_with(code, alloc_vec(&[mask, 1024, 313]), Vec::new(), Vec::new());
         let schedule = GasSchedule::v1();
         let mut memory = LinearMemory::new(4096);
         memory
@@ -2854,7 +3179,8 @@ mod tests {
         let mut state = VmState::new(program, 0, test_layout()).expect("state");
         let mut syscalls = TestSyscallHandler::new();
         syscalls.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
-        syscalls.context.sender_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        syscalls.context.signer_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
+        syscalls.context.current_account_id = AccountIdV1::from_bytes(b"contract.near").expect("valid");
         let mut n = 0u32;
         let mut reason = None;
         while n < 100 {
@@ -2869,9 +3195,10 @@ mod tests {
         let reason = reason.expect("halted");
         assert_eq!(syscalls.calls, 1);
         assert_eq!(syscalls.last_id, Some(2 as SyscallId));
-        assert_eq!(syscalls.last_arg_count, 2);
-        assert_eq!(syscalls.last_args[0], 1024);
-        assert_eq!(syscalls.last_args[1], 169);
+        assert_eq!(syscalls.last_arg_count, 3);
+        assert_eq!(syscalls.last_args[0], mask);
+        assert_eq!(syscalls.last_args[1], 1024);
+        assert_eq!(syscalls.last_args[2], 313);
         assert_eq!(
             reason,
             ExitReason::Return(syscalls.context.borsh_len() as Word)
@@ -2882,7 +3209,7 @@ mod tests {
     fn syscall_rejects_unassigned_id() {
         let mut code = Vec::new();
         enc_u16(&mut code, Opcode::Syscall.to_u16());
-        enc_u16(&mut code, 7u16);
+        enc_u16(&mut code, 8u16);
         let mut syscalls = TestSyscallHandler::new();
         // NOTE: the opcode cost is charged first, then IllegalSyscall traps.
         let (result, _, _) = run_single_step(code, Vec::new(), 1_000_000, &mut syscalls);
@@ -3465,5 +3792,72 @@ mod tests {
             ),
             Ok(0x80)
         );
+    }
+
+    #[test]
+    fn cast_exec_converts_and_replaces_one_stack_slot() {
+        for (opcode, from_signed, from_size, to_signed, to_size, value, expected) in [
+            (Opcode::Cast, false, 8, true, 8, 0x7f, Ok(0x7f)),
+            (Opcode::Cast, false, 8, true, 8, 0x80, Err(ErrorCode::Overflow)),
+            (Opcode::Cast, true, 8, false, 8, 0x80, Err(ErrorCode::Overflow)),
+            (Opcode::TruncatingCast, false, 8, true, 8, 0x80, Ok(0x80)),
+            (Opcode::SaturatingCast, true, 8, false, 8, 0x80, Ok(0)),
+            (Opcode::SaturatingCast, false, 64, true, 64, u64::MAX, Ok(0x7fff_ffff_ffff_ffff)),
+            (Opcode::BitCast, true, 64, false, 64, u64::MAX, Ok(u64::MAX)),
+        ] {
+            let mut source = int_type(from_size / 8, from_size / 8);
+            source.flags = u8::from(from_signed);
+            let mut target = int_type(to_size / 8, to_size / 8);
+            target.flags = u8::from(to_signed);
+            let mut code = Vec::new();
+            op_cast(&mut code, opcode, 0, 1);
+            let program = program_with(code, Vec::new(), alloc_vec(&[source, target]), Vec::new());
+            let mut memory = LinearMemory::new(64);
+            let mut gas = GasMeter::new(1_000_000);
+            let mut state = VmState::new(program, 0, test_layout()).expect("state");
+            state.stack.push(value);
+            let result = step(
+                &mut state,
+                &mut memory,
+                &mut vm_syscalls::NullSyscallHandler,
+                &mut gas,
+                GasSchedule::v1(),
+            );
+            match expected {
+                Ok(word) => {
+                    assert_eq!(result, Ok(StepOutcome::Continue));
+                    assert_eq!(state.stack.as_slice(), &[word]);
+                }
+                Err(error) => {
+                    assert_eq!(result, Err(error.into()));
+                    assert_eq!(state.stack.as_slice(), &[value]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cast_exec_rejects_mismatched_bit_cast_width_without_changing_stack() {
+        let mut code = Vec::new();
+        op_cast(&mut code, Opcode::BitCast, 1, 2);
+        let program = program_with(
+            code,
+            Vec::new(),
+            alloc_vec(&[int_type(4, 4), int_type(8, 8)]),
+            Vec::new(),
+        );
+        let mut memory = LinearMemory::new(64);
+        let mut gas = GasMeter::new(1_000_000);
+        let mut state = VmState::new(program, 0, test_layout()).expect("state");
+        state.stack.push(7);
+        let result = step(
+            &mut state,
+            &mut memory,
+            &mut vm_syscalls::NullSyscallHandler,
+            &mut gas,
+            GasSchedule::v1(),
+        );
+        assert_eq!(result, Err(ErrorCode::BadLayout.into()));
+        assert_eq!(state.stack.as_slice(), &[7]);
     }
 }
