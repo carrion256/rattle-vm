@@ -81,7 +81,8 @@ pub enum ProjectionTag {
     /// `Element`: payload `index: OperandRef` (5 bytes). Array element access
     /// with bounds check against `TYPES[cur_ty]` (Array).
     Element = 1,
-    /// `Further`: payload `n: OperandRef` (5 bytes). Steps `n * size(cur_ty)`
+    /// `Further`: payload `n: OperandRef` (5 bytes). Steps signed 32-bit
+    /// `isize` or unsigned 32-bit `usize` by `n * size(cur_ty)`
     /// bytes forward; type unchanged.
     Further = 2,
     /// `Unaligned`: no payload. Sets the unaligned flag for the final access.

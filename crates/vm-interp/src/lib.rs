@@ -352,7 +352,7 @@ impl Interpreter {
             Some(f) => f.param_count,
             None => return Err(ErrorCode::BadFunctionTable.into()),
         };
-        if args.len() as u32 != param_count {
+        if args.len() != param_count as usize {
             return Err(ErrorCode::InvalidOperand.into());
         }
         let layout = self.state.layout;
@@ -366,11 +366,11 @@ impl Interpreter {
                 Some(l) => *l,
                 None => return Err(ErrorCode::InvalidOperand.into()),
             };
-            let is_agg = match state.program.type_info(local.ty) {
-                Some(t) => t.is_aggregate(),
+            let meta = match state.program.type_info(local.ty) {
+                Some(t) => t,
                 None => return Err(ErrorCode::BadLayout.into()),
             };
-            if is_agg {
+            if meta.is_aggregate() || !vm_exec_core::is_canonical_scalar(meta, *arg) {
                 return Err(ErrorCode::InvalidOperand.into());
             }
             state.locals[i] = *arg;
@@ -415,7 +415,7 @@ impl Interpreter {
         if !input.is_empty() {
             self.memory.copy_into(ptr, input)?;
         }
-        self.state.heap_top = aligned as GuestAddr;
+        self.state.heap_arena.restore(aligned as GuestAddr);
         self.state.heap_mark = aligned as GuestAddr;
         Ok((ptr, len))
     }
@@ -558,6 +558,16 @@ mod tests {
         manifest: Option<&[u8]>,
         locals: &[(u32, u32, u32)],
     ) -> Vec<u8> {
+        build_container_with_types(const_value, data, manifest, locals, &[(2, 0, 8, 8)])
+    }
+
+    fn build_container_with_types(
+        const_value: u64,
+        data: &[u8],
+        manifest: Option<&[u8]>,
+        locals: &[(u32, u32, u32)],
+        types_spec: &[(u8, u8, u32, u32)],
+    ) -> Vec<u8> {
         let mut functions = Vec::new();
         put_u32(&mut functions, 1); // function_count
         put_u32(&mut functions, 0); // code_offset
@@ -579,11 +589,13 @@ mod tests {
         }
 
         let mut types = Vec::new();
-        put_u32(&mut types, 1); // type_count
-        types.push(2u8); // TypeKind::Int
-        types.push(0u8); // flags: unsigned
-        put_u32(&mut types, 8); // size
-        put_u32(&mut types, 8); // align
+        put_u32(&mut types, types_spec.len() as u32);
+        for (kind, flags, size, align) in types_spec {
+            types.push(*kind);
+            types.push(*flags);
+            put_u32(&mut types, *size);
+            put_u32(&mut types, *align);
+        }
 
         let mut consts = Vec::new();
         put_u32(&mut consts, 1); // const_count
@@ -830,6 +842,30 @@ mod tests {
     }
 
     #[test]
+    fn enter_rejects_noncanonical_scalar_args() {
+        let types = [(2u8, 0u8, 8u32, 8u32), (1, 0, 1, 1), (3, 0, 4, 4)];
+        let bool_bytes = build_container_with_types(3, &[], None, &[(0, 1, 1)], &types);
+        let mut interp = Interpreter::new(&bool_bytes, 131_072, 1_000_000).expect("bool load");
+        interp.enter(0, &[1]).expect("canonical bool");
+        assert_eq!(
+            interp.enter(0, &[2]).unwrap_err().code(),
+            ErrorCode::InvalidOperand
+        );
+        let ref_bytes = build_container_with_types(3, &[], None, &[(0, 4, 2)], &types);
+        let mut interp = Interpreter::new(&ref_bytes, 131_072, 1_000_000).expect("ref load");
+        interp
+            .enter(0, &[u64::from(u32::MAX)])
+            .expect("canonical ref");
+        assert_eq!(
+            interp
+                .enter(0, &[u64::from(u32::MAX) + 1])
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidOperand
+        );
+    }
+
+    #[test]
     fn enter_raw_bytes_copies_input_to_heap_and_sets_params() {
         let bytes = build_container_with_locals(42, &[], None, &[(0, 8, 0), (8, 8, 0)]);
         let mut interp = Interpreter::new(&bytes, 4_194_304, 1_000_000).expect("load");
@@ -841,7 +877,7 @@ mod tests {
         assert_eq!(interp.state.locals[0], u64::from(ptr));
         assert_eq!(interp.state.locals[1], 5);
         assert_eq!(interp.state.heap_mark, ptr + 8); // align8(5) = 8
-        assert_eq!(interp.state.heap_top, ptr + 8);
+        assert_eq!(interp.state.heap_arena.cursor(), ptr + 8);
         let mut syscalls = TestSyscallHandler::new();
         let reason = interp.run(&mut syscalls, 100).expect("run");
         assert_eq!(reason, ExitReason::Return(42));

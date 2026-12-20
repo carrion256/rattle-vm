@@ -158,11 +158,7 @@ fn decode_place(
             }
             ProjectionTag::Further => {
                 let _count_ty = read_operand_ref(rd, func, constants)?;
-                let meta = types.get(cur_ty as usize).ok_or(ErrorCode::BadOpcode)?;
-                if meta.size == 0 {
-                    // "any sized type": stepping a zero-sized type is meaningless.
-                    return Err(ErrorCode::BadOpcode);
-                }
+                types.get(cur_ty as usize).ok_or(ErrorCode::BadOpcode)?;
             }
             ProjectionTag::Unaligned => {}
         }

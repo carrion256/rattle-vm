@@ -311,14 +311,24 @@ fn eval_place(state: &VmState, place: &PlaceEnc) -> Result<(GuestAddr, u32, bool
                     .program
                     .type_info(cur_ty)
                     .ok_or(ErrorCode::BadLayout)?;
-                if meta.size == 0 {
-                    return Err(ErrorCode::OutOfBounds);
-                }
                 let raw_n = resolve_operand_slot(state, count)?;
-                let delta = raw_n
+                let negative = raw_n > u32::MAX as u64;
+                let magnitude = if negative {
+                    if raw_n < u64::MAX - (1u64 << 31) + 1 {
+                        return Err(ErrorCode::BadAddress);
+                    }
+                    raw_n.wrapping_neg()
+                } else {
+                    raw_n
+                };
+                let delta = magnitude
                     .checked_mul(meta.size as u64)
                     .ok_or(ErrorCode::BadAddress)?;
-                let sum = addr.checked_add(delta).ok_or(ErrorCode::BadAddress)?;
+                let sum = if negative {
+                    addr.checked_sub(delta).ok_or(ErrorCode::BadAddress)?
+                } else {
+                    addr.checked_add(delta).ok_or(ErrorCode::BadAddress)?
+                };
                 if sum > u32::MAX as u64 {
                     return Err(ErrorCode::BadAddress);
                 }
@@ -365,7 +375,7 @@ fn scalar_size(meta: &TypeInfo) -> Result<u32, ErrorCode> {
 
 /// Canonical scalar slot per vm_types::Value: Unit 0, Bool 0/1, Int in the
 /// low 8*size bits, Ref zero-extended u32.
-fn is_canonical_scalar(meta: &TypeInfo, value: Word) -> bool {
+pub fn is_canonical_scalar(meta: &TypeInfo, value: Word) -> bool {
     match meta.kind {
         TypeKind::Unit => value == 0,
         TypeKind::Bool => value <= 1,
@@ -2985,6 +2995,7 @@ mod tests {
             array_type(2, 2, 4, 8, 4),
             int_type(4, 4),
             record_fields_type(16, 8, alloc_vec(&[FieldInfo { offset: 8, ty: 2 }])),
+            unit_type(),
         ]);
         let check =
             |consts: Vec<Word>, ty: u32, projections: &[Projection], expected: ErrorCode| {
@@ -3033,6 +3044,71 @@ mod tests {
             &[Projection::Element(OperandRef::Const(1))],
             ErrorCode::OutOfBounds,
         );
+        let mut ok_consts = alloc_vec(&[8, 2]);
+        let mut memory = LinearMemory::new(64);
+        let (result, _, _) = step_place(
+            Opcode::AddressOf,
+            types.clone(),
+            ok_consts.clone(),
+            OperandRef::Const(0),
+            2,
+            &[Projection::Further(OperandRef::Const(1))],
+            None,
+            &mut memory,
+            test_layout(),
+            1_000_000,
+        );
+        assert_eq!(result.expect("positive further"), StepOutcome::Continue);
+        ok_consts = alloc_vec(&[16, u64::MAX]);
+        let (result, _, _) = step_place(
+            Opcode::AddressOf,
+            types.clone(),
+            ok_consts,
+            OperandRef::Const(0),
+            2,
+            &[Projection::Further(OperandRef::Const(1))],
+            None,
+            &mut memory,
+            test_layout(),
+            1_000_000,
+        );
+        assert_eq!(result.expect("negative further"), StepOutcome::Continue);
+        for count in [0u64, u32::MAX as u64, u64::MAX] {
+            let (result, state, _) = step_place(
+                Opcode::AddressOf,
+                types.clone(),
+                alloc_vec(&[0x1234, count]),
+                OperandRef::Const(0),
+                4,
+                &[Projection::Further(OperandRef::Const(1))],
+                None,
+                &mut memory,
+                test_layout(),
+                1_000_000,
+            );
+            assert_eq!(result.expect("zero-sized further"), StepOutcome::Continue);
+            assert_eq!(state.stack, alloc_vec(&[0x1234]));
+        }
+        for (base, count, expected) in [
+            (0u64, u64::MAX, ErrorCode::BadAddress),
+            (0u64, 1u64 << 32, ErrorCode::BadAddress),
+            (0u64, u64::MAX - (1u64 << 31), ErrorCode::BadAddress),
+            (0u64, u32::MAX as u64, ErrorCode::BadAddress),
+        ] {
+            let (result, _, _) = step_place(
+                Opcode::AddressOf,
+                types.clone(),
+                alloc_vec(&[base, count]),
+                OperandRef::Const(0),
+                2,
+                &[Projection::Further(OperandRef::Const(1))],
+                None,
+                &mut memory,
+                test_layout(),
+                1_000_000,
+            );
+            assert_eq!(result.unwrap_err().code(), expected);
+        }
         check(
             alloc_vec(&[0]),
             2,

@@ -676,10 +676,13 @@ prefix is invalid (`BadOpcode`). Numbers are never reused.
      `OutOfBounds` 303). `delta = index * elem_stride` computed in `u64`; if
      `addr + delta > u32::MAX` → `BadAddress`. `addr += delta`; `cur_ty =
      elem_ty`.
-   - **Further(n)**: read `n` operand as slot. Require `TYPES[cur_ty]` any
-     sized type (`size > 0`, else `OutOfBounds` 303). `delta = n *
-     TYPES[cur_ty].size` in `u64`; if `addr + delta > u32::MAX` → `BadAddress`;
-     `addr += delta`; `cur_ty` unchanged.
+   - **Further(n)**: read `n` operand as slot. `TYPES[cur_ty]` may be any
+     type; a zero-sized type keeps `addr` unchanged after validating `n`. `n` is a signed 32-bit
+     `isize` (sign-extended, `n >= 2^64 - 2^31`) or unsigned 32-bit `usize`
+     (`n <= u32::MAX`); any other value → `BadAddress` 302. `delta =
+     |n| * TYPES[cur_ty].size` in `u64` (overflow → `BadAddress`); add or
+     subtract `delta` from `addr` in `u64` (overflow/underflow or result
+     `> u32::MAX` → `BadAddress`); `cur_ty` unchanged.
    - **Unaligned**: set `unaligned = true`.
    A projection that does not match `TYPES[cur_ty]`, or whose variant/field/
    element is out of range, traps `OutOfBounds` (303) (e.g. `Record` with

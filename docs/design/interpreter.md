@@ -256,8 +256,10 @@ projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
      (scalar slot) `< count` (else `OutOfBounds` 303), `delta = index *
      elem_stride` in `u64`, `addr + delta <= u32::MAX` (else `BadAddress`),
      `addr += delta`, `cur_ty = elem_ty`.
-   - `Further(n)`: `delta = n * TYPES[cur_ty].size` in `u64`, checked as
-     above, `addr += delta`, `cur_ty` unchanged.
+   - `Further(n)`: `n` is signed 32-bit `isize` (sign-extended) or unsigned
+     32-bit `usize`; other values → `BadAddress` (302). `delta = |n| *
+     TYPES[cur_ty].size` in `u64` (zero for a zero-sized type), checked as above; add or subtract `delta`
+     with underflow/overflow → `BadAddress`, `cur_ty` unchanged.
    - `Unaligned`: set `unaligned = true` (suppresses the alignment check for the
      final access only).
 2. **Access checks** (deterministic order): (1) if `!unaligned` and
@@ -371,7 +373,8 @@ projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
 `Interpreter::new_with_entry(..., entry_fn)` picks another entry index;
 `Interpreter::enter(fn_index, args)` restarts at an entry function with scalar
 argument slots placed in its parameter locals (the host adapter's marshalling
-hook; aggregate entry parameters are rejected with `InvalidOperand`).
+hook; aggregate entry parameters and values outside the parameter type's
+canonical slot range are rejected with `InvalidOperand`).
 
 Halt conditions (`Interpreter::run`):
 
