@@ -21,7 +21,8 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
 
 - `ConformanceVector { name, bytecode: Vec<u8>, initial_memory_size: GuestAddr,
   gas_limit: Gas, max_steps: u64, syscall_strategy, expected_exit,
-  expected_gas_remaining: Option<Gas> }`.
+  expected_gas_remaining: Option<Gas>, expected_return: Option<Word>,
+  expected_logs: Vec<Vec<u8>>, expected_host_events: Vec<SyscallCall> }`.
 - `ExpectedExit { Ok, Trap(ErrorCode), StepLimit }`.
 - `SyscallStrategy { RejectAll, DeterministicTestHost }`; the reference host
   `TestSyscallHost` implements `vm_syscalls::SyscallHandler::ecall` and records
@@ -31,8 +32,8 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
   storage/context/log implementation or complete argument-validation reference.
 - Bytecode is assembled in-process by helpers from the `vm-spec` encodings
   (`docs/design/bytecode-v1.md` §3/§5): canonical header, 6-section directory,
-  `FUNCTIONS`/`TYPES`/`CONSTS`/`STATICS`/`CODE`/`SUBSET`. No external fixtures
-  are needed for the core corpus.
+  `FUNCTIONS`/`TYPES`/`CONSTS`/`STATICS`/`CODE`/`SUBSET`/`EXPORTS`. No external
+  fixtures are needed for the core corpus.
 - V1 corpus: `return_const_7`, `add_two_u64_locals`, `abort_user`,
   `out_of_gas_zero_budget` (gas budget equals the `mem_init` load cost, leaving
   zero for execution → the first instruction charge fails `OutOfGas`),
@@ -53,13 +54,12 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
 4. assert `result.exit == expected_exit`; assert `expected_gas_remaining` when
    `Some`.
 
-**Current coverage: exit/gas, not complete outcomes.** `expected_exit` and
-`expected_gas_remaining` are literal expectations, independent of schedule
-lookups. They catch changes affecting exit classification or gas, but
-`classify_run` discards the returned `Word`: returning 0 instead of 7 at the
-same cost can pass. Return-value assertions are required before claiming full
-semantic regression coverage
-(`ashen: crates/vm-conformance/src/lib.rs` does the same for gas). The corpus
+**Current coverage: exit/gas/return/syscalls; logs still incremental.**
+`expected_exit`, `expected_gas_remaining`, `expected_return` and
+`expected_host_events` are literal expectations. `run_vector` now asserts the
+actual `ExitReason::Return(Word)` value (so `return_const_7` must return 7, not
+0) and the recorded syscall trace; log payload comparison remains pending
+because the mock host does not yet capture `EMIT_LOG` bytes. The corpus
 is extended as the subset grows: one vector per construct in
 `docs/design/mir-subset-v1.md` / `docs/design/bytecode-v1.md` §7, plus edge
 cases (overflow strict/wrapping/saturating, div/rem by zero, `Switch` arm
@@ -113,19 +113,19 @@ cover every placement".
 
 | Observable | Oracle | VM | Rule |
 |---|---|---|---|
-| stdout | `rattle interpret` stdout bytes | VM return/output bytes | exact after `normalize_stdout` |
+| stdout | `rattle interpret` stdout bytes | VM return/output bytes | byte-exact (no untyped hex scrubbing) |
 | exit / fault class | `faulted: <Fault>` line or completion | `ExpectedExit::{Ok, Trap(ErrorCode)}` | `Completed` ↔ `Ok`; `Fault(name)` ↔ mapped `ErrorCode` via `map_rattle_fault` (`Overflow`→207, `DivisionByZero`→206, `ShiftOutOfRange`→208, `MissingReturn`→210, `Unreachable`→205, aborts→200..204); unknown fault name is a divergence, not a pass |
-| host trace | program's printed host-call block / oracle fixture | normalized `vm-interp` syscall trace | element-wise after address normalization |
+| host trace | program's printed host-call block / oracle fixture | `vm-interp` syscall trace | element-wise byte-exact |
 | post-state (stateful programs) | ordered storage reads/writes/scans, logs, context reads under the same fixture | same trace from `vm-interp` | values compared; keys/values/logs byte-equal; *not* memory dumps |
 
-**Normalization gap.** The current `normalize_stdout` replaces every run of
-`0x` + ≥8 hex digits with `<addr>` and is also applied to host-event strings.
-This heuristic can hide semantic differences: both integer outputs
-`0x12345678` and `0x87654321`, or storage keys with those bytes, compare equal.
-It is not sound semantic comparison. Before differential results count as
-semantic evidence, normalization must be restricted to explicitly typed/tagged
-pointer fields; integer output, storage keys/values and logs must remain byte-exact.
-Counterexample tests for these cases are pending.
+**Normalization policy.** The old untyped `normalize_stdout` hex-scrubbing
+heuristic has been removed: integer output, storage keys/values, logs and host
+events are compared byte-exact. The reference interpreter chooses random
+allocation addresses per seed, so any future pointer-normalization must apply
+only to explicitly typed/tagged pointer fields (never guessed `0x` runs); until
+then the differential sweep is limited to programs whose observable output is
+placement-independent. Counterexample tests for integer/hex collisions are
+required before any normalization is reintroduced.
 
 **Corpus generation (Phase 1/2).** Source crates covering every kept MIR
 construct (`CONVENTIONS.md` §5): each statement/rvalue/type in
@@ -146,7 +146,7 @@ generator's test-side code is ours; the oracle is Rattle's interpreter.
 exist. `RATTLE_BIN` names the `rattle` binary; `build_interpret_command`
 constructs `rattle interpret <crate> --seed <N> [--max-interpreted-steps <n>]`,
 `parse_oracle_output` extracts stdout/exit/`faulted:` class, and
-`compare_oracle_and_vm` currently compares normalized stdout, exit class and
+`compare_oracle_and_vm` currently compares exact stdout, exit class and
 caller-supplied host-event strings only. It does not inspect `VmReport.logs`;
 extra VM logs with otherwise matching reports are not detected. Oracle trace
 extraction, byte-exact log comparison and post-state comparison remain pending;

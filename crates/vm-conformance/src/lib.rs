@@ -7,10 +7,10 @@
 //!
 //! 1. **Deterministic vectors** ([`corpus`]) executed by `vm-interp`: exact
 //!    exit classification and remaining gas under the pinned `gas-v1` schedule
-//!    are spelled out literally and checked. Return values are discarded by
-//!    `classify_run`, so this is exit/gas coverage, not complete semantic
-//!    regression coverage; return-value assertions are required before claiming
-//!    full semantic coverage.
+//!    are spelled out literally and checked. `expected_return` asserts the
+//!    actual `ExitReason::Return(Word)` value; `expected_host_events` checks
+//!    the recorded syscall trace. Logs are not yet captured by the reference
+//!    host, so full semantic coverage is still incremental.
 //! 2. **Gas snapshot test** (`gas_tests`, `cfg(test)`): parses
 //!    `docs/gas-schedules/gas-v1.json` and asserts every category/cost matches
 //!    the compiled-in `vm-gas` tables (`docs/design/CONVENTIONS.md` §9).
@@ -29,7 +29,7 @@ use vm_gas::{GasMeter, GasSchedule};
 use vm_memory::LinearMemory;
 use vm_spec::ErrorCode;
 use vm_syscalls::{v1, SyscallHandler};
-use vm_types::{Gas, GuestAddr, SyscallId};
+use vm_types::{Gas, GuestAddr, SyscallId, Word};
 
 pub mod corpus;
 pub mod differential;
@@ -86,6 +86,12 @@ pub struct ConformanceVector {
     pub expected_exit: ExpectedExit,
     /// Expected remaining gas (`Some` for every v1 corpus vector).
     pub expected_gas_remaining: Option<Gas>,
+    /// Expected returned `Word` for a normal `RETURN` (None if not asserted).
+    pub expected_return: Option<Word>,
+    /// Expected log payloads (empty when no assertion or no logs expected).
+    pub expected_logs: Vec<Vec<u8>>,
+    /// Expected ordered syscall calls (empty when no assertion).
+    pub expected_host_events: Vec<SyscallCall>,
 }
 
 impl ConformanceVector {
@@ -279,6 +285,8 @@ impl SyscallHandler for TestSyscallHost {
 pub struct RunResult {
     /// Classified terminal outcome.
     pub exit: ExpectedExit,
+    /// Returned slot value when the run halted normally.
+    pub returned: Option<Word>,
     /// Gas left after the run.
     pub gas_remaining: Gas,
     /// Syscalls the guest made, in order.
@@ -316,12 +324,31 @@ pub fn run_vector(vector: &ConformanceVector) -> Result<RunResult, String> {
 
     let mut host = TestSyscallHost::new(vector.syscall_strategy);
     let outcome = interpreter.run(&mut host, vector.max_steps);
+    let returned = match &outcome {
+        Ok(reason) => Some(reason.value()),
+        Err(_) => None,
+    };
     let exit = classify_run(outcome);
-
+    let syscalls = host.calls().to_vec();
+    if let Some(expected) = vector.expected_return {
+        if returned != Some(expected) {
+            return Err(format!(
+                "vector {} returned {:?}, expected Some({expected})",
+                vector.name, returned
+            ));
+        }
+    }
+    if !vector.expected_host_events.is_empty() && syscalls != vector.expected_host_events {
+        return Err(format!(
+            "vector {} syscall trace {:?}, expected {:?}",
+            vector.name, syscalls, vector.expected_host_events
+        ));
+    }
     Ok(RunResult {
         exit,
+        returned,
         gas_remaining: interpreter.gas_remaining(),
-        syscalls: host.calls().to_vec(),
+        syscalls,
     })
 }
 

@@ -21,12 +21,9 @@
 //!    `.rvm` on `vm-interp` through [`super::run_vector`], collect return
 //!    bytes, exit class, host-call trace and logs;
 //! 3. compare using [`compare_oracle_and_vm`]:
-//!    - **stdout**: exact bytes after [`normalize_stdout`] (the reference
-//!      interpreter picks random allocation addresses from the seed —
-//!      `rattle: compiler/interpreter/README.md` "A new block goes at a random
-//!      address" — and `rattle: logic/semantics/README.md` says proofs
-//!      quantify over every placement). The current untyped heuristic also
-//!      masks integers and storage bytes; it is not sound semantic comparison);
+//!    - **stdout**: exact bytes, byte-for-byte (no untyped hex scrubbing;
+//!      pointer-address normalization must be explicitly typed/tagged before
+//!      it can be used as semantic evidence);
 //!    - **exit / fault class**: normal completion vs `faulted: <Fault>`, with
 //!      Fault names mapped to [`vm_spec::ErrorCode`] by [`map_rattle_fault`];
 //!    - **host trace / post-state**: for stateful programs, the ordered
@@ -124,7 +121,7 @@ pub struct VmReport {
 /// A divergence between oracle and VM for one seed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Divergence {
-    /// Stdout bytes differ after address normalization.
+    /// Stdout bytes differ byte-for-byte.
     StdoutMismatch { oracle: Vec<u8>, vm: Vec<u8> },
     /// Fault class and VM exit disagree.
     ExitClassMismatch {
@@ -305,61 +302,20 @@ pub fn map_rattle_fault(name: &str) -> Option<ErrorCode> {
     }
 }
 
-/// Normalize hex addresses in output bytes.
-///
-/// The reference interpreter chooses block addresses at random per seed
-/// (`rattle: compiler/interpreter/README.md`: "A new block goes at a random
-/// address"), while the VM has a deterministic arena. The MIR semantics
-/// quantifies over all placements (`rattle: logic/semantics/README.md`).
-/// This unfinished heuristic folds runs of `0x` plus at least 8 hex digits
-/// to `<addr>` without type information, including integer values and storage
-/// bytes. It can hide semantic disagreements. Before using differential
-/// results as semantic evidence, normalize only explicitly tagged pointer
-/// fields and compare semantic bytes unchanged (conformance.md §(b)).
-pub fn normalize_stdout(input: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(input.len());
-    let mut index = 0usize;
-    while index < input.len() {
-        if input[index] == b'0'
-            && index + 1 < input.len()
-            && (input[index + 1] == b'x' || input[index + 1] == b'X')
-        {
-            let mut end = index + 2;
-            while end < input.len() && input[end].is_ascii_hexdigit() {
-                end += 1;
-            }
-            if end - (index + 2) >= 8 {
-                out.extend_from_slice(b"<addr>");
-                index = end;
-                continue;
-            }
-        }
-        out.push(input[index]);
-        index += 1;
-    }
-    out
-}
-
-fn normalize_event(event: &str) -> String {
-    String::from_utf8_lossy(&normalize_stdout(event.as_bytes())).into_owned()
-}
-
 /// Compare one oracle run with the VM report for the same seed.
 ///
 /// Contract summary:
-/// - stdout after address normalization must be byte-identical;
+/// - stdout must be byte-identical (no untyped hex scrubbing);
 /// - `Completed` must pair with `ExpectedExit::Ok`; `Fault(name)` must map via
 ///   [`map_rattle_fault`] to exactly the VM trap code;
-/// - host-event traces must match element-wise after normalization.
+/// - host-event traces must match element-wise, byte-for-byte.
 pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergence> {
     let mut divergences: Vec<Divergence> = Vec::new();
 
-    let oracle_stdout = normalize_stdout(&oracle.stdout);
-    let vm_stdout = normalize_stdout(&vm.stdout);
-    if oracle_stdout != vm_stdout {
+    if oracle.stdout != vm.stdout {
         divergences.push(Divergence::StdoutMismatch {
-            oracle: oracle_stdout,
-            vm: vm_stdout,
+            oracle: oracle.stdout.clone(),
+            vm: vm.stdout.clone(),
         });
     }
 
@@ -397,13 +353,11 @@ pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergenc
             .zip(vm.host_trace.iter())
             .enumerate()
         {
-            let left = normalize_event(oracle_event);
-            let right = normalize_event(vm_event);
-            if left != right {
+            if oracle_event != vm_event {
                 divergences.push(Divergence::HostTraceMismatch {
                     index,
-                    oracle: left,
-                    vm: right,
+                    oracle: oracle_event.clone(),
+                    vm: vm_event.clone(),
                 });
             }
         }

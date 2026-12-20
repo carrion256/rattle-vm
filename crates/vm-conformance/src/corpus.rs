@@ -180,11 +180,7 @@ fn build_rvm(types: &[Vec<u8>], consts: &[(u32, u64)], specs: &[FnSpec], code: V
 /// Checked load-time `mem_init` charge for a corpus container (entry function 0).
 fn load_cost(bytecode: &[u8]) -> Gas {
     let program = Program::parse(bytecode).expect("corpus container parses");
-    let statics_bytes: u64 = program
-        .statics
-        .iter()
-        .map(|s| s.bytes.len() as u64)
-        .sum();
+    let statics_bytes: u64 = program.statics.iter().map(|s| s.bytes.len() as u64).sum();
     let frame_bytes = frame_bytes_for(program.function(0).expect("entry function 0")) as u64;
     let canonical = vm_spec::bytecode::canonical_manifest_free_len(bytecode)
         .expect("canonical manifest-free length");
@@ -354,6 +350,9 @@ fn vector(
         syscall_strategy: SyscallStrategy::RejectAll,
         expected_exit,
         expected_gas_remaining,
+        expected_return: None,
+        expected_logs: Vec::new(),
+        expected_host_events: Vec::new(),
     }
 }
 
@@ -365,13 +364,17 @@ pub fn vectors_v1() -> Vec<ConformanceVector> {
     vec![
         gas_left_vector(),
         gas_left_out_of_gas_vector(),
-        vector(
-            "return_const_7",
-            return_const_bytecode(),
-            DEFAULT_GAS_LIMIT,
-            ExpectedExit::Ok,
-            Some(999_765), // Load 221; bases 1 + 5; predecode 6 + 2 bytes.
-        ),
+        {
+            let mut v = vector(
+                "return_const_7",
+                return_const_bytecode(),
+                DEFAULT_GAS_LIMIT,
+                ExpectedExit::Ok,
+                Some(999_765), // Load 221; bases 1 + 5; predecode 6 + 2 bytes.
+            );
+            v.expected_return = Some(7);
+            v
+        },
         vector(
             "add_two_u64_locals",
             add_bytecode(),
