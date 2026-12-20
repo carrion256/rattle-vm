@@ -314,6 +314,9 @@ fn align_up_4(value: usize) -> Result<usize, ErrorCode> {
 /// blake3 and compares the digest with `manifest.bytecode_hash` via
 /// [`validate_manifest`].
 pub fn canonical_hash_bytes(bytes: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+    if bytes.len() as u64 > ResourceLimits::default_limits().max_bytecode_bytes {
+        return Err(ErrorCode::MalformedContainer);
+    }
     let _header = parse_header(bytes)?;
     let entries = parse_directory(bytes)?;
 

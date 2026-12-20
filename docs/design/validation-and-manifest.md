@@ -98,6 +98,13 @@ Notes:
 - **Manifest hash is not checked here.** `validate()` has no blake3
   dependency; `validate_manifest` / `validate_manifest_for_program` take the
   digest from the deploy tooling (§6, §7).
+- `canonical_hash_bytes(bytes)` rejects inputs over the default
+  `max_bytecode_bytes` (1 MiB) with `MalformedContainer` before parsing; it
+  reconstructs the seven-section canonical container from either the
+  manifest-free seven-section or embedded eight-section shape (removing the
+  optional embedded `MANIFEST` and its directory entry) and
+  the embedded-manifest round-trip test asserts the canonical bytes equal the
+  manifest-free base.
 - `validate_with_limits(bytes, &limits)` runs the same checks against
   caller-supplied `ResourceLimits` (defaults in
   `crates/vm-spec/src/limits.rs`).

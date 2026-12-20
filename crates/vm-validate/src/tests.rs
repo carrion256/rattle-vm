@@ -1037,6 +1037,15 @@ fn embedded_manifest_round_trip_and_canonical_hash() {
 
     // The manifest's bytecode_hash commits to the container without MANIFEST.
     let canonical = canonical_hash_bytes(&embedded).expect("canonical bytes");
+    let oversize =
+        vec![
+            0u8;
+            vm_spec::limits::ResourceLimits::default_limits().max_bytecode_bytes as usize + 1
+        ];
+    assert_eq!(
+        canonical_hash_bytes(&oversize).unwrap_err(),
+        ErrorCode::MalformedContainer
+    );
     assert_eq!(canonical, base);
     assert_eq!(canonical_hash_bytes(&base).expect("canonical bytes"), base);
 
