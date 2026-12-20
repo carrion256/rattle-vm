@@ -23,6 +23,9 @@ use vm_spec::limits::{ResourceLimits, MAX_FIELDS_PER_TYPE_V1, MAX_PARAMS_PER_FUN
 use vm_spec::ErrorCode;
 use vm_types::Word;
 
+use crate::decode::decode_at;
+use crate::op::Operand;
+
 /// One field of a `Record` or `Enum` variant: `offset` from the aggregate
 /// start and its `TYPES` index (`docs/design/bytecode-v1.md` §3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +150,9 @@ pub struct Program {
     pub statics: Vec<StaticInfo>,
     /// `CODE` section bytes (concatenated per-function streams).
     pub code: Vec<u8>,
+    /// Per-function instruction-boundary bitsets (bit `offset % 64` in
+    /// `bounds[offset / 64]` is set iff an instruction starts at `offset`).
+    pub boundaries: Vec<Vec<u64>>,
 }
 
 impl Program {
@@ -178,10 +184,12 @@ impl Program {
     /// Checks (in order): container header/directory, presence of the six
     /// mandatory sections, `SUBSET` profile, section body parsing, counts
     /// against [`ResourceLimits`] defaults, code slices in `CODE` bounds, and
-    /// that every local's/return's type index exists. Branch targets, opcode
-    /// allowlists, layout invariants and stack discipline are **not** checked
-    /// here (`vm-validate` owns them; the decoder rejects bad opcodes at run
-    /// time).
+    /// that every local's/return's type index exists. `Program::parse` also
+    /// decodes every function slice once to build the per-function
+    /// instruction-boundary bitset and rejects unassigned opcodes, truncated
+    /// instructions and branch/switch/exit targets not on an instruction
+    /// boundary. Opcode allowlists, layout invariants and stack discipline are
+    /// **not** checked here (`vm-validate` owns them).
     pub fn parse(container: &[u8]) -> Result<Self, ErrorCode> {
         let (_header, entries) = bytecode::parse_container(container)?;
         let functions_bytes = section_slice(container, &entries, SectionTag::Functions)
@@ -205,15 +213,84 @@ impl Program {
         let statics = parse_statics(statics_bytes, limits)?;
         let code = code_bytes.to_vec();
 
+        let mut boundaries = Vec::with_capacity(functions.len());
+        for f in &functions {
+            let start = f.code_offset as usize;
+            let end = start
+                .checked_add(f.code_len as usize)
+                .ok_or(ErrorCode::BadFunctionTable)?;
+            let slice = code.get(start..end).ok_or(ErrorCode::BadFunctionTable)?;
+            boundaries.push(Self::compute_boundaries(slice)?);
+        }
         let program = Self {
             functions,
             types,
             consts,
             statics,
             code,
+            boundaries,
         };
         program.check_minimal()?;
         Ok(program)
+    }
+
+    /// Decode a function slice and build its instruction-boundary bitset,
+    /// rejecting unassigned opcodes/truncated operands (`BadOpcode`/`BadCode`)
+    /// and branch targets not on an instruction boundary (`BadBranchTarget`).
+    pub fn compute_boundaries(slice: &[u8]) -> Result<Vec<u64>, ErrorCode> {
+        let len = slice.len();
+        let mut bits = alloc::vec![0u64; (len + 63) / 64];
+        let mut pos = 0usize;
+        while pos < len {
+            let op = decode_at(slice, pos as u32).map_err(|err| err.code())?;
+            let op_len = op.len as usize;
+            let next = pos.checked_add(op_len).ok_or(ErrorCode::BadCode)?;
+            if op_len < 2 || next > len {
+                return Err(ErrorCode::BadCode);
+            }
+            bits[pos / 64] |= 1u64 << (pos % 64);
+            pos = next;
+        }
+        let mut pos = 0usize;
+        while pos < len {
+            let op = decode_at(slice, pos as u32).map_err(|err| err.code())?;
+            match &op.operand {
+                Operand::Target(target) => check_boundary(&bits, len, *target)?,
+                Operand::Switch(table) => {
+                    for entry in table.entries.iter() {
+                        check_boundary(&bits, len, entry.target)?;
+                    }
+                    check_boundary(&bits, len, table.otherwise_target)?;
+                }
+                _ => {}
+            }
+            let next = pos.checked_add(op.len as usize).ok_or(ErrorCode::BadCode)?;
+            if next > len || next <= pos {
+                return Err(ErrorCode::BadCode);
+            }
+            pos = next;
+        }
+        Ok(bits)
+    }
+
+    /// True iff `target` is an instruction start in function `fn_index`.
+    pub fn is_boundary(&self, fn_index: u32, target: u32) -> bool {
+        let function = match self.function(fn_index) {
+            Some(f) => f,
+            None => return false,
+        };
+        if target >= function.code_len {
+            return false;
+        }
+        let bits = match self.boundaries.get(fn_index as usize) {
+            Some(b) => b,
+            None => return false,
+        };
+        let idx = (target as usize) / 64;
+        match bits.get(idx) {
+            Some(word) => word & (1u64 << (target as usize % 64)) != 0,
+            None => false,
+        }
     }
 
     /// Cheap structural invariants the interpreter relies on.
@@ -238,6 +315,18 @@ impl Program {
         }
         Ok(())
     }
+}
+
+fn check_boundary(bits: &[u64], len: usize, target: u32) -> Result<(), ErrorCode> {
+    let t = target as usize;
+    if t >= len {
+        return Err(ErrorCode::BadBranchTarget);
+    }
+    let word = bits.get(t / 64).ok_or(ErrorCode::BadBranchTarget)?;
+    if word & (1u64 << (t % 64)) == 0 {
+        return Err(ErrorCode::BadBranchTarget);
+    }
+    Ok(())
 }
 
 /// Bounds-checked little-endian cursor over a section body.

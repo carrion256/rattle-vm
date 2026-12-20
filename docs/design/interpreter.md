@@ -332,7 +332,12 @@ projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
    `SUBSET` profile via `SubsetInfoV1::parse_valid`, section bodies parsed
    (`FUNCTIONS`, `TYPES`, `CONSTS`, `STATICS`, `CODE`), counts checked against
    `ResourceLimits` defaults, code slices inside `CODE`, local/return type
-   indices valid, statics within `ReadOnly`. Errors map to `1xx` `VmError::Decode`.
+   indices valid, statics within `ReadOnly`. `Program::parse` precomputes each
+   function's instruction-boundary bitset in O(code_len) and rejects
+   unassigned/truncated instructions and `JUMP`/`JUMP_IF_ZERO`/`EXIT`/
+   `SWITCH` targets that are out of slice or land mid-instruction with
+   `BadOpcode`/`BadCode`/`BadBranchTarget`. Errors map to `1xx`
+   `VmError::Decode`.
 2. `compute_layout` builds the deterministic page-aligned layout
    (`memory-model.md` §2.1; `compute_layout` in `vm-interp`). `caller_memory_size`
    is rounded down to a `LOGICAL_PAGE_BYTES_V1` multiple first; the first 64 KiB

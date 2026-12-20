@@ -111,9 +111,10 @@ fn pop_slot(state: &mut VmState) -> Result<Word, ErrorCode> {
 }
 
 fn check_target(state: &VmState, target: u32) -> Result<u32, ErrorCode> {
-    match state.program.function(state.fn_index) {
-        Some(f) if target < f.code_len => Ok(target),
-        _ => Err(ErrorCode::BadBranchTarget),
+    if state.program.is_boundary(state.fn_index, target) {
+        Ok(target)
+    } else {
+        Err(ErrorCode::BadBranchTarget)
     }
 }
 
@@ -1974,12 +1975,14 @@ mod tests {
             return_ty: 0,
             locals,
         }];
+        let boundaries = vec![Program::compute_boundaries(&code).unwrap_or_default()];
         Program {
             functions,
             types,
             consts,
             statics: Vec::new(),
             code,
+            boundaries,
         }
     }
 
@@ -2244,6 +2247,27 @@ mod tests {
         let mut syscalls = vm_syscalls::NullSyscallHandler;
         let err = step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
             .expect_err("bad target");
+        assert_eq!(err.code(), ErrorCode::BadBranchTarget);
+    }
+
+    #[test]
+    fn jump_into_immediate_is_rejected() {
+        let mut code = Vec::new();
+        enc_u16(&mut code, Opcode::Jump.to_u16());
+        enc_u32(&mut code, 3);
+        op_none(&mut code, Opcode::Return);
+        assert_eq!(
+            Program::compute_boundaries(&code).unwrap_err(),
+            ErrorCode::BadBranchTarget
+        );
+        let program = program_with(code, Vec::new(), Vec::new(), Vec::new());
+        let schedule = GasSchedule::v1();
+        let mut memory = LinearMemory::new(64);
+        let mut gas = GasMeter::new(1_000_000);
+        let mut state = VmState::new(program, 0, test_layout()).expect("state");
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        let err = step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
+            .expect_err("mid-instruction target");
         assert_eq!(err.code(), ErrorCode::BadBranchTarget);
     }
 
@@ -3401,7 +3425,8 @@ mod tests {
             types: Vec::new(),
             consts: Vec::new(),
             statics,
-            code,
+            code: code.clone(),
+            boundaries: vec![Program::compute_boundaries(&code).expect("boundaries")],
         };
         let layout = MemoryLayout {
             readonly_base: 4096,
@@ -3497,7 +3522,8 @@ mod tests {
             types: Vec::new(),
             consts: alloc_vec(&[0]),
             statics: Vec::new(),
-            code,
+            code: code.clone(),
+            boundaries: vec![Program::compute_boundaries(&code).expect("boundaries")],
         };
         let schedule = GasSchedule::v1();
         let mut memory = LinearMemory::new(64);
