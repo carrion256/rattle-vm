@@ -521,6 +521,17 @@ pub fn validate_log_topics_blob(bytes: &[u8]) -> Result<(), ErrorCode> {
     validate_log_topics_blob_count(bytes).map(|_| ())
 }
 
+/// Input byte count for `EMIT_LOG` gas: one 32-byte word per topic.
+///
+/// Callers pass the validated count from [`validate_log_topics_blob_count`]
+/// (0..=[`MAX_LOG_TOPICS_V1`]). Because each topic is at most
+/// [`MAX_LOG_TOPIC_BYTES_V1`] bytes, `words32(topic_count * 32) == topic_count`,
+/// so the compiled schedule charges `per_32b_input` per topic regardless of the
+/// length-prefixed blob encoding, with zero topics costing zero input words.
+pub const fn emit_log_topic_input_bytes(topic_count: u32) -> u64 {
+    (topic_count as u64) * MAX_LOG_TOPIC_BYTES_V1
+}
+
 
 /// Per-call cumulative log accounting owned by a syscall adapter.
 ///
@@ -840,10 +851,16 @@ impl SyscallHandler for TestSyscallHandler {
                 let data_ptr = arg(args, 2)?;
                 let data_len = arg(args, 3)?;
                 let topics = read_guest_bytes(memory, topics_ptr, topics_len)?;
-                let _ = validate_log_topics_blob_count(&topics)?;
+                let topic_count = validate_log_topics_blob_count(&topics)?;
                 let _ = read_guest_bytes(memory, data_ptr, data_len)?;
                 CumulativeLogBudget::new().check_log(topics_len, data_len)?;
-                charge_syscall(gas, schedule, id, topics_len, data_len)?;
+                charge_syscall(
+                    gas,
+                    schedule,
+                    id,
+                    emit_log_topic_input_bytes(topic_count),
+                    data_len,
+                )?;
                 Err(ErrorCode::UnsupportedHostOperation)
             }
             _ => Err(ErrorCode::IllegalSyscall),
@@ -1321,6 +1338,9 @@ mod tests {
         assert_eq!(max_topics.len(), MAX_LOG_TOPICS_BYTES_V1 as usize);
         assert_eq!(validate_log_topics_blob(&max_topics), Ok(()));
         assert_eq!(validate_log_topics_blob_count(&max_topics), Ok(4));
+        assert_eq!(emit_log_topic_input_bytes(0), 0);
+        assert_eq!(emit_log_topic_input_bytes(1), 32);
+        assert_eq!(emit_log_topic_input_bytes(4), 128);
     }
 
     #[test]

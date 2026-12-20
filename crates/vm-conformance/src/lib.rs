@@ -199,10 +199,10 @@ impl SyscallHandler for TestSyscallHost {
             }
             v1::EMIT_LOG => {
                 let topics = vm_syscalls::read_guest_bytes(memory, args[0], args[1])?;
-                let _ = vm_syscalls::validate_log_topics_blob_count(&topics)?;
+                let topic_count = vm_syscalls::validate_log_topics_blob_count(&topics)?;
                 let _ = vm_syscalls::read_guest_bytes(memory, args[2], args[3])?;
                 self.log_budget.check_log(args[1], args[3])?;
-                let input = args[1];
+                let input = vm_syscalls::emit_log_topic_input_bytes(topic_count);
                 (input, args[3], None, Some(topics))
             }
             _ => return Err(ErrorCode::IllegalSyscall),
@@ -414,6 +414,37 @@ mod tests {
             );
             assert_eq!(gas.consumed(), cost);
         }
+    }
+
+    #[test]
+    fn emit_log_charges_per_topic_not_blob_bytes() {
+        let schedule = GasSchedule::v1();
+        let mut memory = LinearMemory::new(1024);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&4u32.to_le_bytes());
+        for i in 0..4u32 {
+            blob.extend_from_slice(&1u32.to_le_bytes());
+            blob.push(b'a' + i as u8);
+        }
+        memory.copy_into(128, &blob).unwrap();
+        assert_eq!(blob.len(), 24);
+        let entry = schedule.syscall(v1::EMIT_LOG).unwrap();
+        let expected = syscall_total(schedule, entry, 4 * 32, 33);
+        let blob_len_cost = syscall_total(schedule, entry, blob.len() as u64, 33);
+        assert_ne!(expected, blob_len_cost, "topic-count mapping must differ from blob bytes");
+        let mut host = TestSyscallHost::new(SyscallStrategy::DeterministicTestHost);
+        let mut gas = GasMeter::new(10_000_000);
+        assert_eq!(
+            host.ecall(
+                v1::EMIT_LOG,
+                &[128, blob.len() as u64, 64, 33],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert_eq!(gas.consumed(), expected);
     }
 
     #[test]
