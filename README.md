@@ -92,6 +92,24 @@ cargo build --target wasm32-unknown-unknown -p vm-interp --release   # no_std wa
 This produces `libvm_interp.rlib`, not a `.wasm`/cdylib. The deployable NEAR
 wrapper contract crate is Phase 0 work, not yet implemented.
 
+## Multi-agent development (Jujutsu)
+
+Parallel agent work uses Jujutsu (jj >= 0.46): the primary workspace stays
+colocated (`.jj` + `.git`), while child agent workspaces are created with
+`jj workspace add --no-colocate` so agents are VCS-blind. `devenv.nix` adds jj,
+`just`, Python, and Git; the workflow is exposed through `justfile` and
+`scripts/jj_swarm.py` (see `AGENTS.md` and `.agents/skills/jj-swarm/SKILL.md`).
+
+```sh
+just jj-setup                       # one-time colocated init + guardrail config
+just jj-check                       # verify jj colocation/config
+just jj-swarm-fanout RUN_ID "slug:prompt" ...
+just jj-swarm-status RUN_ID
+just jj-swarm-merge RUN_ID BRANCH [--push]
+just jj-swarm-stack RUN_ID BRANCH [--push]
+just jj-swarm-cleanup RUN_ID
+```
+
 ## Current state (verified)
 
 On lilith (`/var/lib/hermes/projects/rattle-vm`, `rustc 1.99.0`):

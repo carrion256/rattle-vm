@@ -1,5 +1,9 @@
 target/
 **/target/
+.jj/
+.jj-swarms/
+__pycache__/
+*.pyc
 .DS_Store
 *.swp
 /spec-build/

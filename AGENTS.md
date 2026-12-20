@@ -133,16 +133,38 @@ the same change**. Unverified claims are a bug.
   converts outer wasm gas to the VM budget conservatively; `gas-v1` stays in
   abstract cycles (`docs/open-questions.md` Q4).
 
-### Git and worktrees
+### Git, Jujutsu, and workspaces
 
-- **Never run `git worktree remove --force`** (or otherwise force worktree
-  removal). Check the worktree is clean first; if cleanup refuses, inspect and
-  preserve local changes instead of forcing deletion.
-- **Use Git porcelain heavily.** Prefer `git status --porcelain`, `git diff`,
+- **Never run `git worktree remove --force`** or `jj workspace remove --force`
+  (or otherwise force workspace removal). Check the workspace is clean first; if
+  cleanup refuses, inspect and preserve local changes instead of forcing deletion.
+- **Use Git/Jujutsu porcelain heavily.** Prefer `git status --porcelain`, `git diff`,
   `git log`, `git branch`, `git worktree list`, `git switch`, `git restore`,
-  `git add`, `git commit`, and `gh` for remote/PR work. Do not reach for raw
-  plumbing (`git update-ref`, `git commit-tree`, `git read-tree`, etc.) to
-  bypass a safe porcelain step unless porcelain genuinely cannot express it.
+  `git add`, `git commit`, `just jj-*`, and `gh` for remote/PR work. Do not
+  reach for raw plumbing (`git update-ref`, `git commit-tree`, `git read-tree`,
+  etc.) to bypass a safe porcelain step unless porcelain genuinely cannot express it.
+- **Jujutsu migration (jj >= 0.46).** The primary human workspace stays colocated
+  (`.jj` + `.git`) so IDEs, `gh`, and CI keep working. Run one-time setup with
+  `just jj-setup` (does `jj git init --colocate`, sets
+  `remotes.origin.auto-track-bookmarks=glob:*` and the optional
+  `snapshot.max-new-file-size=1MiB` guard) and verify with `just jj-check`.
+  Tooling is in `devenv.nix`; workflow wrappers are in `justfile` and
+  `scripts/jj_swarm.py`; agent procedure is `.agents/skills/jj-swarm/SKILL.md`.
+- **Agents are VCS-blind.** Spawned agent workspaces are non-colocated
+  (`jj workspace add --no-colocate`), with no `.git` directory. Agents edit
+  files and run tests only: do not invoke `git` or `jj` inside an agent
+  workspace, do not initialize VCS state, do not run `just jj-*`, and do not
+  run global/destructive VCS commands. The outer orchestrator
+  (`just jj-swarm-*` / `scripts/jj_swarm.py`) handles snapshotting, merge/stack,
+  and pushing bookmarks to Git.
+- **Never run `jj op restore` (or `jj undo`/`jj redo`) from an agent harness.**
+  `jj op restore` can rewind shared repository history across workspaces; add it
+  to the harness command denylist. Only the human operator may restore operations
+  in the primary workspace after checking `jj op log`.
+- **Secret auto-snapshotting.** jj snapshots the working copy on read commands
+  such as `jj status`. Before placing secrets in any workspace, verify `.env*`
+  and agent scratch files are covered by `.gitignore`; the swarm script copies
+  `.env*` files only when Git reports each one ignored.
 
 ## 4. Crate map and where code belongs
 
