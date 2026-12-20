@@ -14,12 +14,15 @@
 //!
 //! Model:
 //! - One linear memory of `size` bytes (clamped to
-//!   `ResourceLimits::max_memory_bytes`), addressed by 32-bit
-//!   [`vm_types::GuestAddr`].
-//! - Partitioned into page-granular regions in the order `Executable`,
-//!   `ReadOnly`, `Heap`, `Stack` (`docs/design/CONVENTIONS.md` §4). Regions
-//!   are read-only unless they are `Heap`/`Stack`; all regions are readable.
-//!   New memory defaults to `Heap` until the loader calls
+//!   `ResourceLimits::max_memory_bytes`, default 64 MiB), addressed by 32-bit
+//!   [`vm_types::GuestAddr`]. Backing 4 KiB chunks are materialized lazily on
+//!   first write; unmaterialized pages read as zero.
+//! - Partitioned into page-granular regions in the order `Null` (page 0),
+//!   `ReadOnly`, `Heap`, `StorageStack`, `Stack` (`docs/design/CONVENTIONS.md`
+//!   §4). The bytecode image is not mapped into guest memory (no `Executable`
+//!   region). Guest `Place`/syscall accesses may read `ReadOnly`/`Heap`/
+//!   `StorageStack` and write `Heap`/`StorageStack`; `Stack` is VM-internal
+//!   only. New memory defaults to `Heap` until the loader calls
 //!   [`LinearMemory::set_region`].
 //! - Warm/cold and dirty state is tracked per **logical pricing page** of
 //!   `vm_spec::LOGICAL_PAGE_BYTES_V1` (4096) bytes, as two bit vectors. The
@@ -40,14 +43,16 @@
 //! returns `HeapOverflow` (201) when its range is exhausted.
 //!
 //! Loader ordering: [`LinearMemory::copy_into`] enforces write permission, so
-//! copy the bytecode image and static initializers into memory (default
-//! `Heap` region) **before** marking `Executable`/`ReadOnly` via `set_region`.
+//! copy static initializers into memory (default `Heap` region) **before**
+//! marking `ReadOnly` via `set_region`. The bytecode container stays in host
+//! memory.
 //!
 //! Optional extras beyond the fixed API: [`BumpArena`] (a monotonic bump arena
-//! for the `Heap` region used by `WithStorage` blocks / the guest allocator),
-//! [`LinearMemory::record_read`]/[`record_write`], [`AccessRecord`],
-//! [`LinearMemory::mark_range_warm`], [`LinearMemory::page_count`] and
-//! [`LinearMemory::is_empty`]. None of them is required to use the core API.
+//! for the dynamic `Heap` region; v1 exposes only `StorageStack` `WithStorage`
+//! blocks to guest code), [`LinearMemory::record_read`]/[`record_write`],
+//! [`AccessRecord`], [`LinearMemory::mark_range_warm`],
+//! [`LinearMemory::page_count`] and [`LinearMemory::is_empty`]. None of them
+//! is required to use the core API.
 //!
 //! Evidence:
 //! - `ashen: crates/vm-memory/src/lib.rs` (region table, warm/dirty accounting,
@@ -61,7 +66,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::ops::Range;
-use vm_spec::limits::ResourceLimits;
+use vm_spec::limits::{ResourceLimits, MAX_GUEST_ADDRESSABLE_BYTES_V1};
 use vm_spec::ErrorCode;
 use vm_types::GuestAddr;
 
@@ -71,39 +76,72 @@ pub const LOGICAL_PAGE_BYTES: usize = vm_spec::LOGICAL_PAGE_BYTES_V1 as usize;
 /// Guest memory region (`docs/design/CONVENTIONS.md` §4).
 ///
 /// Regions are assigned per logical 4 KiB page by
-/// [`LinearMemory::set_region`]. All regions are readable; only `Heap` and
-/// `Stack` are writable (`Executable`/`ReadOnly` writes trap `AccessViolation`
-/// 304).
+/// [`LinearMemory::set_region`]. Internal VM operations may read every mapped
+/// region and write `Heap`/`StorageStack`/`Stack`; **guest-addressable**
+/// `Place`/`SYSCALL` accesses may read `ReadOnly`/`Heap`/`StorageStack`
+/// and write `Heap`/`StorageStack` only (never `Stack`, which holds frames).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PageRegion {
-    /// Bytecode image (`.rvm` container bytes, `CODE`/metadata): read-only.
-    Executable,
+    /// Reserved page 0 `[0, NULL_PAGE_BYTES_V1)`: unmapped, so null pointers
+    /// fault with `OutOfRegion` (300) and `Option<&T>` niche invariants hold.
+    Null,
     /// Statics / rodata / constant-pool image: read-only.
     ReadOnly,
-    /// Heap arena (`WithStorage` blocks, guest allocator): read/write.
+    /// Dynamic heap arena (guest allocator / `BumpArena`): read/write.
     Heap,
-    /// VM frames (locals, temp blocks, operand stacks): read/write.
+    /// Strict LIFO `WithStorage` shadow-stack arena: read/write, guest-addressable
+    /// through the pointer stored in the `WithStorage` local.
+    StorageStack,
+    /// VM call frames (locals, temp blocks, operand reservations): internal only;
+    /// guest `LOAD`/`STORE`/`SYSCALL` accesses are `AccessViolation` (304).
     Stack,
 }
 
 impl PageRegion {
-    /// Whether reads are permitted in this region (all v1 regions allow reads).
+    /// Whether this region is mapped and readable by the **VM implementation**.
     pub const fn allows_read(self) -> bool {
+        !self.is_null()
+    }
+
+    /// Whether writes are permitted by the **VM implementation**.
+    pub const fn allows_write(self) -> bool {
         matches!(
             self,
-            PageRegion::Executable | PageRegion::ReadOnly | PageRegion::Heap | PageRegion::Stack
+            PageRegion::Heap | PageRegion::StorageStack | PageRegion::Stack
         )
     }
 
-    /// Whether writes are permitted in this region (`Heap` and `Stack` only).
-    pub const fn allows_write(self) -> bool {
-        matches!(self, PageRegion::Heap | PageRegion::Stack)
+    /// Whether a guest `Place`/syscall buffer may read this region.
+    /// `Stack` (frames) and `Null` are not guest-addressable.
+    pub const fn guest_allows_read(self) -> bool {
+        matches!(
+            self,
+            PageRegion::ReadOnly | PageRegion::Heap | PageRegion::StorageStack
+        )
+    }
+
+    /// Whether a guest `Place`/syscall buffer may write this region.
+    pub const fn guest_allows_write(self) -> bool {
+        matches!(self, PageRegion::Heap | PageRegion::StorageStack)
+    }
+
+    /// True for the reserved unmapped null page.
+    pub const fn is_null(self) -> bool {
+        matches!(self, PageRegion::Null)
     }
 
     /// Whether this region is read-only by construction.
     pub const fn is_read_only(self) -> bool {
-        matches!(self, PageRegion::Executable | PageRegion::ReadOnly)
+        matches!(self, PageRegion::ReadOnly)
     }
+}
+
+/// Contiguous page-aligned region descriptor (internal to `LinearMemory`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegionSpan {
+    start: usize,
+    end: usize,
+    region: PageRegion,
 }
 
 /// Result of an optional [`LinearMemory::record_read`]/`record_write` call.
@@ -122,10 +160,12 @@ pub struct AccessRecord {
 /// Single linear guest memory for rattle-vm v1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinearMemory {
-    /// Backing bytes, initialized to zero.
-    data: Vec<u8>,
-    /// One region per logical 4 KiB page (`ceil(len / 4096)` entries).
-    page_regions: Vec<PageRegion>,
+    /// Virtual guest memory length in bytes; backing chunks materialize lazily.
+    virtual_len: usize,
+    /// Sorted, contiguous region spans covering `[0, virtual_len)`.
+    spans: Vec<RegionSpan>,
+    /// One lazy 4 KiB backing chunk per logical page (`None` reads as zeros).
+    chunks: Vec<Option<Vec<u8>>>,
     /// Bit vector of warm logical pages (bit `p` = page `p` has been touched).
     warm_bits: Vec<u64>,
     /// Bit vector of dirty logical pages (bit `p` = page `p` has been written).
@@ -138,7 +178,7 @@ impl LinearMemory {
     /// Create a memory of `size` bytes with default v1 limits.
     ///
     /// `size` is clamped to `ResourceLimits::max_memory_bytes`
-    /// (default 128 MiB; see [`Self::new_with_limits`]).
+    /// (default 64 MiB; see [`Self::new_with_limits`]).
     pub fn new(size: GuestAddr) -> Self {
         Self::new_with_limits(size, ResourceLimits::default())
     }
@@ -146,24 +186,28 @@ impl LinearMemory {
     /// Create a memory of `size` bytes clamped to `limits.max_memory_bytes`.
     ///
     /// The requested `size` is clamped down to `limits.max_memory_bytes` (so
-    /// a hostile `u32::MAX` cannot request a 4 GiB allocation). The backing
-    /// bytes are zero-initialized; every logical page starts in the `Heap`
-    /// region with warm=0, dirty=0. `limits.logical_page_bytes` is expected
-    /// to equal `vm_spec::LOGICAL_PAGE_BYTES_V1` (4096) in v1; the page layout
-    /// always uses that constant.
+    /// a hostile `u32::MAX` cannot request a 4 GiB address space). Backing
+    /// chunks are **lazily materialized** on first write; unmaterialized pages
+    /// read as zero and cost no startup work or gas. Every logical page starts
+    /// in the `Heap` region with warm=0, dirty=0.
     pub fn new_with_limits(size: GuestAddr, limits: ResourceLimits) -> Self {
         let requested = size as u64;
         let cap = limits.max_memory_bytes;
         let clamped = if requested > cap { cap } else { requested };
         let len = clamp_to_usize(clamped);
 
-        let mut data: Vec<u8> = Vec::with_capacity(len);
-        data.resize(len, 0u8);
-
         let page_count = pages_for_len(len);
-        let mut page_regions: Vec<PageRegion> = Vec::with_capacity(page_count);
+        let mut chunks: Vec<Option<Vec<u8>>> = Vec::with_capacity(page_count);
         for _ in 0..page_count {
-            page_regions.push(PageRegion::Heap);
+            chunks.push(None);
+        }
+        let mut spans: Vec<RegionSpan> = Vec::new();
+        if len > 0 {
+            spans.push(RegionSpan {
+                start: 0,
+                end: len,
+                region: PageRegion::Heap,
+            });
         }
 
         let bit_words = bit_words_for_pages(page_count);
@@ -177,27 +221,28 @@ impl LinearMemory {
         }
 
         Self {
-            data,
-            page_regions,
+            virtual_len: len,
+            spans,
+            chunks,
             warm_bits,
             dirty_bits,
             limits,
         }
     }
 
-    /// Current memory length in bytes.
+    /// Current virtual memory length in bytes.
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.virtual_len
     }
 
     /// True when the memory has zero bytes.
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.virtual_len == 0
     }
 
     /// Number of logical 4 KiB pages in this memory (`ceil(len / 4096)`).
     pub fn page_count(&self) -> u32 {
-        self.page_regions.len() as u32
+        self.chunks.len() as u32
     }
 
     /// Limits this memory was created with.
@@ -205,130 +250,386 @@ impl LinearMemory {
         self.limits
     }
 
-    /// Assign `region` to every logical page intersecting `[addr, addr + len)`.
+    /// Assign `region` to the page-aligned range `[addr, addr + len)`.
     ///
-    /// Bounds are checked as a `3xx` memory fault; with `len == 0` this is a
-    /// no-op (no memory access and no bounds/region fault, even for an
-    /// arbitrary `addr`). Because the table is page-granular, a range covering
-    /// part of a page assigns the whole page (v1 callers align regions to
-    /// 4 KiB boundaries per CONVENTIONS §4). On error no entry is changed.
+    /// Both `addr` and `len` must be multiples of the 4 KiB logical page
+    /// (`BadAddress` 302 otherwise) so region boundaries never share a page
+    /// and never overwrite an adjacent region's pricing class. With `len == 0`
+    /// this is a no-op after the alignment check. Bounds are checked as a `3xx`
+    /// memory fault; on error the span table is unchanged.
     pub fn set_region(
         &mut self,
         addr: GuestAddr,
         len: usize,
         region: PageRegion,
     ) -> Result<(), ErrorCode> {
-        let range = self.checked_range(addr, len)?;
-        if range.is_empty() {
+        if (addr as usize) % LOGICAL_PAGE_BYTES != 0 || len % LOGICAL_PAGE_BYTES != 0 {
+            return Err(ErrorCode::BadAddress);
+        }
+        if len == 0 {
             return Ok(());
         }
-        let start_page = range.start / LOGICAL_PAGE_BYTES;
-        let end_page = (range.end - 1) / LOGICAL_PAGE_BYTES;
-        for page in start_page..=end_page {
-            if let Some(slot) = self.page_regions.get_mut(page) {
-                *slot = region;
+        let range = self.checked_range(addr, len)?;
+        let mut updated: Vec<RegionSpan> = Vec::with_capacity(self.spans.len() + 2);
+        for span in self.spans.iter().copied() {
+            if span.end <= range.start || span.start >= range.end {
+                updated.push(span);
+            } else {
+                if span.start < range.start {
+                    updated.push(RegionSpan {
+                        start: span.start,
+                        end: range.start,
+                        region: span.region,
+                    });
+                }
+                if span.end > range.end {
+                    updated.push(RegionSpan {
+                        start: range.end,
+                        end: span.end,
+                        region: span.region,
+                    });
+                }
             }
         }
+        updated.push(RegionSpan {
+            start: range.start,
+            end: range.end,
+            region,
+        });
+        updated.sort_unstable_by_key(|span| span.start);
+        let mut merged: Vec<RegionSpan> = Vec::with_capacity(updated.len());
+        for span in updated {
+            if span.start >= span.end {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if last.region == span.region && last.end == span.start {
+                    last.end = span.end;
+                    continue;
+                }
+            }
+            merged.push(span);
+        }
+        self.spans = merged;
         Ok(())
     }
 
     /// Region of the logical page containing `addr`, or `None` if `addr` is
-    /// outside the memory (or the memory is empty).
+    /// outside the memory.
     pub fn page_region(&self, addr: GuestAddr) -> Option<PageRegion> {
-        let idx = (addr as usize) / LOGICAL_PAGE_BYTES;
-        self.page_regions.get(idx).copied()
+        let addr_usize = addr as usize;
+        if addr_usize >= self.virtual_len {
+            return None;
+        }
+        for span in self.spans.iter() {
+            if addr_usize >= span.start && addr_usize < span.end {
+                return Some(span.region);
+            }
+        }
+        None
     }
 
-    /// Read one byte at `addr`.
+    /// Read one byte at `addr` (guest-addressable permission).
     pub fn read_u8(&self, addr: GuestAddr) -> Result<u8, ErrorCode> {
-        let bytes = self.slice(addr, 1)?;
-        Ok(bytes[0])
+        let range = self.checked_range_guest(addr, 1, false)?;
+        let mut buf = [0u8; 1];
+        self.copy_out(&range, &mut buf)?;
+        Ok(buf[0])
     }
 
-    /// Read a little-endian `u16` at `addr`.
+    /// Internal VM read of one byte (may read `Stack`; never `Null`).
+    pub fn internal_read_u8(&self, addr: GuestAddr) -> Result<u8, ErrorCode> {
+        let range = self.checked_range_internal(addr, 1, false)?;
+        let mut buf = [0u8; 1];
+        self.copy_out(&range, &mut buf)?;
+        Ok(buf[0])
+    }
+
+    /// Read a little-endian `u16` at `addr` (guest-addressable permission).
     pub fn read_u16(&self, addr: GuestAddr) -> Result<u16, ErrorCode> {
-        let bytes = self.slice(addr, 2)?;
-        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+        let range = self.checked_range_guest(addr, 2, false)?;
+        let mut buf = [0u8; 2];
+        self.copy_out(&range, &mut buf)?;
+        Ok(u16::from_le_bytes(buf))
     }
 
-    /// Read a little-endian `u32` at `addr`.
+    /// Internal VM read of a little-endian `u16`.
+    pub fn internal_read_u16(&self, addr: GuestAddr) -> Result<u16, ErrorCode> {
+        let range = self.checked_range_internal(addr, 2, false)?;
+        let mut buf = [0u8; 2];
+        self.copy_out(&range, &mut buf)?;
+        Ok(u16::from_le_bytes(buf))
+    }
+
+    /// Read a little-endian `u32` at `addr` (guest-addressable permission).
     pub fn read_u32(&self, addr: GuestAddr) -> Result<u32, ErrorCode> {
-        let bytes = self.slice(addr, 4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        let range = self.checked_range_guest(addr, 4, false)?;
+        let mut buf = [0u8; 4];
+        self.copy_out(&range, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
     }
 
-    /// Read a little-endian `u64` at `addr`.
+    /// Internal VM read of a little-endian `u32`.
+    pub fn internal_read_u32(&self, addr: GuestAddr) -> Result<u32, ErrorCode> {
+        let range = self.checked_range_internal(addr, 4, false)?;
+        let mut buf = [0u8; 4];
+        self.copy_out(&range, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    /// Read a little-endian `u64` at `addr` (guest-addressable permission).
     pub fn read_u64(&self, addr: GuestAddr) -> Result<u64, ErrorCode> {
-        let bytes = self.slice(addr, 8)?;
-        Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
+        let range = self.checked_range_guest(addr, 8, false)?;
+        let mut buf = [0u8; 8];
+        self.copy_out(&range, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
     }
 
     /// Write one byte at `addr` (requires a writable region).
     pub fn write_u8(&mut self, addr: GuestAddr, val: u8) -> Result<(), ErrorCode> {
-        let dst = self.slice_mut(addr, 1)?;
-        dst[0] = val;
-        Ok(())
+        self.copy_into(addr, &[val])
     }
 
     /// Write a little-endian `u16` at `addr` (requires a writable region).
     pub fn write_u16(&mut self, addr: GuestAddr, val: u16) -> Result<(), ErrorCode> {
-        let bytes = val.to_le_bytes();
-        let dst = self.slice_mut(addr, 2)?;
-        dst.copy_from_slice(&bytes);
-        Ok(())
+        self.copy_into(addr, &val.to_le_bytes())
     }
 
     /// Write a little-endian `u32` at `addr` (requires a writable region).
     pub fn write_u32(&mut self, addr: GuestAddr, val: u32) -> Result<(), ErrorCode> {
-        let bytes = val.to_le_bytes();
-        let dst = self.slice_mut(addr, 4)?;
-        dst.copy_from_slice(&bytes);
-        Ok(())
+        self.copy_into(addr, &val.to_le_bytes())
     }
 
     /// Write a little-endian `u64` at `addr` (requires a writable region).
     pub fn write_u64(&mut self, addr: GuestAddr, val: u64) -> Result<(), ErrorCode> {
-        let bytes = val.to_le_bytes();
-        let dst = self.slice_mut(addr, 8)?;
-        dst.copy_from_slice(&bytes);
+        self.copy_into(addr, &val.to_le_bytes())
+    }
+
+    /// Checked read of `len` bytes at `addr` (returns an owned copy).
+    ///
+    /// Requires `[addr, addr + len)` to lie inside one readable region.
+    /// Unmaterialized pages read as zero. A zero-length read is always
+    /// `Ok(vec![])`: no memory access and no bounds/region fault.
+    pub fn slice(&self, addr: GuestAddr, len: usize) -> Result<Vec<u8>, ErrorCode> {
+        let range = self.checked_range_guest(addr, len, false)?;
+        let mut out = alloc::vec![0u8; len];
+        if !range.is_empty() {
+            self.copy_out(&range, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Internal VM read of `len` bytes (may read frame `Stack` memory).
+    ///
+    /// Used only by VM-internal value copies/aggregate operations
+    /// (`GET_LOCAL`/`SET_LOCAL`/`CONSTRUCT`/`EXTRACT`/`VARIANT_OF`/`CALL`/
+    /// `RETURN`); guest `LOAD`/`STORE` and syscall buffers must use the
+    /// guest-addressable methods above.
+    pub fn internal_slice(&self, addr: GuestAddr, len: usize) -> Result<Vec<u8>, ErrorCode> {
+        let range = self.checked_range_internal(addr, len, false)?;
+        let mut out = alloc::vec![0u8; len];
+        if !range.is_empty() {
+            self.copy_out(&range, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Alias of [`Self::slice`] returning an owned byte vector.
+    pub fn read_bytes(&self, addr: GuestAddr, len: usize) -> Result<Vec<u8>, ErrorCode> {
+        self.slice(addr, len)
+    }
+
+    /// Validate a write access without touching memory.
+    ///
+    /// A zero-length access performs no access and is always `Ok(())`.
+    pub fn check_write(&self, addr: GuestAddr, len: usize) -> Result<(), ErrorCode> {
+        let _ = self.checked_range_guest(addr, len, true)?;
         Ok(())
     }
 
-    /// Checked read-only slice of `len` bytes at `addr`.
-    ///
-    /// Requires `[addr, addr + len)` to lie inside the memory and every page
-    /// it touches to permit reads (all v1 regions do). A zero-length slice is
-    /// always `Ok(&[])`: it performs no memory access and never faults.
-    pub fn slice(&self, addr: GuestAddr, len: usize) -> Result<&[u8], ErrorCode> {
-        let range = self.checked_range(addr, len)?;
-        self.check_range(&range, false)?;
-        Ok(&self.data[range])
-    }
-
-    /// Checked writable slice of `len` bytes at `addr`.
-    ///
-    /// Requires `[addr, addr + len)` to lie inside the memory and every page
-    /// it touches to be writable (`Heap` or `Stack`); a write into
-    /// `Executable`/`ReadOnly` fails with `AccessViolation` (304). A
-    /// zero-length slice is always `Ok(&mut [])` and does not check region or
-    /// permission.
-    pub fn slice_mut(&mut self, addr: GuestAddr, len: usize) -> Result<&mut [u8], ErrorCode> {
-        let range = self.checked_range(addr, len)?;
-        self.check_range(&range, true)?;
-        Ok(&mut self.data[range])
+    /// Validate a read access without touching memory.
+    pub fn check_read(&self, addr: GuestAddr, len: usize) -> Result<(), ErrorCode> {
+        let _ = self.checked_range_guest(addr, len, false)?;
+        Ok(())
     }
 
     /// Copy `bytes` into guest memory at `addr` (bounds + write permission).
     ///
-    /// This is the host-side loader/output copy helper; it enforces region
-    /// write permission, so image bytes must be copied **before** marking
-    /// `Executable`/`ReadOnly` regions (or while those pages are still the
-    /// default `Heap` region).
+    /// Materializes only the 4 KiB chunks touched by the write. A zero-length
+    /// copy performs no memory access and never faults. Callers must copy
+    /// read-only image bytes before marking those pages `ReadOnly`.
     pub fn copy_into(&mut self, addr: GuestAddr, bytes: &[u8]) -> Result<(), ErrorCode> {
-        let dst = self.slice_mut(addr, bytes.len())?;
-        dst.copy_from_slice(bytes);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let range = self.checked_range_guest(addr, bytes.len(), true)?;
+        self.copy_in(&range, bytes)
+    }
+
+    /// Internal VM write into frame/aggregate storage (may write `Stack`).
+    pub fn internal_copy_into(&mut self, addr: GuestAddr, bytes: &[u8]) -> Result<(), ErrorCode> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let range = self.checked_range_internal(addr, bytes.len(), true)?;
+        self.copy_in(&range, bytes)
+    }
+
+    /// Compatibility mutable slice into writable memory (host/legacy API).
+    ///
+    /// The sparse backing store can expose a contiguous `&mut [u8]` only
+    /// within one 4 KiB logical page; multi-page ranges return `InternalError`
+    /// and callers should use `copy_into`/`internal_copy_into` instead.
+    /// Permissions are VM-internal writable (`Heap`, `StorageStack`, `Stack`);
+    /// guest bytecode still uses guest-only permission checks.
+    pub fn slice_mut(&mut self, addr: GuestAddr, len: usize) -> Result<&mut [u8], ErrorCode> {
+        if len == 0 {
+            return Ok(&mut []);
+        }
+        let range = self.checked_range_internal(addr, len, true)?;
+        let start_page = range.start / LOGICAL_PAGE_BYTES;
+        let end_page = (range.end - 1) / LOGICAL_PAGE_BYTES;
+        if start_page != end_page {
+            return Err(ErrorCode::InternalError);
+        }
+        let offset = range.start % LOGICAL_PAGE_BYTES;
+        let chunk_len = core::cmp::min(
+            LOGICAL_PAGE_BYTES,
+            self.virtual_len
+                .saturating_sub(start_page * LOGICAL_PAGE_BYTES),
+        );
+        let slot = self
+            .chunks
+            .get_mut(start_page)
+            .ok_or(ErrorCode::InternalError)?;
+        if slot.is_none() {
+            *slot = Some(alloc::vec![0u8; chunk_len]);
+        }
+        let chunk = slot.as_mut().ok_or(ErrorCode::InternalError)?;
+        chunk
+            .get_mut(offset..offset + len)
+            .ok_or(ErrorCode::InternalError)
+    }
+
+    /// Zero `len` guest bytes at `addr` (bounds + write permission).
+    ///
+    /// Unmaterialized chunks already read as zero and stay unmaterialized;
+    /// materialized chunks are cleared in place. Warm/dirty bits are untouched.
+    pub fn zero_range(&mut self, addr: GuestAddr, len: usize) -> Result<(), ErrorCode> {
+        if len == 0 {
+            return Ok(());
+        }
+        let range = self.checked_range_guest(addr, len, true)?;
+        let mut pos = range.start;
+        while pos < range.end {
+            let page = pos / LOGICAL_PAGE_BYTES;
+            let offset = pos % LOGICAL_PAGE_BYTES;
+            let end = core::cmp::min((page + 1) * LOGICAL_PAGE_BYTES, range.end);
+            let count = end - pos;
+            if let Some(slot) = self.chunks.get_mut(page) {
+                if let Some(chunk) = slot.as_mut() {
+                    if let Some(dst) = chunk.get_mut(offset..offset + count) {
+                        dst.fill(0);
+                    } else {
+                        return Err(ErrorCode::InternalError);
+                    }
+                }
+            }
+            pos = end;
+        }
+        Ok(())
+    }
+
+    /// Internal VM zero-fill (may zero frame `Stack`/temp blocks).
+    pub fn internal_zero_range(&mut self, addr: GuestAddr, len: usize) -> Result<(), ErrorCode> {
+        if len == 0 {
+            return Ok(());
+        }
+        let range = self.checked_range_internal(addr, len, true)?;
+        let mut pos = range.start;
+        while pos < range.end {
+            let page = pos / LOGICAL_PAGE_BYTES;
+            let offset = pos % LOGICAL_PAGE_BYTES;
+            let end = core::cmp::min((page + 1) * LOGICAL_PAGE_BYTES, range.end);
+            let count = end - pos;
+            if let Some(slot) = self.chunks.get_mut(page) {
+                if let Some(chunk) = slot.as_mut() {
+                    if let Some(dst) = chunk.get_mut(offset..offset + count) {
+                        dst.fill(0);
+                    } else {
+                        return Err(ErrorCode::InternalError);
+                    }
+                }
+            }
+            pos = end;
+        }
+        Ok(())
+    }
+
+    /// Copy bytes from guest chunks into `out` (length == range.len()).
+    fn copy_out(&self, range: &Range<usize>, out: &mut [u8]) -> Result<(), ErrorCode> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let base = range.start;
+        let mut pos = range.start;
+        while pos < range.end {
+            let page = pos / LOGICAL_PAGE_BYTES;
+            let offset = pos % LOGICAL_PAGE_BYTES;
+            let end = core::cmp::min((page + 1) * LOGICAL_PAGE_BYTES, range.end);
+            let count = end - pos;
+            let dst_start = pos - base;
+            let dst = out
+                .get_mut(dst_start..dst_start + count)
+                .ok_or(ErrorCode::InternalError)?;
+            if let Some(slot) = self.chunks.get(page) {
+                if let Some(chunk) = slot.as_ref() {
+                    let src = chunk
+                        .get(offset..offset + count)
+                        .ok_or(ErrorCode::InternalError)?;
+                    dst.copy_from_slice(src);
+                }
+            }
+            pos = end;
+        }
+        Ok(())
+    }
+
+    /// Copy `bytes` (length == range.len()) into guest chunks, materializing
+    /// any touched 4 KiB page lazily.
+    fn copy_in(&mut self, range: &Range<usize>, bytes: &[u8]) -> Result<(), ErrorCode> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let base = range.start;
+        let mut pos = range.start;
+        while pos < range.end {
+            let page = pos / LOGICAL_PAGE_BYTES;
+            let offset = pos % LOGICAL_PAGE_BYTES;
+            let end = core::cmp::min((page + 1) * LOGICAL_PAGE_BYTES, range.end);
+            let count = end - pos;
+            let src_start = pos - base;
+            let src = bytes
+                .get(src_start..src_start + count)
+                .ok_or(ErrorCode::InternalError)?;
+            let chunk_len = core::cmp::min(
+                LOGICAL_PAGE_BYTES,
+                self.virtual_len.saturating_sub(page * LOGICAL_PAGE_BYTES),
+            );
+            let slot = self.chunks.get_mut(page).ok_or(ErrorCode::InternalError)?;
+            if slot.is_none() {
+                *slot = Some(alloc::vec![0u8; chunk_len]);
+            }
+            if let Some(chunk) = slot.as_mut() {
+                let dst = chunk
+                    .get_mut(offset..offset + count)
+                    .ok_or(ErrorCode::InternalError)?;
+                dst.copy_from_slice(src);
+            } else {
+                return Err(ErrorCode::InternalError);
+            }
+            pos = end;
+        }
         Ok(())
     }
 
@@ -389,8 +690,17 @@ impl LinearMemory {
     /// memory costs. Permissions are checked before any bit is flipped (a
     /// faulting read touches nothing).
     pub fn record_read(&mut self, addr: GuestAddr, len: usize) -> Result<AccessRecord, ErrorCode> {
-        let range = self.checked_range(addr, len)?;
-        self.check_range(&range, false)?;
+        let range = self.checked_range_guest(addr, len, false)?;
+        Ok(self.record_range(&range, false))
+    }
+
+    /// Internal VM read record (may touch frame `Stack` pages).
+    pub fn internal_record_read(
+        &mut self,
+        addr: GuestAddr,
+        len: usize,
+    ) -> Result<AccessRecord, ErrorCode> {
+        let range = self.checked_range_internal(addr, len, false)?;
         Ok(self.record_range(&range, false))
     }
 
@@ -399,9 +709,118 @@ impl LinearMemory {
     /// Permissions are checked before any bit is flipped (a faulting write
     /// touches nothing).
     pub fn record_write(&mut self, addr: GuestAddr, len: usize) -> Result<AccessRecord, ErrorCode> {
-        let range = self.checked_range(addr, len)?;
-        self.check_range(&range, true)?;
+        let range = self.checked_range_guest(addr, len, true)?;
         Ok(self.record_range(&range, true))
+    }
+
+    /// Internal VM write record (may touch frame `Stack` pages).
+    pub fn internal_record_write(
+        &mut self,
+        addr: GuestAddr,
+        len: usize,
+    ) -> Result<AccessRecord, ErrorCode> {
+        let range = self.checked_range_internal(addr, len, true)?;
+        Ok(self.record_range(&range, true))
+    }
+
+    /// Pure cost preview: validate a read and report the page overlay deltas
+    /// **without mutating** warm/dirty bits.
+    ///
+    /// Callers (vm-exec-core) use this to price a memory op through `vm-gas`
+    /// before mutating bytes, keeping `step()` side-effect-free when the charge
+    /// fails. A faulting access returns the `3xx` code and flips nothing.
+    pub fn preview_read(&self, addr: GuestAddr, len: usize) -> Result<AccessRecord, ErrorCode> {
+        let range = self.checked_range_guest(addr, len, false)?;
+        Ok(self.preview_range(&range, false))
+    }
+
+    /// Internal VM read preview (may touch frame `Stack` pages).
+    pub fn internal_preview_read(
+        &self,
+        addr: GuestAddr,
+        len: usize,
+    ) -> Result<AccessRecord, ErrorCode> {
+        let range = self.checked_range_internal(addr, len, false)?;
+        Ok(self.preview_range(&range, false))
+    }
+
+    /// Pure cost preview for a write: validate and report cold/dirty page
+    /// deltas without mutating warm/dirty bits.
+    pub fn preview_write(&self, addr: GuestAddr, len: usize) -> Result<AccessRecord, ErrorCode> {
+        let range = self.checked_range_guest(addr, len, true)?;
+        Ok(self.preview_range(&range, true))
+    }
+
+    /// Internal VM write preview (may touch frame `Stack` pages).
+    pub fn internal_preview_write(
+        &self,
+        addr: GuestAddr,
+        len: usize,
+    ) -> Result<AccessRecord, ErrorCode> {
+        let range = self.checked_range_internal(addr, len, true)?;
+        Ok(self.preview_range(&range, true))
+    }
+    /// Pure cost preview for a two-range copy: validate the read and write
+    /// ranges and report both records as if the read pages were already warm
+    /// (the combined charge rule of `docs/design/gas-v1.md` §3.3). No bits are
+    /// mutated; a faulting range returns the same `3xx` error without marking.
+    pub fn preview_copy_records(
+        &self,
+        read_addr: GuestAddr,
+        read_len: usize,
+        write_addr: GuestAddr,
+        write_len: usize,
+    ) -> Result<(AccessRecord, AccessRecord), ErrorCode> {
+        self.preview_copy_records_with(
+            read_addr,
+            read_len,
+            false,
+            write_addr,
+            write_len,
+            false,
+        )
+    }
+
+    /// Same as [`Self::preview_copy_records`], with explicit VM-internal vs
+    /// guest-addressable permission for each side of the copy.
+    pub fn preview_copy_records_with(
+        &self,
+        read_addr: GuestAddr,
+        read_len: usize,
+        read_internal: bool,
+        write_addr: GuestAddr,
+        write_len: usize,
+        write_internal: bool,
+    ) -> Result<(AccessRecord, AccessRecord), ErrorCode> {
+        let read_range = if read_internal {
+            self.checked_range_internal(read_addr, read_len, false)?
+        } else {
+            self.checked_range_guest(read_addr, read_len, false)?
+        };
+        let write_range = if write_internal {
+            self.checked_range_internal(write_addr, write_len, true)?
+        } else {
+            self.checked_range_guest(write_addr, write_len, true)?
+        };
+        let read_record = self.preview_range(&read_range, false);
+        let mut write_record = self.preview_range(&write_range, true);
+        if !read_range.is_empty() && !write_range.is_empty() {
+            let read_start = (read_range.start / LOGICAL_PAGE_BYTES) as u32;
+            let read_end = ((read_range.end - 1) / LOGICAL_PAGE_BYTES) as u32;
+            let write_start = (write_range.start / LOGICAL_PAGE_BYTES) as u32;
+            let write_end = ((write_range.end - 1) / LOGICAL_PAGE_BYTES) as u32;
+            let overlap_start = write_start.max(read_start);
+            let overlap_end = write_end.min(read_end);
+            if overlap_start <= overlap_end {
+                let overlap_cold =
+                    count_unset_range(&self.warm_bits, overlap_start, overlap_end);
+                write_record.newly_touched_pages = write_record
+                    .newly_touched_pages
+                    .saturating_sub(overlap_cold);
+                write_record.is_cold = write_record.newly_touched_pages > 0;
+            }
+        }
+        Ok((read_record, write_record))
     }
 
     /// Validate `[addr, addr + len)` and return its byte range.
@@ -415,16 +834,16 @@ impl LinearMemory {
     fn checked_range(&self, addr: GuestAddr, len: usize) -> Result<Range<usize>, ErrorCode> {
         let start = addr as u64;
         let end = start.checked_add(len as u64).ok_or(ErrorCode::BadAddress)?;
-        // The guest address space is 32-bit: an access range must end at or
-        // before 2^32 (the byte at address u32::MAX is the last guest byte).
-        let address_space_end = (u32::MAX as u64) + 1;
-        if end > address_space_end {
-            return Err(ErrorCode::BadAddress);
-        }
         if len == 0 {
             return Ok(0..0);
         }
-        let mem_len = self.data.len() as u64;
+        // Signed 32-bit pointer offsets must never wrap: the highest addressable
+        // guest byte is MAX_GUEST_ADDR_V1 (0x7FFF_FFFF), so the exclusive end
+        // is MAX_GUEST_ADDRESSABLE_BYTES_V1 (0x8000_0000).
+        if end > MAX_GUEST_ADDRESSABLE_BYTES_V1 {
+            return Err(ErrorCode::BadAddress);
+        }
+        let mem_len = self.virtual_len as u64;
         if start >= mem_len {
             return Err(ErrorCode::OutOfRegion);
         }
@@ -434,42 +853,103 @@ impl LinearMemory {
         Ok(start as usize..end as usize)
     }
 
-    /// Check read/write permission for a validated range.
+    /// Validate a guest-addressable range (bounds + guest read/write permission).
+    fn checked_range_guest(
+        &self,
+        addr: GuestAddr,
+        len: usize,
+        write: bool,
+    ) -> Result<Range<usize>, ErrorCode> {
+        let range = self.checked_range(addr, len)?;
+        self.check_range(&range, write, false)?;
+        Ok(range)
+    }
+
+    /// Validate a VM-internal range (bounds + internal read/write permission).
+    fn checked_range_internal(
+        &self,
+        addr: GuestAddr,
+        len: usize,
+        write: bool,
+    ) -> Result<Range<usize>, ErrorCode> {
+        let range = self.checked_range(addr, len)?;
+        self.check_range(&range, write, true)?;
+        Ok(range)
+    }
+
+    /// Check single-region containment and permission in O(1).
     ///
-    /// The range must lie inside a single guest region (bytecode-v1 §6.1:
-    /// crossing a region end is `OutOfBounds` 303), then every page must
-    /// permit the access (`AccessViolation` 304).
-    fn check_range(&self, range: &Range<usize>, write: bool) -> Result<(), ErrorCode> {
+    /// The range must lie inside one mapped region (crossing a region end is
+    /// `OutOfBounds` 303); `Null` is `OutOfRegion` 300; permission denial is
+    /// `AccessViolation` 304. `internal` selects VM-internal vs guest-addressable
+    /// permissions (see [`PageRegion`]).
+    fn check_range(
+        &self,
+        range: &Range<usize>,
+        write: bool,
+        internal: bool,
+    ) -> Result<(), ErrorCode> {
         if range.is_empty() {
             return Ok(());
         }
-        let start_page = range.start / LOGICAL_PAGE_BYTES;
-        let end_page = (range.end - 1) / LOGICAL_PAGE_BYTES;
-        let mut first_region: Option<PageRegion> = None;
-        for page in start_page..=end_page {
-            let region = match self.page_regions.get(page) {
-                Some(region) => *region,
-                None => return Err(ErrorCode::OutOfRegion),
-            };
-            match first_region {
-                None => first_region = Some(region),
-                Some(first) if first != region => return Err(ErrorCode::OutOfBounds),
-                Some(_) => {}
+        let mut containing: Option<RegionSpan> = None;
+        for span in self.spans.iter() {
+            if range.start >= span.start && range.start < span.end {
+                containing = Some(*span);
+                break;
             }
         }
-        let region = match first_region {
-            Some(region) => region,
-            None => return Ok(()),
+        let span = match containing {
+            Some(span) => span,
+            None => return Err(ErrorCode::OutOfRegion),
         };
-        let allowed = if write {
-            region.allows_write()
+        if range.end > span.end {
+            return Err(ErrorCode::OutOfBounds);
+        }
+        if span.region.is_null() {
+            return Err(ErrorCode::OutOfRegion);
+        }
+        let allowed = if internal {
+            if write {
+                span.region.allows_write()
+            } else {
+                span.region.allows_read()
+            }
+        } else if write {
+            span.region.guest_allows_write()
         } else {
-            region.allows_read()
+            span.region.guest_allows_read()
         };
         if !allowed {
             return Err(ErrorCode::AccessViolation);
         }
         Ok(())
+    }
+
+    /// Compute warm/dirty deltas for a validated range without mutating bits.
+    fn preview_range(&self, range: &Range<usize>, is_write: bool) -> AccessRecord {
+        if range.is_empty() {
+            return AccessRecord {
+                is_cold: false,
+                crosses_page_boundary: false,
+                newly_touched_pages: 0,
+                newly_dirty_pages: 0,
+            };
+        }
+        let start_page = (range.start / LOGICAL_PAGE_BYTES) as u32;
+        let end_page = ((range.end - 1) / LOGICAL_PAGE_BYTES) as u32;
+        let newly_touched_pages = count_unset_range(&self.warm_bits, start_page, end_page);
+        let newly_dirty_pages = if is_write {
+            count_unset_range(&self.dirty_bits, start_page, end_page)
+        } else {
+            0
+        };
+        AccessRecord {
+            is_cold: newly_touched_pages > 0,
+            crosses_page_boundary: start_page != end_page,
+            newly_touched_pages,
+            newly_dirty_pages,
+        }
     }
 
     /// Update warm/dirty bits for a validated range and report the deltas.
@@ -482,22 +962,15 @@ impl LinearMemory {
                 newly_dirty_pages: 0,
             };
         }
-        let start_page = range.start / LOGICAL_PAGE_BYTES;
-        let end_page = (range.end - 1) / LOGICAL_PAGE_BYTES;
+        let start_page = (range.start / LOGICAL_PAGE_BYTES) as u32;
+        let end_page = ((range.end - 1) / LOGICAL_PAGE_BYTES) as u32;
         let crosses_page_boundary = start_page != end_page;
-        let mut newly_touched_pages = 0u32;
-        let mut newly_dirty_pages = 0u32;
-        for page in start_page..=end_page {
-            let page_u32 = page as u32;
-            if !bit_is_set(&self.warm_bits, page_u32) {
-                bit_set(&mut self.warm_bits, page_u32);
-                newly_touched_pages = newly_touched_pages.saturating_add(1);
-            }
-            if is_write && !bit_is_set(&self.dirty_bits, page_u32) {
-                bit_set(&mut self.dirty_bits, page_u32);
-                newly_dirty_pages = newly_dirty_pages.saturating_add(1);
-            }
-        }
+        let newly_touched_pages = set_range_count(&mut self.warm_bits, start_page, end_page);
+        let newly_dirty_pages = if is_write {
+            set_range_count(&mut self.dirty_bits, start_page, end_page)
+        } else {
+            0
+        };
         AccessRecord {
             is_cold: newly_touched_pages > 0,
             crosses_page_boundary,
@@ -507,12 +980,13 @@ impl LinearMemory {
     }
 }
 
-/// Optional monotonic bump arena for the `Heap` region.
+/// Optional monotonic bump arena for the `Heap` region (dynamic allocations).
 ///
-/// Rattle MIR's `WithStorage(Local, Ty, body)` (lowered to
-/// `ALLOC_STORAGE`/`FREE_STORAGE`) and the guest allocator need a
-/// `map_pages`-free allocator because the v1 target has `has_mapping = false`
-/// (`rattle: library/heap/src/alloc.rt` uses `map_pages`;
+/// Rattle MIR's `WithStorage(Local, Ty, body)` blocks use a strict LIFO
+/// shadow-stack arena ([`ShadowStackArena`]) instead, so a bounded loop with a
+/// local `WithStorage` buffer cannot leak heap; this bump arena is reserved
+/// for dynamic guest allocations (`rattle: library/heap/src/alloc.rt` uses
+/// `map_pages`, unavailable with `has_mapping = false`;
 /// `docs/design/memory-model.md`). This helper is deliberately small:
 /// allocate aligned zero-uninitialized space upward, save a mark, restore it
 /// LIFO. It does not zero-fill (the caller does, or [`LinearMemory::copy_into`]
@@ -602,6 +1076,110 @@ impl BumpArena {
     }
 }
 
+/// Strict LIFO shadow-stack arena for lexically scoped `WithStorage` blocks.
+///
+/// `ALLOC_STORAGE` pushes one block; `FREE_STORAGE` pops the most recent
+/// block and restores the exact previous cursor (including any alignment
+/// padding). Unlike a monotonic bump arena it cannot leak across loop
+/// iterations, and freeing out of order is impossible: only the top block can
+/// be popped. Blocks are zero-filled by the caller (`LinearMemory::zero_range`)
+/// on entry so stale bytes are never observable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowStackArena {
+    base: GuestAddr,
+    limit: GuestAddr,
+    cursor: GuestAddr,
+    /// (previous cursor, block start) for each active block, LIFO.
+    frames: Vec<(GuestAddr, GuestAddr)>,
+}
+
+impl ShadowStackArena {
+    /// Create an arena over `[base, limit)` (limit exclusive).
+    pub fn new(base: GuestAddr, limit: GuestAddr) -> Self {
+        Self {
+            base,
+            limit,
+            cursor: base,
+            frames: Vec::new(),
+        }
+    }
+
+    /// Base address.
+    pub const fn base(&self) -> GuestAddr {
+        self.base
+    }
+
+    /// Exclusive end address.
+    pub const fn limit(&self) -> GuestAddr {
+        self.limit
+    }
+
+    /// Current cursor.
+    pub const fn cursor(&self) -> GuestAddr {
+        self.cursor
+    }
+
+    /// Number of active `WithStorage` blocks.
+    pub fn depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Allocate one aligned block (push). Returns its start address.
+    ///
+    /// Deterministic faults: `BadAddress` (302) for a zero/non-power-of-two
+    /// alignment or 32-bit ceiling overflow; `HeapOverflow` (201) if the block
+    /// exceeds `limit`. A zero-size allocation pushes a zero-length block and
+    /// is still popped by the matching `free`.
+    pub fn alloc(&mut self, size: u32, align: u32) -> Result<GuestAddr, ErrorCode> {
+        if align == 0 || !align.is_power_of_two() {
+            return Err(ErrorCode::BadAddress);
+        }
+        let align64 = align as u64;
+        let prev_cursor = self.cursor as u64;
+        let aligned = (prev_cursor
+            .checked_add(align64 - 1)
+            .ok_or(ErrorCode::BadAddress)?)
+            & !(align64 - 1);
+        let end = aligned
+            .checked_add(size as u64)
+            .ok_or(ErrorCode::BadAddress)?;
+        if end > MAX_GUEST_ADDRESSABLE_BYTES_V1 {
+            return Err(ErrorCode::BadAddress);
+        }
+        if end > self.limit as u64 {
+            return Err(ErrorCode::HeapOverflow);
+        }
+        self.frames.push((self.cursor, aligned as GuestAddr));
+        self.cursor = end as GuestAddr;
+        Ok(aligned as GuestAddr)
+    }
+
+    /// Free the most recent block (pop) and restore the exact previous cursor.
+    ///
+    /// Returns `InternalError` (602) if no block is active (strict LIFO: a
+    /// non-top block cannot be freed).
+    pub fn free(&mut self) -> Result<(), ErrorCode> {
+        let (prev_cursor, _start) = self.frames.pop().ok_or(ErrorCode::InternalError)?;
+        self.cursor = prev_cursor;
+        Ok(())
+    }
+
+    /// Save the current cursor and shadow-stack depth (a frame's storage mark).
+    pub fn mark(&self) -> (GuestAddr, usize) {
+        (self.cursor, self.frames.len())
+    }
+
+    /// Restore a previously saved mark, freeing every block allocated since it.
+    pub fn restore(&mut self, mark: (GuestAddr, usize)) -> Result<(), ErrorCode> {
+        if mark.1 > self.frames.len() || mark.0 < self.base || mark.0 > self.limit {
+            return Err(ErrorCode::InternalError);
+        }
+        self.frames.truncate(mark.1);
+        self.cursor = mark.0;
+        Ok(())
+    }
+}
+
 /// Clamp a `u64` byte count to `usize` without `unwrap` (32-bit hosts have
 /// `usize::MAX == u32::MAX`, which is already the guest address space size).
 fn clamp_to_usize(v: u64) -> usize {
@@ -629,6 +1207,60 @@ fn bit_words_for_pages(pages: usize) -> usize {
     } else {
         pages / 64 + if pages % 64 != 0 { 1 } else { 0 }
     }
+}
+
+/// 64-bit mask for bits `start_bit..=end_bit` within one word.
+fn word_mask(start_bit: u32, end_bit: u32) -> u64 {
+    let low = if start_bit == 0 {
+        u64::MAX
+    } else {
+        u64::MAX << start_bit
+    };
+    let high = if end_bit == 63 {
+        u64::MAX
+    } else {
+        (1u64 << (end_bit + 1)) - 1
+    };
+    low & high
+}
+
+/// Number of unset bits in the inclusive page range, scanning 64 pages per
+/// word (`u64::count_ones`), not one page at a time.
+fn count_unset_range(bits: &[u64], start_page: u32, end_page: u32) -> u32 {
+    let mut count = 0u32;
+    let first_word = (start_page / 64) as usize;
+    let last_word = (end_page / 64) as usize;
+    let mut word_idx = first_word;
+    while word_idx <= last_word {
+        let lo = if word_idx == first_word { start_page % 64 } else { 0 };
+        let hi = if word_idx == last_word { end_page % 64 } else { 63 };
+        let mask = word_mask(lo, hi);
+        if let Some(word) = bits.get(word_idx) {
+            count = count.saturating_add((!word & mask).count_ones());
+        }
+        word_idx += 1;
+    }
+    count
+}
+
+/// Set all bits in the inclusive page range and return how many flipped 0 -> 1.
+fn set_range_count(bits: &mut [u64], start_page: u32, end_page: u32) -> u32 {
+    let mut count = 0u32;
+    let first_word = (start_page / 64) as usize;
+    let last_word = (end_page / 64) as usize;
+    let mut word_idx = first_word;
+    while word_idx <= last_word {
+        let lo = if word_idx == first_word { start_page % 64 } else { 0 };
+        let hi = if word_idx == last_word { end_page % 64 } else { 63 };
+        let mask = word_mask(lo, hi);
+        if let Some(word) = bits.get_mut(word_idx) {
+            let newly = !*word & mask;
+            count = count.saturating_add(newly.count_ones());
+            *word |= mask;
+        }
+        word_idx += 1;
+    }
+    count
 }
 
 /// Read bit `page` from a bit vector (`false` if out of range).
@@ -662,7 +1294,12 @@ mod tests {
         assert_eq!(memory.page_count(), 2);
         assert!(!memory.is_empty());
         assert_eq!(memory.limits(), ResourceLimits::default());
-        assert_eq!(memory.slice(0, 8192).expect("in bounds"), &[0u8; 8192][..]);
+        assert_eq!(
+            memory.slice(0, 8192).expect("in bounds").as_slice(),
+            &[0u8; 8192][..]
+        );
+        // Backing chunks stay lazy until written; reads still return zeros.
+        assert!(memory.chunks.iter().all(|chunk| chunk.is_none()));
 
         let mut limits = ResourceLimits::default_limits();
         limits.max_memory_bytes = 64;
@@ -676,6 +1313,12 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(empty.page_count(), 0);
         assert_eq!(empty.page_region(0), None);
+
+        let mut lazy = LinearMemory::new(3 * 4096);
+        lazy.write_u8(4096, 7).expect("write page 1");
+        assert!(lazy.chunks[0].is_none());
+        assert!(lazy.chunks[1].is_some());
+        assert!(lazy.chunks[2].is_none());
     }
 
     #[test]
@@ -684,8 +1327,8 @@ mod tests {
         assert_eq!(memory.page_region(0), Some(PageRegion::Heap));
 
         memory
-            .set_region(0, 4096, PageRegion::Executable)
-            .expect("set exec");
+            .set_region(0, 4096, PageRegion::Null)
+            .expect("set null");
         memory
             .set_region(4096, 4096, PageRegion::ReadOnly)
             .expect("set ro");
@@ -693,8 +1336,8 @@ mod tests {
             .set_region(8192, 4096, PageRegion::Stack)
             .expect("set stack");
 
-        assert_eq!(memory.page_region(0), Some(PageRegion::Executable));
-        assert_eq!(memory.page_region(4095), Some(PageRegion::Executable));
+        assert_eq!(memory.page_region(0), Some(PageRegion::Null));
+        assert_eq!(memory.page_region(4095), Some(PageRegion::Null));
         assert_eq!(memory.page_region(4096), Some(PageRegion::ReadOnly));
         assert_eq!(memory.page_region(8191), Some(PageRegion::ReadOnly));
         assert_eq!(memory.page_region(8192), Some(PageRegion::Stack));
@@ -702,64 +1345,89 @@ mod tests {
         assert_eq!(memory.page_region(12288), None);
         assert_eq!(memory.page_region(u32::MAX), None);
 
-        // Reads allowed everywhere, writes only Heap/Stack.
-        assert!(memory.read_u8(0).is_ok());
+        // Null is unreadable; ReadOnly is readable but not writable; Stack is
+        // VM-internal only (guest Places/syscall buffers reject it).
+        assert_eq!(memory.read_u8(0), Err(ErrorCode::OutOfRegion));
         assert!(memory.read_u8(4096).is_ok());
-        assert!(memory.write_u8(8192, 7).is_ok());
-        // Zero-length accesses never fault, even on read-only or unmapped
-        // addresses.
-        assert!(memory.slice_mut(0, 0).is_ok());
-        assert!(memory.slice_mut(4096, 0).is_ok());
-        assert!(memory.slice_mut(u32::MAX, 0).is_ok());
+        assert_eq!(
+            memory.write_u8(8192, 7),
+            Err(ErrorCode::AccessViolation)
+        );
+        memory
+            .internal_copy_into(8192, &[7])
+            .expect("internal stack write");
+        assert_eq!(memory.internal_read_u8(8192), Ok(7));
+        // Zero-length accesses never fault, even on Null/read-only/unmapped.
+        assert!(memory.check_write(0, 0).is_ok());
+        assert!(memory.check_write(4096, 0).is_ok());
+        assert!(memory.check_write(u32::MAX, 0).is_ok());
+        assert!(memory.slice(u32::MAX, 0).expect("empty slice").is_empty());
         memory
             .copy_into(0, b"")
-            .expect("zero-length copy to Executable");
+            .expect("zero-length copy to Null");
 
-        assert_eq!(memory.write_u8(0, 1), Err(ErrorCode::AccessViolation));
+        assert_eq!(memory.write_u8(0, 1), Err(ErrorCode::OutOfRegion));
         assert_eq!(memory.write_u8(4096, 1), Err(ErrorCode::AccessViolation));
         assert_eq!(
             memory.copy_into(0, b"x"),
-            Err(ErrorCode::AccessViolation)
+            Err(ErrorCode::OutOfRegion)
         );
         assert_eq!(
             memory.copy_into(4096, b"x"),
             Err(ErrorCode::AccessViolation)
         );
-        memory.copy_into(8192, b"hi").expect("heap write");
-        assert_eq!(memory.slice(8192, 2).expect("read"), b"hi");
-
-        // Region assignment out of bounds must not change anything.
+        memory.internal_copy_into(8192, b"hi").expect("stack write");
         assert_eq!(
-            memory.set_region(12288, 1, PageRegion::Heap),
+            memory.internal_slice(8192, 2).expect("internal read").as_slice(),
+            b"hi"
+        );
+        assert_eq!(
+            memory.slice(8192, 2).unwrap_err(),
+            ErrorCode::AccessViolation
+        );
+
+        // Region assignments must be page-aligned and in bounds.
+        assert_eq!(
+            memory.set_region(12000, 1000, PageRegion::Heap),
+            Err(ErrorCode::BadAddress)
+        );
+        assert_eq!(
+            memory.set_region(4096, 1, PageRegion::Heap),
+            Err(ErrorCode::BadAddress)
+        );
+        assert_eq!(
+            memory.set_region(12288, 4096, PageRegion::Heap),
             Err(ErrorCode::OutOfRegion)
         );
         assert_eq!(
-            memory.set_region(12000, 1000, PageRegion::Heap),
+            memory.set_region(8192, 8192, PageRegion::Heap),
             Err(ErrorCode::OutOfBounds)
         );
         assert_eq!(memory.page_region(8192), Some(PageRegion::Stack));
     }
 
     #[test]
-    fn address_zero_is_executable_readable_and_write_rejected() {
-        let mut memory = LinearMemory::new(4096);
-        memory.write_u32(0, 0x1122_3344).expect("preload");
+    fn null_page_is_unmapped_and_faults() {
+        let mut memory = LinearMemory::new(8192);
+        memory.write_u32(4096, 0x1122_3344).expect("preload while heap");
         memory
-            .set_region(0, 4096, PageRegion::Executable)
-            .expect("exec");
-        assert_eq!(memory.page_region(0), Some(PageRegion::Executable));
-        assert_eq!(memory.read_u32(0), Ok(0x1122_3344));
-        assert_eq!(
-            memory.slice(0, 4).expect("aligned read at 0"),
-            &[0x44, 0x33, 0x22, 0x11]
-        );
-        assert_eq!(memory.write_u32(0, 0), Err(ErrorCode::AccessViolation));
-        assert_eq!(memory.write_u8(0, 0), Err(ErrorCode::AccessViolation));
-        assert_eq!(memory.copy_into(0, b"x"), Err(ErrorCode::AccessViolation));
-        assert_eq!(
-            memory.slice_mut(0, 1).unwrap_err(),
-            ErrorCode::AccessViolation
-        );
+            .set_region(0, 4096, PageRegion::Null)
+            .expect("null page");
+        assert_eq!(memory.page_region(0), Some(PageRegion::Null));
+        assert_eq!(memory.read_u32(0), Err(ErrorCode::OutOfRegion));
+        assert_eq!(memory.write_u32(0, 0), Err(ErrorCode::OutOfRegion));
+        assert_eq!(memory.slice(0, 4).unwrap_err(), ErrorCode::OutOfRegion);
+        assert_eq!(memory.check_write(0, 1).unwrap_err(), ErrorCode::OutOfRegion);
+        assert_eq!(memory.copy_into(0, b"x"), Err(ErrorCode::OutOfRegion));
+        assert_eq!(memory.record_read(0, 1).unwrap_err(), ErrorCode::OutOfRegion);
+        assert_eq!(memory.preview_write(0, 1).unwrap_err(), ErrorCode::OutOfRegion);
+
+        // Page 1 (0x1000) is a normal mapped page.
+        memory
+            .set_region(4096, 4096, PageRegion::ReadOnly)
+            .expect("readonly");
+        assert_eq!(memory.read_u32(4096), Ok(0x1122_3344));
+        assert_eq!(memory.write_u8(4096, 0), Err(ErrorCode::AccessViolation));
     }
 
     #[test]
@@ -767,11 +1435,11 @@ mod tests {
         let mut memory = LinearMemory::new(4096);
         memory.write_u8(0, 0xAA).expect("preload");
         memory
-            .set_region(0, 4096, PageRegion::Executable)
-            .expect("exec");
+            .set_region(0, 4096, PageRegion::ReadOnly)
+            .expect("readonly");
         for addr in [0u32, 4096, 4097, u32::MAX] {
             assert!(memory.slice(addr, 0).expect("slice").is_empty());
-            assert!(memory.slice_mut(addr, 0).expect("slice_mut").is_empty());
+            assert!(memory.check_write(addr, 0).is_ok());
             let read = memory.record_read(addr, 0).expect("record_read");
             assert!(!read.is_cold);
             assert!(!read.crosses_page_boundary);
@@ -797,12 +1465,12 @@ mod tests {
         assert_eq!(memory.read_u8(0).expect("u8"), 0xAB);
 
         memory.write_u16(10, 0x0201).expect("u16");
-        assert_eq!(memory.slice(10, 2).expect("bytes"), &[0x01, 0x02]);
+        assert_eq!(memory.slice(10, 2).expect("bytes").as_slice(), &[0x01, 0x02]);
         assert_eq!(memory.read_u16(10).expect("u16"), 0x0201);
 
         memory.write_u32(20, 0x0403_0201).expect("u32");
         assert_eq!(
-            memory.slice(20, 4).expect("bytes"),
+            memory.slice(20, 4).expect("bytes").as_slice(),
             &[0x01, 0x02, 0x03, 0x04]
         );
         assert_eq!(memory.read_u32(20).expect("u32"), 0x0403_0201);
@@ -811,7 +1479,7 @@ mod tests {
             .write_u64(30, 0x0807_0605_0403_0201)
             .expect("u64");
         assert_eq!(
-            memory.slice(30, 8).expect("bytes"),
+            memory.slice(30, 8).expect("bytes").as_slice(),
             &[1, 2, 3, 4, 5, 6, 7, 8]
         );
         assert_eq!(memory.read_u64(30).expect("u64"), 0x0807_0605_0403_0201);
@@ -840,26 +1508,23 @@ mod tests {
         // Nonzero accesses at/past memory end still fault as documented.
         assert_eq!(memory.slice(4096, 1), Err(ErrorCode::OutOfRegion));
         assert_eq!(
-            memory.slice_mut(4096, 1).unwrap_err(),
+            memory.check_write(4096, 1).unwrap_err(),
             ErrorCode::OutOfRegion
         );
         // Huge length must fail deterministically, never panic.
         assert_eq!(memory.slice(0, usize::MAX), Err(ErrorCode::BadAddress));
-        assert_eq!(memory.slice_mut(0, 5000).unwrap_err(), ErrorCode::OutOfBounds);
+        assert_eq!(memory.check_write(0, 5000).unwrap_err(), ErrorCode::OutOfBounds);
     }
 
     #[test]
     fn slices_write_through_and_copy_into() {
         let mut memory = LinearMemory::new(4096);
-        {
-            let dst = memory.slice_mut(100, 4).expect("slice_mut");
-            dst.copy_from_slice(b"rust");
-        }
-        assert_eq!(memory.slice(100, 4).expect("slice"), b"rust");
+        memory.copy_into(100, b"rust").expect("write");
+        assert_eq!(memory.slice(100, 4).expect("slice").as_slice(), b"rust");
         assert_eq!(memory.read_u32(100).expect("word"), u32::from_le_bytes(*b"rust"));
 
         memory.copy_into(200, b"hello").expect("copy");
-        assert_eq!(memory.slice(200, 5).expect("slice"), b"hello");
+        assert_eq!(memory.slice(200, 5).expect("slice").as_slice(), b"hello");
         assert_eq!(memory.copy_into(4094, b"abc"), Err(ErrorCode::OutOfBounds));
         memory.copy_into(0, b"").expect("empty copy");
     }
@@ -992,5 +1657,73 @@ mod tests {
         // Arena with limit below base is empty.
         let mut empty = BumpArena::new(10, 5);
         assert_eq!(empty.alloc(1, 1), Err(ErrorCode::HeapOverflow));
+    }
+
+    #[test]
+    fn preview_is_pure_and_zero_range_clears_bytes() {
+        let mut memory = LinearMemory::new(8192);
+        memory.set_region(4096, 4096, PageRegion::Heap).unwrap();
+        let preview = memory.preview_write(4096, 16).unwrap();
+        assert!(preview.is_cold);
+        assert_eq!(preview.newly_dirty_pages, 1);
+        assert!(preview.newly_touched_pages >= 1);
+        assert!(!memory.is_warm(1));
+        assert!(!memory.is_dirty(1));
+        let recorded = memory.record_write(4096, 16).unwrap();
+        assert_eq!(recorded, preview);
+        assert!(memory.is_warm(1) && memory.is_dirty(1));
+        memory.write_u64(4096, 0xDEAD_BEEF).unwrap();
+        memory.zero_range(4096, 8).unwrap();
+        assert_eq!(memory.read_u64(4096), Ok(0));
+        memory.zero_range(u32::MAX, 0).unwrap();
+    }
+
+    #[test]
+    fn guest_address_ceiling_avoids_signed_offset_wrap() {
+        let memory = LinearMemory::new(8192);
+        assert_eq!(memory.read_u8(0x7FFF_FFFF), Err(ErrorCode::OutOfRegion));
+        assert_eq!(memory.read_u8(0x7FFF_FFFE), Err(ErrorCode::OutOfRegion));
+        assert_eq!(
+            memory.slice(0x7FFF_FFFF, 2).unwrap_err(),
+            ErrorCode::BadAddress
+        );
+        assert_eq!(
+            memory.slice(0xFFFF_FFFF, 1).unwrap_err(),
+            ErrorCode::BadAddress
+        );
+    }
+
+    #[test]
+    fn shadow_stack_arena_is_strict_lifo_and_reclaims_padding() {
+        let mut arena = ShadowStackArena::new(0x1000, 0x1100);
+        let a = arena.alloc(3, 8).unwrap();
+        assert_eq!(a, 0x1000);
+        let b = arena.alloc(1, 16).unwrap();
+        assert_eq!(b, 0x1010);
+        assert_eq!(arena.depth(), 2);
+        arena.free().unwrap();
+        assert_eq!(arena.cursor(), 0x1003);
+        arena.free().unwrap();
+        assert_eq!(arena.cursor(), 0x1000);
+        assert_eq!(arena.depth(), 0);
+        assert_eq!(arena.free(), Err(ErrorCode::InternalError));
+        assert_eq!(arena.alloc(1, 3), Err(ErrorCode::BadAddress));
+        assert_eq!(arena.alloc(0x101, 1), Err(ErrorCode::HeapOverflow));
+    }
+
+    #[test]
+    fn compatibility_slice_mut_writes_within_one_page() {
+        let mut memory = LinearMemory::new(8192);
+        memory
+            .set_region(0, 8192, PageRegion::Heap)
+            .expect("heap");
+        let dst = memory.slice_mut(10, 4).expect("single page");
+        dst.copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(memory.slice(10, 4).expect("read"), alloc::vec![1, 2, 3, 4]);
+        assert_eq!(
+            memory.slice_mut(4090, 8).unwrap_err(),
+            ErrorCode::InternalError
+        );
+        assert!(memory.slice_mut(0, 0).expect("zero").is_empty());
     }
 }

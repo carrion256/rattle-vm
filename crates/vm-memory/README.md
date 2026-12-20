@@ -38,7 +38,7 @@ page_region(addr) -> Option<PageRegion>
 read_u8/u16/u32/u64(addr) -> Result<_, ErrorCode>
 write_u8/u16/u32/u64(addr, val) -> Result<(), ErrorCode>
 slice(addr, len) -> Result<&[u8], ErrorCode>
-slice_mut(addr, len) -> Result<&mut [u8], ErrorCode>
+check_write(addr, len) -> Result<(), ErrorCode>
 copy_into(addr, bytes) -> Result<(), ErrorCode>
 logical_page(addr) -> u32
 is_warm(page) -> bool ; mark_warm(page)
