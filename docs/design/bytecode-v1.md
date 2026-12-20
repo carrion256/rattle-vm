@@ -693,12 +693,18 @@ Access checks for nonzero `LOAD`/`STORE`/`VARIANT_AT` (order is deterministic):
    (301).
 2. The accessed range `[addr, addr + len)` (len = `TYPES[cur_ty].size` for
    `LOAD`/`STORE`; `tag_size` at `addr + tag_offset` for `VARIANT_AT`) must be
-   fully inside one guest region. Address outside every region → `OutOfRegion`
-   (300); crossing a region end → `OutOfBounds` (303). All size additions use
-   checked 64-bit arithmetic; > `u32::MAX` → `BadAddress`.
-3. Permission: `LOAD` requires a readable region (`Executable`, `ReadOnly`,
-   `Heap`, `Stack`); `STORE` requires writable (`Heap`, `Stack`; writing
-   `ReadOnly`/`Executable` → `AccessViolation` 304).
+   fully inside one guest region. The null page `[0, 0x10000)` (and any
+   unmapped address) → `OutOfRegion` (300); crossing a region end →
+   `OutOfBounds` (303). All size additions use checked 64-bit arithmetic; >
+   `u32::MAX` → `BadAddress`.
+3. Permission: guest `LOAD` requires a guest-readable region (`ReadOnly`,
+   `Heap`, `StorageStack`); guest `STORE` destination requires a guest-writable
+   region (`Heap`, `StorageStack`). `Stack` holds VM frames and is never
+   guest-addressable: touching it through a Place or syscall buffer traps
+   `AccessViolation` (304), as does writing `ReadOnly`. Only VM-internal
+   aggregate-value copy paths (`GET_LOCAL`/`SET_LOCAL`, `CONSTRUCT`,
+   `EXTRACT`, `VARIANT_OF`, `CALL`/`RETURN`, and the aggregate `STORE`
+   source read) may touch `Stack`.
 
 `ADDRESS_OF` performs place evaluation only (step 1–2 projections and the
 32-bit overflow checks; projection errors rejected as above); it does not
@@ -730,10 +736,12 @@ not dereferenced). For nonzero types, pops the value slot first. Scalar/`Unit`:
 value `> 1` traps `InvalidOperand` 209 before the overlay charge) and writes
 that one byte; `Int` writes the low `size` bytes of the slot, `Ref` writes low 4
 bytes. Aggregate: the popped slot is a source pointer; check the
-source block `[src, src+size)` is in a readable region (bounds/faults as above;
-no alignment requirement on the source pointer), check destination
-alignment/region/read-write, then copy `size` bytes (overlap-safe if source and
-destination overlap).
+source block `[src, src+size)` is in a readable region (VM-internal copy, so
+`ReadOnly`, `Heap`, `StorageStack`, and `Stack` are allowed; bounds/faults as
+above; no alignment requirement on the source pointer), check destination
+alignment and guest-writable region (`Heap`/`StorageStack`; `Stack`/null/`ReadOnly`
+fault as above), then copy `size` bytes with the `mem_copy_per_32b` term
+(overlap-safe if source and destination overlap).
 
 ### 6.4 Integer arithmetic and comparisons
 
