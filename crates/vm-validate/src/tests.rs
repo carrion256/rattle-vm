@@ -965,19 +965,34 @@ fn embedded_manifest_round_trip_and_canonical_hash() {
 fn exports_table_is_mandatory_and_validated() {
     let spec = return_const_spec();
     let sections: Vec<(SectionTag, Vec<u8>)> = vec![
-        (SectionTag::Functions, functions_body(core::slice::from_ref(&spec))),
+        (
+            SectionTag::Functions,
+            functions_body(core::slice::from_ref(&spec)),
+        ),
         (SectionTag::Types, types_body(&[int_type(8, false)])),
         (SectionTag::Consts, consts_body(&[(0, 7)])),
         (SectionTag::Statics, statics_body(&[])),
         (SectionTag::Code, code_return_const(0)),
         (SectionTag::Subset, valid_subset()),
     ];
-    assert_eq!(validate(&build_container_raw(&sections)), Err(ErrorCode::MissingSection));
+    assert_eq!(
+        validate(&build_container_raw(&sections)),
+        Err(ErrorCode::MissingSection)
+    );
 
-    let legal = build(&[int_type(8, false)], &[(0, 7)], &[], &[spec], code_return_const(0), None);
+    let legal = build(
+        &[int_type(8, false)],
+        &[(0, 7)],
+        &[],
+        &[spec],
+        code_return_const(0),
+        None,
+    );
     let exports_offset = {
         let entries = parse_directory(&legal).expect("directory");
-        find_section(&entries, SectionTag::Exports).expect("exports").offset as usize
+        find_section(&entries, SectionTag::Exports)
+            .expect("exports")
+            .offset as usize
     };
     let mut bad = legal.clone();
     bad.push(0);
@@ -1064,4 +1079,128 @@ fn enum_tags_accept_tagless_and_eight_byte_discriminants() {
         None,
     );
     assert_eq!(validate(&bytes), Err(ErrorCode::BadLayout));
+}
+
+#[test]
+fn trailing_zero_sized_field_at_offset_size_is_valid() {
+    let mut unit = vec![TypeKind::Unit.as_u8(), 0];
+    push_u32(&mut unit, 0);
+    push_u32(&mut unit, 1);
+    let record = record_type(8, 8, &[(0, 1), (8, 0)]);
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: 8,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 0,
+        return_ty: 1,
+        locals: vec![],
+    };
+    let bytes = build(
+        &[unit, int_type(8, false), record],
+        &[(1, 0)],
+        &[],
+        &[spec],
+        code_return_const(0),
+        None,
+    );
+    assert!(validate(&bytes).is_ok());
+}
+
+#[test]
+fn validator_enforces_storage_lifo_balance_and_depth() {
+    let mut ref_ty = vec![TypeKind::Ref.as_u8(), 0];
+    push_u32(&mut ref_ty, 4);
+    push_u32(&mut ref_ty, 4);
+    let int_ty = int_type(8, false);
+    let types = [ref_ty, int_ty];
+
+    // ALLOC_STORAGE ty=1, local=0; FREE_STORAGE; PUSH_CONST 0; RETURN
+    let mut balanced = Vec::new();
+    push_u16(&mut balanced, 0x0304);
+    push_u32(&mut balanced, 1);
+    push_u32(&mut balanced, 0);
+    push_u16(&mut balanced, 0x0305);
+    push_u16(&mut balanced, 0x0100);
+    push_u32(&mut balanced, 0);
+    push_u16(&mut balanced, 0x0000);
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: balanced.len() as u32,
+        param_count: 0,
+        local_count: 1,
+        local_bytes: 8,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 1,
+        return_ty: 1,
+        locals: vec![(0, 8, 0)],
+    };
+    let bytes = build(&types, &[(1, 0)], &[], &[spec], balanced, None);
+    assert!(validate(&bytes).is_ok());
+
+    // FREE_STORAGE without a matching allocation is a LIFO underflow.
+    let mut underflow = Vec::new();
+    push_u16(&mut underflow, 0x0305);
+    push_u16(&mut underflow, 0x0100);
+    push_u32(&mut underflow, 0);
+    push_u16(&mut underflow, 0x0000);
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: underflow.len() as u32,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 0,
+        return_ty: 1,
+        locals: vec![],
+    };
+    let bytes = build(&types, &[(1, 0)], &[], &[spec], underflow, None);
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadCode));
+
+    // Two live blocks need max_storage_depth >= 2.
+    let mut nested = Vec::new();
+    push_u16(&mut nested, 0x0304);
+    push_u32(&mut nested, 1);
+    push_u32(&mut nested, 0);
+    push_u16(&mut nested, 0x0304);
+    push_u32(&mut nested, 1);
+    push_u32(&mut nested, 0);
+    push_u16(&mut nested, 0x0305);
+    push_u16(&mut nested, 0x0305);
+    push_u16(&mut nested, 0x0100);
+    push_u32(&mut nested, 0);
+    push_u16(&mut nested, 0x0000);
+    let spec_one = FnSpec {
+        code_offset: 0,
+        code_len: nested.len() as u32,
+        param_count: 0,
+        local_count: 1,
+        local_bytes: 8,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 1,
+        return_ty: 1,
+        locals: vec![(0, 8, 0)],
+    };
+    let bytes = build(
+        &types,
+        &[(1, 0)],
+        &[],
+        &[spec_one.clone()],
+        nested.clone(),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadFunctionTable));
+    let spec_two = FnSpec {
+        max_storage_depth: 2,
+        ..spec_one
+    };
+    let bytes = build(&types, &[(1, 0)], &[], &[spec_two], nested, None);
+    assert!(validate(&bytes).is_ok());
 }

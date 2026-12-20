@@ -102,6 +102,12 @@ compiler/cli/rattle/src/bodies.rt` `bodies()`, `compiler/cli/src/exports.rt`
   the header, versions and limits (`disk::read_with_limits`). The lowerer reads
   the whole file, using the same checks: header kind `"bodies"`, same
   `CompilationConfig` limits, `Bodies` decode.
+- **Stage-1 decoding is slice-bounded.** Every outer-encoding and inner
+  `mir::Pack` decoder checks list counts/lengths against remaining bytes before
+  allocating or looping; truncation, hostile counts, oversized strings/lists,
+  or invalid discriminants reject `LowerError::Malformed` or
+  `LowerError::LimitExceeded` (never wrap, panic, or allocate from untrusted
+  counts).
 
 ### 2.1 The honest limitation: `bodies` is not specialized
 
@@ -158,6 +164,21 @@ MIR packing; the outer container differs (`bodies`: `Bodies` + directory;
 `encoding` decoder for both shapes (work item) and the inner `mir::Pack` decoder
 for `Function`/`Declaration`.
 
+**MirFile root and multi-entry contracts.** `MirFile` names a single outer
+root `ItemId /*main*/` and a list of `codegen::Unit` specialization instances;
+each `Named<PackedFunction>` in a unit carries a name but no stable item id.
+The requested manifest `entry_points` are the only lowering roots (§3 item 2),
+and every function is identified by `(name, ItemId, unit/specialization id)`,
+never bare `(name, ItemId)` (§9). When a multi-entry contract requests entry
+points that are not reachable from the MirFile's sole `/*main*/` root, the
+lowerer synthesizes one deterministic dispatcher function (canonical name
+`/*dispatch*/`, canonical sorted position) that dispatches on the entry selector
+to the requested entry functions; the dispatcher is not itself in `EXPORTS`,
+`EXPORTS` still maps each host `selector_id` directly to its requested
+`func_idx`, and the lowerer never adds `main` or all public functions as
+extra roots. If every requested entry is directly reachable, no dispatcher is
+emitted.
+
 ### 2.2 In-process route
 
 There is **no Rust library API** to call: Rattle is an AnTT/Rattle-language
@@ -177,17 +198,25 @@ entry points once the decoders exist; it must not fork/exec.
 After decoding into `MirProgram` (`crates/rattle-mir-lower/src/mir.rs`, the
 hand-written mirror):
 
-1. **Check the file header kind and limits.** Wrong kind or different
+1. **Check the file header kind, profile, and limits.** Wrong kind or different
    `CompilationConfig` → error (`LowerError::Malformed`); different compiler
-   `SOURCE_HASH` → "file written by another compiler". Record the Rattle commit
-   separately (from the checkout `git rev-parse HEAD`, passed as an option) for
-   the manifest's `rattle_commit`.
-2. **Prune to reachable items** from `roots` (functions + statics that the
-   program roots at, plus `main` and the manifest's entry functions), following
-   `Call` targets, `StaticPointer` targets, and types named by reachable code.
-   Determinism: prune on the decoded graph, never on hash-map order
-   (use `BTreeSet`/sorted vectors). Declarations of `Impl` are ignored (not
-   lowered); unreachable types/statics/functions are dropped.
+   `SOURCE_HASH` → "file written by another compiler". Verify the MIR was
+   produced under the 32-bit `rattle-vm-v1` target profile (`pointer_size =
+   bits32`): reject x86-64/`BuildTarget::X64Linux` layouts and 64-bit
+   `usize`/`isize`/`SizeFrom`/`AlignFrom` evidence before layout resolution
+   (never reinterpret x64 layouts). For the `bodies` fallback, `Bodies.foreign`
+   must be empty and every `Defined` must have `source: Some(_)`; a nonempty
+   foreign list or missing source rejects at decode with an explicit named
+   error (`LowerError::Malformed` context `foreign` / `missing source`), never
+   silently dropped. Record the Rattle commit separately (from the checkout
+   `git rev-parse HEAD`, passed as an option) for the manifest's
+   `rattle_commit`.
+2. **Prune to reachable items** from the requested manifest `entry_points`
+   only: do not add `main` or all public functions as roots. Follow `Call`
+   targets, `StaticPointer` targets, and types named by reachable code from
+   those entry points. Determinism: prune on the decoded graph, never on
+   hash-map order (use `BTreeSet`/sorted vectors). Declarations of `Impl` are
+   ignored (not lowered); unreachable types/statics/functions are dropped.
 3. **Require the specializer's output** (`mir-subset-v1.md` §10): every
    `GenericArg` must be `Known` and resolve contextually; every `Ty::Term(i)`,
    `Term::{Named,Array}` and `ConstValue(i)` must resolve through the function's
@@ -195,10 +224,16 @@ hand-written mirror):
    `rattle: compiler/mir/src/generics.rt`; the term list is the function's
    `Generics { parameter_count, terms }`, with parameters
    0..`parameter_count` and terms after that). Unresolvable/parameter/cycle/
-   witness → `RejectionReason::GenericNotEliminated`. Only `Entry::Start`; every
-   lowered function has a body. **Status:** contextual resolution is enforced by
-   `check.rs::gate_function`/`gate_term_at` (bounded depth) before `gate_ty`;
-   the Rattle plan/layout resolver remains stage S4.
+   witness → `RejectionReason::GenericNotEliminated`. Every function and
+   declaration `Generics` must also have `parameter_count == 0` after
+   specialization; any remaining parameter count or generic key rejects
+   `GenericNotEliminated`. A `Call(Function(id, args))` must uniquely identify
+   one specialized callee by `(id, args)` before its generic arguments may be
+   dropped (§7.1); ambiguous or unresolved callees reject
+   `GenericNotEliminated`. Only `Entry::Start`; every lowered function has a
+   body. **Status:** contextual resolution and `parameter_count == 0` are
+   enforced by `check.rs::gate_function`/`gate_term_at` (bounded depth) before
+   `gate_ty`; the Rattle plan/layout resolver remains stage S4.
 4. **Run the subset gate** (`gate_program` in `src/check.rs`): everything in
    the tables of `mir-subset-v1.md` §3–§9; returns
    `LowerError::Gate { reason, context }`. `validate_limits` checks counts and
@@ -266,7 +301,10 @@ enum layout (§5.4) and are the source of `LayoutNotRepresentable`.
   variant (`item.rt:49`), so a one-variant `TypeDefinition` uses `with_no_tag`:
   `size = round_up(max case.size, cases_align)`, `align = cases_align`,
   no tag. Encode as `TYPES` **Record** (variant 0 = only variant; offsets by
-  field number).
+  field number). Packed representations (fields placed at offsets not aligned
+  to the field type's alignment, or a `repr` forcing packed placement) are
+  rejected `LayoutNotRepresentable`; v1 emits only naturally aligned field
+  offsets.
 - `present` drops variants that have no values and take no room
   (`has_no_values && all takes_no_room`: a field of uninhabited type e.g. an
   enum with no variants, all fields Unit). `with_no_tag` applies when at most
@@ -334,14 +372,20 @@ reject an enum type when:
 - `align ∉ {1,2,4,8}` (only `repr.align` can force this; the target's
   `int_max_align` is 8).
 
-Otherwise emit `TYPES` Enum for a tagged/inhabited plan:
-`tag_offset = tag.start`, `tag_size = tag.size` (0/1/2/4/8), variants in
-declaration order with `discriminant = tags[i] as u64` and each field's
+If any variant has `tags[i] == None` (untagged in a niche plan or
+unassigned), reject `LayoutNotRepresentable`; never emit a `TYPES` Enum variant
+without a discriminant. Otherwise emit `TYPES` Enum for a tagged/inhabited
+plan: `tag_offset = tag.start`, `tag_size = tag.size` (0/1/2/4/8), variants
+in declaration order with `discriminant` equal to the signed discriminant
+masked modulo `2^(8*tag_size)` into a `u64` (`-1i8` → `0xFF`) and each field's
 `offset = offsets[i][field]`; `size`/`align` from `extent`. A one-variant
 no-tag type is a `Record` with `fields = [(offsets[0][f], ty_f)]`; a zero-variant
 uninhabited type is an empty `Enum` (`tag_size = 0`, `variant_count = 0`,
 `size = 0`, `align = 1`). With `tag_size = 0`, the only valid discriminant is
-0.
+0. All layout/static arithmetic (offsets, `round_up`, array `count *
+elem_size`, static spans) uses checked `u32`/`u64`; overflow or a result above
+`ResourceLimits::{max_bytecode_bytes,max_heap_bytes}` or the frame limits
+rejects `LowerError::LimitExceeded` and never wraps.
 
 Sizes and alignments always come from Rattle's layout so `SizeOf`/`AlignOf`
 (observable MIR values) agree. `repr.valid` (restricted scalar bytes) is
@@ -383,7 +427,10 @@ emit callee types before their uses (post-order). Index 0..N-1; count ≤
 - `temp_bytes`: least multiple of 8 ≥ the largest aggregate size produced by an
   aggregate-producing instruction in the function: `CONSTRUCT` (result type
   size), `EXTRACT` of an aggregate field, `LOAD` of an aggregate, `CALL` whose
-  callee's `return_ty` is aggregate. `0` if none. (Code emission computes it
+  callee's `return_ty` is aggregate. `0` if none. Zero-size aggregates leave
+  `temp_bytes` unchanged (`0` when no nonzero producer exists); a producer traps
+  `InternalError` (602) only when its size exceeds `temp_bytes`, never when
+  `size == 0`. (Code emission computes it
   while scanning; it must be computed before writing the header — do a
   two-pass emission: encode markers, scan, then patch `FunctionMeta`.)
 - `max_stack`: maximum operand-stack depth in slots over the function's
@@ -399,10 +446,12 @@ emit callee types before their uses (post-order). Index 0..N-1; count ≤
   be instruction starts (validator currently checks only reachable targets).
   `max_stack` ≥ 0 and ≤
   `max_stack_slots_per_frame`.
-- `max_storage_depth`: maximum number of simultaneously-live `WithStorage`
-  blocks on any path; the static nesting depth of `WithStorage` statements is a
-  safe upper bound and is what the lowerer emits (count `WithStorage` nesting
-  while emitting). ≤ `max_storage_depth_per_frame` (64).
+- `max_storage_depth`: exact maximum number of simultaneously-live
+  `WithStorage` blocks on any reachable path; equals the lexical
+  `WithStorage` nesting depth (count while emitting). `vm-validate` dataflow
+  must prove every path's `ALLOC_STORAGE`/`FREE_STORAGE` balance (no
+  `FREE_STORAGE` underflow, path joins agree, observed depth ≤ emitted
+  `max_storage_depth`). ≤ `max_storage_depth_per_frame` (64).
 - `return_ty`: `TYPES` index of the function's `result` (resolved).
 
 ### 6.2 Constant pool (`CONSTS`)
@@ -500,16 +549,27 @@ written with the helpers in `src/encode.rs` (checked against
 | `Store(place, operand)` | `push_operand(operand)` ; `STORE place_enc`. Aggregate values: the pushed slot is the source pointer; `STORE` copies `TYPES[ty].size` bytes. |
 | `Call(dst, Function(id, args), args_operands)` | `push_operand` for each argument in order (arg 0 first) ; `CALL fn_index` (pops `callee.param_count`, pushes 1) ; `SET_LOCAL dst`. All `args` generic arguments are `Known` and dropped (the callee index already names the specialized function). |
 | `WithStorage(L, ty, body)` | `ALLOC_STORAGE ty_index, L` ; body ; `FREE_STORAGE`. For any `Exit(d)` in the body whose target lies outside this body, emit `FREE_STORAGE` (one per crossed `WithStorage`, innermost first) immediately before that `EXIT`. |
-| `Cond(test, then, else)` | `push_operand(test)` ; `JUMP_IF_ZERO L_else` ; then ; `JUMP L_end` ; `L_else:` else ; `L_end:`. `JUMP_IF_ZERO` pops the test (bool 0=false). |
-| `Switch(test, arms, otherwise)` | `push_operand(test)` ; `SWITCH` with flattened fixed 12-byte `(key, target)` entries (stable sort by key, dedup keeping first arm's target; `otherwise_target = L_otherwise`; encoded length `10 + 12*n_entries`, O(1) predecode) ; `L_arm_0:` arm0 body ; `JUMP L_end` ; … ; `L_otherwise:` otherwise body ; `L_end:`. The gate canonicalises each MIR `u128` key to zero-extended u64 (`canonical_switch_key_for`, high parts reject `switch_key_bits`); raw 64-bit equality matches MIR first-arm-wins semantics. Empty arms never match. |
+| `Cond(test, then, else)` | `push_operand(test)` ; `JUMP_IF_ZERO L_else` ; then ; emit `JUMP L_end` only if the then arm can fall through ; `L_else:` else ; `L_end:` only if some path can fall through to it. `JUMP_IF_ZERO` pops the test (bool 0=false). Diverging arms (ending in `RETURN`/`ABORT`/`UNREACHABLE`/`EXIT` leaving the arm) emit no trailing jump. |
+| `Switch(test, arms, otherwise)` | `push_operand(test)` ; `SWITCH` with flattened fixed 12-byte `(key, target)` entries (stable sort by key, dedup keeping first arm's target; `otherwise_target = L_otherwise`; encoded length `10 + 12*n_entries`, O(1) predecode) ; arm bodies in order, each followed by `JUMP L_end` only when that arm can fall through ; otherwise body ; `L_end:` only when some path can fall through to it. All-diverging arms/otherwise omit `L_end`. The gate canonicalises each MIR `u128` key to zero-extended u64 (`canonical_switch_key_for`, high parts reject `switch_key_bits`); raw 64-bit equality matches MIR first-arm-wins semantics. Empty arms never match. |
 | `Block(body)` | body inline; the block-end label is the offset just after the body. |
-| `Loop(body)` | `L_loop:` (header = first body instruction with any operand instructions present; empty body target is the trailing `JUMP` itself, no `LABEL` needed); body ; `JUMP L_loop`. Fallthrough repeats (`frame.rt finish_body` pops a `Loop` scope and re-enters it). No `LABEL` emission. |
+| `Loop(body)` | Header = offset of the first body instruction (or for an empty body the trailing `JUMP` itself); body ; `JUMP header`. No `LABEL` is emitted. An empty loop emits one 6-byte `JUMP` targeting its own offset (charged once as `JUMP` per iteration). Fallthrough repeats (`frame.rt finish_body` pops a `Loop` scope and re-enters it). |
 | `Exit(d)` | Resolve the d-th enclosing `Block`/`Loop` scope (0 = innermost; `Cond` branches, `WithStorage` and `WithWitness` scopes do not count — `frame.rt ScopeKind`/`exit_target`; in our lexical walk, only `Block`/`Loop` increment the depth). Target: `Block` → its end label (offset after its body); `Loop` → its header label. Emit `FREE_STORAGE` for every `WithStorage` body between the `Exit` and the target (innermost first), then `EXIT target` (identical runtime to `JUMP`). `Exit` depth must be `<` enclosing block/loop count (gate). |
-| `Return(operand)` | `push_operand(operand)` ; `RETURN`. Aggregate result → pointer slot; the caller copies. |
+| `Return(operand)` | `push_operand(operand)` ; emit `FREE_STORAGE` for every active enclosing `WithStorage` (innermost first) ; `RETURN`. Aggregate result → pointer slot; the caller copies. |
 | `Label(id)` | No instruction emitted; `Label(id)` only records a label point resolved to a raw byte offset. Never emit the 7-cycle `LABEL` no-op, so optional markers cannot perturb `MIRCharge`. |
 | `Abort(kind)` | `ABORT kind.as_byte()` (`0 UserAbort → 204`, `1 StackOverflow → 200`, `2 HeapOverflow → 201`, `3 TypeOverflow → 202`, `4 TableOverflow → 203`; `vm_spec::opcodes::AbortKind::trap_code`). |
 | `Unreachable` | `UNREACHABLE` → trap 205. |
 | `Vector`, `Bulk`, `ReadConstant`, `WithWitness` | rejected by the gate. |
+
+Control-flow invariants (bytecode-v1 §3.7/§5, validator rules): every emitted
+branch/switch/exit target must lie in `[0, code_len)` and point at the start of
+an emitted instruction. A body/arm that diverges (its last emitted instruction
+is `RETURN`, `ABORT`, `UNREACHABLE`, or an `EXIT` leaving that body) emits no
+trailing `JUMP` to a fallthrough label; if every arm diverges, no `L_end` is
+emitted and no label resolves to `code_len`. A top-level body that can fall
+through must end in a real terminator: for a `Unit` result emit the canonical
+`PUSH_CONST 0; RETURN` (Rattle `frame.rt finish_body` Unit fallthrough), and
+non-Unit fallthrough is rejected/never emitted. All-diverging and mixed
+`Cond`/`Switch` arms are covered by lowering tests.
 
 ### 7.2 Rvalues
 
@@ -530,12 +590,12 @@ stack; `Assign` then `SET_LOCAL`s it.
 | `VariantOf(operand)` | Operand is `Copy(local)`; `T = local_ty`. For Enum: `push_operand(operand)` ; `VARIANT_OF T_index`. For an untagged single-variant Record: emit the constant variant index 0 (u32 slot), not `VARIANT_OF`, which requires Enum. |
 | `Load(place)` | `LOAD place_enc`. |
 | `AddressOf(place)` | `ADDRESS_OF place_enc`. |
-| `VariantAt(place)` | `VARIANT_AT place_enc` (place's final type must be `Enum`). |
+| `VariantAt(place)` | For an `Enum`: `VARIANT_AT place_enc`. For an untagged single-variant `Record`: evaluate the place exactly as `ADDRESS_OF place_enc` (preserves `frame.rt` bounds/overflow/projection checks), `POP` the address, then `PUSH_CONST 0` as the canonical u32 variant index — never emit `VARIANT_AT` on a Record. |
 | `SizeOf(ty)` | `SIZE_OF ty_index` (0→1). |
 | `AlignOf(ty)` | `ALIGN_OF ty_index`. |
 | `ConstValue(term)` | Resolve `Generics::constant_of(term)` → `n: u64` (gate ensures it resolves). In v1 `ConstValue` is accepted only as the whole RHS of `Assign(local, ConstValue(t))`: the destination local's declared type gives the `TYPES` index and canonicalisation rule (a narrow signed const carrying sign-extension bits is narrowed to its width); intern `(ty_index, canonical n)` in `CONSTS` and emit `PUSH_CONST k`. Non-canonical/impossible values reject `InvalidConstant`. Any other use is rejected. |
 | `StaticPointer(id)` | `PUSH_STATIC static_index` (id → `STATICS` entry index). |
-| `Intrinsic(SystemCall(name), operands)` | Gate admits only the §6.9 host-ABI allowlist and checks operand arity. `report(text_ptr, size)` pushes `PUSH_CONST 0` (`topics_ptr = 0`), `PUSH_CONST 0` (`topics_len = 0`, valid zero topics per syscalls-v1 §4.6), `text_ptr`, `size`, then `SYSCALL 6` — no synthetic `topic_count` static is needed. Each host-ABI name lowers directly: `rattle_gas_left()` → `SYSCALL 1`; `rattle_read_context(field_mask, out_ptr, out_len)` → `SYSCALL 2`; `rattle_storage_read(key_ptr, key_len, out_ptr, out_len)` → `SYSCALL 3`; `rattle_storage_write(key_ptr, key_len, val_ptr, val_len)` → `SYSCALL 4`; `rattle_storage_scan_range(prefix_ptr, prefix_len, out_ptr, out_len)` → `SYSCALL 5` (v1 NEAR returns 603); `rattle_emit_log(topics_ptr, topics_len, data_ptr, data_len)` → `SYSCALL 6`; `rattle_storage_remove(key_ptr, key_len)` → `SYSCALL 7`. Push operands in order, emit `SYSCALL id`, one result slot on status 0. Emission remains unimplemented. |
+| `Intrinsic(SystemCall(name), operands)` | Gate admits only the §6.9 host-ABI allowlist and checks operand arity. `report(text_ptr, size)` returns `Unit`; it pushes `PUSH_CONST 0` (`topics_ptr = 0`), `PUSH_CONST 0` (`topics_len = 0`, valid zero topics per syscalls-v1 §4.6), `text_ptr`, `size`, then `SYSCALL 6` — no synthetic `topic_count` static is needed. `SYSCALL 6` leaves its single status-0 result slot; the enclosing `Assign` emits the one `SET_LOCAL` (the intrinsic emits no duplicate `SET_LOCAL`). Each host-ABI name lowers directly: `rattle_gas_left()` → `SYSCALL 1`; `rattle_read_context(field_mask, out_ptr, out_len)` → `SYSCALL 2`; `rattle_storage_read(key_ptr, key_len, out_ptr, out_len)` → `SYSCALL 3`; `rattle_storage_write(key_ptr, key_len, val_ptr, val_len)` → `SYSCALL 4`; `rattle_storage_scan_range(prefix_ptr, prefix_len, out_ptr, out_len)` → `SYSCALL 5` (v1 NEAR returns 603); `rattle_emit_log(topics_ptr, topics_len, data_ptr, data_len)` → `SYSCALL 6`; `rattle_storage_remove(key_ptr, key_len)` → `SYSCALL 7`. Push operands in order, emit `SYSCALL id`, one result slot on status 0. Emission remains unimplemented. |
 | all rejected rvalues | rejected by the gate before emission. |
 
 ### 7.3 `PlaceEnc` from `Place` (`bytecode-v1.md` §2, §6.1)

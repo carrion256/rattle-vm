@@ -30,8 +30,9 @@ It does **not** do:
 - **Proof checking** (Rattle/AnTT is trusted; proofs are about MIR, not bytecode).
 - **Deploy validation** — `vm-validate` checks the full container, subset
   allowlist, reachable branch targets, stack depths and layouts off-chain.
-  Typed-stack consistency, WithStorage balance and unreachable target checking
-  remain pending; acceptance is not yet the full `ValidBytecode` predicate.
+  WithStorage balance and unreachable target checking are enforced; typed-stack
+  consistency remains pending; acceptance is not yet the full `ValidBytecode`
+  predicate.
   `vm-exec-core::Program::parse` performs only the structural parsing needed to
   execute (see §Load), and `decode_at` rejects unassigned opcodes /
   malformed inline operands at run time as defense in depth.
@@ -225,7 +226,7 @@ call reclamation tests are required before claiming the protocol complete.
 
 `FREE_STORAGE` (0x0305, todo): pop the most recent mark and restore `heap_top`
 to it (LIFO; the lowerer must preserve balance — bytecode-v1 §8.4;
-validator balance checking is still pending). On `RETURN`/trap the frame `heap_mark` restores the
+validator balance checking is enforced). On `RETURN`/trap the frame `heap_mark` restores the
 arena to its state at frame entry, releasing all remaining blocks of the frame.
 
 The arena is the `Heap` region `[heap_base, heap_limit)`; `VmState::heap_mark`

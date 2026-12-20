@@ -267,8 +267,10 @@ Notes and invariants:
   concretely; the VM never re-derives Rattle's layout algorithm. The `TYPES`
   table is authoritative at runtime for `LOAD`/`STORE`/`CONSTRUCT`/`EXTRACT`/
   `VARIANT_OF`/`VARIANT_AT`/`SIZE_OF`/`ALIGN_OF` and aggregate local copies.
-- Field offsets are within `[0, size)`, aligned to the field type's align,
-  non-overlapping; `size` is a multiple of `align` (except `Unit`); aggregate
+- Field offsets satisfy `offset + field.size <= size` (zero-sized fields may
+  sit at `offset == size`), are aligned to the field type's align (packed/
+  unaligned layouts are not representable in v1), and are non-overlapping;
+  `size` is a multiple of `align` (except `Unit`); aggregate
   alignment is ≤ 8 so the frame temp block (8-aligned) satisfies every
   aggregate's alignment. Variants' fields live at offsets from the enum start;
   `tag_offset + tag_size <= size`; variant discriminants are unique and fit
@@ -327,8 +329,7 @@ A flat concatenation of instruction streams in function-index order; the
 relocations and no per-function headers inside `CODE`. Validation decodes every
 slice completely: opcodes assigned, operands in bounds, operand tags valid,
 indices/type indices valid, final instruction a terminator, no trailing bytes.
-Current target-boundary checks cover reachable instructions only; checking
-unreachable branch targets remains pending (`vm-validate/src/code.rs`).
+Target-boundary checks cover every decoded instruction (reachable or not).
 
 ### 3.8 `SUBSET` section (tag 6)
 
@@ -474,8 +475,9 @@ stack is separate from the dynamic `Heap` bump arena:
 a lexically scoped `WithStorage` in a bounded loop must not leak dynamic heap.
 Allocation past the arena limit traps `HeapOverflow` (201). `FREE_STORAGE` pops
 the most recent entry and restores the exact previous cursor (including any
-alignment padding). Validation **must** check LIFO balance, but this check is
-unimplemented (including merges/underflow). The planned lowerer emits matching
+alignment padding). Validation checks LIFO balance on all reachable paths
+(`FREE_STORAGE` underflow or mismatched joins `BadCode` 116; observed depth
+above `max_storage_depth` `BadFunctionTable` 110). The lowerer emits matching
 frees on every path leaving `WithStorage` (§8.4). On function return/trap, the
 frame's shadow-stack depth and dynamic `heap_mark` are restored to their values
 at call entry.
@@ -914,15 +916,15 @@ Kept statements (`rattle: compiler/mir/src/body.rt`):
 |---|---|
 | `Assign(L, rvalue)` | `<rvalue instruction(s) producing 1 slot>` ; `SET_LOCAL L` |
 | `Store(Place, Operand)` | push Operand (`GET_LOCAL`/`PUSH_CONST`) ; `STORE place_enc` |
-| `Cond(test, then, else)` | push test ; `JUMP_IF_ZERO L_else` ; then ; `JUMP L_end` ; else ; `L_end` (raw offsets, no `LABEL` emission) |
-| `Switch(test, arms, otherwise)` | push test ; `SWITCH` with arm targets and `otherwise_target` ; arm bodies each followed by `JUMP L_end` ; otherwise body ; `L_end` (see §8.2) |
+| `Cond(test, then, else)` | push test ; `JUMP_IF_ZERO L_else` ; then ; `JUMP L_end` only if then can fall through ; `L_else:` else ; `L_end:` only if some path can fall through (raw offsets, no `LABEL` emission; diverging arms omit the jump) |
+| `Switch(test, arms, otherwise)` | push test ; `SWITCH` with arm targets and `otherwise_target` ; each arm body followed by `JUMP L_end` only if it can fall through ; otherwise body ; `L_end:` only if some path can fall through (all-diverging arms/otherwise omit `L_end`; see §8.2) |
 | `Block(body)` | body inline; `Exit` targeting it jumps to offset just after body |
-| `Loop(body)` | `L_loop:` body ; `JUMP L_loop` (normal fallthrough repeats, per `frame.rt` `finish_body`) |
+| `Loop(body)` | header = first body instruction (empty body: the trailing `JUMP` itself) ; body ; `JUMP header`; no `LABEL` emitted (normal fallthrough repeats, per `frame.rt` `finish_body`; empty loop is one 6-byte `JUMP` targeting its own offset) |
 | `Exit(depth)` | resolve target scope among enclosing `Block`/`Loop` (innermost = 0, skipping `WithStorage` scopes per `frame.rt` `exit_target`); emit `FREE_STORAGE` for each `WithStorage` body left; then `EXIT target` where target is end-of-block or loop header |
-| `Return(Operand)` | push Operand ; `RETURN` |
+| `Return(Operand)` | push Operand ; `FREE_STORAGE` for every active enclosing `WithStorage` (innermost first) ; `RETURN` |
 | `Label(id)` | no instruction emitted: `Label(id)` only records a label point; branch targets resolve to raw byte offsets to avoid 7-cycle `LABEL` no-ops |
 | `Abort(kind)` | `ABORT kind_u8` |
-| `WithStorage(Local, Ty, body)` | `ALLOC_STORAGE ty_idx, local` ; body ; `FREE_STORAGE` (plus frees before any `Exit` leaving the body; §8.4) |
+| `WithStorage(Local, Ty, body)` | `ALLOC_STORAGE ty_idx, local` ; body ; `FREE_STORAGE` (plus frees before any `Exit`/`Return` leaving the body; §8.4) |
 | `Call(Local dst, Function(fn, args), operands)` | push each argument operand in order ; `CALL fn_index` ; `SET_LOCAL dst` |
 | `Unreachable` | `UNREACHABLE` |
 
@@ -943,7 +945,8 @@ Kept rvalues (`rattle: compiler/mir/src/rvalue.rt`):
 | `RoundingCast` / `ChooseBits` | rejected (float-only) |
 | `Construct(ty, variant, fields)` | push each field operand in order (aggregate operand → `GET_LOCAL` pushes its address) ; `CONSTRUCT ty_index, variant` |
 | `Extract(operand, variant, field)` | push `operand` ; `EXTRACT operand_ty_index, variant, field` (lowerer supplies aggregate type statically) |
-| `VariantOf(operand)` | push `operand` ; `VARIANT_OF operand_ty_index` |
+| `VariantOf(operand)` | push `operand` ; `VARIANT_OF operand_ty_index` (single-variant Record: push constant 0) |
+| `VariantAt(place)` | Enum: `VARIANT_AT place_enc`; single-variant Record: `ADDRESS_OF place_enc` ; `POP` ; `PUSH_CONST 0` (preserves place bounds checks) |
 | `Load(place)` | `LOAD place_enc` |
 | `AddressOf(place)` | `ADDRESS_OF place_enc` |
 

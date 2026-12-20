@@ -65,7 +65,7 @@ these checks in this order, returning the first `1xx` code that fails:
 | 3 | Section directory canonically packed (`parse_directory`): `count <= 8`, tags strictly increasing and known, offsets 4-aligned and equal to `align_up_4(end of previous)`, zero padding, sections in bounds, no trailing bytes. A duplicate known tag is pre-scanned (tags 1..=8) and reported as `DuplicateSection` before order checks collapse it into `BadSectionDirectory` | `DuplicateSection` 106 / `BadSectionDirectory` 104 / `MalformedContainer` 100 |
 | 4 | Mandatory sections `FUNCTIONS(1) TYPES(2) CONSTS(3) STATICS(4) CODE(5) SUBSET(6) EXPORTS(7)` present; `MANIFEST(8)` optional and last | `MissingSection` 105 |
 | 5 | `SUBSET` is exactly 16 bytes with `flags == 0`, `pointer_bits == 32`, `page_size == 65536`, `reserved == 0` (`SubsetInfoV1::parse_valid`; all subset flags — threads, atomics, floats, vectors, int128, bulk, mapping, system-call intrinsics, coroutines — are zero) | `SubsetViolation` 108 / `MalformedContainer` 100 |
-| 6 | `TYPES` (`crates/vm-validate/src/types.rs`): kind byte known, flags valid (`Int` bit0 signed only; others zero), sizes/alignments per kind (`Unit` 0/1, `Bool` 1/1, `Ref` 4/4, `Int` size ∈ {1,2,4,8} and align == size), records: field offsets in `[0,size)`, non-overlapping (packed/unaligned records are representable), no self-reference and children earlier in the table; enums: `tag_size ∈ {0,1,2,4,8}`, `tag_offset + tag_size <= size`, tagless enums require `tag_offset == 0`, at most one variant and discriminant 0, unique `u64` discriminants fitting `tag_size`, variant fields in bounds/non-overlapping/clear of the tag; arrays: `size == count * elem_stride` (u64, no overflow), stride `>=` element size and multiple of element align; `size % align == 0` for aggregates; `type_count <= limits.max_types`; no trailing bytes | `BadLayout` 109 |
+| 6 | `TYPES` (`crates/vm-validate/src/types.rs`): kind byte known, flags valid (`Int` bit0 signed only; others zero), sizes/alignments per kind (`Unit` 0/1, `Bool` 1/1, `Ref` 4/4, `Int` size ∈ {1,2,4,8} and align == size), records: field `offset + field_size <= size` (trailing zero-sized field at `offset == size` valid), aligned to field align and non-overlapping (packed/unaligned records are rejected), no self-reference and children earlier in the table; enums: `tag_size ∈ {0,1,2,4,8}`, `tag_offset + tag_size <= size`, tagless enums require `tag_offset == 0`, at most one variant and discriminant 0, unique `u64` discriminants fitting `tag_size`, variant fields in bounds/non-overlapping/clear of the tag; arrays: `size == count * elem_stride` (u64, no overflow), stride `>=` element size and multiple of element align; `size % align == 0` for aggregates; `type_count <= limits.max_types`; no trailing bytes | `BadLayout` 109 |
 | 7 | `CONSTS` (`tables.rs`): `const_count <= limits.max_constants`, type index valid and scalar (`Unit`/`Bool`/`Int`/`Ref`), value canonical (`Unit` 0, `Bool` 0/1, `Int` N bits `< 2^N`, `Ref <= u32::MAX`), no trailing bytes | `BadConstPool` 111 |
 | 8 | `STATICS` (`tables.rs`): `static_count <= limits.max_statics`, align ∈ {1,2,4,8}, offset aligned to `align` and equal to `align_up(prev_end, align)` (canonical packing), `offset + size` no overflow and total area `<= limits.max_memory_bytes` (coarse ReadOnly budget; exact region placement is `vm-memory`'s), no trailing bytes | `BadStaticTable` 115 |
 | 8a | Full layout capacity (`lib.rs`): `layout_fits_for(max(static.offset + static.size))`, static extent 0 when empty; checked reserved 64 KiB null wasm page + wasm-page-aligned ReadOnly + heap cap + storage-stack cap + stack cap ≤ `min(max_memory_bytes, 0x8000_0000)`; zero page size or overflow rejects, before layout-based allocation. The container is not mapped into guest memory, so its length is not part of the guest layout | `MalformedContainer` 100 |
@@ -81,9 +81,12 @@ Notes:
   (`BadFunctionTable` 110), SWITCH arms or keys per arm >1024, and PlaceEnc
   projections >16 (`BadCode` 116).
 
-- **Pending checks:** typed-stack consistency (including returns/locals/calls/joins),
-  WithStorage LIFO/balance and unreachable branch targets are not enforced.
-  Current acceptance is narrower than the intended `ValidBytecode` predicate.
+- **Pending checks:** typed-stack consistency (including returns/locals/calls/
+  joins) is not enforced. WithStorage LIFO/balance (no `FREE_STORAGE`
+  underflow, agreeing joins, observed depth `<= max_storage_depth`) and branch
+  targets for all decoded instructions (reachable or not) are enforced by
+  `vm-validate/src/code.rs`. Current acceptance is narrower than the intended
+  `ValidBytecode` predicate.
 - **Canonicality vs coverage.** The validator enforces `max_stack` and
   `temp_bytes` *cover* what the reachable code needs (`observed <= declared`).
   The bytecode doc describes them as the *least* sufficient value; the

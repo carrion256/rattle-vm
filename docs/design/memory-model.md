@@ -289,7 +289,9 @@ allocation path in v1**; see §4.2.
   alignment padding). Lowering `WithStorage` onto the monotonic heap bump
   pointer would leak on every loop iteration and turn a bounded `#[total]` loop
   into `HeapOverflow`; the separate shadow stack keeps loop memory bounded.
-  Validator/LIFO balance checking on all paths is required but unimplemented.
+  Validator LIFO balance checking on all paths is enforced by
+  `vm-validate/src/code.rs` (underflow or join mismatch `BadCode` 116,
+  observed depth > `max_storage_depth` `BadFunctionTable` 110).
 - `ALLOC_STORAGE ty, local`: size = `TYPES[ty].size`, alignment =
   `TYPES[ty].align`; pushes on the `ShadowStackArena` (depth cap
   `max_storage_depth`, overflow `StackOverflow` 200); stores the block address

@@ -115,7 +115,7 @@ Consequences of `pointer_size = bits32` (`rattle: Target.antt` module `_`):
 | 9 | `Cond(Operand, Body, Body)` | KEEP | push test; `JUMP_IF_ZERO L_else`; then; `JUMP L_end`; else. |
 | 10 | `Switch(Operand, List<Arm>, Body)` | KEEP | `SWITCH` with canonical `u64` keys narrowed to the scrutinee type's width; signed keys accept zero- or sign-extended Rattle encodings, invalid high parts rejected (`switch_key_bits`). |
 | 11 | `Block(Body)` | KEEP | body inline; `Exit` targets offset just after it. |
-| 12 | `Loop(Body)` | KEEP | `L_loop: body; JUMP L_loop` (fallthrough repeats, `frame.rt finish_body`). |
+| 12 | `Loop(Body)` | KEEP | header = first body instruction (or the trailing `JUMP` for an empty body); body ; `JUMP header`; no `LABEL` emitted (fallthrough repeats, `frame.rt finish_body`). |
 | 13 | `Exit(u32)` | KEEP | resolve depth-th enclosing `Block`/`Loop`; free crossed `WithStorage`s; `EXIT target`. `depth` must be < enclosing block/loop scope count (`frame.rt exit_target`). |
 | 14 | `Return(Operand)` | KEEP | push operand; `RETURN`. |
 | 15 | `Label(u32)` | KEEP | label point only; lowerer resolves to raw offsets and emits no `LABEL` instruction. |
@@ -156,7 +156,7 @@ canonical scrutinee slot.
 | 13 | `VariantOf(Operand)` | KEEP | operand must be `Copy(local)`; `VARIANT_OF ty` with `ty` inferred. |
 | 14 | `Load(Place)` | KEEP | `LOAD place_enc`. |
 | 15 | `AddressOf(Place)` | KEEP | `ADDRESS_OF place_enc` (no access check). |
-| 16 | `VariantAt(Place)` | KEEP | `VARIANT_AT place_enc`; final place type must be `Enum`. |
+| 16 | `VariantAt(Place)` | KEEP | For `Enum`: `VARIANT_AT place_enc`. For an untagged single-variant `Record`: `ADDRESS_OF place_enc`, `POP`, `PUSH_CONST 0` (preserves place bounds/overflow checks; never `VARIANT_AT` on a Record). |
 | 17 | `SizeOf(Ty)` | KEEP | `SIZE_OF ty`. |
 | 18 | `AlignOf(Ty)` | KEEP | `ALIGN_OF ty`. |
 | 19 | `SizeFrom(GenericArg)` | REJECT | `GenericNotEliminated` — generic term query; specializer must fold it. |
@@ -500,13 +500,20 @@ Kept: **5**; rejected: **6**.
 
 The lowerer therefore rejects (`RejectionReason::LayoutNotRepresentable`, see
 `lowering.md` §5.5) any enum whose chosen plan is `with_tag_in_niche`
-(`untagged != none`), whose `tag_size ∉ {0,1,2,4,8}`, or whose
-`align ∉ {1,2,4,8}`. A multi-variant type where `present(cases)` leaves at most
-one variant is rejected unless it has exactly one declared variant (then it is
-a `Record`). Sizes and alignments are still taken from Rattle's layout, so
-`SizeOf`/`AlignOf` remain faithful. The `TYPES` encoder/validator implement
-`tag_size = 0/8` and `u64` discriminants; the Rattle plan resolver is stage S4
-of `lowering.md` and still `todo!`.
+(`untagged != none`), any variant with `tags[i] == None`, any packed
+representation (field offsets not aligned to the field type's alignment), any
+enum whose `tag_size ∉ {0,1,2,4,8}`, or whose `align ∉ {1,2,4,8}`. Signed
+enum discriminants are masked modulo `2^(8*tag_size)` to an unsigned `u64`
+(`-1i8` → `0xFF`); discriminants that do not fit the tag width reject
+`LayoutNotRepresentable`. A multi-variant type where `present(cases)` leaves
+at most one variant is rejected unless it has exactly one declared variant
+(then it is a `Record`). Sizes and alignments are still taken from Rattle's
+layout, so `SizeOf`/`AlignOf` remain faithful; all layout/static arithmetic is
+checked `u32`/`u64` bounded by `limits.max_heap_bytes`/
+`limits.max_bytecode_bytes` (overflow rejects `LimitExceeded`, never wraps).
+The `TYPES` encoder/validator implement `tag_size = 0/8` and `u64`
+discriminants; the Rattle plan resolver is stage S4 of `lowering.md` and still
+`todo!`.
 
 ---
 
@@ -695,9 +702,9 @@ do not establish every lowerer promise:
   max_locals_per_function`, canonical local packing, `max_stack` bounds
   reachable control-flow depth propagation, `temp_bytes` covers aggregate producers, each code slice
   ends in a terminator.
-- Reachable branch/switch/exit targets are instruction boundaries inside the slice.
-  Unreachable target checking, typed-stack consistency and WithStorage
-  LIFO/balance validation remain unimplemented.
+- Every decoded branch/switch/exit target (reachable or not) is an instruction
+  boundary inside the slice, and WithStorage LIFO/balance validation is
+  enforced; typed-stack consistency remains unimplemented.
 - If a `MANIFEST` is embedded: structure/fields validate; `entry_points`
   are strictly increasing, unique and < `function_count`. `validate()` does
   not check hash equality: deploy tooling must compute

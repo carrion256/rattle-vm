@@ -35,6 +35,8 @@ struct Instr {
     pops: u32,
     pushes: u32,
     min_depth: u32,
+    /// `ALLOC_STORAGE` +1, `FREE_STORAGE` -1, everything else 0.
+    storage_delta: i8,
     flow: Flow,
 }
 
@@ -246,6 +248,7 @@ pub(crate) fn validate_function(
         let mut pops: u32 = 0;
         let mut pushes: u32 = 0;
         let mut min_depth: u32 = 0;
+        let mut storage_delta: i8 = 0;
         let mut flow = Flow::Fallthrough;
 
         match op {
@@ -364,6 +367,7 @@ pub(crate) fn validate_function(
                 pushes = 1;
             }
             Opcode::AllocStorage => {
+                storage_delta = 1;
                 let ty = rd.read_u32(ErrorCode::BadCode)?;
                 let local_index = rd.read_u32(ErrorCode::BadCode)?;
                 let _ty_meta = types.get(ty as usize).ok_or(ErrorCode::BadOpcode)?;
@@ -379,7 +383,9 @@ pub(crate) fn validate_function(
                     return Err(ErrorCode::BadOpcode);
                 }
             }
-            Opcode::FreeStorage => {}
+            Opcode::FreeStorage => {
+                storage_delta = -1;
+            }
             Opcode::UnaryNeg
             | Opcode::UnaryNot
             | Opcode::UnaryAbs
@@ -551,6 +557,7 @@ pub(crate) fn validate_function(
             pops,
             pushes,
             min_depth,
+            storage_delta,
             flow,
         });
     }
@@ -577,16 +584,18 @@ pub(crate) fn validate_function(
         }
     }
 
-    // Operand-stack dataflow: validate branch targets are instruction
-    // boundaries and propagate depths through the reachable graph.
+    // Operand-stack and storage-mark dataflow: validate branch targets are
+    // instruction boundaries, propagate stack depths, and prove the
+    // ALLOC_STORAGE/FREE_STORAGE LIFO balance (no underflow, agreeing joins,
+    // observed depth <= emitted max_storage_depth) through the reachable graph.
     let count = instrs.len();
-    let mut depths: Vec<Option<u32>> = alloc::vec![None; count];
-    let mut work: Vec<(usize, u32)> = Vec::new();
-    depths[0] = Some(0);
-    work.push((0, 0));
+    let mut depths: Vec<Option<(u32, u32)>> = alloc::vec![None; count];
+    let mut work: Vec<(usize, u32, u32)> = Vec::new();
+    depths[0] = Some((0, 0));
+    work.push((0, 0, 0));
     let mut max_depth: u32 = 0;
 
-    while let Some((index, depth)) = work.pop() {
+    while let Some((index, depth, storage_depth)) = work.pop() {
         let instr = &instrs[index];
         if depth < instr.min_depth || depth < instr.pops {
             return Err(ErrorCode::BadCode);
@@ -598,30 +607,44 @@ pub(crate) fn validate_function(
         if after > max_depth {
             max_depth = after;
         }
+        let after_storage = if instr.storage_delta > 0 {
+            let next = storage_depth.checked_add(1).ok_or(ErrorCode::BadCode)?;
+            if next > func.max_storage_depth {
+                return Err(ErrorCode::BadFunctionTable);
+            }
+            next
+        } else if instr.storage_delta < 0 {
+            if storage_depth == 0 {
+                return Err(ErrorCode::BadCode);
+            }
+            storage_depth - 1
+        } else {
+            storage_depth
+        };
         match &instr.flow {
             Flow::Terminate => {}
             Flow::Fallthrough => {
                 if index + 1 >= count {
                     return Err(ErrorCode::BadCode);
                 }
-                visit(index + 1, after, &mut depths, &mut work)?;
+                visit(index + 1, after, after_storage, &mut depths, &mut work)?;
             }
             Flow::Jump(target) => {
                 let target_index = find_boundary(&instrs, *target)?;
-                visit(target_index, after, &mut depths, &mut work)?;
+                visit(target_index, after, after_storage, &mut depths, &mut work)?;
             }
             Flow::CondJump(target) => {
                 let target_index = find_boundary(&instrs, *target)?;
-                visit(target_index, after, &mut depths, &mut work)?;
+                visit(target_index, after, after_storage, &mut depths, &mut work)?;
                 if index + 1 >= count {
                     return Err(ErrorCode::BadCode);
                 }
-                visit(index + 1, after, &mut depths, &mut work)?;
+                visit(index + 1, after, after_storage, &mut depths, &mut work)?;
             }
             Flow::Switch(targets) => {
                 for target in targets.iter() {
                     let target_index = find_boundary(&instrs, *target)?;
-                    visit(target_index, after, &mut depths, &mut work)?;
+                    visit(target_index, after, after_storage, &mut depths, &mut work)?;
                 }
             }
         }
@@ -650,17 +673,23 @@ fn find_boundary(instrs: &[Instr], target: u32) -> Result<usize, ErrorCode> {
 fn visit(
     target_index: usize,
     depth_value: u32,
-    depths: &mut [Option<u32>],
-    work: &mut Vec<(usize, u32)>,
+    storage_depth: u32,
+    depths: &mut [Option<(u32, u32)>],
+    work: &mut Vec<(usize, u32, u32)>,
 ) -> Result<(), ErrorCode> {
     match depths[target_index] {
         None => {
-            depths[target_index] = Some(depth_value);
-            work.push((target_index, depth_value));
+            depths[target_index] = Some((depth_value, storage_depth));
+            work.push((target_index, depth_value, storage_depth));
             Ok(())
         }
-        Some(existing) if existing == depth_value => Ok(()),
-        // A join reached with two different stack depths is a lowering bug.
+        Some((existing_depth, existing_storage))
+            if existing_depth == depth_value && existing_storage == storage_depth =>
+        {
+            Ok(())
+        }
+        // A join reached with different stack depths or storage-mark depths
+        // is a lowering bug / unbalanced WithStorage.
         Some(_) => Err(ErrorCode::BadCode),
     }
 }

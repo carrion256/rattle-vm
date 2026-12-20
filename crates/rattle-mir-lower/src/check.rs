@@ -14,8 +14,8 @@ use crate::gate::{
 };
 use crate::mir::{
     canonical_switch_key, canonical_switch_key_for, Body, Constant, DeclarationKind, Entry,
-    Function, FunctionRef, GenericArg, Generics, IntTy, Intrinsic, MirProgram, Mode, Operand,
-    Place, Projection, Rvalue, Statement, Term, Ty,
+    Function, FunctionRef, GenericArg, Generics, IntTy, Intrinsic, ItemId, MirProgram, Mode,
+    Operand, Place, Projection, Rvalue, Statement, Term, Ty,
 };
 use vm_spec::limits::MAX_BYTECODE_BYTES_V1;
 
@@ -999,6 +999,15 @@ fn gate_body_in(
 
 pub fn gate_function(function: &Function) -> Result<(), LowerError> {
     let context = format!("fn {}", function.name);
+    if function.generics.parameter_count != 0 {
+        return Err(reject(
+            RejectionReason::GenericNotEliminated,
+            format!(
+                "{context}: specialized function still has {} generic parameters",
+                function.generics.parameter_count
+            ),
+        ));
+    }
     if matches!(function.entry, Entry::Resume) {
         return Err(reject(
             RejectionReason::Coroutines,
@@ -1138,11 +1147,73 @@ pub fn gate_constant(constant: &Constant, context: &str) -> Result<(), LowerErro
     Ok(())
 }
 
+/// Collect callee function ids from a (possibly nested) body without recursion
+/// depth risk on hostile input.
+fn collect_callees(body: &[Statement], out: &mut Vec<ItemId>) {
+    let mut stack: Vec<&[Statement]> = vec![body];
+    while let Some(current) = stack.pop() {
+        for statement in current {
+            match statement {
+                Statement::Call(_, FunctionRef::Function(id, _), _) => out.push(*id),
+                Statement::WithStorage(_, _, nested)
+                | Statement::WithWitness(_, _, _, _, nested)
+                | Statement::Block(nested)
+                | Statement::Loop(nested) => stack.push(nested.as_slice()),
+                Statement::Cond(_, then_body, else_body) => {
+                    stack.push(then_body.as_slice());
+                    stack.push(else_body.as_slice());
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    for arm in arms {
+                        stack.push(arm.body.as_slice());
+                    }
+                    stack.push(otherwise.as_slice());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Function ids reachable from `program.roots` through `Call(Function)`
+/// (docs/design/lowering.md §3 item 2: requested roots only; no implicit
+/// `main`/public functions).
+fn reachable_function_ids(program: &MirProgram) -> Vec<ItemId> {
+    let mut reachable: Vec<ItemId> = Vec::new();
+    let mut work: Vec<ItemId> = program.roots.clone();
+    while let Some(id) = work.pop() {
+        if reachable.contains(&id) {
+            continue;
+        }
+        let Some(function) = program.functions.iter().find(|f| f.id == id) else {
+            continue;
+        };
+        reachable.push(id);
+        let mut callees: Vec<ItemId> = Vec::new();
+        collect_callees(&function.body, &mut callees);
+        for callee in callees {
+            if !reachable.contains(&callee) {
+                work.push(callee);
+            }
+        }
+    }
+    reachable
+}
+
 pub fn gate_program(program: &MirProgram) -> Result<(), LowerError> {
     for declaration in &program.declarations {
         let context = format!("declaration {}", declaration.name);
         match &declaration.kind {
             DeclarationKind::Type(definition) => {
+                if definition.generics.parameter_count != 0 {
+                    return Err(reject(
+                        RejectionReason::GenericNotEliminated,
+                        format!(
+                            "{context}: specialized type still has {} generic parameters",
+                            definition.generics.parameter_count
+                        ),
+                    ));
+                }
                 for term in &definition.generics.terms {
                     gate_term_in(term, &definition.generics, 0, &context)?;
                 }
@@ -1186,8 +1257,11 @@ pub fn gate_program(program: &MirProgram) -> Result<(), LowerError> {
             }
         }
     }
+    let reachable = reachable_function_ids(program);
     for function in &program.functions {
-        gate_function(function)?;
+        if reachable.contains(&function.id) {
+            gate_function(function)?;
+        }
     }
     Ok(())
 }
@@ -1289,6 +1363,61 @@ mod tests {
     fn add_example_passes_the_gate() {
         assert_eq!(gate_program(&add_program()), Ok(()));
         assert_eq!(validate_limits(&add_program()), Ok(()));
+    }
+
+    #[test]
+    fn gate_checks_only_reachable_functions() {
+        let exported = base_function();
+        let helper = Function {
+            id: 2,
+            name: String::from("helper"),
+            parameters: vec![Ty::Float(crate::mir::Format::Binary32)],
+            body: vec![Statement::Return(Operand::Copy(0))],
+            ..base_function()
+        };
+        let mut program = MirProgram {
+            functions: vec![exported, helper],
+            declarations: vec![],
+            roots: vec![1],
+        };
+        assert_eq!(gate_program(&program), Ok(()));
+        program.roots.push(2);
+        let err = gate_program(&program).expect_err("rooted float helper rejected");
+        if let LowerError::Gate(failure) = err {
+            assert_eq!(failure.reason, RejectionReason::Floats);
+        }
+    }
+
+    #[test]
+    fn gate_rejects_remaining_generic_parameters() {
+        let mut function = base_function();
+        function.generics.parameter_count = 1;
+        let err = gate_program(&program_with(function)).expect_err("generic fn rejected");
+        if let LowerError::Gate(failure) = err {
+            assert_eq!(failure.reason, RejectionReason::GenericNotEliminated);
+        }
+
+        let program = MirProgram {
+            functions: vec![base_function()],
+            declarations: vec![Declaration {
+                id: 9,
+                name: String::from("G"),
+                kind: DeclarationKind::Type(crate::mir::TypeDefinition {
+                    generics: Generics {
+                        parameter_count: 1,
+                        terms: Vec::new(),
+                    },
+                    variants: vec![],
+                    repr: crate::mir::Repr::default(),
+                    hides_niche: false,
+                }),
+            }],
+            roots: vec![1],
+        };
+        let err = gate_program(&program).expect_err("generic type rejected");
+        if let LowerError::Gate(failure) = err {
+            assert_eq!(failure.reason, RejectionReason::GenericNotEliminated);
+        }
     }
 
     #[test]
