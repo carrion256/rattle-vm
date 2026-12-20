@@ -93,6 +93,28 @@ cargo build --target wasm32-unknown-unknown -p vm-interp --release   # no_std wa
 This produces `libvm_interp.rlib`, not a `.wasm`/cdylib. The deployable NEAR
 wrapper contract crate is Phase 0 work, not yet implemented.
 
+### OpenRattle compiler (Nix)
+
+The pinned OpenRattle compiler (`163b03906d4975a2dda42ca4547afa9171dc39f6`) is
+packaged in `nix/openrattle.nix` as the `openrattle` flake package and is
+included in the devenv shell as `rattle`, with `RATTLE_BIN` set for the
+differential conformance harness.
+
+```sh
+nix build .#openrattle             # result/bin/rattle
+nix profile install .#openrattle   # optional: install rattle on PATH
+nix develop --no-pure-eval .#default -c bash -lc 'command -v rattle; rattle --help | head -1; echo "$RATTLE_BIN"'
+```
+
+The build is reproducible: OpenRattle source, the `nightly-2026-08-15` Rust
+toolchain, nixpkgs/rust-overlay and vendored crates are all pinned. Because the
+compiler is self-hosting, the first build runs the full five-stage bootstrap
+(about 4-6 hours and 32 GiB RAM on x86-64 Linux) and is cached in the Nix store
+afterwards; the stage-5 binary is installed unmodified. `MIR_ENCODING_V1` stays
+1 and existing fixture provenance stays at the `3237c149` baseline until
+binary compatibility with OpenRattle is demonstrated (`docs/open-questions.md`
+Q6).
+
 ## Multi-agent development (Jujutsu)
 
 Parallel agent work uses Jujutsu (jj >= 0.46): the primary workspace stays
