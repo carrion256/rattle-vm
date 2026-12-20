@@ -54,6 +54,17 @@ use vm_types::{Gas, GuestAddr, Word};
 /// for interpreter Vecs, .rvm buffers and the wasm shadow stack).
 pub const DEFAULT_MEMORY_SIZE_BYTES_V1: GuestAddr = NEAR_INITIAL_MEMORY_BYTES_V1 as GuestAddr;
 
+/// Terminal failure of [`Interpreter::run`]: a VM trap/fault or the host step
+/// bound. The step bound is a harness safety stop, not a guest-visible
+/// `ErrorCode` (`docs/design/interpreter.md` §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunError {
+    /// VM trap/fault from [`vm_exec_core::step`].
+    Trap(VmError),
+    /// The host-supplied `max_steps` bound was exhausted before a halt.
+    StepLimit,
+}
+
 /// Reference interpreter state: VM state + guest memory + gas meter + schedule.
 pub struct Interpreter {
     /// VM execution state (current frame, call-frame stack, program metadata).
@@ -427,22 +438,22 @@ impl Interpreter {
     /// Run until the entry function returns or a trap/fault occurs.
     ///
     /// `max_steps` is a host-side safety bound on instructions executed (not
-    /// VM gas): if it is reached without a halt, `ErrorCode::InternalError`
-    /// (602) is returned — the host adapter should size `max_steps` from the
-    /// outer wasm gas budget. Gas exhaustion inside the VM yields
-    /// `ErrorCode::OutOfGas` (400) from the step itself.
+    /// VM gas): if it is reached without a halt, `RunError::StepLimit` is
+    /// returned — the host adapter should size `max_steps` from the outer wasm
+    /// gas budget (production hosts use `u64::MAX`; gas bounds real work).
+    /// Gas exhaustion inside the VM yields `RunError::Trap(VmError::Gas(OutOfGas))`.
     pub fn run<H: SyscallHandler>(
         &mut self,
         syscalls: &mut H,
         max_steps: u64,
-    ) -> Result<ExitReason, VmError> {
+    ) -> Result<ExitReason, RunError> {
         let mut steps: u64 = 0;
         loop {
             if let Some(reason) = self.state.halted {
                 return Ok(reason);
             }
             if steps >= max_steps {
-                return Err(ErrorCode::InternalError.into());
+                return Err(RunError::StepLimit);
             }
             steps += 1;
             match core_step(
@@ -451,9 +462,10 @@ impl Interpreter {
                 syscalls,
                 &mut self.gas,
                 self.schedule,
-            )? {
-                StepOutcome::Continue => {}
-                StepOutcome::Halted(reason) => return Ok(reason),
+            ) {
+                Ok(StepOutcome::Continue) => {}
+                Ok(StepOutcome::Halted(reason)) => return Ok(reason),
+                Err(err) => return Err(RunError::Trap(err)),
             }
         }
     }
@@ -655,6 +667,13 @@ mod tests {
         }
     }
 
+    fn expect_trap(err: RunError) -> VmError {
+        match err {
+            RunError::Trap(vm_err) => vm_err,
+            other => panic!("expected VM trap, got {other:?}"),
+        }
+    }
+
     fn expected_load_cost(bytes: &[u8]) -> Gas {
         let program = Program::parse(bytes).expect("parse container");
         let statics_bytes: u64 = program.statics.iter().map(|s| s.bytes.len() as u64).sum();
@@ -713,7 +732,7 @@ mod tests {
         let mut interp = Interpreter::new(&bytes, 131_072, expected_load).expect("load");
         let mut syscalls = TestSyscallHandler::new();
         let err = interp.run(&mut syscalls, 100).expect_err("out of gas");
-        assert_eq!(err.code(), ErrorCode::OutOfGas);
+        assert_eq!(expect_trap(err).code(), ErrorCode::OutOfGas);
     }
 
     #[test]
@@ -742,7 +761,7 @@ mod tests {
         let err = exact
             .run(&mut syscalls, 100)
             .expect_err("zero execution budget");
-        assert_eq!(err.code(), ErrorCode::OutOfGas);
+        assert_eq!(expect_trap(err).code(), ErrorCode::OutOfGas);
         assert_eq!(exact.gas_remaining(), 0);
         let short = expect_new_err(Interpreter::new(&bytes, 131_072, expected_load - 1));
         assert_eq!(short.code(), ErrorCode::OutOfGas);
@@ -789,7 +808,7 @@ mod tests {
         let mut syscalls = TestSyscallHandler::new();
         // Program needs 2 steps; budget 1 is exhausted before the RETURN step.
         let err = interp.run(&mut syscalls, 1).expect_err("step budget");
-        assert_eq!(err.code(), ErrorCode::InternalError);
+        assert_eq!(err, RunError::StepLimit);
     }
 
     #[test]

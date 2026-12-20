@@ -378,12 +378,14 @@ Halt conditions (`Interpreter::run`):
 - **Normal return**: entry `RETURN` with `frames` empty →
   `Ok(ExitReason::Return(value))`. The host adapter writes return bytes back to
   NEAR (aggregate return = guest address of the block).
-- **Traps/faults**: `Err(VmError)` (first error ends the run).
-- **Out-of-gas**: `Err(VmError::Gas(OutOfGas))`.
+- **Traps/faults**: `Err(RunError::Trap(VmError))` (first error ends the run).
+- **Out-of-gas**: `Err(RunError::Trap(VmError::Gas(OutOfGas)))`.
 - **Host step bound**: `run(syscalls, max_steps)` returns
-  `Err(InternalError)` (602) if `max_steps` instructions executed without a
-  halt. This is a host safety bound, not VM gas; the adapter sizes it from the
-  outer wasm gas budget.
+  `Err(RunError::StepLimit)` if `max_steps` instructions executed without a
+  halt. This is a host safety bound distinct from `ErrorCode::InternalError`
+  (602), not VM gas; production hosts use `u64::MAX` (gas bounds real work),
+  while conformance tests use finite bounds and map `StepLimit` to
+  `ExpectedExit::StepLimit`.
 
 ## 9. Parameters, `Program` metadata and syscalls
 
@@ -542,7 +544,7 @@ impl Interpreter {
     pub fn new_with_entry(bytecode: &[u8], memory_size: GuestAddr, gas_limit: Gas, entry_fn: u32) -> Result<Self, VmError>;
     pub fn enter(&mut self, fn_index: u32, args: &[Word]) -> Result<(), VmError>;
     pub fn step<H: SyscallHandler>(&mut self, syscalls: &mut H) -> Result<(), VmError>;
-    pub fn run<H: SyscallHandler>(&mut self, syscalls: &mut H, max_steps: u64) -> Result<ExitReason, VmError>;
+    pub fn run<H: SyscallHandler>(&mut self, syscalls: &mut H, max_steps: u64) -> Result<ExitReason, RunError>;
     pub fn gas_remaining(&self) -> Gas;
 }
 ```

@@ -24,8 +24,9 @@
 //! (`rattle: compiler/interpreter/README.md`), so it is an oracle, never a
 //! proof. See `docs/design/trust-model.md`.
 
-use vm_exec_core::{ExitReason, VmError};
+use vm_exec_core::ExitReason;
 use vm_gas::{GasMeter, GasSchedule};
+use vm_interp::RunError;
 use vm_memory::LinearMemory;
 use vm_spec::ErrorCode;
 use vm_syscalls::{v1, SyscallHandler};
@@ -296,12 +297,14 @@ pub struct RunResult {
 /// Classify `vm-interp::Interpreter::run`'s return value.
 ///
 /// `ExitReason` has exactly one variant, `Return(Word)`, so any `Ok(_)` is a
-/// normal completion; any `VmError` carries its `ErrorCode` via `code()`.
-/// (Reconciled against the landed `vm-exec-core::VmError` / `ExitReason`.)
-fn classify_run(result: Result<ExitReason, VmError>) -> ExpectedExit {
+/// normal completion; a VM trap/fault carries its `ErrorCode` via `code()`;
+/// the host `max_steps` bound is reported as `ExpectedExit::StepLimit`, never
+/// conflated with `InternalError` 602.
+fn classify_run(result: Result<ExitReason, RunError>) -> ExpectedExit {
     match result {
         Ok(_reason) => ExpectedExit::Ok,
-        Err(err) => ExpectedExit::Trap(err.code()),
+        Err(RunError::StepLimit) => ExpectedExit::StepLimit,
+        Err(RunError::Trap(err)) => ExpectedExit::Trap(err.code()),
     }
 }
 
