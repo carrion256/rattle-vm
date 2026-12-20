@@ -183,8 +183,7 @@ impl SyscallHandler for TestSyscallHost {
                 (args[1], output, Some(key), None)
             }
             v1::STORAGE_WRITE => {
-                let input =
-                    vm_syscalls::storage_write_charge_bytes(args[1], args[3], &limits)?;
+                let input = vm_syscalls::storage_write_charge_bytes(args[1], args[3], &limits)?;
                 let key = vm_syscalls::read_guest_bytes(memory, args[0], args[1])?;
                 let _ = vm_syscalls::read_guest_bytes(memory, args[2], args[3])?;
                 self.storage_io_budget.check_io(input)?;
@@ -233,8 +232,7 @@ impl SyscallHandler for TestSyscallHost {
                     .commit_io(args[1] + limits.max_storage_value_bytes)?;
             }
             v1::STORAGE_WRITE => {
-                let bytes =
-                    vm_syscalls::storage_write_charge_bytes(args[1], args[3], &limits)?;
+                let bytes = vm_syscalls::storage_write_charge_bytes(args[1], args[3], &limits)?;
                 self.storage_io_budget.commit_io(bytes)?;
             }
             v1::EMIT_LOG => {
@@ -249,7 +247,11 @@ impl SyscallHandler for TestSyscallHost {
         match id {
             v1::STORAGE_WRITE => {
                 if let Some(key) = key {
-                    if !self.warm_keys.iter().any(|seen| seen.as_slice() == key.as_slice()) {
+                    if !self
+                        .warm_keys
+                        .iter()
+                        .any(|seen| seen.as_slice() == key.as_slice())
+                    {
                         self.warm_keys.push(key);
                     }
                 }
@@ -257,7 +259,8 @@ impl SyscallHandler for TestSyscallHost {
             }
             v1::STORAGE_REMOVE => {
                 if let Some(key) = key.as_ref() {
-                    self.warm_keys.retain(|seen| seen.as_slice() != key.as_slice());
+                    self.warm_keys
+                        .retain(|seen| seen.as_slice() != key.as_slice());
                 }
                 Ok(0)
             }
@@ -302,6 +305,8 @@ fn classify_run(result: Result<ExitReason, VmError>) -> ExpectedExit {
 /// conformance harness calls `vm-interp`; the same call path is used by the
 /// differential harness for lowered programs.
 pub fn run_vector(vector: &ConformanceVector) -> Result<RunResult, String> {
+    vm_interp::validate_bytecode(&vector.bytecode)
+        .map_err(|err| format!("vector {} failed validation: {err:?}", vector.name))?;
     let mut interpreter = vm_interp::Interpreter::new(
         &vector.bytecode,
         vector.initial_memory_size,
@@ -325,7 +330,12 @@ mod tests {
     use super::*;
     use vm_gas::words32;
 
-    fn syscall_total(schedule: &GasSchedule, entry: &vm_gas::SyscallCost, input: u64, output: u64) -> u64 {
+    fn syscall_total(
+        schedule: &GasSchedule,
+        entry: &vm_gas::SyscallCost,
+        input: u64,
+        output: u64,
+    ) -> u64 {
         schedule.syscall_dispatch_base()
             + entry.base
             + words32(input) * entry.per_32b_input
@@ -364,13 +374,14 @@ mod tests {
             (
                 v1::STORAGE_WRITE,
                 [1, 1, 32, 33],
-                syscall_total(schedule, schedule.syscall(v1::STORAGE_WRITE).unwrap(), write_in, 0),
+                syscall_total(
+                    schedule,
+                    schedule.syscall(v1::STORAGE_WRITE).unwrap(),
+                    write_in,
+                    0,
+                ),
             ),
-            (
-                v1::STORAGE_SCAN_RANGE,
-                [0, 33, 64, 65],
-                0,
-            ),
+            (v1::STORAGE_SCAN_RANGE, [0, 33, 64, 65], 0),
             (
                 v1::EMIT_LOG,
                 [0, 0, 64, 33],
@@ -394,7 +405,12 @@ mod tests {
             (
                 v1::STORAGE_REMOVE,
                 [1, 1, 0, 0],
-                syscall_total(schedule, schedule.syscall(v1::STORAGE_REMOVE).unwrap(), remove_in, 0),
+                syscall_total(
+                    schedule,
+                    schedule.syscall(v1::STORAGE_REMOVE).unwrap(),
+                    remove_in,
+                    0,
+                ),
             ),
         ];
         for (id, args, cost) in cases {
@@ -431,7 +447,10 @@ mod tests {
         let entry = schedule.syscall(v1::EMIT_LOG).unwrap();
         let expected = syscall_total(schedule, entry, 4 * 32, 33);
         let blob_len_cost = syscall_total(schedule, entry, blob.len() as u64, 33);
-        assert_ne!(expected, blob_len_cost, "topic-count mapping must differ from blob bytes");
+        assert_ne!(
+            expected, blob_len_cost,
+            "topic-count mapping must differ from blob bytes"
+        );
         let mut host = TestSyscallHost::new(SyscallStrategy::DeterministicTestHost);
         let mut gas = GasMeter::new(10_000_000);
         assert_eq!(
