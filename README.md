@@ -115,6 +115,27 @@ afterwards; the stage-5 binary is installed unmodified. `MIR_ENCODING_V1` stays
 binary compatibility with OpenRattle is demonstrated (`docs/open-questions.md`
 Q6).
 
+#### Smoke test
+
+With the dev shell active (`rattle` on `PATH`, `RATTLE_BIN` set), a minimal
+build/interpret smoke against a small MIR fixture uses the pinned source
+exposed by the flake:
+
+```sh
+src=$(nix eval --raw .#packages.x86_64-linux.openrattle.src)
+work=$(mktemp -d)
+echo 'fn main() -> u8 { 42 }' > "$work/app.rt"
+rattle interface --crate-name core --library-crates core --output "$work/core.rti" "$src/rattle/library/core/src/lib.rt"
+rattle codegen-interface --crate-name core --library-crates core --output "$work/core.rtc" "$src/rattle/library/core/src/lib.rt"
+rattle mir --crate-name app --library-crates core --output "$work/app.rtm" --interface "$work/core.rti" --codegen-interface "$work/core.rtc" "$work/app.rt"
+rattle mir --crate-name core --library-crates core --output "$work/core.rtm" "$src/rattle/library/core/src/lib.rt"
+rattle interpret --crate-name app --output "$work/app.result" "$work/core.rtm" "$work/app.rtm"
+cat "$work/app.result"   # returned 42
+```
+
+This exercises OpenRattle's MIR producer and interpreter; decoding OpenRattle's
+packed MIR into `.rvm` is still pending in `rattle-mir-lower`.
+
 ## Multi-agent development (Jujutsu)
 
 Parallel agent work uses Jujutsu (jj >= 0.46): the primary workspace stays
