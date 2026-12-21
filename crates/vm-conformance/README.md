@@ -12,7 +12,7 @@ Design and full strategy: `docs/design/conformance.md`.
 | `lib.rs` | `ConformanceVector`, `ExpectedExit`, `SyscallStrategy`, `TestSyscallHost` (reference `SyscallHandler`), `run_vector` (the single call path into `vm-interp`) |
 | `corpus.rs` | Deterministic v1 vectors with bytecode assembled from `vm-spec` encodings (`RETURN const`, add, abort, out-of-gas, div-by-zero, GAS_LEFT success/boundary, raw-bytes `new_with_entry` parameter/return ABI and non-zero export selector) |
 | `gas_tests.rs` (`cfg(test)`) | Parses `docs/gas-schedules/gas-v1.json` via `serde_json` and asserts every category/cost matches `vm-gas` compiled tables |
-| `differential.rs` | Design + oracle contract for vs-`rattle interpret --seed N` sweeps: `SweepConfig`, `OracleRun`, `VmReport`, `Divergence`, `build_interpret_command`, `parse_oracle_output`, `map_rattle_fault`, `normalize_stdout`, `compare_oracle_and_vm`; the actual runner and lowering are documented `todo!("SPEC: conformance.md ...")` until the Rattle toolchain (Phase 0) and `rattle-mir-lower` exist |
+| `differential.rs` | Design + oracle contract for vs-`rattle interpret --seed N` sweeps: `SweepConfig`, `OracleRun`, `VmReport`, `Divergence`, `build_interpret_command`, `parse_oracle_output`, `map_rattle_fault`, seed-invariant fault helpers, `compare_oracle_and_vm` (report/logs, exit class, returned word); the actual runner and lowering are documented `todo!("SPEC: conformance.md ...")` until the Rattle toolchain (Phase 0) and `rattle-mir-lower` exist |
 
 ## How vectors are run
 
@@ -22,7 +22,8 @@ Design and full strategy: `docs/design/conformance.md`.
 2. `interpreter.run(&mut TestSyscallHost::new(vector.syscall_strategy), vector.max_steps)`;
 3. classify `Result<ExitReason, VmError>` into `ExpectedExit::{Ok, Trap(ErrorCode)}`
    (single reconciliation point: `classify_run` in `src/lib.rs`);
-4. compare `exit` (and `expected_gas_remaining` when `Some`) against the vector.
+4. compare `exit`, `expected_return`, `expected_host_events`, `expected_logs`
+   when set, and `expected_gas_remaining` when `Some` against the vector.
 
 `expected_gas_remaining` is `Some` for all ten corpus vectors, with literal
 values derived from the load-time `mem_init` charge, opcode bases, predecode

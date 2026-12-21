@@ -10,16 +10,19 @@ A contract VM for `rattle` MIR: a small trusted lowerer turns a single-threaded
 MIR subset into `.rvm` bytecode, and a `no_std` interpreter runs it in a
 `wasm32` smart contract (NEAR first). Proofs are about **MIR**, never source.
 
-**Current state (verify before claiming):** pre-implementation design + crate
-skeletons. `cargo check --workspace` is clean, `cargo test --workspace`
-passes 178 tests, and `vm-interp` builds for
+**Current state (verify before claiming):** core VM implemented, lowering and
+end-to-end execution still stubbed. `cargo check --workspace` is clean,
+`cargo test --workspace` passes across all crates, and `vm-interp` builds for
 `wasm32-unknown-unknown --release` as `libvm_interp.rlib` (a `no_std` library,
-not a `.wasm`/cdylib contract); the minimal NEAR wrapper crate `rattle-near`
-builds a `wasm32` cdylib and exports `rattle_run` (sandbox deployment not yet
-done). The public APIs, containers, gas tables,
-validator, gate and much of the interpreter exist and are tested; the lowerer
-and heavy interpreter ops are `todo!("SPEC: ...")` stubs. Nothing executes a
-real Rattle program yet.
+not a `.wasm`/cdylib contract). The interpreter/executor (all opcodes including
+aggregate `CALL`/`RETURN`, `WithStorage`, typed-stack validation and discriminant
+checks), gas/memory/syscall boundaries, conformance vectors and deploy manifest
+helpers are implemented and tested; the minimal NEAR wrapper crate `rattle-near`
+builds a `wasm32` cdylib exporting `rattle_run` and a fixed-budget `view` smoke
+export (no `env::prepaid_gas()`; sandbox deployment/ABI decoding not yet done).
+`rattle-mir-lower::lower` and the differential oracle runner remain
+`todo!("SPEC: ...")` stubs, and Phase 2 proofs/`VerifiedRuntime` do not exist;
+nothing executes a real Rattle program end-to-end yet.
 
 **Honest label rule:** never call anything `VerifiedRuntime`. Until the Phase 2
 `IsRunByVm` theorem and progress lemma exist, an attested `VerifiedSource`

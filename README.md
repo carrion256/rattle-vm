@@ -4,11 +4,14 @@ A **contract VM for Rattle programs** — a subset of Rattle's MIR lowered to a 
 bytecode and executed by a `no_std` WASM interpreter that can run as a NEAR smart
 contract (or any WASM chain, given a host adapter).
 
-> **Status: pre-implementation design + crate skeletons.** Nothing here executes a
-> real Rattle program yet. The design and its trust boundary are documented; code
-> is scaffolding with `todo!()` where the hard parts go. Treat the proof-status
-> field in every manifest as the honest label: today the only true one is
-> `unproven`.
+> **Status: core VM implemented; lowering and end-to-end execution still stubbed.**
+> The interpreter/executor, typed validator, gas/memory/syscall boundaries and
+> conformance vectors are implemented and tested, and `rattle-near` is a Phase 0
+> smoke cdylib (`rattle_run` + fixed-budget `view`). `rattle-mir-lower`'s `lower`
+> and the differential oracle runner remain `todo!()` stubs, so nothing executes a
+> real Rattle program end-to-end yet; Phase 2 proofs and `VerifiedRuntime` are
+> also absent. Treat each manifest's `proof_status` as the honest label: the
+> default `Unproven` is "unverified source, unverified runtime".
 
 ## The idea in one paragraph
 
