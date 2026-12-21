@@ -32,6 +32,15 @@ pub const NEAR_MAX_MEMORY_BYTES_V1: u64 = 128 * 1024 * 1024;
 /// retain guaranteed headroom inside NEAR's 128 MiB ceiling.
 pub const NEAR_INITIAL_MEMORY_BYTES_V1: u64 = 64 * 1024 * 1024;
 
+/// Fixed leaf-memory overhead outside the guest regions inside NEAR's 128 MiB
+/// linear-memory ceiling: the pinned 128 KiB wasm shadow stack plus a
+/// conservative 1 MiB allowance for preallocated VmState frame/vector metadata.
+pub const NEAR_LEAF_FIXED_OVERHEAD_BYTES_V1: u64 = 128 * 1024 + 1024 * 1024;
+
+/// Conservative multiplier for Program/.rvm host copies relative to
+/// `max_bytecode_bytes` (container input, copied CODE, and parsed metadata).
+pub const NEAR_LEAF_PROGRAM_COPY_FACTOR_V1: u64 = 4;
+
 /// Logical pricing page (4 KiB, ashen parity).
 pub const LOGICAL_PAGE_BYTES_V1: u64 = 4096;
 
@@ -282,14 +291,36 @@ impl ResourceLimits {
             Some(size) => size,
             None => return false,
         };
-        match with_storage.checked_add(self.max_stack_bytes) {
-            Some(total) => {
-                total <= self.max_memory_bytes
-                    && total <= NEAR_INITIAL_MEMORY_BYTES_V1
-                    && total <= MAX_GUEST_ADDRESSABLE_BYTES_V1
-            }
-            None => false,
-        }
+        let total = match with_storage.checked_add(self.max_stack_bytes) {
+            Some(total) => total,
+            None => return false,
+        };
+        // Leaf budget: guest regions + worst-case VmState slab (bounded by the
+        // Stack region's 8-byte slots) + Program/.rvm copies + fixed metadata
+        // and wasm shadow stack must fit NEAR's 128 MiB ceiling.
+        let program_overhead = match self
+            .max_bytecode_bytes
+            .checked_mul(NEAR_LEAF_PROGRAM_COPY_FACTOR_V1)
+        {
+            Some(size) => size,
+            None => return false,
+        };
+        let fixed_overhead = match program_overhead.checked_add(NEAR_LEAF_FIXED_OVERHEAD_BYTES_V1) {
+            Some(size) => size,
+            None => return false,
+        };
+        let leaf_with_slab = match total.checked_add(self.max_stack_bytes) {
+            Some(size) => size,
+            None => return false,
+        };
+        let leaf_total = match leaf_with_slab.checked_add(fixed_overhead) {
+            Some(size) => size,
+            None => return false,
+        };
+        total <= self.max_memory_bytes
+            && total <= NEAR_INITIAL_MEMORY_BYTES_V1
+            && total <= MAX_GUEST_ADDRESSABLE_BYTES_V1
+            && leaf_total <= NEAR_MAX_MEMORY_BYTES_V1
     }
 
     /// True when limits fit inside NEAR's hard ceilings and the default
@@ -357,6 +388,30 @@ mod tests {
         assert!(!limits.layout_fits());
         limits.max_memory_bytes = 131_072;
         assert!(limits.layout_fits());
+    }
+
+    #[test]
+    fn leaf_memory_budget_accounts_for_interpreter_overhead_near_128_mib() {
+        let mut limits = ResourceLimits {
+            max_memory_bytes: NEAR_INITIAL_MEMORY_BYTES_V1,
+            max_bytecode_bytes: MAX_BYTECODE_BYTES_V1,
+            max_heap_bytes: 0,
+            max_storage_bytes: 0,
+            max_stack_bytes: 56 * 1024 * 1024,
+            ..ResourceLimits::default_limits()
+        };
+        // 56 MiB Stack + null page + VmState slab (56 MiB) + Program/.rvm
+        // copies + fixed overhead fits inside 128 MiB.
+        assert!(limits.layout_fits_for(0));
+        // A near-64 MiB Stack region leaves no headroom for the slab and the
+        // other leaf reservations inside NEAR's 128 MiB ceiling.
+        limits.max_stack_bytes = NEAR_INITIAL_MEMORY_BYTES_V1 - NULL_PAGE_BYTES_V1;
+        assert!(!limits.layout_fits_for(0));
+        assert!(!limits.fits_near_v1());
+        // A large custom bytecode copy alone cannot exceed the leaf budget.
+        limits.max_stack_bytes = 1 << 20;
+        limits.max_bytecode_bytes = 60 * 1024 * 1024;
+        assert!(!limits.layout_fits_for(0));
     }
 
     #[test]

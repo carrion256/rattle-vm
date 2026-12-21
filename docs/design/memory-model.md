@@ -179,10 +179,14 @@ Arithmetic checks (all exact):
   `ResourceLimits::fits_near_v1()` checks `max_memory_bytes <=
   NEAR_INITIAL_MEMORY_BYTES_V1` (64 MiB), `max_wasm_code_bytes <= 4 MiB`, each
   of bytecode/stack/heap/storage ≤ `max_memory_bytes`, non-zero frames/widths,
-  and `layout_fits()`: checked `NULL_PAGE_BYTES_V1 + align_wasm(
-  max_bytecode_bytes) + max_heap_bytes + max_storage_bytes + max_stack_bytes ≤
-  min(max_memory_bytes, NEAR_INITIAL_MEMORY_BYTES_V1, 0x8000_0000)`; zero page
-  size or any overflow rejects. Validation and load use `layout_fits_for(
+  and `layout_fits()`: checked `region_sum = NULL_PAGE_BYTES_V1 + align_wasm(
+  readonly) + max_heap_bytes + max_storage_bytes + max_stack_bytes` must be
+  ≤ `min(max_memory_bytes, NEAR_INITIAL_MEMORY_BYTES_V1, 0x8000_0000)`, and
+  the leaf budget `region_sum + max_stack_bytes + 4 * max_bytecode_bytes +
+  NEAR_LEAF_FIXED_OVERHEAD_BYTES_V1` (the extra Stack-sized slab bound, Program/
+  `.rvm` copies, 1 MiB fixed metadata and 128 KiB wasm shadow stack) must be
+  ≤ `NEAR_MAX_MEMORY_BYTES_V1` (128 MiB); zero page size or any overflow
+  rejects. Custom limits near 128 MiB without that headroom are rejected. Validation and load use `layout_fits_for(
   readonly_bytes)` with the actual static extent before guest allocation
   (`MalformedContainer` 100); the loader separately rejects
   `bytecode_len > max_bytecode_bytes`.

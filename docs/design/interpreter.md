@@ -498,6 +498,15 @@ produces `libvm_interp.rlib`: a `no_std` library compilation for wasm32, not a
   supplies one: `crates/rattle-near` uses a sorted free-list allocator over a
   bounded 4 MiB static heap (reused/coalesced blocks, not a leaking bump
   pointer). Stack size is pinned to 128 KiB by `.cargo/config.toml`.
+- **Leaf memory budget:** NEAR's 128 MiB linear-memory ceiling is shared by
+  guest-mapped regions, `.rvm` host input/Program copies, `VmState` (including
+  the preallocated frame slab, whose slots are bounded by the Stack region),
+  and the 128 KiB wasm shadow stack. `ResourceLimits::layout_fits_for` caps
+  guest regions at the 64 MiB initial normalization and checks
+  `region_sum + max_stack_bytes + 4 * max_bytecode_bytes +
+  NEAR_LEAF_FIXED_OVERHEAD_BYTES_V1 <= 128 MiB`; custom limits near 128 MiB
+  that leave no headroom are rejected with `MalformedContainer` (100). Default
+  limits use about 42 MiB of the 128 MiB leaf budget.
 - **Profile**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`,
   `panic = "abort"`, `strip = true` (workspace `Cargo.toml`). Target size
   budget < ~300 KB wasm (`CONVENTIONS.md` §14, `docs/open-questions.md` Q3);
