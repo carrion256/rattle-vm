@@ -38,4 +38,5 @@ the `no_std` library to `libvm_interp.rlib`, not a `.wasm` contract.
 
 `no_std`, `forbid(unsafe_code)`, `core`/`alloc` only (no external crates). wasm32 build notes
 (size budget < ~300 KB, `opt-level=z`, `panic=abort`, allocator supplied by the contract
-artifact) are in `docs/design/interpreter.md` §wasm32 build notes.
+artifact; `crates/rattle-near` supplies a bounded free-list heap) are in
+`docs/design/interpreter.md` §wasm32 build notes.

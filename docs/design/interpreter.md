@@ -465,8 +465,9 @@ produces `libvm_interp.rlib`: a `no_std` library compilation for wasm32, not a
 - **Allocator**: `no_std + alloc` on `wasm32-unknown-unknown` needs a
   `#[global_allocator]`; none is defined inside the library crates (no external
   crates allowed). The contract artifact (the NEAR wrapper crate, Phase 0)
-  supplies one — e.g. NEAR's default or a bump allocator over a static buffer.
-  This is an open integration detail (not solved by this crate).
+  supplies one: `crates/rattle-near` uses a sorted free-list allocator over a
+  bounded 4 MiB static heap (reused/coalesced blocks, not a leaking bump
+  pointer). Stack size is pinned to 128 KiB by `.cargo/config.toml`.
 - **Profile**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`,
   `panic = "abort"`, `strip = true` (workspace `Cargo.toml`). Target size
   budget < ~300 KB wasm (`CONVENTIONS.md` §14, `docs/open-questions.md` Q3);

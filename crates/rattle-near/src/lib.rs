@@ -133,39 +133,52 @@ pub extern "C" fn rattle_run() -> u64 {
     run_hand_lowered().unwrap_or(u64::MAX)
 }
 
+#[cfg(any(test, all(not(test), target_arch = "wasm32")))]
+mod freelist;
+
 #[cfg(all(not(test), target_arch = "wasm32"))]
 mod wasm_support {
+    use crate::freelist::FreeList;
     use core::alloc::{GlobalAlloc, Layout};
     use core::panic::PanicInfo;
-    use core::sync::atomic::{AtomicUsize, Ordering};
 
     const HEAP_BYTES: usize = 4 * 1024 * 1024;
+    const HEAP_ALIGN: usize = 8;
     static mut HEAP: [u8; HEAP_BYTES] = [0; HEAP_BYTES];
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static mut STATE: Option<FreeList> = None;
 
-    struct BumpAllocator;
+    struct FreeListAllocator;
 
-    // Single-threaded wasm contract; bump allocation, no deallocation.
-    unsafe impl GlobalAlloc for BumpAllocator {
+    // Single-threaded wasm contract: one sorted free list over a 4 MiB static heap.
+    unsafe impl GlobalAlloc for FreeListAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let base = core::ptr::addr_of_mut!(HEAP) as usize;
-            let align = layout.align().max(1);
-            let start = NEXT.fetch_add(0, Ordering::Relaxed);
-            let aligned = (base + start + align - 1) & !(align - 1);
-            let offset = aligned - base;
-            let end = offset.checked_add(layout.size()).unwrap_or(usize::MAX);
-            if end > HEAP_BYTES {
-                return core::ptr::null_mut();
+            let raw = core::ptr::addr_of_mut!(HEAP) as usize;
+            let base = (raw + HEAP_ALIGN - 1) & !(HEAP_ALIGN - 1);
+            let end = (raw + HEAP_BYTES) & !(HEAP_ALIGN - 1);
+            unsafe {
+                let state = &mut *core::ptr::addr_of_mut!(STATE);
+                if state.is_none() {
+                    *state = Some(FreeList::new(base, end));
+                }
+                match state.as_mut() {
+                    Some(list) => list.alloc(layout.size(), layout.align()),
+                    None => core::ptr::null_mut(),
+                }
             }
-            NEXT.store(end, Ordering::Relaxed);
-            aligned as *mut u8
         }
 
-        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+        unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+            unsafe {
+                let state = &mut *core::ptr::addr_of_mut!(STATE);
+                if let Some(list) = state.as_mut() {
+                    list.dealloc(ptr);
+                }
+            }
+        }
     }
 
     #[global_allocator]
-    static ALLOCATOR: BumpAllocator = BumpAllocator;
+    static ALLOCATOR: FreeListAllocator = FreeListAllocator;
 
     #[panic_handler]
     fn panic(_info: &PanicInfo) -> ! {
