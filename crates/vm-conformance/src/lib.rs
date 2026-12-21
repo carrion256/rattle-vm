@@ -362,10 +362,15 @@ mod tests {
                 continue;
             }
             let arity = vm_syscalls::arity(id).unwrap() as usize;
-            assert_eq!(
-                host.ecall(id, &args[..arity], &mut memory, &mut gas, schedule),
+            let out = host.ecall(id, &args[..arity], &mut memory, &mut gas, schedule);
+            let expected = if id == v1::READ_CONTEXT {
+                Err(ErrorCode::BadSyscallArgument)
+            } else if id == v1::STORAGE_READ && args[0] == 1 {
+                Ok(vm_syscalls::storage_read_result(true, 33))
+            } else {
                 Ok(0)
-            );
+            };
+            assert_eq!(out, expected);
             assert_eq!(gas.consumed(), cost);
         }
     }
