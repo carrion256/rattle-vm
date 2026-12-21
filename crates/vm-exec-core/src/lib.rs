@@ -930,6 +930,15 @@ fn bulk_copy_cost(schedule: &GasSchedule, size: u32) -> Result<u64, ErrorCode> {
         .ok_or(ErrorCode::GasOverflow)
 }
 
+/// Per-field/per-param loop overhead for `CONSTRUCT`/`CALL` (gas-v1
+/// `mem_copy_per_32b` unit per item).
+fn item_overhead_cost(schedule: &GasSchedule, items: usize) -> Result<u64, ErrorCode> {
+    schedule
+        .category(GasCategory::MemCopyPer32b)
+        .checked_mul(items as u64)
+        .ok_or(ErrorCode::GasOverflow)
+}
+
 /// Charge and copy \`size\` bytes between two internal/opaque-addressable
 /// ranges (CALL aggregate arguments and aggregate RETURN). Both ends are
 /// checked with the internal range rules, charged for read/write overlays plus
@@ -1301,7 +1310,11 @@ fn exec_construct(
             None
         };
 
+        let item_cost = item_overhead_cost(schedule, fields.len())?;
         if size == 0 {
+            if item_cost != 0 {
+                gas.charge(item_cost)?;
+            }
             return Ok((temp, stack_start));
         }
         if u64::from(size) > u64::from(function.temp_bytes) {
@@ -1355,6 +1368,7 @@ fn exec_construct(
         let total = overlay_total
             .checked_add(zero_cost)
             .and_then(|cost| cost.checked_add(copy_total))
+            .and_then(|cost| cost.checked_add(item_cost))
             .ok_or(ErrorCode::GasOverflow)?;
         gas.charge(total)?;
 
@@ -1884,6 +1898,8 @@ fn exec_call(
         }
     }
 
+    let item_cost = item_overhead_cost(schedule, param_count)?;
+
     // Snapshot the caller's WithStorage marks onto the preallocated slab.
     let marks_base_idx = state.marks_slab.len();
     state.marks_slab.extend_from_slice(&state.storage_marks);
@@ -1896,10 +1912,15 @@ fn exec_call(
         let record = memory.internal_preview_write(frame_base, frame_bytes as usize)?;
         let overlay = overlay_cost_from_record(memory, schedule, frame_base, true, &record)?;
         let zero = bulk_zero_cost(schedule, frame_bytes)?;
-        let total = overlay.checked_add(zero).ok_or(ErrorCode::GasOverflow)?;
+        let total = overlay
+            .checked_add(zero)
+            .and_then(|cost| cost.checked_add(item_cost))
+            .ok_or(ErrorCode::GasOverflow)?;
         gas.charge(total)?;
         memory.internal_record_write(frame_base, frame_bytes as usize)?;
         memory.internal_zero_range(frame_base, frame_bytes as usize)?;
+    } else if item_cost != 0 {
+        gas.charge(item_cost)?;
     }
 
     // Marshal aggregate parameters into their Stack locals and clear the
@@ -3469,7 +3490,8 @@ mod tests {
                 + bulk_zero_cost(&schedule, callee_size).unwrap();
         let dispatch_cost =
             6 * schedule.category(GasCategory::PredecodePerByte) + schedule.opcode(Opcode::Call);
-        let expected_call_cost = dispatch_cost + expected_zero;
+        let item_cost = 2 * schedule.category(GasCategory::MemCopyPer32b);
+        let expected_call_cost = dispatch_cost + expected_zero + item_cost;
 
         let outcome =
             step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("call step");
@@ -3812,7 +3834,8 @@ mod tests {
             + bulk_copy_cost(&schedule, 8).unwrap();
         let dispatch_call =
             6 * schedule.category(GasCategory::PredecodePerByte) + schedule.opcode(Opcode::Call);
-        let expected_call = dispatch_call + expected_zero + expected_arg_copy;
+        let item_cost = schedule.category(GasCategory::MemCopyPer32b);
+        let expected_call = dispatch_call + expected_zero + expected_arg_copy + item_cost;
 
         assert_eq!(
             step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("call step"),
@@ -4924,9 +4947,13 @@ mod tests {
             + touch;
         let zero = vm_gas::words32(24) * schedule.memory("mem_zero_per_32b").expect("zero rate");
         let copy = vm_gas::words32(8) * schedule.category(GasCategory::MemCopyPer32b);
+        let item_cost = 2 * schedule.category(GasCategory::MemCopyPer32b);
         let dispatch = u64::from(code_len) * schedule.category(GasCategory::PredecodePerByte)
             + schedule.opcode(Opcode::Construct);
-        assert_eq!(gas.consumed(), dispatch + expected_overlay + zero + copy);
+        assert_eq!(
+            gas.consumed(),
+            dispatch + expected_overlay + zero + copy + item_cost
+        );
     }
 
     #[test]
@@ -5103,6 +5130,30 @@ mod tests {
             * schedule.category(GasCategory::PredecodePerByte)
             + schedule.opcode(Opcode::Construct);
         assert_eq!(gas.consumed(), dispatch);
+
+        // Zero-size fields still pay the per-field loop overhead.
+        let unit_fields = record_fields_type(
+            0,
+            1,
+            vec![
+                FieldInfo { offset: 0, ty: 1 },
+                FieldInfo { offset: 0, ty: 1 },
+            ],
+        );
+        let (res, state, gas, memory) = run_agg_step(
+            vec![unit_fields, unit_type()],
+            code,
+            alloc_vec(&[0, 0]),
+            0,
+            1_000_000,
+        );
+        assert_eq!(res.expect("zero-size fields"), StepOutcome::Continue);
+        assert_eq!(state.stack, vec![4096]);
+        assert!(!memory.is_warm(0) && !memory.is_warm(1));
+        assert_eq!(
+            gas.consumed(),
+            dispatch + 2 * schedule.category(GasCategory::MemCopyPer32b)
+        );
     }
 
     #[test]

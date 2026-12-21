@@ -197,7 +197,8 @@ On `CALL fn_index` (0x0700):
    `stack_limit`; otherwise trap `StackOverflow` (200).
 3. Pop `param_count` argument slots (top = last argument), then allocate the
    callee frame: charge and record the Stack page overlay plus
-   `mem_zero_per_32b * words32(frame_bytes)`, zero the frame, set
+   `mem_zero_per_32b * words32(frame_bytes)` and the per-parameter loop
+   overhead `mem_copy_per_32b * param_count`, zero the frame, set
    `frame_base = stack_top`, and advance `stack_top`.
 4. Marshal each parameter local `i = 0 .. param_count-1` from the popped list:
    scalar/Unit → check the slot is canonical for its type and store the word;
@@ -332,8 +333,8 @@ projections: PlaceProjections }`). Semantics follow bytecode-v1 §6.1–§6.3 an
    - `CONSTRUCT`: one pre-effect charge combines the destination temp write
      overlay (processed first) and aggregate-field source read overlays (field
      order, shared cold/dirty pages counted once), `mem_zero_per_32b *
-     words32(size)`, and `mem_copy_per_32b * words32(field_bytes)` per
-     aggregate field. Then copy aggregate fields overlap-safely first (so a
+     words32(size)`, `mem_copy_per_32b * field_count` for the per-field loop,
+     and `mem_copy_per_32b * words32(field_bytes)` per aggregate field. Then copy aggregate fields overlap-safely first (so a
      source pointer aliasing the temp block is not clobbered by zero-fill),
      write scalar low bytes, zero only non-field padding, write the Enum tag
      discriminant, and push the temp address.

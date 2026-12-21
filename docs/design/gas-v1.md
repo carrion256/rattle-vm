@@ -246,11 +246,13 @@ marks those pages warm and dirty. There is no flat-50 / `mark_range_warm`
 shortcut; a 32 MiB allocation pays ~1.54M cycles, not 50. `CONSTRUCT` zeroes
 its temp block with `mem_zero_per_32b * words32(temp_size)` and pays the
 combined overlay for its destination temp block and aggregate field sources,
-plus `mem_copy_per_32b * words32(field_bytes)` for copied aggregate fields.
-`CALL` zeroes callee frame bytes (the full logical `frame_bytes_for(callee)`)
-with `mem_zero_per_32b * words32(frame_bytes)` and charges/marks the Stack
-page overlay (first-touch + dirty) before copying aggregate parameters with
-`mem_copy_per_32b`; `RETURN` aggregate copy-out pays `mem_copy_per_32b` plus
+`mem_copy_per_32b * field_count` for the per-field loop (including scalar and
+zero-size fields), plus `mem_copy_per_32b * words32(field_bytes)` for copied
+aggregate fields. `CALL` zeroes callee frame bytes (the full logical
+`frame_bytes_for(callee)`) with `mem_zero_per_32b * words32(frame_bytes)` and
+charges/marks the Stack page overlay (first-touch + dirty) plus
+`mem_copy_per_32b * param_count` for the per-parameter loop before copying
+aggregate parameters with `mem_copy_per_32b * words32(param_bytes)`; `RETURN` aggregate copy-out pays `mem_copy_per_32b` plus
 the combined source/destination overlay; scalar return has no memory copy. A
 depth-0 aggregate return (no caller frame) charges the source read overlay plus
 `mem_copy_per_32b * words32(size)` before halting.
