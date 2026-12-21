@@ -32,12 +32,27 @@
 
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use vm_gas::GasSchedule;
 
 fn schedule_json_path() -> PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    PathBuf::from(manifest_dir).join("../../docs/gas-schedules/gas-v1.json")
+    // Lexically normalize `..` so WASI preopens (which reject parent components)
+    // and host runs resolve the same checkout path.
+    let mut normalized = PathBuf::new();
+    for component in Path::new(manifest_dir)
+        .join("../../docs/gas-schedules/gas-v1.json")
+        .components()
+    {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn load_json() -> Value {

@@ -28,7 +28,7 @@ in
   languages.rust = {
     enable = true;
     channel = "stable";
-    targets = [ "wasm32-unknown-unknown" ];
+    targets = [ "wasm32-unknown-unknown" "wasm32-wasip1" ];
   };
 
   enterTest = ''

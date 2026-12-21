@@ -18,6 +18,10 @@ test:
 gate2 path:
 	python3 scripts/wasm_gate.py "$@"
 
+# Run vm-conformance tests on wasm32-wasip1 inside wasmtime (needs wasmtime on PATH).
+conformance-wasm32:
+	CARGO_TARGET_WASM32_WASIP1_RUNNER="$PWD/scripts/wasmtime_runner.sh" cargo test -p vm-conformance --target wasm32-wasip1
+
 # One-time: initialize colocated jj repo + set auto-track/snapshot guardrails.
 jj-setup:
 	python3 scripts/jj_swarm.py setup
