@@ -1582,6 +1582,13 @@ fn execute<H: SyscallHandler>(
             return Ok(());
         }
         Opcode::Call => {
+            let fn_index = match op.operand {
+                Operand::Call(i) => i,
+                _ => return Err(ErrorCode::InternalError.into()),
+            };
+            if state.program.function(fn_index).is_none() {
+                return Err(ErrorCode::InvalidOperand.into());
+            }
             todo!("SPEC: docs/design/interpreter.md §CALL protocol (explicit frame stack, arg/result marshalling, heap_mark restore)")
         }
         Opcode::Load => {
@@ -4486,6 +4493,36 @@ mod tests {
                     assert_eq!(state.stack.as_slice(), &[value]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn operand_indices_rejected_on_direct_program() {
+        let mut call = Vec::new();
+        enc_u16(&mut call, Opcode::Call.to_u16());
+        enc_u32(&mut call, 7);
+        let mut push_const = Vec::new();
+        op_const(&mut push_const, 0);
+        let mut push_static = Vec::new();
+        enc_u16(&mut push_static, Opcode::PushStatic.to_u16());
+        enc_u32(&mut push_static, 0);
+        let mut get_local = Vec::new();
+        op_local(&mut get_local, Opcode::GetLocal, 0);
+        let mut set_local = Vec::new();
+        op_local(&mut set_local, Opcode::SetLocal, 0);
+        for code in [call, push_const, push_static, get_local, set_local] {
+            let program = program_with(code, Vec::new(), Vec::new(), Vec::new());
+            let mut memory = LinearMemory::new(64);
+            let mut gas = GasMeter::new(1_000_000);
+            let mut state = VmState::new(program, 0, test_layout()).expect("state");
+            let result = step(
+                &mut state,
+                &mut memory,
+                &mut vm_syscalls::NullSyscallHandler,
+                &mut gas,
+                GasSchedule::v1(),
+            );
+            assert_eq!(result, Err(ErrorCode::InvalidOperand.into()));
         }
     }
 
