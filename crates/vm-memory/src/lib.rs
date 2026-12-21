@@ -540,6 +540,116 @@ impl LinearMemory {
         Ok(())
     }
 
+    /// Internal VM memmove (may copy between frames/temp blocks and guest memory).
+    ///
+    /// Uses no intermediate buffer: overlapping source/destination is safe and
+    /// snake-copy queries only the charged pages. Permissions are the internal
+    /// (VM-owned) form; charging and warm/dirty accounting remain the caller's job.
+    pub fn copy_within(
+        &mut self,
+        src: GuestAddr,
+        dst: GuestAddr,
+        len: usize,
+    ) -> Result<(), ErrorCode> {
+        if len == 0 {
+            return Ok(());
+        }
+        let src_range = self.checked_range_internal(src, len, false)?;
+        let dst_range = self.checked_range_internal(dst, len, true)?;
+        let mut done = 0usize;
+        while done < len {
+            let remaining = len - done;
+            let (s, d, count) = if dst_range.start > src_range.start {
+                let s = src_range.start + remaining;
+                let d = dst_range.start + remaining;
+                let so = (s - 1) % LOGICAL_PAGE_BYTES;
+                let doff = (d - 1) % LOGICAL_PAGE_BYTES;
+                let count = core::cmp::min(core::cmp::min(so + 1, doff + 1), remaining);
+                (s - count, d - count, count)
+            } else {
+                let s = src_range.start + done;
+                let d = dst_range.start + done;
+                let so = s % LOGICAL_PAGE_BYTES;
+                let doff = d % LOGICAL_PAGE_BYTES;
+                let count = core::cmp::min(
+                    core::cmp::min(LOGICAL_PAGE_BYTES - so, LOGICAL_PAGE_BYTES - doff),
+                    remaining,
+                );
+                (s, d, count)
+            };
+            self.copy_chunk(
+                s / LOGICAL_PAGE_BYTES,
+                s % LOGICAL_PAGE_BYTES,
+                d / LOGICAL_PAGE_BYTES,
+                d % LOGICAL_PAGE_BYTES,
+                count,
+            )?;
+            done += count;
+        }
+        Ok(())
+    }
+
+    fn copy_chunk(
+        &mut self,
+        sp: usize,
+        so: usize,
+        dp: usize,
+        doff: usize,
+        count: usize,
+    ) -> Result<(), ErrorCode> {
+        if sp == dp {
+            let slot = self.chunks.get_mut(dp).ok_or(ErrorCode::InternalError)?;
+            if slot.is_none() {
+                return Ok(());
+            }
+            let chunk = slot.as_mut().ok_or(ErrorCode::InternalError)?;
+            if so + count > chunk.len() || doff + count > chunk.len() {
+                return Err(ErrorCode::InternalError);
+            }
+            chunk.copy_within(so..so + count, doff);
+            return Ok(());
+        }
+        let dst_chunk_len = core::cmp::min(
+            LOGICAL_PAGE_BYTES,
+            self.virtual_len.saturating_sub(dp * LOGICAL_PAGE_BYTES),
+        );
+        let src_has = self.chunks.get(sp).and_then(|slot| slot.as_ref()).is_some();
+        if !src_has {
+            if let Some(chunk) = self.chunks.get_mut(dp).and_then(|slot| slot.as_mut()) {
+                let dst = chunk
+                    .get_mut(doff..doff + count)
+                    .ok_or(ErrorCode::InternalError)?;
+                dst.fill(0);
+            }
+            return Ok(());
+        }
+        {
+            let slot = self.chunks.get_mut(dp).ok_or(ErrorCode::InternalError)?;
+            if slot.is_none() {
+                *slot = Some(alloc::vec![0u8; dst_chunk_len]);
+            }
+        }
+        let (src_slot, dst_slot) = if sp < dp {
+            let (left, right) = self.chunks.split_at_mut(dp);
+            (left.get(sp), right.first_mut())
+        } else {
+            let (left, right) = self.chunks.split_at_mut(sp);
+            (right.first(), left.get_mut(dp))
+        };
+        let src = src_slot
+            .and_then(|slot| slot.as_ref())
+            .ok_or(ErrorCode::InternalError)?
+            .get(so..so + count)
+            .ok_or(ErrorCode::InternalError)?;
+        let dst = dst_slot
+            .and_then(|slot| slot.as_mut())
+            .ok_or(ErrorCode::InternalError)?
+            .get_mut(doff..doff + count)
+            .ok_or(ErrorCode::InternalError)?;
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+
     /// Internal VM zero-fill (may zero frame `Stack`/temp blocks).
     pub fn internal_zero_range(&mut self, addr: GuestAddr, len: usize) -> Result<(), ErrorCode> {
         if len == 0 {
@@ -1758,6 +1868,31 @@ mod tests {
         assert!(!memory.is_warm(0));
         assert!(!memory.is_dirty(0));
         assert_eq!(memory.slice(4096, 1).expect("slice"), alloc::vec![0]);
+    }
+
+    #[test]
+    fn copy_within_handles_overlap_pages_and_zero_fill() {
+        let mut memory = LinearMemory::new(12288);
+        memory.set_region(0, 12288, PageRegion::Heap).expect("heap");
+        let data: Vec<u8> = (0..20).collect();
+        memory.internal_copy_into(4092, &data).expect("seed");
+        memory
+            .copy_within(4092, 4096, 20)
+            .expect("overlap across pages");
+        assert_eq!(memory.slice(4096, 20).expect("read"), data);
+        // Overlap within a single page shifts right by one.
+        memory.internal_copy_into(4092, &data).expect("reseed");
+        memory
+            .copy_within(4092, 4093, 20)
+            .expect("overlap one page");
+        assert_eq!(memory.slice(4093, 20).expect("read"), data);
+        // Copying from a sparse page zero-fills an existing destination page.
+        memory.copy_within(8192, 4096, 16).expect("zero fill");
+        assert_eq!(memory.slice(4096, 16).expect("read"), alloc::vec![0; 16]);
+        assert_eq!(
+            memory.copy_within(4096, 4096, 9728),
+            Err(ErrorCode::OutOfBounds)
+        );
     }
 
     #[test]

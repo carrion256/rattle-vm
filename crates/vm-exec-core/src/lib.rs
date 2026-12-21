@@ -993,8 +993,7 @@ fn exec_load(
         gas.charge(total)?;
         memory.record_read(addr, size_usize)?;
         memory.internal_record_write(temp, size_usize)?;
-        let bytes = memory.slice(addr, size_usize)?;
-        memory.internal_copy_into(temp, &bytes)?;
+        memory.copy_within(addr, temp, size_usize)?;
         push_slot(state, temp as Word)?;
         return Ok(());
     }
@@ -1080,8 +1079,7 @@ fn exec_store(
         gas.charge(total)?;
         memory.internal_record_read(src, size_usize)?;
         memory.record_write(addr, size_usize)?;
-        let bytes = memory.internal_slice(src, size_usize)?;
-        memory.copy_into(addr, &bytes)?;
+        memory.copy_within(src, addr, size_usize)?;
         let _ = pop_slot(state)?;
         return Ok(());
     }
@@ -1200,10 +1198,7 @@ fn exec_set_local(
         pop_slot(state)?;
         memory.internal_record_read(src, size as usize)?;
         memory.internal_record_write(dst, size as usize)?;
-        // Copy through a temporary so overlapping source/destination (e.g.
-        // copying aggregate local 0 onto aggregate local 1) is safe.
-        let bytes = memory.internal_slice(src, size as usize)?;
-        memory.internal_copy_into(dst, &bytes)?;
+        memory.copy_within(src, dst, size as usize)?;
     } else {
         let meta = state
             .program
@@ -2736,7 +2731,7 @@ mod tests {
                 Vec::new(),
                 alloc_vec(&[record_type(size)]),
                 alloc_vec(&[LocalInfo {
-                    offset: 0,
+                    offset: if size == 0 { 0 } else { 8 },
                     size,
                     ty: 0,
                 }]),
@@ -2746,8 +2741,9 @@ mod tests {
                 .set_region(0, 4096, PageRegion::StorageStack)
                 .unwrap();
             memory.set_region(4096, 4096, PageRegion::Stack).unwrap();
+            let src: GuestAddr = if size == 0 { 0 } else { 4100 };
             memory
-                .internal_copy_into(0, &[1, 2, 3, 4, 5, 6, 7, 8])
+                .internal_copy_into(src, &[1, 2, 3, 4, 5, 6, 7, 8])
                 .unwrap();
             let layout = MemoryLayout {
                 stack_base: 4096,
@@ -2755,7 +2751,9 @@ mod tests {
                 ..MemoryLayout::default()
             };
             let mut state = VmState::new(program, 0, layout).unwrap();
-            state.stack.push(if size == 0 { u64::MAX } else { 0 });
+            state
+                .stack
+                .push(if size == 0 { u64::MAX } else { src as u64 });
             let mut gas = GasMeter::new(200);
             exec_set_local(&mut state, &mut memory, 0, &mut gas, GasSchedule::v1()).unwrap();
             assert!(state.stack.is_empty());
@@ -2767,11 +2765,16 @@ mod tests {
                 assert_eq!(gas.consumed(), 0);
                 assert!(!memory.is_warm(0));
             } else {
+                // Local at 4096+8=4104 overlaps source 4100..4108; memmove
+                // keeps the original prefix 1..4 before the shifted copy.
                 assert_eq!(
-                    memory.internal_slice(4096, 8).unwrap(),
-                    &[1, 2, 3, 4, 5, 6, 7, 8]
+                    memory.internal_slice(4100, 12).unwrap(),
+                    &[1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8]
                 );
-                assert_eq!(gas.consumed(), 124);
+                assert_eq!(memory.internal_slice(4112, 1).unwrap()[0], 0);
+                assert_eq!(gas.consumed(), 70);
+                assert!(memory.is_warm(1));
+                assert!(memory.is_dirty(1));
             }
         }
     }
