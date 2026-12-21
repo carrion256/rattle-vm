@@ -2,7 +2,7 @@
 name = "vm-spec"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license-file = "../../LICENSE"
 description = "Canonical rattle-vm v1 specification: opcodes, syscall IDs, error codes, limits, manifest, bytecode container."
 
 [dependencies]

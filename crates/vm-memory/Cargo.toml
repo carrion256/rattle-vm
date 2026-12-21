@@ -2,7 +2,7 @@
 name = "vm-memory"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license-file = "../../LICENSE"
 description = "Linear guest memory for rattle-vm v1: 32-bit regions, permissions, 4 KiB logical pricing-page warm/dirty overlay, bump arena."
 
 [dependencies]
