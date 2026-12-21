@@ -6060,6 +6060,116 @@ mod tests {
     }
 
     #[test]
+    fn call_depth_and_frame_bytes_abort_with_stack_overflow() {
+        let mut code = Vec::new();
+        enc_u16(&mut code, Opcode::Call.to_u16());
+        enc_u32(&mut code, 1);
+        op_none(&mut code, Opcode::Return);
+        let f0_len = code.len() as u32;
+        enc_u16(&mut code, Opcode::Call.to_u16());
+        enc_u32(&mut code, 1);
+        op_none(&mut code, Opcode::Return);
+        let f1_len = code.len() as u32 - f0_len;
+        let make_recursive = || {
+            let functions = vec![
+                FunctionInfo {
+                    code_offset: 0,
+                    code_len: f0_len,
+                    param_count: 0,
+                    local_count: 0,
+                    local_bytes: 0,
+                    temp_bytes: 0,
+                    max_stack: 1,
+                    max_storage_depth: 0,
+                    return_ty: 0,
+                    locals: vec![],
+                },
+                FunctionInfo {
+                    code_offset: f0_len,
+                    code_len: f1_len,
+                    param_count: 0,
+                    local_count: 0,
+                    local_bytes: 0,
+                    temp_bytes: 0,
+                    max_stack: 1,
+                    max_storage_depth: 0,
+                    return_ty: 0,
+                    locals: vec![],
+                },
+            ];
+            multi_function_program(code.clone(), functions, alloc_vec(&[int_type(8, 8)]))
+        };
+        let layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 8192,
+            ..MemoryLayout::default()
+        };
+        let mut state = VmState::new(make_recursive(), 0, layout).expect("state");
+        state.max_frames = 1;
+        let mut memory = LinearMemory::new(8192);
+        memory
+            .set_region(4096, 4096, PageRegion::Stack)
+            .expect("stack");
+        let schedule = GasSchedule::v1();
+        let mut gas = GasMeter::new(1_000_000);
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("first call"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.frames.len(), 1);
+        let err = step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
+            .expect_err("recursion limit");
+        assert_eq!(err.code(), ErrorCode::StackOverflow);
+
+        // A callee frame larger than the remaining Stack region also aborts 200.
+        let mut short_code = Vec::new();
+        enc_u16(&mut short_code, Opcode::Call.to_u16());
+        enc_u32(&mut short_code, 1);
+        op_none(&mut short_code, Opcode::Return);
+        let short_len = short_code.len() as u32;
+        op_none(&mut short_code, Opcode::Return);
+        let functions = vec![
+            FunctionInfo {
+                code_offset: 0,
+                code_len: short_len,
+                param_count: 0,
+                local_count: 0,
+                local_bytes: 0,
+                temp_bytes: 0,
+                max_stack: 0,
+                max_storage_depth: 0,
+                return_ty: 0,
+                locals: vec![],
+            },
+            FunctionInfo {
+                code_offset: short_len,
+                code_len: 2,
+                param_count: 0,
+                local_count: 0,
+                local_bytes: 0,
+                temp_bytes: 0,
+                max_stack: 1,
+                max_storage_depth: 0,
+                return_ty: 0,
+                locals: vec![],
+            },
+        ];
+        let tight_layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 4096,
+            ..MemoryLayout::default()
+        };
+        let program = multi_function_program(short_code, functions, alloc_vec(&[int_type(8, 8)]));
+        let mut state = VmState::new(program, 0, tight_layout).expect("state");
+        let mut memory = LinearMemory::new(8192);
+        let mut gas = GasMeter::new(1_000_000);
+        let err = step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
+            .expect_err("frame bytes limit");
+        assert_eq!(err.code(), ErrorCode::StackOverflow);
+    }
+
+    #[test]
     fn stack_overflow_on_overfull_operand_stack() {
         let mut code = Vec::new();
         op_const(&mut code, 0);
