@@ -209,11 +209,7 @@ pub fn charge_syscall_cost(
 /// (501), per `docs/design/syscalls-v1.md` §2. This helper is pure (it does
 /// not mark pages warm); callers mark the actual read range warm after the
 /// gas charge succeeds via [`mark_guest_read_pages`].
-pub fn read_guest_bytes(
-    memory: &LinearMemory,
-    ptr: u64,
-    len: u64,
-) -> Result<Vec<u8>, ErrorCode> {
+pub fn read_guest_bytes(memory: &LinearMemory, ptr: u64, len: u64) -> Result<Vec<u8>, ErrorCode> {
     if ptr > u32::MAX as u64 || len > u32::MAX as u64 {
         return Err(ErrorCode::BadSyscallArgument);
     }
@@ -271,11 +267,7 @@ pub fn write_guest_bytes(
     Ok(())
 }
 
-fn validate_output_capacity(
-    memory: &LinearMemory,
-    ptr: u64,
-    len: u64,
-) -> Result<(), ErrorCode> {
+fn validate_output_capacity(memory: &LinearMemory, ptr: u64, len: u64) -> Result<(), ErrorCode> {
     if ptr > u32::MAX as u64 || len > u32::MAX as u64 {
         return Err(ErrorCode::BadSyscallArgument);
     }
@@ -417,10 +409,7 @@ pub fn storage_write_charge_bytes(
 /// NEAR protocol 88 exposes whole-key `storage_read` (no range read), so the
 /// host pulls the entire prior value before the guest sees it; charging only
 /// the declared capacity would underprice large stored values.
-pub fn storage_read_charge_bytes(
-    out_len: u64,
-    limits: &ResourceLimits,
-) -> Result<u64, ErrorCode> {
+pub fn storage_read_charge_bytes(out_len: u64, limits: &ResourceLimits) -> Result<u64, ErrorCode> {
     if out_len > limits.max_storage_value_bytes {
         return Err(ErrorCode::BadSyscallArgument);
     }
@@ -531,7 +520,6 @@ pub fn validate_log_topics_blob(bytes: &[u8]) -> Result<(), ErrorCode> {
 pub const fn emit_log_topic_input_bytes(topic_count: u32) -> u64 {
     (topic_count as u64) * MAX_LOG_TOPIC_BYTES_V1
 }
-
 
 /// Per-call cumulative log accounting owned by a syscall adapter.
 ///
@@ -730,6 +718,7 @@ pub struct TestSyscallHandler {
     warm_keys: Vec<Vec<u8>>,
     log_budget: CumulativeLogBudget,
     storage_io_budget: CumulativeStorageIoBudget,
+    logs: Vec<Vec<u8>>,
 }
 
 impl TestSyscallHandler {
@@ -764,12 +753,18 @@ impl TestSyscallHandler {
             warm_keys: Vec::new(),
             log_budget: CumulativeLogBudget::new(),
             storage_io_budget: CumulativeStorageIoBudget::new(),
+            logs: Vec::new(),
         }
     }
 
     /// Every recorded syscall call so far, in order.
     pub fn trace(&self) -> &[TestSyscallCall] {
         self.trace.as_slice()
+    }
+
+    /// Captured `EMIT_LOG` data payloads in call order (deterministic mode).
+    pub fn logs(&self) -> &[Vec<u8>] {
+        self.logs.as_slice()
     }
 
     fn ecall_deterministic(
@@ -792,11 +787,11 @@ impl TestSyscallHandler {
             return Err(ErrorCode::UnsupportedHostOperation);
         }
 
-        let (input, output, key, topics) = match id {
-            v1::GAS_LEFT => (0, 0, None, None),
+        let (input, output, key, topics, log_data) = match id {
+            v1::GAS_LEFT => (0, 0, None, None, None),
             v1::READ_CONTEXT => {
                 validate_read_context_out_len(args[2])?;
-                (0, args[2], None, None)
+                (0, args[2], None, None, None)
             }
             v1::STORAGE_READ => {
                 validate_storage_key_len(args[1])?;
@@ -804,29 +799,29 @@ impl TestSyscallHandler {
                 let output = storage_read_charge_bytes(args[3], &limits)?;
                 self.storage_io_budget
                     .check_io(args[1] + limits.max_storage_value_bytes)?;
-                (args[1], output, Some(key), None)
+                (args[1], output, Some(key), None, None)
             }
             v1::STORAGE_WRITE => {
                 let input = storage_write_charge_bytes(args[1], args[3], &limits)?;
                 let key = read_guest_bytes(memory, args[0], args[1])?;
                 let _ = read_guest_bytes(memory, args[2], args[3])?;
                 self.storage_io_budget.check_io(input)?;
-                (input, 0, Some(key), None)
+                (input, 0, Some(key), None, None)
             }
             v1::STORAGE_REMOVE => {
                 validate_storage_key_len(args[1])?;
                 let key = read_guest_bytes(memory, args[0], args[1])?;
                 self.storage_io_budget
                     .check_io(args[1] + limits.max_storage_value_bytes)?;
-                (args[1], 0, Some(key), None)
+                (args[1], 0, Some(key), None, None)
             }
             v1::EMIT_LOG => {
                 let topics = read_guest_bytes(memory, args[0], args[1])?;
                 let topic_count = validate_log_topics_blob_count(&topics)?;
-                let _ = read_guest_bytes(memory, args[2], args[3])?;
+                let data = read_guest_bytes(memory, args[2], args[3])?;
                 self.log_budget.check_log(args[1], args[3])?;
                 let input = emit_log_topic_input_bytes(topic_count);
-                (input, args[3], None, Some(topics))
+                (input, args[3], None, Some(topics), Some(data.to_vec()))
             }
             _ => return Err(ErrorCode::IllegalSyscall),
         };
@@ -853,6 +848,9 @@ impl TestSyscallHandler {
             }
             v1::EMIT_LOG => {
                 self.log_budget.commit_log(args[1], args[3])?;
+                if let Some(data) = log_data {
+                    self.logs.push(data);
+                }
             }
             _ => {}
         }
@@ -1069,10 +1067,7 @@ mod tests {
         assert_eq!(gas_cost_name_v1(v1::READ_CONTEXT), Some("read_context"));
         assert_eq!(gas_cost_name_v1(v1::GAS_LEFT), Some("gas_left"));
         assert_eq!(gas_cost_name_v1(v1::STORAGE_SCAN_RANGE), None);
-        assert_eq!(
-            gas_cost_name_v1(v1::STORAGE_REMOVE),
-            Some("storage_remove")
-        );
+        assert_eq!(gas_cost_name_v1(v1::STORAGE_REMOVE), Some("storage_remove"));
         assert_eq!(gas_cost_name_v1(0), None);
         assert_eq!(gas_cost_name_v1(8), None);
         assert_eq!(gas_cost_name_v1(64), None);
@@ -1293,7 +1288,9 @@ mod tests {
             write_guest_bytes(&mut memory, 4096, 1, &[9]),
             Err(ErrorCode::BadSyscallArgument)
         );
-        memory.set_region(4096, 4096, PageRegion::StorageStack).unwrap();
+        memory
+            .set_region(4096, 4096, PageRegion::StorageStack)
+            .unwrap();
         assert_eq!(read_guest_bytes(&memory, 4096, 1), Ok(vec![0]));
         write_guest_bytes(&mut memory, 4096, 1, &[9]).expect("StorageStack write");
         assert_eq!(read_guest_bytes(&memory, 4096, 1), Ok(vec![9]));
@@ -1310,7 +1307,8 @@ mod tests {
         let mut handler = TestSyscallHandler::new();
         handler.context.predecessor_account_id = AccountIdV1::from_bytes(b"bob").expect("valid");
         handler.context.signer_account_id = AccountIdV1::from_bytes(b"alice").expect("valid");
-        handler.context.current_account_id = AccountIdV1::from_bytes(b"contract.near").expect("valid");
+        handler.context.current_account_id =
+            AccountIdV1::from_bytes(b"contract.near").expect("valid");
         let mut gas = GasMeter::new(0);
         let mask = vm_types::READ_CONTEXT_ALL_FIELDS_V1;
         assert_eq!(
@@ -1361,13 +1359,19 @@ mod tests {
     fn zero_length_guest_buffers_require_zero_or_valid_region() {
         let mut memory = LinearMemory::new(8192);
         memory.write_u8(0, 0xAA).expect("preload");
-        memory.set_region(0, 4096, PageRegion::ReadOnly).expect("ro");
-        memory.set_region(4096, 4096, PageRegion::Heap).expect("heap");
+        memory
+            .set_region(0, 4096, PageRegion::ReadOnly)
+            .expect("ro");
+        memory
+            .set_region(4096, 4096, PageRegion::Heap)
+            .expect("heap");
 
         // Input len == 0: 0 or anywhere in a mapped readable region is valid;
         // unmapped/past-end pointers are rejected.
         for ptr in [0u64, 1, 4095, 4096, 8191] {
-            assert!(read_guest_bytes(&memory, ptr, 0).expect("empty read").is_empty());
+            assert!(read_guest_bytes(&memory, ptr, 0)
+                .expect("empty read")
+                .is_empty());
         }
         for ptr in [8192u64, 8193, u32::MAX as u64] {
             assert_eq!(
@@ -1391,17 +1395,13 @@ mod tests {
             Err(ErrorCode::BadSyscallArgument)
         );
         // Nonzero accesses at/past the region end still fault.
-        assert_eq!(
-            read_guest_bytes(&memory, 4096, 1).expect("read heap")[0],
-            0
-        );
+        assert_eq!(read_guest_bytes(&memory, 4096, 1).expect("read heap")[0], 0);
         assert_eq!(
             write_guest_bytes(&mut memory, 8192, 1, &[1]),
             Err(ErrorCode::BadSyscallArgument)
         );
         assert_eq!(memory.read_u8(0), Ok(0xAA));
     }
-
 
     #[test]
     fn storage_and_scan_caps_accept_exact_and_reject_out_of_range() {
@@ -1511,6 +1511,22 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_host_captures_emit_log_data_payloads() {
+        let mut memory = LinearMemory::new(4096);
+        memory.copy_into(0, b"hello").expect("log bytes");
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        let mut host = TestSyscallHandler::new_with_mode(TestSyscallMode::DeterministicTestHost);
+        host.ecall(v1::EMIT_LOG, &[0, 0, 0, 5], &mut memory, &mut gas, schedule)
+            .expect("emit log");
+        host.ecall(v1::EMIT_LOG, &[0, 0, 0, 0], &mut memory, &mut gas, schedule)
+            .expect("empty log");
+        assert_eq!(host.logs().len(), 2);
+        assert_eq!(host.logs()[0], b"hello");
+        assert_eq!(host.logs()[1], b"");
+    }
+
+    #[test]
     fn cumulative_log_budget_checks_before_commit_and_commits_after_charge() {
         let mut budget = CumulativeLogBudget::new();
         // Check in step 2 does not mutate; commit after the step-3 charge does.
@@ -1535,14 +1551,8 @@ mod tests {
         assert_eq!(full.check_log(MAX_LOG_TOPICS_BYTES_V1, remaining), Ok(()));
         assert_eq!(full.commit_log(MAX_LOG_TOPICS_BYTES_V1, remaining), Ok(()));
         assert_eq!(full.used_bytes(), MAX_LOG_BYTES_PER_CALL_V1);
-        assert_eq!(
-            full.check_log(4, 0),
-            Err(ErrorCode::BadSyscallArgument)
-        );
-        assert_eq!(
-            full.commit_log(4, 0),
-            Err(ErrorCode::BadSyscallArgument)
-        );
+        assert_eq!(full.check_log(4, 0), Err(ErrorCode::BadSyscallArgument));
+        assert_eq!(full.commit_log(4, 0), Err(ErrorCode::BadSyscallArgument));
         assert_eq!(full.used_bytes(), MAX_LOG_BYTES_PER_CALL_V1);
     }
 
@@ -1556,17 +1566,17 @@ mod tests {
         assert_eq!(budget.check_io(1), Err(ErrorCode::BadSyscallArgument));
         assert_eq!(budget.commit_io(1), Err(ErrorCode::BadSyscallArgument));
         assert_eq!(budget.used_bytes(), MAX_STORAGE_IO_BYTES_PER_CALL_V1);
-        assert_eq!(budget.check_io(u64::MAX), Err(ErrorCode::BadSyscallArgument));
+        assert_eq!(
+            budget.check_io(u64::MAX),
+            Err(ErrorCode::BadSyscallArgument)
+        );
     }
 
     #[test]
     fn storage_read_result_descriptor_round_trips() {
         assert_eq!(storage_read_result(false, 0), 0);
         assert_eq!(decode_storage_read_result(0), Some((false, 0)));
-        assert_eq!(
-            storage_read_result(true, 0),
-            STORAGE_READ_FOUND_FLAG_V1
-        );
+        assert_eq!(storage_read_result(true, 0), STORAGE_READ_FOUND_FLAG_V1);
         assert_eq!(
             decode_storage_read_result(STORAGE_READ_FOUND_FLAG_V1),
             Some((true, 0))

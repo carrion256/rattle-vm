@@ -36,9 +36,10 @@ instructions after a trap). Boundary vectors set `gas_limit` to exact load cost
 Set `RATTLE_BIN` to a built `rattle` binary (x86-64 Linux, Phase 0); the
 reference interpreter is an oracle, **not** proved to agree with the MIR
 semantics (`rattle: compiler/interpreter/README.md`). The runner remains a
-stub; current normalization can hide integer/storage-byte differences, and
-log/post-state comparison is pending. Vectors pin exit/gas and expected
-return/host-event values where set.
+stub; compare now checks oracle stdout byte-for-byte against flattened
+`VmReport.logs` (the mock host captures `EMIT_LOG` payloads), while oracle trace
+and post-state comparison remain pending. Vectors pin exit/gas and expected
+return/host-event/log values where set.
 See the design doc.
 
 ## Reconciliation notes (concurrent crates)

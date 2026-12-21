@@ -70,8 +70,8 @@ load cost from `load_cost_for` so their remaining gas pins the fixed execution
 charges). Host-ABI `7xx` rejections are pinned by the corpus test that checks
 `HostCode::from_u32(700..=708)` and disjointness from `vm_spec::ErrorCode`. `run_vector` now asserts the
 actual `ExitReason::Return(Word)` value (so `return_const_7` must return 7, not
-0) and the recorded syscall trace; log payload comparison remains pending
-because the mock host does not yet capture `EMIT_LOG` bytes. The corpus
+0), the recorded syscall trace, and `expected_logs` when set: the mock host
+captures each `EMIT_LOG` data payload in order. The corpus
 is extended as the subset grows: one vector per construct in
 `docs/design/mir-subset-v1.md` / `docs/design/bytecode-v1.md` §7, plus edge
 cases (overflow strict/wrapping/saturating, div/rem by zero, `Switch` arm
@@ -125,7 +125,7 @@ cover every placement".
 
 | Observable | Oracle | VM | Rule |
 |---|---|---|---|
-| stdout | `rattle interpret` stdout bytes | VM return/output bytes | byte-exact (no untyped hex scrubbing) |
+| report output | `rattle interpret` stdout bytes | `VmReport.logs` flattened in order | byte-exact (no untyped hex scrubbing, no stdout-vs-return comparison) |
 | exit / fault class | `faulted: <Fault>` line or completion | `ExpectedExit::{Ok, Trap(ErrorCode)}` | `Completed` ↔ `Ok`; `Fault(name)` ↔ mapped `ErrorCode` via `map_rattle_fault` (`Overflow`→207, `DivisionByZero`→206, `ShiftOutOfRange`→208, `MissingReturn`→210, `Unreachable`→205, aborts→200..204); unknown fault name is a divergence, not a pass |
 | host trace | program's printed host-call block / oracle fixture | `vm-interp` syscall trace | element-wise byte-exact |
 | post-state (stateful programs) | ordered storage reads/writes/scans, logs, context reads under the same fixture | same trace from `vm-interp` | values compared; keys/values/logs byte-equal; *not* memory dumps |
@@ -158,11 +158,10 @@ generator's test-side code is ours; the oracle is Rattle's interpreter.
 exist. `RATTLE_BIN` names the `rattle` binary; `build_interpret_command`
 constructs `rattle interpret <crate> --seed <N> [--max-interpreted-steps <n>]`,
 `parse_oracle_output` extracts stdout/exit/`faulted:` class, and
-`compare_oracle_and_vm` currently compares exact stdout, exit class and
-caller-supplied host-event strings only. It does not inspect `VmReport.logs`;
-extra VM logs with otherwise matching reports are not detected. Oracle trace
-extraction, byte-exact log comparison and post-state comparison remain pending;
-the table above is the intended contract, not implemented evidence.
+`compare_oracle_and_vm` compares exact flattened `VmReport.logs` against oracle
+stdout, exit class and caller-supplied host-event strings. Oracle trace
+extraction and post-state comparison remain pending; the table above is the
+intended contract, not implemented evidence.
 
 **Caveats to write in test READMEs** (roadmap Phase 1): the oracle is proved
 safe, not proved faithful; x86-64 target only; no foreign code; limited system

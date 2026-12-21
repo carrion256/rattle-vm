@@ -140,6 +140,11 @@ impl TestSyscallHost {
     pub fn calls(&self) -> &[SyscallCall] {
         self.0.trace()
     }
+
+    /// Captured `EMIT_LOG` data payloads in order.
+    pub fn logs(&self) -> &[Vec<u8>] {
+        self.0.logs()
+    }
 }
 
 impl SyscallHandler for TestSyscallHost {
@@ -166,6 +171,8 @@ pub struct RunResult {
     pub gas_remaining: Gas,
     /// Syscalls the guest made, in order.
     pub syscalls: Vec<SyscallCall>,
+    /// Captured `EMIT_LOG` data payloads in order.
+    pub logs: Vec<Vec<u8>>,
 }
 
 /// Classify `vm-interp::Interpreter::run`'s return value.
@@ -225,6 +232,7 @@ pub fn run_vector(vector: &ConformanceVector) -> Result<RunResult, String> {
     };
     let exit = classify_run(outcome);
     let syscalls = host.calls().to_vec();
+    let logs = host.logs().to_vec();
     if let Some(expected) = vector.expected_return {
         if returned != Some(expected) {
             return Err(format!(
@@ -239,11 +247,18 @@ pub fn run_vector(vector: &ConformanceVector) -> Result<RunResult, String> {
             vector.name, syscalls, vector.expected_host_events
         ));
     }
+    if !vector.expected_logs.is_empty() && logs != vector.expected_logs {
+        return Err(format!(
+            "vector {} logs {:?}, expected {:?}",
+            vector.name, logs, vector.expected_logs
+        ));
+    }
     Ok(RunResult {
         exit,
         returned,
         gas_remaining: interpreter.gas_remaining(),
         syscalls,
+        logs,
     })
 }
 

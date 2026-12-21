@@ -21,7 +21,8 @@
 //!    `.rvm` on `vm-interp` through [`super::run_vector`], collect return
 //!    bytes, exit class, host-call trace and logs;
 //! 3. compare using [`compare_oracle_and_vm`]:
-//!    - **stdout**: exact bytes, byte-for-byte (no untyped hex scrubbing;
+//!    - **report output**: oracle stdout must equal flattened `VmReport.logs`
+//!      byte-for-byte (no untyped hex scrubbing or stdout-vs-return compare;
 //!      pointer-address normalization must be explicitly typed/tagged before
 //!      it can be used as semantic evidence);
 //!    - **exit / fault class**: normal completion vs `faulted: <Fault>`, with
@@ -39,9 +40,10 @@
 //! arena picks one permitted placement, which is sound by the semantics
 //! universal quantification.
 //!
-//! Current comparison ignores `VmReport.logs` and has no oracle trace
-//! extraction or post-state comparison. Return values are discarded by
-//! `run_vector`'s classification. These are pending evidence, not guarantees.
+//! Current comparison flattens `VmReport.logs` byte-for-byte against oracle
+//! stdout; oracle trace extraction and post-state comparison remain pending.
+//! Return values are captured separately by `RunResult::returned`. These are
+//! pending evidence, not guarantees.
 //!
 //! The runner itself is a `todo!` until the `rattle` toolchain build (Phase 0,
 //! x86-64 Linux) and `rattle-mir-lower` exist in the workspace.
@@ -108,21 +110,23 @@ pub struct OracleRun {
 /// Observable report of the same program on `vm-interp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmReport {
-    /// Program output bytes written to the expected output channel.
-    pub stdout: Vec<u8>,
     /// Terminal outcome (`Ok` / `Trap(code)`).
     pub exit: ExpectedExit,
     /// Normalized host-call trace (canonical event strings).
     pub host_trace: Vec<String>,
-    /// Emitted logs in order.
+    /// Emitted log payloads in order; flattened byte-for-byte against oracle
+    /// stdout.
     pub logs: Vec<Vec<u8>>,
 }
 
 /// A divergence between oracle and VM for one seed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Divergence {
-    /// Stdout bytes differ byte-for-byte.
-    StdoutMismatch { oracle: Vec<u8>, vm: Vec<u8> },
+    /// Oracle report output differs byte-for-byte from flattened VM logs.
+    LogsMismatch {
+        oracle: Vec<u8>,
+        vm_logs: Vec<Vec<u8>>,
+    },
     /// Fault class and VM exit disagree.
     ExitClassMismatch {
         oracle: FaultClass,
@@ -143,11 +147,14 @@ pub enum Divergence {
 impl fmt::Display for Divergence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Divergence::StdoutMismatch { oracle, vm } => write!(
+            Divergence::LogsMismatch { oracle, vm_logs } => write!(
                 f,
-                "stdout mismatch: oracle={:?} vm={:?}",
+                "report/log mismatch: oracle={:?} vm={:?}",
                 String::from_utf8_lossy(oracle),
-                String::from_utf8_lossy(vm)
+                vm_logs
+                    .iter()
+                    .map(|log| String::from_utf8_lossy(log).into_owned())
+                    .collect::<Vec<_>>()
             ),
             Divergence::ExitClassMismatch { oracle, vm } => {
                 write!(f, "exit mismatch: oracle={oracle:?} vm={vm:?}")
@@ -320,17 +327,22 @@ pub fn map_rattle_fault(name: &str) -> Option<ErrorCode> {
 /// Compare one oracle run with the VM report for the same seed.
 ///
 /// Contract summary:
-/// - stdout must be byte-identical (no untyped hex scrubbing);
+/// - oracle stdout must equal flattened `VmReport.logs` byte-for-byte (no
+///   untyped hex scrubbing or stdout-vs-return comparison);
 /// - `Completed` must pair with `ExpectedExit::Ok`; `Fault(name)` must map via
 ///   [`map_rattle_fault`] to exactly the VM trap code;
 /// - host-event traces must match element-wise, byte-for-byte.
 pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergence> {
     let mut divergences: Vec<Divergence> = Vec::new();
 
-    if oracle.stdout != vm.stdout {
-        divergences.push(Divergence::StdoutMismatch {
+    let mut vm_logs = Vec::new();
+    for log in vm.logs.iter() {
+        vm_logs.extend_from_slice(log);
+    }
+    if oracle.stdout != vm_logs {
+        divergences.push(Divergence::LogsMismatch {
             oracle: oracle.stdout.clone(),
-            vm: vm.stdout.clone(),
+            vm_logs: vm.logs.clone(),
         });
     }
 
@@ -480,6 +492,38 @@ mod tests {
         assert_eq!(run.stdout, b"faulted: StaleStdout\n");
         assert_eq!(run.exit_code, Some(0));
         assert_eq!(run.fault_class, FaultClass::Completed);
+    }
+
+    #[test]
+    fn compare_checks_oracle_stdout_against_flattened_vm_logs() {
+        let oracle = OracleRun {
+            seed: 0,
+            stdout: b"hello".to_vec(),
+            exit_code: Some(0),
+            fault_class: FaultClass::Completed,
+            host_trace: Vec::new(),
+        };
+        let vm = VmReport {
+            exit: ExpectedExit::Ok,
+            host_trace: Vec::new(),
+            logs: vec![b"hel".to_vec(), b"lo".to_vec()],
+        };
+        assert!(compare_oracle_and_vm(&oracle, &vm).is_empty());
+
+        let mismatch = VmReport {
+            exit: ExpectedExit::Ok,
+            host_trace: Vec::new(),
+            logs: vec![b"bye".to_vec()],
+        };
+        let divergences = compare_oracle_and_vm(&oracle, &mismatch);
+        assert_eq!(divergences.len(), 1);
+        assert_eq!(
+            divergences[0],
+            Divergence::LogsMismatch {
+                oracle: b"hello".to_vec(),
+                vm_logs: vec![b"bye".to_vec()],
+            }
+        );
     }
 
     #[test]
