@@ -2,7 +2,10 @@
 //!
 //! Trusted here: only the ABI boundary and one hand-lowered program. Guest
 //! memory, gas and syscall semantics remain `vm-interp`'s responsibility.
-//! See `docs/roadmap.md` Phase 0 and `docs/design/abi-and-lifecycle.md`.
+//! Exports `rattle_run` (smoke scalar) and the dedicated `view` smoke method,
+//! which uses a pinned view budget and never calls `env::prepaid_gas()`.
+//! See `docs/roadmap.md` Phase 0 and `docs/design/abi-and-lifecycle.md` §3,
+//! §6.2, §7.4.
 
 #![cfg_attr(all(not(test), target_arch = "wasm32"), no_std)]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -13,10 +16,15 @@ use alloc::vec::Vec;
 use vm_exec_core::ExitReason;
 use vm_interp::Interpreter;
 use vm_syscalls::SyscallHandler;
-use vm_types::SyscallId;
+use vm_types::{Gas, SyscallId};
 
 /// Export name for the smoke call: `rattle_run() -> u64` (little-endian bytes).
 pub const ENTRY_EXPORT: &str = "rattle_run";
+
+/// Pinned VM budget for the dedicated `view` smoke export (never derived from
+/// `env::prepaid_gas()`, which panics `ProhibitedInView`; abi-and-lifecycle
+/// §3/§6.2/§7.4). Re-pinned per interpreter/protocol release by the full wrapper.
+pub const VIEW_VM_BUDGET_V1: Gas = 1_000_000;
 
 fn put_u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_le_bytes());
@@ -118,19 +126,34 @@ impl SyscallHandler for NoHost {
     }
 }
 
-/// Run the hand-lowered program and return its returned scalar.
-pub fn run_hand_lowered() -> Result<u64, &'static str> {
+fn run_hand_lowered_with_budget(budget: Gas) -> Result<u64, &'static str> {
     let bytes = hand_lowered_return_42();
-    let mut interp = Interpreter::new(&bytes, 131_072, 1_000_000).map_err(|_| "load failed")?;
+    let mut interp = Interpreter::new(&bytes, 131_072, budget).map_err(|_| "load failed")?;
     let mut host = NoHost;
     let ExitReason::Return(value) = interp.run(&mut host, 100).map_err(|_| "run failed")?;
     Ok(value)
+}
+
+/// Run the hand-lowered smoke program and return its returned scalar.
+pub fn run_hand_lowered() -> Result<u64, &'static str> {
+    run_hand_lowered_with_budget(1_000_000)
+}
+
+/// Run the hand-lowered smoke program with the pinned view budget.
+pub fn run_hand_lowered_view() -> Result<u64, &'static str> {
+    run_hand_lowered_with_budget(VIEW_VM_BUDGET_V1)
 }
 
 /// ABI entry: returns the result as 8 little-endian bytes (u64 word).
 #[no_mangle]
 pub extern "C" fn rattle_run() -> u64 {
     run_hand_lowered().unwrap_or(u64::MAX)
+}
+
+/// Dedicated view export: fixed `VIEW_VM_BUDGET_V1`, no `prepaid_gas` import.
+#[no_mangle]
+pub extern "C" fn view() -> u64 {
+    run_hand_lowered_view().unwrap_or(u64::MAX)
 }
 
 #[cfg(any(test, all(not(test), target_arch = "wasm32")))]
@@ -194,5 +217,12 @@ mod tests {
     fn hand_lowered_program_returns_42_bytes() {
         assert_eq!(run_hand_lowered(), Ok(42));
         assert_eq!(rattle_run().to_le_bytes(), [42, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn view_export_uses_pinned_budget_without_prepaid_gas() {
+        assert!(VIEW_VM_BUDGET_V1 > 0);
+        assert_eq!(run_hand_lowered_view(), Ok(42));
+        assert_eq!(view().to_le_bytes(), [42, 0, 0, 0, 0, 0, 0, 0]);
     }
 }

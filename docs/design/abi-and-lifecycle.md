@@ -634,9 +634,11 @@ used by the proof (`docs/design/trust-model.md` §4.1 clause 2 and
   parse, memory zeroing) and terminal decode/error-return work. Reject prepaid
   below `O(...)` before subtraction; cap `code_len`/`input_len`/`memory_size`
   first. Overhead is deterministic/prepaid-based, never observed `used_gas`.
-  `view` mode uses a pinned view ceiling instead of `prepaid_gas`. Both constants
-  depend on (interpreter build, NEAR protocol release) and are re-measured per
-  release (Q4).
+  `view` mode uses a pinned view ceiling instead of `prepaid_gas`; the Phase 0
+  smoke wrapper exposes a dedicated `view` export using
+  `rattle_near::VIEW_VM_BUDGET_V1` and has no `prepaid_gas` import. Both
+  constants depend on (interpreter build, NEAR protocol release) and are
+  re-measured per release (Q4).
 - **The invariant to hold**: for successful charged steps/syscalls, the outer wasm
   + host gas that NEAR charges must be **no more than** `k` × the inner charge
   for the same work. Pinned overhead additionally bounds terminal decode,

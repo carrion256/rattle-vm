@@ -36,8 +36,9 @@ does one MIR op cost in Tgas?
   every instruction used; this doubles as the first conformance vector.
 - A minimal NEAR wrapper/cdylib crate around `vm-interp`: `rattle-near` builds
   for `wasm32-unknown-unknown --release` as `rattle_near.wasm` (65,278 bytes at
-  this revision) and exports `rattle_run`; its host unit test executes the
-  hand-lowered program and returns the expected bytes. Local NEAR sandbox
+  this revision) and exports `rattle_run` plus a dedicated `view` smoke export
+  using fixed `VIEW_VM_BUDGET_V1` (no `env::prepaid_gas()`); its host unit test
+  executes the hand-lowered program and returns the expected bytes. Local NEAR sandbox
   deployment (`near-sandbox` / `near-workspaces`) is not yet performed.
 - A benchmark: Tgas per MIR op (empty loop, arithmetic, call, memory load/store,
   one storage read) measured over enough iterations; report the 50–200× overhead

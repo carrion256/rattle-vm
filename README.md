@@ -92,7 +92,8 @@ cargo build --target wasm32-unknown-unknown -p vm-interp --release   # no_std wa
 
 This produces `libvm_interp.rlib`, not a `.wasm`/cdylib. The minimal NEAR
 wrapper crate `rattle-near` builds a `wasm32` cdylib (`rattle_near.wasm`) that
-exports `rattle_run`; sandbox deployment is not yet done.
+exports `rattle_run` and a dedicated fixed-budget `view` smoke export (never
+`env::prepaid_gas()`); sandbox deployment is not yet done.
 
 ### OpenRattle compiler (Nix)
 
