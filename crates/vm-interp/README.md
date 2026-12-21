@@ -24,8 +24,8 @@ the `no_std` library to `libvm_interp.rlib`, not a `.wasm` contract.
   before guest-memory allocation/copy and before any instruction. A budget below
   the load cost returns `OutOfGas` (400) and no interpreter; `gas_remaining()` is
   the post-load execution budget.
-  `new_with_entry(..., entry_fn)` selects another entry index; `enter(fn_index, args)` starts
-  an arbitrary entry with scalar argument slots (conformance / host marshalling helper).
+  `new_with_entry(bytecode, memory_size, gas_limit, entry_fn, raw_input_bytes)` selects another
+  entry index and copies raw entry bytes to `Heap.base` with `(ptr, len)` in the first two locals.
 - `step(&mut syscalls)` = one `vm_exec_core::step`; `run(&mut syscalls, max_steps)` loops until
   the entry function returns (`ExitReason::Return(value)`); `gas_remaining()` returns VM gas.
 - What it minimally validates: header/directory (`vm_spec::bytecode::parse_container`),

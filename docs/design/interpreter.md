@@ -371,13 +371,15 @@ projections: PlaceProjections }`). Semantics follow bytecode-v1 §6.1–§6.3 an
    entry-frame `mem_zero_per_32b`) is charged before memory allocation and
    instruction 0.
 
-`Interpreter::new_with_entry(..., entry_fn)` picks another entry index;
-`Interpreter::enter(fn_index, args)` restarts at an entry function with scalar
-argument slots placed in its parameter locals (the host adapter's marshalling
-hook; aggregate entry parameters and values outside the parameter type's
-canonical slot range are rejected with `InvalidOperand`). A successful
-`enter` also clears warm/dirty accounting and drops writable backing chunks
-(they are re-zeroed on next write) while preserving `ReadOnly` statics.
+`Interpreter::new_with_entry(bytecode, memory_size, gas_limit, entry_fn,
+raw_input_bytes)` picks another entry index and implements the v1 raw-bytes
+entry: the input is zeroed and copied to `Heap.base` and the first two scalar
+parameter locals are set to `(ptr, len)` (`Heap.base`, input length). An
+unknown `entry_fn` is rejected with `BadFunctionTable`; entry functions
+without exactly two scalar parameters, canonical-range violations, and inputs
+over `MAX_CALL_ARGS_BYTES_V1` are rejected with `InvalidOperand`; input buffers
+that do not fit `Heap` are rejected with `HeapOverflow`. There is no separate
+`enter` restart API and no mutable overlay is carried between interpreters.
 
 Halt conditions (`Interpreter::run`):
 
