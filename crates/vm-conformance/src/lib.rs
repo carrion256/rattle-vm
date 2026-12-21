@@ -93,6 +93,13 @@ pub struct ConformanceVector {
     pub expected_logs: Vec<Vec<u8>>,
     /// Expected ordered syscall calls (empty when no assertion).
     pub expected_host_events: Vec<SyscallCall>,
+    /// `FUNCTIONS` index entered (default 0); non-zero entries require
+    /// `raw_input` and the v1 raw-bytes entry signature `(ptr, len)`.
+    pub entry_fn: u32,
+    /// Raw entry input bytes: when `Some`, `run_vector` uses
+    /// `vm_interp::Interpreter::new_with_entry` to copy these bytes into the
+    /// entry Heap buffer and set locals `(ptr = heap_base, len = input.len())`.
+    pub raw_input: Option<Vec<u8>>,
 }
 
 impl ConformanceVector {
@@ -178,18 +185,36 @@ fn classify_run(result: Result<ExitReason, RunError>) -> ExpectedExit {
 /// Execute one vector on `vm-interp`.
 ///
 /// Bytecode is loaded with `vm_interp::Interpreter::new(bytecode,
-/// initial_memory_size, gas_limit)`, then `run(&mut host, max_steps)` drives
+/// initial_memory_size, gas_limit)` (or `new_with_entry` when `raw_input` is
+/// set), then `run(&mut host, max_steps)` drives
 /// the interpreter until the entry function returns or traps. This is how the
 /// conformance harness calls `vm-interp`; the same call path is used by the
 /// differential harness for lowered programs.
 pub fn run_vector(vector: &ConformanceVector) -> Result<RunResult, String> {
     vm_interp::validate_bytecode(&vector.bytecode)
         .map_err(|err| format!("vector {} failed validation: {err:?}", vector.name))?;
-    let mut interpreter = vm_interp::Interpreter::new(
-        &vector.bytecode,
-        vector.initial_memory_size,
-        vector.gas_limit,
-    )
+    let mut interpreter = match &vector.raw_input {
+        Some(input) => vm_interp::Interpreter::new_with_entry(
+            &vector.bytecode,
+            vector.initial_memory_size,
+            vector.gas_limit,
+            vector.entry_fn,
+            input,
+        ),
+        None => {
+            if vector.entry_fn != 0 {
+                return Err(format!(
+                    "vector {}: non-zero entry_fn requires raw_input",
+                    vector.name
+                ));
+            }
+            vm_interp::Interpreter::new(
+                &vector.bytecode,
+                vector.initial_memory_size,
+                vector.gas_limit,
+            )
+        }
+    }
     .map_err(|err| format!("interpreter init failed: {err:?}"))?;
 
     let mut host = TestSyscallHost::new(vector.syscall_strategy);

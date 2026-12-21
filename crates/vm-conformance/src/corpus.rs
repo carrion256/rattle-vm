@@ -65,6 +65,19 @@ struct FnSpec {
 }
 
 fn build_rvm(types: &[Vec<u8>], consts: &[(u32, u64)], specs: &[FnSpec], code: Vec<u8>) -> Vec<u8> {
+    let exports: Vec<(u32, u32, u32)> = (0..specs.len())
+        .map(|index| (index as u32, index as u32, 0))
+        .collect();
+    build_rvm_with_exports(types, consts, specs, code, &exports)
+}
+
+fn build_rvm_with_exports(
+    types: &[Vec<u8>],
+    consts: &[(u32, u64)],
+    specs: &[FnSpec],
+    code: Vec<u8>,
+    exports: &[(u32, u32, u32)],
+) -> Vec<u8> {
     // Section bodies.
     let mut types_body: Vec<u8> = Vec::new();
     push_u32(&mut types_body, types.len() as u32);
@@ -109,11 +122,11 @@ fn build_rvm(types: &[Vec<u8>], consts: &[(u32, u64)], specs: &[FnSpec], code: V
     push_u32(&mut subset_body, 0); // reserved
 
     let mut exports_body: Vec<u8> = Vec::new();
-    push_u32(&mut exports_body, specs.len() as u32);
-    for (index, _) in specs.iter().enumerate() {
-        push_u32(&mut exports_body, index as u32); // selector
-        push_u32(&mut exports_body, index as u32); // func_idx
-        push_u32(&mut exports_body, 0); // flags
+    push_u32(&mut exports_body, exports.len() as u32);
+    for (selector, func_idx, flags) in exports.iter() {
+        push_u32(&mut exports_body, *selector);
+        push_u32(&mut exports_body, *func_idx);
+        push_u32(&mut exports_body, *flags);
     }
 
     let sections: Vec<(u16, Vec<u8>)> = vec![
@@ -179,9 +192,15 @@ fn build_rvm(types: &[Vec<u8>], consts: &[(u32, u64)], specs: &[FnSpec], code: V
 
 /// Checked load-time `mem_init` charge for a corpus container (entry function 0).
 fn load_cost(bytecode: &[u8]) -> Gas {
+    load_cost_for(bytecode, 0)
+}
+
+/// Checked load-time `mem_init` charge for a corpus container entered at `entry_fn`.
+fn load_cost_for(bytecode: &[u8], entry_fn: u32) -> Gas {
     let program = Program::parse(bytecode).expect("corpus container parses");
     let statics_bytes: u64 = program.statics.iter().map(|s| s.bytes.len() as u64).sum();
-    let frame_bytes = frame_bytes_for(program.function(0).expect("entry function 0")) as u64;
+    let frame_bytes =
+        frame_bytes_for(program.function(entry_fn).expect("entry function present")) as u64;
     let canonical = vm_spec::bytecode::canonical_manifest_free_len(bytecode)
         .expect("canonical manifest-free length");
     vm_interp::load_mem_init_cost(canonical, statics_bytes, frame_bytes).expect("load cost")
@@ -353,7 +372,81 @@ fn vector(
         expected_return: None,
         expected_logs: Vec::new(),
         expected_host_events: Vec::new(),
+        entry_fn: 0,
+        raw_input: None,
     }
+}
+
+/// Two-parameter raw-bytes entry signature `(ptr: u32, len: u32) -> return_ty`.
+fn raw_entry_spec(code_len: u32, return_ty: u32) -> FnSpec {
+    FnSpec {
+        code_len,
+        param_count: 2,
+        local_count: 2,
+        local_bytes: 16,
+        temp_bytes: 0,
+        max_stack: 1,
+        return_ty,
+        locals: vec![(0, 8, 0), (8, 8, 0)],
+    }
+}
+
+/// `GET_LOCAL 1; RETURN`: returns the raw input length.
+fn raw_entry_returns_len_bytecode() -> Vec<u8> {
+    let mut code = Vec::new();
+    push_u16(&mut code, 0x0200);
+    push_u32(&mut code, 1);
+    push_u16(&mut code, 0x0000);
+    let spec = raw_entry_spec(code.len() as u32, 0);
+    build_rvm(
+        &[int_type(4, false), int_type(1, false)],
+        &[],
+        &[spec],
+        code,
+    )
+}
+
+/// `GET_LOCAL 0; RETURN`: returns the host-populated raw input pointer (`Heap.base`).
+fn raw_entry_returns_pointer_bytecode() -> Vec<u8> {
+    let mut code = Vec::new();
+    push_u16(&mut code, 0x0200);
+    push_u32(&mut code, 0);
+    push_u16(&mut code, 0x0000);
+    let spec = raw_entry_spec(code.len() as u32, 0);
+    build_rvm(
+        &[int_type(4, false), int_type(1, false)],
+        &[],
+        &[spec],
+        code,
+    )
+}
+
+/// Non-zero export selector `7 -> func_idx 1`; function 1 is the raw entry.
+fn raw_entry_nonzero_selector_bytecode() -> Vec<u8> {
+    let mut code = code_return_const(); // func 0 (unused)
+    let fn0_len = code.len() as u32;
+    push_u16(&mut code, 0x0200);
+    push_u32(&mut code, 1);
+    push_u16(&mut code, 0x0000);
+    let fn1_len = code.len() as u32 - fn0_len;
+    let fn0 = FnSpec {
+        code_len: fn0_len,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 1,
+        return_ty: 0,
+        locals: vec![],
+    };
+    let fn1 = raw_entry_spec(fn1_len, 0);
+    build_rvm_with_exports(
+        &[int_type(4, false), int_type(1, false)],
+        &[(0, 7)],
+        &[fn0, fn1],
+        code,
+        &[(7, 1, 0)],
+    )
 }
 
 /// Canonical v1 conformance vectors.
@@ -403,6 +496,52 @@ pub fn vectors_v1() -> Vec<ConformanceVector> {
             ExpectedExit::Trap(vm_spec::ErrorCode::DivisionByZero),
             Some(999_717), // Load 245; bases 1 + 1 + 20; 16 bytes; RETURN never executes.
         ),
+        {
+            let bytecode = raw_entry_returns_len_bytecode();
+            let mut v = vector(
+                "raw_entry_returns_input_len",
+                bytecode.clone(),
+                DEFAULT_GAS_LIMIT,
+                ExpectedExit::Ok,
+                Some(
+                    DEFAULT_GAS_LIMIT - load_cost_for(&bytecode, 0) - 14, // GET_LOCAL 1 + predecode 6; RETURN 5 + predecode 2
+                ),
+            );
+            v.raw_input = Some(vec![1, 2, 3]);
+            v.expected_return = Some(3);
+            v
+        },
+        {
+            let bytecode = raw_entry_returns_pointer_bytecode();
+            let mut v = vector(
+                "raw_entry_returns_input_ptr",
+                bytecode.clone(),
+                DEFAULT_GAS_LIMIT,
+                ExpectedExit::Ok,
+                Some(
+                    DEFAULT_GAS_LIMIT - load_cost_for(&bytecode, 0) - 14, // GET_LOCAL 0 + RETURN
+                ),
+            );
+            v.raw_input = Some(vec![42]);
+            v.expected_return = Some(65536); // Heap.base: 64 KiB null page, no statics
+            v
+        },
+        {
+            let bytecode = raw_entry_nonzero_selector_bytecode();
+            let mut v = vector(
+                "raw_entry_nonzero_selector",
+                bytecode.clone(),
+                DEFAULT_GAS_LIMIT,
+                ExpectedExit::Ok,
+                Some(
+                    DEFAULT_GAS_LIMIT - load_cost_for(&bytecode, 1) - 14, // GET_LOCAL 1 + RETURN
+                ),
+            );
+            v.entry_fn = 1;
+            v.raw_input = Some(vec![10, 20]);
+            v.expected_return = Some(2);
+            v
+        },
     ]
 }
 
@@ -436,5 +575,43 @@ mod tests {
                 assert_ne!(a.name, b.name, "duplicate vector name {}", a.name);
             }
         }
+    }
+
+    #[test]
+    fn raw_entry_vectors_cover_entry_fn_and_raw_input_abi() {
+        let vectors = vectors_v1();
+        let len = vectors
+            .iter()
+            .find(|v| v.name == "raw_entry_returns_input_len")
+            .expect("raw entry len vector");
+        assert_eq!(len.entry_fn, 0);
+        assert_eq!(len.raw_input.as_deref(), Some(&[1u8, 2, 3][..]));
+        assert_eq!(len.expected_return, Some(3));
+
+        let ptr = vectors
+            .iter()
+            .find(|v| v.name == "raw_entry_returns_input_ptr")
+            .expect("raw entry ptr vector");
+        assert_eq!(ptr.raw_input.as_deref(), Some(&[42u8][..]));
+        assert_eq!(ptr.expected_return, Some(65536));
+
+        let selector = vectors
+            .iter()
+            .find(|v| v.name == "raw_entry_nonzero_selector")
+            .expect("non-zero selector vector");
+        assert_eq!(selector.entry_fn, 1);
+        assert_eq!(selector.raw_input.as_deref(), Some(&[10u8, 20][..]));
+        assert_eq!(selector.expected_return, Some(2));
+    }
+
+    #[test]
+    fn host_code_rejections_cover_7xx_and_vm_codes_are_disjoint() {
+        for code in 700u32..=708 {
+            let host = vm_interp::abi::HostCode::from_u32(code).expect("assigned host code");
+            assert_eq!(host.as_u32(), code);
+            assert_eq!(vm_spec::ErrorCode::from_u32(code), None);
+        }
+        assert_eq!(vm_interp::abi::HostCode::from_u32(699), None);
+        assert_eq!(vm_interp::abi::HostCode::from_u32(709), None);
     }
 }

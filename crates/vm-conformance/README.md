@@ -10,7 +10,7 @@ Design and full strategy: `docs/design/conformance.md`.
 | Module | Contents |
 |---|---|
 | `lib.rs` | `ConformanceVector`, `ExpectedExit`, `SyscallStrategy`, `TestSyscallHost` (reference `SyscallHandler`), `run_vector` (the single call path into `vm-interp`) |
-| `corpus.rs` | Deterministic v1 vectors with bytecode assembled from `vm-spec` encodings (`RETURN const`, add, abort, out-of-gas, div-by-zero, GAS_LEFT success/boundary) |
+| `corpus.rs` | Deterministic v1 vectors with bytecode assembled from `vm-spec` encodings (`RETURN const`, add, abort, out-of-gas, div-by-zero, GAS_LEFT success/boundary, raw-bytes `new_with_entry` parameter/return ABI and non-zero export selector) |
 | `gas_tests.rs` (`cfg(test)`) | Parses `docs/gas-schedules/gas-v1.json` via `serde_json` and asserts every category/cost matches `vm-gas` compiled tables |
 | `differential.rs` | Design + oracle contract for vs-`rattle interpret --seed N` sweeps: `SweepConfig`, `OracleRun`, `VmReport`, `Divergence`, `build_interpret_command`, `parse_oracle_output`, `map_rattle_fault`, `normalize_stdout`, `compare_oracle_and_vm`; the actual runner and lowering are documented `todo!("SPEC: conformance.md ...")` until the Rattle toolchain (Phase 0) and `rattle-mir-lower` exist |
 
@@ -18,13 +18,13 @@ Design and full strategy: `docs/design/conformance.md`.
 
 `run_vector(&vector)`:
 
-1. `vm_interp::Interpreter::new(&vector.bytecode, vector.initial_memory_size, vector.gas_limit)`;
+1. `vm_interp::Interpreter::new(&vector.bytecode, vector.initial_memory_size, vector.gas_limit)`, or `new_with_entry(..., vector.entry_fn, raw_input)` when `raw_input` is `Some`;
 2. `interpreter.run(&mut TestSyscallHost::new(vector.syscall_strategy), vector.max_steps)`;
 3. classify `Result<ExitReason, VmError>` into `ExpectedExit::{Ok, Trap(ErrorCode)}`
    (single reconciliation point: `classify_run` in `src/lib.rs`);
 4. compare `exit` (and `expected_gas_remaining` when `Some`) against the vector.
 
-`expected_gas_remaining` is `Some` for all seven corpus vectors, with literal
+`expected_gas_remaining` is `Some` for all ten corpus vectors, with literal
 values derived from the load-time `mem_init` charge, opcode bases, predecode
 bytes and handler syscall charges (including trapping instructions, excluding
 instructions after a trap). Boundary vectors set `gas_limit` to exact load cost
@@ -37,7 +37,8 @@ Set `RATTLE_BIN` to a built `rattle` binary (x86-64 Linux, Phase 0); the
 reference interpreter is an oracle, **not** proved to agree with the MIR
 semantics (`rattle: compiler/interpreter/README.md`). The runner remains a
 stub; current normalization can hide integer/storage-byte differences, and
-log/post-state comparison is pending. Vectors pin exit/gas, not return values.
+log/post-state comparison is pending. Vectors pin exit/gas and expected
+return/host-event values where set.
 See the design doc.
 
 ## Reconciliation notes (concurrent crates)

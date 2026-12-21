@@ -22,7 +22,9 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
 - `ConformanceVector { name, bytecode: Vec<u8>, initial_memory_size: GuestAddr,
   gas_limit: Gas, max_steps: u64, syscall_strategy, expected_exit,
   expected_gas_remaining: Option<Gas>, expected_return: Option<Word>,
-  expected_logs: Vec<Vec<u8>>, expected_host_events: Vec<SyscallCall> }`.
+  expected_logs: Vec<Vec<u8>>, expected_host_events: Vec<SyscallCall>,
+  entry_fn: u32, raw_input: Option<Vec<u8>> }`. `entry_fn != 0` requires
+  `raw_input: Some(..)` (the v1 raw-bytes `(ptr, len)` entry signature).
 - `ExpectedExit { Ok, Trap(ErrorCode), StepLimit }`.
 - `SyscallStrategy { RejectAll, DeterministicTestHost }`; the reference host
   `TestSyscallHost` is a thin wrapper over the shared
@@ -39,14 +41,20 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
   `out_of_gas_zero_budget` (gas budget equals the `mem_init` load cost, leaving
   zero for execution → the first instruction charge fails `OutOfGas`),
   `div_by_zero_traps` (constant divisor 0, strict division),
-  `gas_left_charges_itself`, and `gas_left_insufficient_handler_budget` (budget
-  is load cost + 30: opcode/predecode consumes 5; failed handler charge of 35
-  retains 25).
+  `gas_left_charges_itself`, `gas_left_insufficient_handler_budget` (budget is
+  load cost + 30: opcode/predecode consumes 5; failed handler charge of 35
+  retains 25), and raw-bytes entry vectors `raw_entry_returns_input_len`,
+  `raw_entry_returns_input_ptr`, and `raw_entry_nonzero_selector` (entry
+  selector 7 → `func_idx` 1) exercising `new_with_entry` and the
+  `(input_ptr, input_len)` parameter ABI.
 
 **How a vector runs** (`vm-conformance/src/lib.rs::run_vector`):
 
 1. `vm_interp::Interpreter::new(&vector.bytecode, vector.initial_memory_size,
-   vector.gas_limit)`;
+   vector.gas_limit)` when `raw_input` is `None` (so `entry_fn == 0`), else
+   `vm_interp::Interpreter::new_with_entry(&vector.bytecode,
+   vector.initial_memory_size, vector.gas_limit, vector.entry_fn,
+   raw_input)`;
 2. `interpreter.run(&mut TestSyscallHost::new(vector.syscall_strategy),
    vector.max_steps)`;
 3. classify `Result<ExitReason, VmError>` into `ExpectedExit` (single
@@ -57,7 +65,10 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
 
 **Current coverage: exit/gas/return/syscalls; logs still incremental.**
 `expected_exit`, `expected_gas_remaining`, `expected_return` and
-`expected_host_events` are literal expectations. `run_vector` now asserts the
+`expected_host_events` are literal expectations (the raw-entry vectors derive
+load cost from `load_cost_for` so their remaining gas pins the fixed execution
+charges). Host-ABI `7xx` rejections are pinned by the corpus test that checks
+`HostCode::from_u32(700..=708)` and disjointness from `vm_spec::ErrorCode`. `run_vector` now asserts the
 actual `ExitReason::Return(Word)` value (so `return_const_7` must return 7, not
 0) and the recorded syscall trace; log payload comparison remains pending
 because the mock host does not yet capture `EMIT_LOG` bytes. The corpus
