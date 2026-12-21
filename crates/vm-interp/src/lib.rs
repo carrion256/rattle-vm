@@ -47,7 +47,7 @@ use vm_spec::limits::{
 };
 use vm_spec::ErrorCode;
 use vm_syscalls::SyscallHandler;
-use vm_types::{Gas, GuestAddr, Word};
+use vm_types::{Gas, GuestAddr};
 
 /// Default maximum wasm/guest memory for tests and reference runs (64 MiB:
 /// NEAR's normalized initial memory; leaves headroom inside its 128 MiB ceiling
@@ -241,15 +241,36 @@ impl Interpreter {
     /// A budget below that charge fails with `OutOfGas` (400) and no
     /// interpreter is returned.
     pub fn new(bytecode: &[u8], memory_size: GuestAddr, gas_limit: Gas) -> Result<Self, VmError> {
-        Self::new_with_entry(bytecode, memory_size, gas_limit, 0)
+        Self::new_inner(bytecode, memory_size, gas_limit, 0, None)
     }
 
-    /// Like [`Interpreter::new`], but starts at entry function `entry_fn`.
+    /// Like [`Interpreter::new`], but starts at entry function `entry_fn` and
+    /// fills the v1 raw-bytes entry buffer at `Heap.base` with
+    /// `raw_input_bytes`. The entry function must have exactly two scalar
+    /// parameters `(ptr, len)`; the host sets them to the input buffer
+    /// address and length (docs/design/abi-and-lifecycle.md §5).
     pub fn new_with_entry(
         bytecode: &[u8],
         memory_size: GuestAddr,
         gas_limit: Gas,
         entry_fn: u32,
+        raw_input_bytes: &[u8],
+    ) -> Result<Self, VmError> {
+        Self::new_inner(
+            bytecode,
+            memory_size,
+            gas_limit,
+            entry_fn,
+            Some(raw_input_bytes),
+        )
+    }
+
+    fn new_inner(
+        bytecode: &[u8],
+        memory_size: GuestAddr,
+        gas_limit: Gas,
+        entry_fn: u32,
+        raw_input_bytes: Option<&[u8]>,
     ) -> Result<Self, VmError> {
         let program = Program::parse(bytecode)?;
         let entry_function = program
@@ -273,6 +294,40 @@ impl Interpreter {
                 return Err(ErrorCode::BadStaticTable.into());
             }
         }
+
+        let raw_heap = if let Some(input) = raw_input_bytes {
+            if entry_function.param_count != 2 || entry_function.locals.len() < 2 {
+                return Err(ErrorCode::InvalidOperand.into());
+            }
+            let meta0 = program
+                .type_info(entry_function.locals[0].ty)
+                .ok_or(ErrorCode::BadLayout)?;
+            let meta1 = program
+                .type_info(entry_function.locals[1].ty)
+                .ok_or(ErrorCode::BadLayout)?;
+            let input_len = input.len() as u64;
+            if input_len > MAX_CALL_ARGS_BYTES_V1 || input_len > u32::MAX as u64 {
+                return Err(ErrorCode::InvalidOperand.into());
+            }
+            let ptr = layout.heap_base;
+            let len = input_len as u32;
+            if !vm_exec_core::is_canonical_scalar(meta0, u64::from(ptr))
+                || !vm_exec_core::is_canonical_scalar(meta1, u64::from(len))
+            {
+                return Err(ErrorCode::InvalidOperand.into());
+            }
+            let aligned = u64::from(ptr)
+                .checked_add(input_len)
+                .and_then(|v| v.checked_add(7))
+                .map(|v| v & !7u64)
+                .ok_or(ErrorCode::HeapOverflow)?;
+            if aligned > u64::from(layout.heap_limit) || aligned > u32::MAX as u64 {
+                return Err(ErrorCode::HeapOverflow.into());
+            }
+            Some((ptr, len, aligned as GuestAddr))
+        } else {
+            None
+        };
 
         let mut statics_bytes: u64 = 0;
         for s in &program.statics {
@@ -324,101 +379,29 @@ impl Interpreter {
             memory.set_region(layout.readonly_base, ro_size as usize, PageRegion::ReadOnly)?;
         }
 
-        let state = VmState::new(program, entry_fn, layout)?;
+        let mut state = VmState::new(program, entry_fn, layout)?;
         // Entry frame bytes must start zeroed even when Stack pages are reused
         // across calls (architecture §4/§7). Stack is VM-internal, not
         // guest-addressable, so zeroing uses the internal accessor.
         memory.internal_zero_range(layout.stack_base, u64::from(entry_frame_bytes) as usize)?;
+        if let Some((ptr, len, aligned)) = raw_heap {
+            if let Some(input) = raw_input_bytes {
+                if !input.is_empty() {
+                    memory.zero_range(ptr, input.len())?;
+                    memory.copy_into(ptr, input)?;
+                }
+            }
+            state.locals[0] = u64::from(ptr);
+            state.locals[1] = u64::from(len);
+            state.heap_arena.restore(aligned);
+            state.heap_mark = aligned;
+        }
         Ok(Self {
             state,
             memory,
             gas,
             schedule: GasSchedule::v1(),
         })
-    }
-
-    /// Restart execution at `fn_index` with scalar argument slots placed in
-    /// the parameter locals `0..args.len()-1` (the entry ABI is host-adapter
-    /// territory; this helper exists for conformance and host marshalling).
-    ///
-    /// Requires `args.len() == function.param_count` and every parameter local
-    /// to be scalar/Unit (aggregate arguments are passed as their guest
-    /// address in a scalar `Ref`/`u32` local; aggregate locals themselves are
-    /// not supported as entry parameters here). Resets the operand stack, the
-    /// call-frame stack and the stack-region bump pointer.
-    pub fn enter(&mut self, fn_index: u32, args: &[Word]) -> Result<(), VmError> {
-        let program = self.state.program.clone();
-        let param_count = match program.function(fn_index) {
-            Some(f) => f.param_count,
-            None => return Err(ErrorCode::BadFunctionTable.into()),
-        };
-        if args.len() != param_count as usize {
-            return Err(ErrorCode::InvalidOperand.into());
-        }
-        let layout = self.state.layout;
-        let mut state = VmState::new(program, fn_index, layout)?;
-        for (i, arg) in args.iter().enumerate() {
-            let local = match state
-                .program
-                .function(fn_index)
-                .and_then(|f| f.locals.get(i))
-            {
-                Some(l) => *l,
-                None => return Err(ErrorCode::InvalidOperand.into()),
-            };
-            let meta = match state.program.type_info(local.ty) {
-                Some(t) => t,
-                None => return Err(ErrorCode::BadLayout.into()),
-            };
-            if meta.is_aggregate() || !vm_exec_core::is_canonical_scalar(meta, *arg) {
-                return Err(ErrorCode::InvalidOperand.into());
-            }
-            state.locals[i] = *arg;
-        }
-        self.memory.reset_for_call();
-        self.state = state;
-        Ok(())
-    }
-
-    /// Enter `fn_index` through the v1 raw-bytes entry ABI
-    /// (`docs/design/abi-and-lifecycle.md` §5.2–§5.3): copy `input` verbatim
-    /// into a zeroed guest `Heap` slice at `Heap.base`, set the entry
-    /// function's two scalar parameter locals to `(ptr, len)`, and advance
-    /// `heap_mark` past the input buffer. Returns `(ptr, len)` on success.
-    ///
-    /// The entry function must have exactly two scalar parameters; aggregate
-    /// entry parameters are not decoded by the host. Capacity/arity failures
-    /// are reported as `VmError` codes (`HeapOverflow`, `InvalidOperand`).
-    pub fn enter_raw_bytes(
-        &mut self,
-        fn_index: u32,
-        input: &[u8],
-    ) -> Result<(GuestAddr, u32), VmError> {
-        let input_len = input.len() as u64;
-        if input_len > MAX_CALL_ARGS_BYTES_V1 || input_len > u32::MAX as u64 {
-            return Err(ErrorCode::InvalidOperand.into());
-        }
-        let layout = self.state.layout;
-        let ptr = layout.heap_base;
-        let end = u64::from(ptr)
-            .checked_add(input_len)
-            .ok_or(ErrorCode::BadAddress)?;
-        let aligned = end
-            .checked_add(7)
-            .map(|v| v & !7u64)
-            .ok_or(ErrorCode::BadAddress)?;
-        if aligned > u64::from(layout.heap_limit) || aligned > u32::MAX as u64 {
-            return Err(ErrorCode::HeapOverflow.into());
-        }
-        let len = input_len as u32;
-        self.enter(fn_index, &[u64::from(ptr), u64::from(len)])?;
-        self.memory.zero_range(ptr, input.len())?;
-        if !input.is_empty() {
-            self.memory.copy_into(ptr, input)?;
-        }
-        self.state.heap_arena.restore(aligned as GuestAddr);
-        self.state.heap_mark = aligned as GuestAddr;
-        Ok((ptr, len))
     }
 
     /// Execute one VM instruction. `Ok(())` on `Continue` or on a clean halt
@@ -681,6 +664,19 @@ mod tests {
         }
     }
 
+    fn expect_new_with_entry_err(
+        bytes: &[u8],
+        memory: u32,
+        gas: Gas,
+        entry_fns: u32,
+        raw_input: &[u8],
+    ) -> VmError {
+        match Interpreter::new_with_entry(bytes, memory, gas, entry_fns, raw_input) {
+            Ok(_) => panic!("expected Interpreter::new_with_entry to fail"),
+            Err(err) => err,
+        }
+    }
+
     fn expect_trap(err: RunError) -> VmError {
         match err {
             RunError::Trap(vm_err) => vm_err,
@@ -839,119 +835,29 @@ mod tests {
     }
 
     #[test]
-    fn enter_resets_stack_heap_storage_and_memory_page_state() {
-        let bytes = build_container_with_locals(42, &[], None, &[(0, 8, 0), (8, 8, 0)]);
-        let mut interp = Interpreter::new(&bytes, 4_194_304, 1_000_000).expect("load");
-        let layout = interp.state.layout;
-        interp.enter(0, &[1, 2]).expect("first enter");
-        let initial_stack_top = interp.state.stack_top;
-        let initial_heap_mark = interp.state.heap_mark;
-        let initial_frame_base = interp.state.frame_base;
-
-        // Dirty all per-frame and memory state, then re-enter with new args.
-        interp
-            .memory
-            .copy_into(layout.heap_base, b"dirty!")
-            .expect("dirty heap");
-        interp
-            .memory
-            .mark_range_warm(layout.heap_base, 6)
-            .expect("warm");
-        let heap_page = (layout.heap_base as usize / vm_memory::LOGICAL_PAGE_BYTES) as u32;
-        interp.memory.mark_dirty(heap_page);
-        interp.state.heap_arena.restore(layout.heap_base + 32);
-        interp.state.heap_mark = layout.heap_base + 32;
-        interp
-            .state
-            .storage_arena
-            .alloc(8, 8)
-            .expect("storage push");
-        interp.state.storage_marks.push(layout.storage_base);
-        interp.state.stack_top = layout.stack_base + 64;
-        interp.state.stack.push(0x55);
-        interp.state.pc = 7;
-        interp.state.halted = Some(ExitReason::Return(9));
-        interp.state.frames.push(vm_exec_core::Frame {
-            fn_index: 0,
-            pc: 7,
-            locals: alloc::vec![9],
-            stack: alloc::vec![9],
-            frame_base: layout.stack_base,
-            stack_top: layout.stack_base + 64,
-            heap_mark: layout.stack_base,
-            storage_mark: (layout.storage_base, 1),
-            storage_marks: alloc::vec![layout.storage_base],
-        });
-
-        interp.enter(0, &[7, 8]).expect("re-enter");
-        assert_eq!(interp.state.pc, 0);
-        assert_eq!(interp.state.locals, alloc::vec![7, 8]);
-        assert!(interp.state.stack.is_empty());
-        assert!(interp.state.frames.is_empty());
-        assert!(!interp.state.is_halted());
-        assert_eq!(interp.state.frame_base, initial_frame_base);
-        assert_eq!(interp.state.stack_top, initial_stack_top);
-        assert_eq!(interp.state.heap_mark, initial_heap_mark);
-        assert_eq!(interp.state.heap_arena.cursor(), initial_heap_mark);
-        assert!(interp.state.storage_marks.is_empty());
-        assert_eq!(interp.state.storage_arena.mark(), (layout.storage_base, 0));
-        assert_eq!(
-            interp.memory.read_bytes(layout.heap_base, 6).expect("read"),
-            [0u8; 6]
-        );
-        assert!(!interp.memory.is_warm(heap_page));
-        assert!(!interp.memory.is_dirty(heap_page));
-    }
-
-    #[test]
-    fn enter_restarts_entry_with_scalar_args() {
-        let bytes = build_container(3);
-        let mut interp = Interpreter::new(&bytes, 131_072, 1_000_000).expect("load");
-        let mut syscalls = TestSyscallHandler::new();
-        let _ = interp.run(&mut syscalls, 100).expect("run");
-        assert!(interp.state.is_halted());
-        // Function 0 has zero params; re-entering with zero args restarts it.
-        interp.enter(0, &[]).expect("enter");
-        assert!(!interp.state.is_halted());
-        let reason = interp.run(&mut syscalls, 100).expect("rerun");
-        assert_eq!(reason, ExitReason::Return(3));
-        // Wrong arity is rejected.
-        assert!(interp.enter(0, &[1, 2]).is_err());
-        assert!(interp.enter(9, &[]).is_err());
-    }
-
-    #[test]
-    fn enter_rejects_noncanonical_scalar_args() {
+    fn raw_entry_rejects_noncanonical_scalar_params_and_unknown_entry() {
         let types = [(2u8, 0u8, 8u32, 8u32), (1, 0, 1, 1), (3, 0, 4, 4)];
-        let bool_bytes = build_container_with_types(3, &[], None, &[(0, 1, 1)], &types);
-        let mut interp = Interpreter::new(&bool_bytes, 131_072, 1_000_000).expect("bool load");
-        interp.enter(0, &[1]).expect("canonical bool");
+        let bool_bytes = build_container_with_types(3, &[], None, &[(0, 8, 0), (8, 1, 1)], &types);
+        assert!(Interpreter::new_with_entry(&bool_bytes, 4_194_304, 1_000_000, 0, b"x").is_ok());
         assert_eq!(
-            interp.enter(0, &[2]).unwrap_err().code(),
+            expect_new_with_entry_err(&bool_bytes, 4_194_304, 1_000_000, 0, b"xx").code(),
             ErrorCode::InvalidOperand
         );
-        let ref_bytes = build_container_with_types(3, &[], None, &[(0, 4, 2)], &types);
-        let mut interp = Interpreter::new(&ref_bytes, 131_072, 1_000_000).expect("ref load");
-        interp
-            .enter(0, &[u64::from(u32::MAX)])
-            .expect("canonical ref");
+        let ref_bytes = build_container_with_types(3, &[], None, &[(0, 8, 0), (8, 4, 2)], &types);
+        assert!(Interpreter::new_with_entry(&ref_bytes, 4_194_304, 1_000_000, 0, b"x").is_ok());
         assert_eq!(
-            interp
-                .enter(0, &[u64::from(u32::MAX) + 1])
-                .unwrap_err()
-                .code(),
-            ErrorCode::InvalidOperand
+            expect_new_with_entry_err(&bool_bytes, 4_194_304, 1_000_000, 9, b"x").code(),
+            ErrorCode::BadFunctionTable
         );
     }
 
     #[test]
-    fn enter_raw_bytes_copies_input_to_heap_and_sets_params() {
+    fn new_with_entry_copies_input_to_heap_and_sets_params() {
         let bytes = build_container_with_locals(42, &[], None, &[(0, 8, 0), (8, 8, 0)]);
-        let mut interp = Interpreter::new(&bytes, 4_194_304, 1_000_000).expect("load");
         let input = b"hello";
-        let (ptr, len) = interp.enter_raw_bytes(0, input).expect("raw enter");
-        assert_eq!(len, 5);
-        assert_eq!(ptr, interp.state.layout.heap_base);
+        let mut interp =
+            Interpreter::new_with_entry(&bytes, 4_194_304, 1_000_000, 0, input).expect("raw entry");
+        let ptr = interp.state.layout.heap_base;
         assert_eq!(interp.memory.slice(ptr, 5).expect("slice"), input);
         assert_eq!(interp.state.locals[0], u64::from(ptr));
         assert_eq!(interp.state.locals[1], 5);
@@ -962,9 +868,8 @@ mod tests {
         assert_eq!(reason, ExitReason::Return(42));
 
         let zero_param = build_container(42);
-        let mut interp2 = Interpreter::new(&zero_param, 4_194_304, 1_000_000).expect("load");
         assert_eq!(
-            interp2.enter_raw_bytes(0, b"x").unwrap_err().code(),
+            expect_new_with_entry_err(&zero_param, 4_194_304, 1_000_000, 0, b"x").code(),
             ErrorCode::InvalidOperand
         );
     }

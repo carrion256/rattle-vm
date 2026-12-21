@@ -547,8 +547,7 @@ pub struct Interpreter { pub state: VmState, pub memory: LinearMemory,
                          pub gas: GasMeter, pub schedule: &'static GasSchedule }
 impl Interpreter {
     pub fn new(bytecode: &[u8], memory_size: GuestAddr, gas_limit: Gas) -> Result<Self, VmError>;
-    pub fn new_with_entry(bytecode: &[u8], memory_size: GuestAddr, gas_limit: Gas, entry_fn: u32) -> Result<Self, VmError>;
-    pub fn enter(&mut self, fn_index: u32, args: &[Word]) -> Result<(), VmError>;
+    pub fn new_with_entry(bytecode: &[u8], memory_size: GuestAddr, gas_limit: Gas, entry_fn: u32, input: &[u8]) -> Result<Self, VmError>;
     pub fn step<H: SyscallHandler>(&mut self, syscalls: &mut H) -> Result<(), VmError>;
     pub fn run<H: SyscallHandler>(&mut self, syscalls: &mut H, max_steps: u64) -> Result<ExitReason, RunError>;
     pub fn gas_remaining(&self) -> Gas;
