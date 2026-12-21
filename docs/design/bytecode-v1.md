@@ -486,8 +486,9 @@ at call entry.
 
 ### 4.5 Call/return marshalling
 
-Required protocol; `CALL` and aggregate-return copying, arena restoration and
-frame reclamation remain unfinished (`interpreter.md` §4).
+Required protocol; `CALL` and aggregate-return copying remain unfinished
+(`interpreter.md` §4). `RETURN` restores the caller's frame, dynamic heap mark,
+and `StorageStack` mark/cursor.
 
 - `CALL fn_index`: pop `param_count` argument slots (top = last argument).
   Allocate callee frame (locals zeroed). For each parameter local

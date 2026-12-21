@@ -172,7 +172,8 @@ pub struct VmState {
 pub struct Frame {
     pub fn_index: u32, pub pc: u32,            // caller fn and resume offset (after CALL)
     pub locals: Vec<Word>, pub stack: Vec<Word>,
-    pub frame_base: GuestAddr, pub heap_mark: GuestAddr,
+    pub frame_base: GuestAddr, pub stack_top: GuestAddr,
+    pub heap_mark: GuestAddr, pub storage_mark: (GuestAddr, usize),
     pub storage_marks: Vec<GuestAddr>,
 }
 ```
@@ -206,10 +207,10 @@ On `RETURN` (0x0000):
    **caller's** temp block, push the caller temp address (bytecode-v1 §4.5).
 3. If `frames` is empty: set `state.halted = Some(ExitReason::Return(value))`.
 
-Implemented now: `RETURN` restores caller fields and pushes a raw slot.
-`CALL` remains a stub; aggregate-return copying, `stack_top` reclamation and
-arena restoration on return are also unfinished. Aggregate-return and repeated-
-call reclamation tests are required before claiming the protocol complete.
+Implemented now: `RETURN` restores caller fields, `stack_top`, and the heap
+and storage arena marks, then pushes a raw slot. `CALL` remains a stub and
+aggregate-return copying is unfinished. Aggregate-return and repeated-call
+integration tests are required before claiming the protocol complete.
 
 ## 5. `WithStorage`: `ALLOC_STORAGE` / `FREE_STORAGE` (arena blocks)
 

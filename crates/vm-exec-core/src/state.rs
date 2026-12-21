@@ -137,11 +137,14 @@ pub struct Frame {
     pub stack: Vec<Word>,
     /// Caller's frame base in the Stack region (aggregate local/temp storage).
     pub frame_base: GuestAddr,
-    /// Dynamic Heap bump-arena mark at caller entry; restored when the caller
-    /// returns (frees dynamic guest allocations only — never `WithStorage`).
+    /// Caller's Stack-region bump cursor at the time of the call; restored on
+    /// return so temporary storage allocated by the callee is reclaimed.
+    pub stack_top: GuestAddr,
+    /// Dynamic Heap bump-arena mark at caller entry; restored when the callee
+    /// returns (frees callee allocations only — never `WithStorage`).
     pub heap_mark: GuestAddr,
     /// `StorageStack` shadow-stack mark `(cursor, depth)` at caller entry;
-    /// restored on return to pop every `WithStorage` block of that frame.
+    /// restored when the callee returns to pop every callee `WithStorage` block.
     pub storage_mark: (GuestAddr, usize),
     /// `WithStorage` block-start marks pushed by `ALLOC_STORAGE` in the caller.
     pub storage_marks: Vec<GuestAddr>,

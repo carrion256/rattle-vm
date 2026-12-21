@@ -877,6 +877,7 @@ mod tests {
             locals: alloc::vec![9],
             stack: alloc::vec![9],
             frame_base: layout.stack_base,
+            stack_top: layout.stack_base + 64,
             heap_mark: layout.stack_base,
             storage_mark: (layout.storage_base, 1),
             storage_marks: alloc::vec![layout.storage_base],

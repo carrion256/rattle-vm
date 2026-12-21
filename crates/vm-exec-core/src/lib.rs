@@ -1338,13 +1338,22 @@ fn exec_return(state: &mut VmState) -> Result<(), VmError> {
     let value = pop_slot(state)?;
     match state.frames.pop() {
         Some(frame) => {
+            // `state.*_mark` still holds this callee's entry marks: restore the
+            // arenas to them so the callee's dynamic/storage blocks are freed,
+            // then reinstall the caller's marks and live storage block list.
+            let callee_heap_mark = state.heap_mark;
+            let callee_storage_mark = state.storage_mark;
+            state.heap_arena.restore(callee_heap_mark);
+            state.storage_arena.restore(callee_storage_mark)?;
+            state.heap_mark = frame.heap_mark;
+            state.storage_mark = frame.storage_mark;
+            state.storage_marks = frame.storage_marks;
             state.fn_index = frame.fn_index;
             state.pc = frame.pc;
             state.locals = frame.locals;
             state.stack = frame.stack;
             state.frame_base = frame.frame_base;
-            state.heap_mark = frame.heap_mark;
-            state.storage_marks = frame.storage_marks;
+            state.stack_top = frame.stack_top;
             push_slot(state, value)?;
         }
         None => {
@@ -2444,6 +2453,60 @@ mod tests {
         let mut state = VmState::new(program, 0, layout).expect("state");
         let err = run_steps(&mut state, &mut memory, &mut gas, schedule).unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidOperand);
+    }
+
+    #[test]
+    fn return_restores_callee_entry_marks_and_keeps_caller_storage() {
+        let mut code = Vec::new();
+        op_none(&mut code, Opcode::Return);
+        let program = program_with(code, Vec::new(), Vec::new(), Vec::new());
+        let layout = MemoryLayout {
+            heap_base: 4096,
+            heap_limit: 8192,
+            storage_base: 8192,
+            storage_limit: 12288,
+            stack_base: 12288,
+            stack_limit: 16384,
+            ..MemoryLayout::default()
+        };
+        let mut state = VmState::new(program, 0, layout).expect("state");
+
+        // Caller-owned live state at the moment of CALL.
+        state.heap_arena.alloc(8, 8).expect("caller heap");
+        let caller_heap_entry_mark = layout.heap_base;
+        let callee_heap_entry_mark = state.heap_arena.cursor();
+        state.heap_mark = callee_heap_entry_mark;
+        let caller_storage = state.storage_arena.alloc(8, 8).expect("caller storage");
+        state.storage_marks.push(caller_storage);
+        let callee_storage_entry_mark = state.storage_arena.mark();
+        state.storage_mark = callee_storage_entry_mark;
+
+        // Callee-owned allocations that RETURN must discard.
+        state.heap_arena.alloc(16, 8).expect("callee heap");
+        state.storage_arena.alloc(8, 8).expect("callee storage");
+        state.storage_marks.push(8256);
+
+        state.frames.push(Frame {
+            fn_index: 0,
+            pc: 1,
+            locals: Vec::new(),
+            stack: Vec::new(),
+            frame_base: layout.stack_base,
+            stack_top: layout.stack_base,
+            heap_mark: caller_heap_entry_mark,
+            storage_mark: (layout.storage_base, 0),
+            storage_marks: alloc::vec![caller_storage],
+        });
+        state.stack.push(7);
+
+        exec_return(&mut state).expect("return");
+
+        assert_eq!(state.stack, alloc::vec![7]);
+        assert_eq!(state.heap_arena.cursor(), callee_heap_entry_mark);
+        assert_eq!(state.heap_mark, caller_heap_entry_mark);
+        assert_eq!(state.storage_arena.mark(), callee_storage_entry_mark);
+        assert_eq!(state.storage_mark, (layout.storage_base, 0));
+        assert_eq!(state.storage_marks, alloc::vec![caller_storage]);
     }
 
     #[test]
