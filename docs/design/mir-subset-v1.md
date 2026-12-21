@@ -703,8 +703,9 @@ do not establish every lowerer promise:
   reachable control-flow depth propagation, `temp_bytes` covers aggregate producers, each code slice
   ends in a terminator.
 - Every decoded branch/switch/exit target (reachable or not) is an instruction
-  boundary inside the slice, and WithStorage LIFO/balance validation is
-  enforced; typed-stack consistency remains unimplemented.
+  boundary inside the slice; WithStorage LIFO/balance and typed-stack
+  consistency (Unit/Bool/Int/Ref/Agg types, joins, scalar-Ref-as-AggPtr
+  blocking) are enforced.
 - If a `MANIFEST` is embedded: structure/fields validate; `entry_points`
   are strictly increasing, unique and < `function_count`. `validate()` does
   not check hash equality: deploy tooling must compute

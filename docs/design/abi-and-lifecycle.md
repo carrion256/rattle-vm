@@ -549,7 +549,7 @@ returns what the meter says; `OutOfGas` is `400`.
 1. The executor charges opcode + predecode together, then checks the ID/arity
    (`500 IllegalSyscall` for unknown ID), pops argument slots in ABI order,
    and calls `SyscallHandler::ecall(id, &args, memory, gas, schedule)`.
-   Static validation currently checks depths, not typed-stack consistency.
+   Static validation enforces typed-stack consistency for syscall stack effects (arity pops, canonical 64-bit result slot) as well as depths.
 2. Inside `ecall`, the handler validates arity/arguments and the full declared
    readable/writable buffer ranges and capacity (`501 BadSyscallArgument`).
    These checks precede syscall charging; malformed arguments can therefore

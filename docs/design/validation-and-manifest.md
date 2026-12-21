@@ -70,7 +70,7 @@ these checks in this order, returning the first `1xx` code that fails:
 | 8 | `STATICS` (`tables.rs`): `static_count <= limits.max_statics`, align ∈ {1,2,4,8}, offset aligned to `align` and equal to `align_up(prev_end, align)` (canonical packing), `offset + size` no overflow and total area `<= limits.max_memory_bytes` (coarse ReadOnly budget; exact region placement is `vm-memory`'s), no trailing bytes | `BadStaticTable` 115 |
 | 8a | Full layout capacity (`lib.rs`): `layout_fits_for(max(static.offset + static.size))`, static extent 0 when empty; checked reserved 64 KiB null wasm page + wasm-page-aligned ReadOnly + heap cap + storage-stack cap + stack cap ≤ `min(max_memory_bytes, 0x8000_0000)`; zero page size or overflow rejects, before layout-based allocation. The container is not mapped into guest memory, so its length is not part of the guest layout | `MalformedContainer` 100 |
 | 9 | `FUNCTIONS` (`tables.rs`): `1 <= function_count <= limits.max_functions`, 36-byte headers, `code_len > 0`, contiguous code slices starting at 0 summing to `CODE` length, `param_count <= local_count`, `local_count <= limits.max_locals_per_function`, `max_stack <= limits.max_stack_slots_per_frame`, `max_storage_depth <= limits.max_storage_depth_per_frame`, `local_bytes`/`temp_bytes` multiples of 8, locales canonically packed (offset == running offset, size 8 for scalar/Unit or `align_up(TYPES[ty].size,8)` for aggregates, sum == `local_bytes`), `return_ty` valid, frame bytes `local_bytes + temp_bytes + 8*max_stack <= limits.max_stack_bytes`, no trailing bytes | `BadFunctionTable` 110 |
-| 10 | `CODE` (`crates/vm-validate/src/code.rs`), each function slice fully decoded: every opcode assigned by `Opcode::from_u16`; every inline operand decoded (operand tags, local/const/static/type/function/syscall IDs in range, `ABORT` kind 0..=4, arithmetic `ty`/`mode` valid, modes for ops without MIR `Mode` must be `Strict`, `UNARY_ABS` signed, casts both `Int`, `BIT_CAST` equal size, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`/`VARIANT_AT` layout-valid, `ALLOC_STORAGE` local `Ref`, place pointer operand `Ref`); reachable branch/switch/exit targets lie in `[0, code_len)` and at instruction starts; final instruction is a terminator (`RETURN`, `JUMP`, `EXIT`, `SWITCH`, `ABORT`, `UNREACHABLE`); operand-stack dataflow holds (no underflow, joins agree in depth) and observed depth `<= max_stack`; `temp_bytes` covers the largest aggregate producer (`CONSTRUCT`, aggregate `EXTRACT`/`LOAD`, aggregate-returning `CALL`) | `BadOpcode` 107 / `BadCode` 116 / `BadBranchTarget` 112 / `BadFunctionTable` 110 |
+| 10 | `CODE` (`crates/vm-validate/src/code.rs`), each function slice fully decoded: every opcode assigned by `Opcode::from_u16`; every inline operand decoded (operand tags, local/const/static/type/function/syscall IDs in range, `ABORT` kind 0..=4, arithmetic `ty`/`mode` valid, modes for ops without MIR `Mode` must be `Strict`, `UNARY_ABS` signed, casts both `Int`, `BIT_CAST` equal size, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`/`VARIANT_AT` layout-valid, `ALLOC_STORAGE` local `Ref`, place pointer operand `Ref`); reachable branch/switch/exit targets lie in `[0, code_len)` and at instruction starts; final instruction is a terminator (`RETURN`, `JUMP`, `EXIT`, `SWITCH`, `ABORT`, `UNREACHABLE`); typed-stack dataflow holds (no underflow; joins agree in depth and abstract slot types Unit/Bool/Int(width,signed)/Ref/Agg(type); scalar `Ref` cannot be used as an aggregate pointer; canonical Bool/Int constants and local stores are type-checked) and observed depth `<= max_stack`; `temp_bytes` covers the largest aggregate producer (`CONSTRUCT`, aggregate `EXTRACT`/`LOAD`, aggregate-returning `CALL`) | `BadOpcode` 107 / `BadCode` 116 / `BadBranchTarget` 112 / `BadFunctionTable` 110 |
 | 10a | Mandatory `EXPORTS`: `parse_exports` framing exact (`u32 count` + `count * 12` bytes, `1 <= count <= max_exports`); selector ids strictly increasing and unique; `func_idx < function_count`; only `is_view`/`allow_deposit` flag bits, never both on one entry | `MalformedContainer` 100 (framing) / `BadFunctionTable` 110 (semantics) |
 | 11 | Optional embedded `MANIFEST`: `ContractDeployManifestV1::decode_valid` (canonical LE layout, no trailing bytes), then manifest field rules (§5 below); its `entry_points` must equal the `EXPORTS` `func_idx` list (off-chain/registry mirror) | `BadManifest` 113 |
 
@@ -83,12 +83,15 @@ Notes:
   `MAX_SWITCH_TOTAL_KEYS_V1` 1024 entries, and PlaceEnc projections >16
   (`BadCode` 116).
 
-- **Pending checks:** typed-stack consistency (including returns/locals/calls/
-  joins) is not enforced. WithStorage LIFO/balance (no `FREE_STORAGE`
-  underflow, agreeing joins, observed depth `<= max_storage_depth`) and branch
-  targets for all decoded instructions (reachable or not) are enforced by
-  `vm-validate/src/code.rs`. Current acceptance is narrower than the intended
-  `ValidBytecode` predicate.
+- **Typed-stack enforcement:** `vm-validate/src/code.rs` now propagates abstract
+  slot types (Unit/Bool/Int(width,signed)/Ref/Agg(type)) over reachable code,
+  checks returns/locals/calls/aggregate ops/arith/casts/SWITCH, requires joins
+  to agree in depth and types, and rejects scalar-`Ref` flows into aggregate
+  pointer positions (including after `BIT_CAST`). Constants are canonicalized
+  at `CONSTS` parse and `SET_LOCAL` enforces the local's exact scalar/aggregate
+  slot type. WithStorage LIFO/balance and branch targets for all decoded
+  instructions (reachable or not) are also enforced; unreachable-target
+  completeness beyond that remains the remaining validator gap.
 - **Canonicality vs coverage.** The validator enforces `max_stack` and
   `temp_bytes` *cover* what the reachable code needs (`observed <= declared`).
   The bytecode doc describes them as the *least* sufficient value; the

@@ -727,8 +727,9 @@ translation validation so the ~400-line Rust layout engine leaves the TCB.
 
 **Proved-core profile flag.** Add `proved_v1_core` to the gate/subset profile
 flag set, gated strictly to the current `S_proved` fragment during M3–M4;
-share the gate/bytecode table and coordinate the missing typed-stack,
-WithStorage-target and target-profile checks before any manifest may use it.
+share the gate/bytecode table and coordinate the remaining unreachable-target
+and target-profile checks before any manifest may use it (typed-stack is now
+enforced by vm-validate).
 
 **Out of T7:** completeness of the gate (it may reject valid programs; that is a
 usability issue) and the soundness of `rattle-mir-lower` beyond gating (that is

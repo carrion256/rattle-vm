@@ -1348,3 +1348,422 @@ fn validator_enforces_storage_lifo_balance_and_depth() {
     let bytes = build(&types, &[(1, 0)], &[], &[spec_two], nested, None);
     assert!(validate(&bytes).is_ok());
 }
+#[test]
+fn typed_stack_rejects_scalar_ref_as_aggregate_pointer() {
+    let types = vec![int_type(8, false), ref_type(), record_type(8, 8, &[(0, 0)])];
+    let mut code = Vec::new();
+    push_u16(&mut code, 0x0200); // GET_LOCAL 0 (Ref)
+    push_u32(&mut code, 0);
+    push_u16(&mut code, 0x0201); // SET_LOCAL 1 (Record)
+    push_u32(&mut code, 1);
+    push_u16(&mut code, 0x0007); // UNREACHABLE
+    let spec = FnSpec {
+        code_offset: 0,
+        code_len: code.len() as u32,
+        param_count: 0,
+        local_count: 2,
+        local_bytes: 16,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![(0, 8, 1), (8, 8, 2)],
+    };
+    let bytes = build(&types, &[], &[], &[spec.clone()], code.clone(), None);
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadCode));
+
+    // BIT_CAST Ref->Ref cannot launder a scalar pointer into an AggPtr.
+    let mut cast_code = Vec::new();
+    push_u16(&mut cast_code, 0x0200);
+    push_u32(&mut cast_code, 0);
+    push_u16(&mut cast_code, 0x0503); // BIT_CAST Ref -> Ref
+    push_u32(&mut cast_code, 1);
+    push_u32(&mut cast_code, 1);
+    push_u16(&mut cast_code, 0x0201);
+    push_u32(&mut cast_code, 1);
+    push_u16(&mut cast_code, 0x0007);
+    let cast_spec = FnSpec {
+        code_len: cast_code.len() as u32,
+        ..spec
+    };
+    let bytes = build(&types, &[], &[], &[cast_spec], cast_code, None);
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadCode));
+
+    // Aggregate-local copy with matching Agg type is accepted.
+    let mut ok_code = Vec::new();
+    push_u16(&mut ok_code, 0x0200);
+    push_u32(&mut ok_code, 0);
+    push_u16(&mut ok_code, 0x0201);
+    push_u32(&mut ok_code, 0);
+    push_u16(&mut ok_code, 0x0007);
+    let ok_spec = FnSpec {
+        code_offset: 0,
+        code_len: ok_code.len() as u32,
+        param_count: 0,
+        local_count: 1,
+        local_bytes: 8,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![(0, 8, 2)],
+    };
+    let bytes = build(&types, &[], &[], &[ok_spec], ok_code, None);
+    assert!(validate(&bytes).is_ok());
+}
+
+#[test]
+fn typed_stack_checks_locals_returns_casts_and_switches() {
+    let bool_ty = scalar_type(TypeKind::Bool, 1, false);
+    let int8 = int_type(8, false);
+    let int16 = int_type(2, false);
+
+    // Bool return accepts a Bool const, rejects an Int const.
+    let code = code_return_const(0);
+    let mut spec = return_const_spec();
+    spec.code_len = code.len() as u32;
+    let ok = build(
+        &[bool_ty.clone()],
+        &[(0, 1)],
+        &[],
+        &[spec.clone()],
+        code.clone(),
+        None,
+    );
+    assert!(validate(&ok).is_ok());
+    let bad = build(
+        &[bool_ty.clone(), int8.clone()],
+        &[(1, 1)],
+        &[],
+        &[spec.clone()],
+        code.clone(),
+        None,
+    );
+    assert_eq!(validate(&bad), Err(ErrorCode::BadCode));
+
+    // Bool constants must be canonical (2 is rejected at CONSTS parse).
+    let bad_const = build(
+        &[bool_ty.clone()],
+        &[(0, 2)],
+        &[],
+        &[spec.clone()],
+        code.clone(),
+        None,
+    );
+    assert_eq!(validate(&bad_const), Err(ErrorCode::BadConstPool));
+
+    // SET_LOCAL requires the exact local scalar type.
+    let mut local_code = Vec::new();
+    push_u16(&mut local_code, 0x0100);
+    push_u32(&mut local_code, 0);
+    push_u16(&mut local_code, 0x0201);
+    push_u32(&mut local_code, 0);
+    push_u16(&mut local_code, 0x0007);
+    let mut local_spec = return_const_spec();
+    local_spec.code_len = local_code.len() as u32;
+    local_spec.local_count = 1;
+    local_spec.local_bytes = 8;
+    local_spec.locals = vec![(0, 8, 0)];
+    let ok_local = build(
+        &[int8.clone(), int16.clone()],
+        &[(0, 7)],
+        &[],
+        &[local_spec.clone()],
+        local_code.clone(),
+        None,
+    );
+    assert!(validate(&ok_local).is_ok());
+    let bad_local = build(
+        &[int8.clone(), int16.clone()],
+        &[(1, 7)],
+        &[],
+        &[local_spec],
+        local_code,
+        None,
+    );
+    assert_eq!(validate(&bad_local), Err(ErrorCode::BadCode));
+
+    // CAST Bool -> Int narrows the type; SET_LOCAL into a narrower local fails.
+    let mut cast_code = Vec::new();
+    push_u16(&mut cast_code, 0x0100);
+    push_u32(&mut cast_code, 0);
+    push_u16(&mut cast_code, 0x0500); // CAST
+    push_u32(&mut cast_code, 2);
+    push_u32(&mut cast_code, 1); // to int16
+    push_u16(&mut cast_code, 0x0201);
+    push_u32(&mut cast_code, 0); // local0 is int8
+    push_u16(&mut cast_code, 0x0007);
+    let mut cast_spec = return_const_spec();
+    cast_spec.code_len = cast_code.len() as u32;
+    cast_spec.local_count = 1;
+    cast_spec.local_bytes = 8;
+    cast_spec.locals = vec![(0, 8, 0)];
+    let cast_types = vec![int8.clone(), int16.clone(), bool_ty.clone()];
+    let bad_cast = build(
+        &cast_types,
+        &[(2, 1)],
+        &[],
+        &[cast_spec],
+        cast_code.clone(),
+        None,
+    );
+    assert_eq!(validate(&bad_cast), Err(ErrorCode::BadCode));
+    let mut ok_cast = cast_code;
+    ok_cast[12..16].copy_from_slice(&0u32.to_le_bytes()); // to_ty = int8
+    let mut ok_cast_spec = return_const_spec();
+    ok_cast_spec.code_len = ok_cast.len() as u32;
+    ok_cast_spec.local_count = 1;
+    ok_cast_spec.local_bytes = 8;
+    ok_cast_spec.locals = vec![(0, 8, 0)];
+    let ok_cast_bytes = build(&cast_types, &[(2, 1)], &[], &[ok_cast_spec], ok_cast, None);
+    assert!(validate(&ok_cast_bytes).is_ok());
+
+    // SWITCH scrutinee must be integer-like; Ref is rejected.
+    let mut switch_code = Vec::new();
+    push_u16(&mut switch_code, 0x0100);
+    push_u32(&mut switch_code, 0);
+    push_u16(&mut switch_code, 0x0003);
+    push_u16(&mut switch_code, 0);
+    push_u32(&mut switch_code, 14);
+    push_u16(&mut switch_code, 0x0007);
+    let mut switch_spec = return_const_spec();
+    switch_spec.code_len = switch_code.len() as u32;
+    switch_spec.max_stack = 1;
+    let bad_switch = build(
+        &[ref_type(), int8.clone()],
+        &[(0, 0)],
+        &[],
+        &[switch_spec.clone()],
+        switch_code.clone(),
+        None,
+    );
+    assert_eq!(validate(&bad_switch), Err(ErrorCode::BadCode));
+    let ok_switch = build(
+        &[int8.clone(), ref_type()],
+        &[(0, 0)],
+        &[],
+        &[switch_spec],
+        switch_code,
+        None,
+    );
+    assert!(validate(&ok_switch).is_ok());
+}
+
+#[test]
+fn typed_stack_checks_call_arguments_and_returns() {
+    let int8 = int_type(8, false);
+    let int16 = int_type(2, false);
+    let mut f0 = Vec::new();
+    push_u16(&mut f0, 0x0100);
+    push_u32(&mut f0, 0);
+    push_u16(&mut f0, 0x0700);
+    push_u32(&mut f0, 1);
+    push_u16(&mut f0, 0x0000);
+    let f0_len = f0.len() as u32;
+    let mut f1 = Vec::new();
+    push_u16(&mut f1, 0x0200);
+    push_u32(&mut f1, 0);
+    push_u16(&mut f1, 0x0000);
+    let f1_len = f1.len() as u32;
+    let code = [f0.clone(), f1.clone()].concat();
+    let callee = FnSpec {
+        code_offset: f0_len,
+        code_len: f1_len,
+        param_count: 1,
+        local_count: 1,
+        local_bytes: 8,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![(0, 8, 0)],
+    };
+    let caller = FnSpec {
+        code_offset: 0,
+        code_len: f0_len,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 1,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![],
+    };
+    let ok = build(
+        &[int8.clone(), int16.clone()],
+        &[(0, 7)],
+        &[],
+        &[caller.clone(), callee.clone()],
+        code.clone(),
+        None,
+    );
+    assert!(validate(&ok).is_ok());
+
+    // Wrong argument type (int16 pushed for int8 parameter).
+    let bad_arg = build(
+        &[int8.clone(), int16.clone()],
+        &[(1, 7)],
+        &[],
+        &[caller.clone(), callee.clone()],
+        code.clone(),
+        None,
+    );
+    assert_eq!(validate(&bad_arg), Err(ErrorCode::BadCode));
+
+    // Callee returns int16, caller expects/returns int8.
+    let mut callee16 = callee.clone();
+    callee16.return_ty = 1;
+    callee16.locals = vec![(0, 8, 1)];
+    let bad_ret = build(
+        &[int8.clone(), int16.clone()],
+        &[(0, 7)],
+        &[],
+        &[caller, callee16],
+        code,
+        None,
+    );
+    assert_eq!(validate(&bad_ret), Err(ErrorCode::BadCode));
+}
+
+#[test]
+fn typed_stack_checks_branch_join_types() {
+    let int8 = int_type(8, false);
+    let int16 = int_type(2, false);
+    let bool_ty = scalar_type(TypeKind::Bool, 1, false);
+    let mut code = Vec::new();
+    push_u16(&mut code, 0x0100); // Bool const
+    push_u32(&mut code, 2);
+    push_u16(&mut code, 0x0002); // JUMP_IF_ZERO target 24
+    push_u32(&mut code, 24);
+    push_u16(&mut code, 0x0100); // int8 const
+    push_u32(&mut code, 0);
+    push_u16(&mut code, 0x0001); // JUMP target 30
+    push_u32(&mut code, 30);
+    push_u16(&mut code, 0x0100); // int16 const
+    push_u32(&mut code, 1);
+    push_u16(&mut code, 0x0102); // POP
+    push_u16(&mut code, 0x0007); // UNREACHABLE
+    let mut spec = return_const_spec();
+    spec.code_len = code.len() as u32;
+    spec.max_stack = 1;
+    let bad = build(
+        &[int8.clone(), int16.clone(), bool_ty.clone()],
+        &[(0, 1), (1, 2), (2, 1)],
+        &[],
+        &[spec.clone()],
+        code.clone(),
+        None,
+    );
+    assert_eq!(validate(&bad), Err(ErrorCode::BadCode));
+
+    // Same type on both arms validates.
+    let mut good = code;
+    good[26..30].copy_from_slice(&0u32.to_le_bytes()); // int8 const index
+    let ok = build(
+        &[int8, int16, bool_ty],
+        &[(0, 1), (1, 2), (2, 1)],
+        &[],
+        &[spec],
+        good,
+        None,
+    );
+    assert!(validate(&ok).is_ok());
+}
+
+#[test]
+fn typed_stack_checks_store_construct_and_extract_types() {
+    let int8 = int_type(8, false);
+    let int16 = int_type(2, false);
+    let record = record_type(8, 8, &[(0, 0)]);
+    let mut code = Vec::new();
+    push_u16(&mut code, 0x0100);
+    push_u32(&mut code, 1); // int16 const
+    push_u16(&mut code, 0x0301); // STORE place (ptr const2 Ref, ty int8)
+    code.push(1);
+    push_u32(&mut code, 2);
+    push_u32(&mut code, 0);
+    push_u16(&mut code, 0);
+    push_u16(&mut code, 0x0007);
+    let mut spec = return_const_spec();
+    spec.code_len = code.len() as u32;
+    spec.max_stack = 1;
+    let types = vec![int8.clone(), int16.clone(), record.clone(), ref_type()];
+    let bad_store = build(
+        &types,
+        &[(0, 7), (1, 7), (3, 0)],
+        &[],
+        &[spec.clone()],
+        code.clone(),
+        None,
+    );
+    assert_eq!(validate(&bad_store), Err(ErrorCode::BadCode));
+    let mut ok_store = code;
+    ok_store[2..6].copy_from_slice(&0u32.to_le_bytes()); // int8 const
+    let ok_store_bytes = build(
+        &types,
+        &[(0, 7), (1, 7), (3, 0)],
+        &[],
+        &[spec.clone()],
+        ok_store,
+        None,
+    );
+    assert!(validate(&ok_store_bytes).is_ok());
+
+    // CONSTRUCT field type must match.
+    let mut construct = Vec::new();
+    push_u16(&mut construct, 0x0100);
+    push_u32(&mut construct, 0);
+    push_u16(&mut construct, 0x0600);
+    push_u32(&mut construct, 2);
+    push_u32(&mut construct, 0);
+    push_u16(&mut construct, 0x0007);
+    let mut cspec = return_const_spec();
+    cspec.code_len = construct.len() as u32;
+    cspec.max_stack = 1;
+    cspec.temp_bytes = 8;
+    let bad_construct = build(
+        &types,
+        &[(0, 7), (1, 7)],
+        &[],
+        &[cspec.clone()],
+        construct.clone(),
+        None,
+    );
+    assert!(validate(&bad_construct).is_ok());
+    construct[6..10].copy_from_slice(&1u32.to_le_bytes());
+    let bad_construct = build(
+        &types,
+        &[(0, 7), (1, 7)],
+        &[],
+        &[cspec.clone()],
+        construct.clone(),
+        None,
+    );
+    assert_eq!(validate(&bad_construct), Err(ErrorCode::BadCode));
+    construct[6..10].copy_from_slice(&0u32.to_le_bytes());
+    let ok_construct = build(&types, &[(0, 7), (1, 7)], &[], &[cspec], construct, None);
+    assert!(validate(&ok_construct).is_ok());
+
+    // EXTRACT aggregate operand must be Agg(record), not Ref.
+    let mut extract = Vec::new();
+    push_u16(&mut extract, 0x0200);
+    push_u32(&mut extract, 0);
+    push_u16(&mut extract, 0x0601);
+    push_u32(&mut extract, 2);
+    push_u32(&mut extract, 0);
+    push_u32(&mut extract, 0);
+    push_u16(&mut extract, 0x0007);
+    let mut espec = return_const_spec();
+    espec.code_len = extract.len() as u32;
+    espec.max_stack = 1;
+    espec.local_count = 1;
+    espec.local_bytes = 8;
+    espec.locals = vec![(0, 8, 3)]; // Ref local, not aggregate
+    let bad_extract = build(&types, &[], &[], &[espec.clone()], extract.clone(), None);
+    assert_eq!(validate(&bad_extract), Err(ErrorCode::BadCode));
+    let mut ok_extract_spec = espec;
+    ok_extract_spec.locals = vec![(0, 8, 2)];
+    let ok_extract = build(&types, &[], &[], &[ok_extract_spec], extract, None);
+    assert!(validate(&ok_extract).is_ok());
+}
