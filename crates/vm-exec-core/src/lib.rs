@@ -5876,6 +5876,126 @@ mod tests {
     }
 
     #[test]
+    fn tight_gas_faulting_load_store_syscall_preserve_fault_precedence() {
+        let types = alloc_vec(&[int_type(8, 8)]);
+
+        // LOAD from a Null region faults 300 even when only the dispatch charge is affordable.
+        let mut ample_memory = LinearMemory::new(4096);
+        ample_memory
+            .set_region(0, 4096, PageRegion::Null)
+            .expect("null");
+        let (ample_res, _, ample_gas) = step_place(
+            Opcode::Load,
+            types.clone(),
+            alloc_vec(&[0]),
+            OperandRef::Const(0),
+            0,
+            &[],
+            None,
+            &mut ample_memory,
+            test_layout(),
+            1_000_000,
+        );
+        assert_eq!(ample_res.unwrap_err().code(), ErrorCode::OutOfRegion);
+        let dispatch = ample_gas.consumed();
+        let mut tight_memory = LinearMemory::new(4096);
+        tight_memory
+            .set_region(0, 4096, PageRegion::Null)
+            .expect("null");
+        let (tight_res, tight_state, tight_gas) = step_place(
+            Opcode::Load,
+            types.clone(),
+            alloc_vec(&[0]),
+            OperandRef::Const(0),
+            0,
+            &[],
+            None,
+            &mut tight_memory,
+            test_layout(),
+            dispatch,
+        );
+        assert_eq!(tight_res.unwrap_err().code(), ErrorCode::OutOfRegion);
+        assert_eq!(tight_gas.consumed(), dispatch);
+        assert!(tight_state.stack.is_empty());
+
+        // STORE to the same faulting address keeps the operand and dispatch gas.
+        let mut ample_memory = LinearMemory::new(4096);
+        ample_memory
+            .set_region(0, 4096, PageRegion::Null)
+            .expect("null");
+        let (ample_res, ample_state, ample_gas) = step_place(
+            Opcode::Store,
+            types.clone(),
+            alloc_vec(&[0]),
+            OperandRef::Const(0),
+            0,
+            &[],
+            Some(7),
+            &mut ample_memory,
+            test_layout(),
+            1_000_000,
+        );
+        assert_eq!(ample_res.unwrap_err().code(), ErrorCode::OutOfRegion);
+        assert_eq!(ample_state.stack, alloc_vec(&[7]));
+        assert_eq!(ample_gas.consumed(), dispatch);
+        let mut tight_memory = LinearMemory::new(4096);
+        tight_memory
+            .set_region(0, 4096, PageRegion::Null)
+            .expect("null");
+        let (tight_res, tight_state, tight_gas) = step_place(
+            Opcode::Store,
+            types.clone(),
+            alloc_vec(&[0]),
+            OperandRef::Const(0),
+            0,
+            &[],
+            Some(7),
+            &mut tight_memory,
+            test_layout(),
+            dispatch,
+        );
+        assert_eq!(tight_res.unwrap_err().code(), ErrorCode::OutOfRegion);
+        assert_eq!(tight_state.stack, alloc_vec(&[7]));
+        assert_eq!(tight_gas.consumed(), dispatch);
+
+        // SYSCALL argument validation (501) also precedes the syscall charge.
+        let mut syscall_code = Vec::new();
+        enc_u16(&mut syscall_code, Opcode::Syscall.to_u16());
+        enc_u16(&mut syscall_code, 2u16); // READ_CONTEXT
+        let program = program_with(syscall_code, Vec::new(), Vec::new(), Vec::new());
+        let schedule = GasSchedule::v1();
+        let mut memory = LinearMemory::new(4096);
+        let mut state = VmState::new(program.clone(), 0, test_layout()).expect("state");
+        state.stack.extend_from_slice(&[0, 0, 1025]);
+        let mut syscalls = TestSyscallHandler::new();
+        let mut ample_gas = GasMeter::new(1_000_000);
+        let ample_err = step(
+            &mut state,
+            &mut memory,
+            &mut syscalls,
+            &mut ample_gas,
+            schedule,
+        )
+        .expect_err("ample syscall fault");
+        assert_eq!(ample_err.code(), ErrorCode::BadSyscallArgument);
+        let dispatch = ample_gas.consumed();
+        let mut state = VmState::new(program, 0, test_layout()).expect("state");
+        state.stack.extend_from_slice(&[0, 0, 1025]);
+        let mut syscalls = TestSyscallHandler::new();
+        let mut tight_gas = GasMeter::new(dispatch);
+        let tight_err = step(
+            &mut state,
+            &mut memory,
+            &mut syscalls,
+            &mut tight_gas,
+            schedule,
+        )
+        .expect_err("tight syscall fault");
+        assert_eq!(tight_err.code(), ErrorCode::BadSyscallArgument);
+        assert_eq!(tight_gas.consumed(), dispatch);
+    }
+
+    #[test]
     fn syscall_rejects_unassigned_id() {
         let mut code = Vec::new();
         enc_u16(&mut code, Opcode::Syscall.to_u16());
