@@ -225,7 +225,9 @@ On `RETURN` (0x0000):
    region/bounds, charge read/write overlays plus bulk copy, and copy into the
    **caller's** temp block at `caller.frame_base + caller.local_bytes`. For size
    zero, perform no memory access; either way push the caller temp address as the
-   result slot (bytecode-v1 §4.5). For scalar/Unit push the popped word. Then
+   result slot (bytecode-v1 §4.5). For scalar/Unit push the popped word. The
+   aggregate copy runs before arena unwind, so callee Heap/`WithStorage` blocks
+   remain readable during the copy and are freed only afterwards. Then
    pop the `FrameRecord`, truncate `slab`/`marks_slab` back to the
    recorded bases while copying the caller's locals, operand stack, and marks
    back into the reused current-frame buffers, restore `fn_index`,

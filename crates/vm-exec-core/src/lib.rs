@@ -3283,6 +3283,93 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_return_from_callee_storage_copies_before_unwinding_arena() {
+        let mut code = Vec::new();
+        op_none(&mut code, Opcode::Return);
+        op_none(&mut code, Opcode::Return);
+        let functions = vec![
+            FunctionInfo {
+                code_offset: 0,
+                code_len: 2,
+                param_count: 0,
+                local_count: 0,
+                local_bytes: 0,
+                temp_bytes: 8,
+                max_stack: 1,
+                max_storage_depth: 1,
+                return_ty: 0,
+                locals: vec![],
+            },
+            FunctionInfo {
+                code_offset: 2,
+                code_len: 2,
+                param_count: 0,
+                local_count: 0,
+                local_bytes: 0,
+                temp_bytes: 0,
+                max_stack: 1,
+                max_storage_depth: 1,
+                return_ty: 1,
+                locals: vec![],
+            },
+        ];
+        let record = record_fields_type(8, 8, vec![FieldInfo { offset: 0, ty: 0 }]);
+        let program = multi_function_program(code, functions, vec![int_type(8, 8), record]);
+        let layout = MemoryLayout {
+            heap_base: 4096,
+            heap_limit: 8192,
+            storage_base: 8192,
+            storage_limit: 12288,
+            stack_base: 12288,
+            stack_limit: 16384,
+            ..MemoryLayout::default()
+        };
+        let mut state = VmState::new(program, 1, layout).expect("state");
+        let mut memory = LinearMemory::new(16384);
+        memory
+            .set_region(8192, 4096, PageRegion::StorageStack)
+            .unwrap();
+        memory.set_region(12288, 4096, PageRegion::Stack).unwrap();
+
+        let caller_storage = state.storage_arena.alloc(8, 8).expect("caller storage");
+        state.storage_marks.push(caller_storage);
+        let callee_storage_entry_mark = state.storage_arena.mark();
+        state.storage_mark = callee_storage_entry_mark;
+        let callee_block = state.storage_arena.alloc(8, 8).expect("callee storage");
+        state.storage_marks.push(callee_block);
+        memory
+            .internal_copy_into(callee_block, &[1, 2, 3, 4, 5, 6, 7, 8])
+            .expect("block bytes");
+
+        state.marks_slab.push(caller_storage);
+        state.frames.push(FrameRecord {
+            fn_index: 0,
+            resume_pc: 0,
+            frame_base: layout.stack_base,
+            entry_heap_mark: layout.heap_base,
+            locals_base: 0,
+            stack_base_idx: 0,
+            marks_base_idx: 0,
+            entry_storage_mark: (layout.storage_base, 0),
+        });
+        state.stack.push(u64::from(callee_block));
+
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        exec_return(&mut state, &mut memory, &mut gas, &schedule).expect("return");
+
+        let caller_temp = layout.stack_base;
+        assert_eq!(state.stack, alloc::vec![u64::from(caller_temp)]);
+        assert_eq!(
+            memory.internal_slice(caller_temp, 8).expect("caller temp"),
+            &[1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(state.storage_arena.mark(), callee_storage_entry_mark);
+        assert_eq!(state.storage_marks, alloc::vec![caller_storage]);
+        assert!(state.frames.is_empty());
+    }
+
+    #[test]
     fn call_snapshots_caller_marshals_args_and_restores_marks() {
         let mut caller_code = Vec::new();
         enc_u16(&mut caller_code, Opcode::Call.to_u16());
