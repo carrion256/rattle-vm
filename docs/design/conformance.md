@@ -119,7 +119,10 @@ each seed, run the oracle on the same Rattle source crate and run the lowered
 deterministic arena picks one permitted placement; that is sound because the
 MIR semantics quantifies over every placement — `rattle:
 logic/semantics/README.md`: "the machine picks addresses, so a proof has to
-cover every placement".
+cover every placement". Fault-equivalence sweeps assert only seed-invariant 2xx
+traps (`Overflow`, `DivisionByZero`, `ShiftOutOfRange`, and `AbortKind` codes
+200..=204; `differential::is_seed_invariant_fault`); allocation/placement-
+sensitive `Unreachable`/`MissingReturn` outcomes are not cross-seed assertions.
 
 **What is compared** (`crates/vm-conformance/src/differential.rs`):
 

@@ -324,6 +324,30 @@ pub fn parse_oracle_output(
     }
 }
 
+/// True for the seed-invariant 2xx traps that fault-equivalence sweeps may
+/// assert across seeds: arithmetic faults (`Overflow`, `DivisionByZero`,
+/// `ShiftOutOfRange`) and every `AbortKind` trap (`200`..=`204`). Allocation/
+/// placement-dependent or control-flow faults (`Unreachable`, `MissingReturn`)
+/// are not seed-invariant sweep assertions.
+pub fn is_seed_invariant_fault(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Overflow
+            | ErrorCode::DivisionByZero
+            | ErrorCode::ShiftOutOfRange
+            | ErrorCode::StackOverflow
+            | ErrorCode::HeapOverflow
+            | ErrorCode::TypeOverflow
+            | ErrorCode::TableOverflow
+            | ErrorCode::UserAbort
+    )
+}
+
+/// Whether an oracle fault name maps to a seed-invariant 2xx trap.
+pub fn is_seed_invariant_oracle_fault(name: &str) -> bool {
+    map_rattle_fault(name).is_some_and(is_seed_invariant_fault)
+}
+
 /// Map a Rattle `Fault` name (as printed by `rattle interpret`) to the VM's
 /// [`ErrorCode`]. Unknown names are reported as `None` (a divergence, not a
 /// silent pass). Fault names follow `rattle: compiler/interpreter/README.md`
@@ -523,6 +547,38 @@ mod tests {
         assert_eq!(run.exit_code, Some(0));
         assert_eq!(run.fault_class, FaultClass::Completed);
         assert_eq!(run.returned, Some(42));
+    }
+
+    #[test]
+    fn seed_invariant_faults_are_exactly_arithmetic_and_abort_kinds() {
+        for code in [
+            ErrorCode::StackOverflow,
+            ErrorCode::HeapOverflow,
+            ErrorCode::TypeOverflow,
+            ErrorCode::TableOverflow,
+            ErrorCode::UserAbort,
+            ErrorCode::DivisionByZero,
+            ErrorCode::Overflow,
+            ErrorCode::ShiftOutOfRange,
+        ] {
+            assert!(
+                is_seed_invariant_fault(code),
+                "{code:?} should be invariant"
+            );
+        }
+        for code in [
+            ErrorCode::Unreachable,
+            ErrorCode::MissingReturn,
+            ErrorCode::OutOfGas,
+            ErrorCode::BadSyscallArgument,
+        ] {
+            assert!(!is_seed_invariant_fault(code), "{code:?} is not invariant");
+        }
+        assert!(is_seed_invariant_oracle_fault("Overflow"));
+        assert!(is_seed_invariant_oracle_fault("UserAbort"));
+        assert!(!is_seed_invariant_oracle_fault("Unreachable"));
+        assert!(!is_seed_invariant_oracle_fault("MissingReturn"));
+        assert!(!is_seed_invariant_oracle_fault("NotAFault"));
     }
 
     #[test]
