@@ -2,8 +2,9 @@
 //!
 //! Trusted here: only the ABI boundary and one hand-lowered program. Guest
 //! memory, gas and syscall semantics remain `vm-interp`'s responsibility.
-//! Exports `rattle_run` (smoke scalar) and the dedicated `view` smoke method,
-//! which uses a pinned view budget and never calls `env::prepaid_gas()`.
+//! Exports `rattle_run` and the dedicated `view` smoke method (both `() -> ()`),
+//! each returning the 8-byte little-endian scalar via `env.value_return`.
+//! `view` uses a pinned view budget and never calls `env::prepaid_gas()`.
 //! See `docs/roadmap.md` Phase 0 and `docs/design/abi-and-lifecycle.md` §3,
 //! §6.2, §7.4.
 
@@ -12,104 +13,30 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use vm_exec_core::ExitReason;
 use vm_interp::Interpreter;
 use vm_syscalls::SyscallHandler;
 use vm_types::{Gas, SyscallId};
 
-/// Export name for the smoke call: `rattle_run() -> u64` (little-endian bytes).
+/// Export name for the smoke call; returns 8 little-endian bytes via `env.value_return`.
 pub const ENTRY_EXPORT: &str = "rattle_run";
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "env")]
+extern "C" {
+    fn value_return(value_len: u64, value_ptr: u64);
+}
 
 /// Pinned VM budget for the dedicated `view` smoke export (never derived from
 /// `env::prepaid_gas()`, which panics `ProhibitedInView`; abi-and-lifecycle
 /// §3/§6.2/§7.4). Re-pinned per interpreter/protocol release by the full wrapper.
 pub const VIEW_VM_BUDGET_V1: Gas = 1_000_000;
 
-fn put_u16(out: &mut Vec<u8>, value: u16) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-/// Hand-lowered `.rvm` for `PUSH_CONST 0; RETURN` with const 0 = 42.
+/// Checked-in hand-lowered `.rvm` for `PUSH_CONST 0; RETURN` with const 0 = 42.
 ///
 /// Section layout follows `docs/design/bytecode-v1.md` §3/§5; this doubles as
 /// the first Phase 0 conformance vector.
-pub fn hand_lowered_return_42() -> Vec<u8> {
-    let mut functions = Vec::new();
-    for v in [1u32, 0, 8, 0, 0, 0, 0, 4, 0, 0] {
-        put_u32(&mut functions, v);
-    }
-
-    let mut types = Vec::new();
-    put_u32(&mut types, 1);
-    types.extend_from_slice(&[2, 0]); // Int, unsigned
-    put_u32(&mut types, 8);
-    put_u32(&mut types, 8);
-
-    let mut consts = Vec::new();
-    put_u32(&mut consts, 1);
-    put_u32(&mut consts, 0);
-    consts.extend_from_slice(&42u64.to_le_bytes());
-
-    let statics = 0u32.to_le_bytes();
-
-    let mut code = Vec::new();
-    put_u16(&mut code, 0x0100); // PUSH_CONST
-    put_u32(&mut code, 0);
-    put_u16(&mut code, 0x0000); // RETURN
-
-    let mut subset = Vec::new();
-    for v in [0u32, 32, 65_536, 0] {
-        put_u32(&mut subset, v);
-    }
-
-    let mut exports = Vec::new();
-    for v in [1u32, 0, 0, 0] {
-        put_u32(&mut exports, v);
-    }
-
-    let sections: [(u16, &[u8]); 7] = [
-        (1, &functions),
-        (2, &types),
-        (3, &consts),
-        (4, &statics),
-        (5, &code),
-        (6, &subset),
-        (7, &exports),
-    ];
-
-    let mut out = Vec::new();
-    out.extend_from_slice(&[0x52, 0x56, 0x4D, 0x01]); // "RVM\x01"
-    put_u16(&mut out, 1); // bytecode_version
-    put_u16(&mut out, 1); // abi_version
-    out.extend_from_slice(b"rattle-vm-v1");
-    out.extend_from_slice(&[0u8; 4]);
-    put_u32(&mut out, 0); // flags
-    put_u32(&mut out, sections.len() as u32);
-
-    let mut cursor: usize = 28 + 4 + 10 * sections.len();
-    for (tag, body) in sections {
-        cursor = (cursor + 3) & !3;
-        put_u16(&mut out, tag);
-        put_u32(&mut out, cursor as u32);
-        put_u32(&mut out, body.len() as u32);
-        cursor += body.len();
-    }
-    for (_, body) in sections {
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-        out.extend_from_slice(body);
-    }
-    while out.len() % 4 != 0 {
-        out.push(0);
-    }
-    out
-}
+const RETURN_42_RVM: &[u8] = include_bytes!("../tests/fixtures/return42.rvm");
 
 struct NoHost;
 
@@ -127,8 +54,7 @@ impl SyscallHandler for NoHost {
 }
 
 fn run_hand_lowered_with_budget(budget: Gas) -> Result<u64, &'static str> {
-    let bytes = hand_lowered_return_42();
-    let mut interp = Interpreter::new(&bytes, 131_072, budget).map_err(|_| "load failed")?;
+    let mut interp = Interpreter::new(RETURN_42_RVM, 131_072, budget).map_err(|_| "load failed")?;
     let mut host = NoHost;
     let ExitReason::Return(value) = interp.run(&mut host, 100).map_err(|_| "run failed")?;
     Ok(value)
@@ -144,16 +70,33 @@ pub fn run_hand_lowered_view() -> Result<u64, &'static str> {
     run_hand_lowered_with_budget(VIEW_VM_BUDGET_V1)
 }
 
-/// ABI entry: returns the result as 8 little-endian bytes (u64 word).
+fn return_word_bytes(word: u64) -> [u8; 8] {
+    word.to_le_bytes()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn finish_word(word: u64) {
+    let bytes = return_word_bytes(word);
+    unsafe {
+        value_return(bytes.len() as u64, bytes.as_ptr() as u64);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_word(word: u64) {
+    let _ = return_word_bytes(word);
+}
+
+/// NEAR ABI entry: writes the 8 little-endian result bytes via `env.value_return`.
 #[no_mangle]
-pub extern "C" fn rattle_run() -> u64 {
-    run_hand_lowered().unwrap_or(u64::MAX)
+pub extern "C" fn rattle_run() {
+    finish_word(run_hand_lowered().unwrap_or(u64::MAX));
 }
 
 /// Dedicated view export: fixed `VIEW_VM_BUDGET_V1`, no `prepaid_gas` import.
 #[no_mangle]
-pub extern "C" fn view() -> u64 {
-    run_hand_lowered_view().unwrap_or(u64::MAX)
+pub extern "C" fn view() {
+    finish_word(run_hand_lowered_view().unwrap_or(u64::MAX));
 }
 
 #[cfg(any(test, all(not(test), target_arch = "wasm32")))]
@@ -216,13 +159,15 @@ mod tests {
     #[test]
     fn hand_lowered_program_returns_42_bytes() {
         assert_eq!(run_hand_lowered(), Ok(42));
-        assert_eq!(rattle_run().to_le_bytes(), [42, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(return_word_bytes(42), [42, 0, 0, 0, 0, 0, 0, 0]);
+        rattle_run();
     }
 
     #[test]
     fn view_export_uses_pinned_budget_without_prepaid_gas() {
         assert!(VIEW_VM_BUDGET_V1 > 0);
         assert_eq!(run_hand_lowered_view(), Ok(42));
-        assert_eq!(view().to_le_bytes(), [42, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(return_word_bytes(42), [42, 0, 0, 0, 0, 0, 0, 0]);
+        view();
     }
 }

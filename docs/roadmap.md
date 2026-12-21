@@ -35,11 +35,15 @@ does one MIR op cost in Tgas?
 - A hand-written `.rvm` for the same function (no lowerer yet) plus a note of
   every instruction used; this doubles as the first conformance vector.
 - A minimal NEAR wrapper/cdylib crate around `vm-interp`: `rattle-near` builds
-  for `wasm32-unknown-unknown --release` as `rattle_near.wasm` (65,278 bytes at
-  this revision) and exports `rattle_run` plus a dedicated `view` smoke export
-  using fixed `VIEW_VM_BUDGET_V1` (no `env::prepaid_gas()`); its host unit test
-  executes the hand-lowered program and returns the expected bytes. Local NEAR sandbox
-  deployment (`near-sandbox` / `near-workspaces`) is not yet performed.
+  for `wasm32-unknown-unknown --release` (MVP target normalized through wabt;
+  78,772 bytes raw / 73,355 bytes normalized at this revision) and exports
+  `rattle_run` plus a dedicated `view` smoke export (both `() -> ()`, writing
+  8-byte little-endian results through `env.value_return`); `view` uses fixed
+  `VIEW_VM_BUDGET_V1` and never `env::prepaid_gas()`. Its host unit test executes
+  the checked-in hand-lowered `return42.rvm` fixture and returns the expected
+  bytes. `scripts/near_sandbox_smoke.sh` deploys and calls the wasm in a local
+  near-sandbox/near-workspaces and captures output `2a00000000000000` (word 42)
+  and `call_gas_burnt_tgas: 1.322943` (one measurement at this revision).
 - A benchmark: Tgas per MIR op (empty loop, arithmetic, call, memory load/store,
   one storage read) measured over enough iterations; report the 50–200× overhead
   estimate against the feasibility brief. Also measure: interpreter wasm size,

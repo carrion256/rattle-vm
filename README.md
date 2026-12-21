@@ -7,7 +7,8 @@ contract (or any WASM chain, given a host adapter).
 > **Status: core VM implemented; lowering and end-to-end execution still stubbed.**
 > The interpreter/executor, typed validator, gas/memory/syscall boundaries and
 > conformance vectors are implemented and tested, and `rattle-near` is a Phase 0
-> smoke cdylib (`rattle_run` + fixed-budget `view`). `rattle-mir-lower`'s `lower`
+> smoke cdylib (`rattle_run` + fixed-budget `view`) and deploys/calls in a local
+> NEAR sandbox via `scripts/near_sandbox_smoke.sh`. `rattle-mir-lower`'s `lower`
 > and the differential oracle runner remain `todo!()` stubs, so nothing executes a
 > real Rattle program end-to-end yet; Phase 2 proofs and `VerifiedRuntime` are
 > also absent. Treat each manifest's `proof_status` as the honest label: the
@@ -95,8 +96,10 @@ cargo build --target wasm32-unknown-unknown -p vm-interp --release   # no_std wa
 
 This produces `libvm_interp.rlib`, not a `.wasm`/cdylib. The minimal NEAR
 wrapper crate `rattle-near` builds a `wasm32` cdylib (`rattle_near.wasm`) that
-exports `rattle_run` and a dedicated fixed-budget `view` smoke export (never
-`env::prepaid_gas()`); sandbox deployment is not yet done.
+exports `rattle_run` and a dedicated fixed-budget `view` smoke export (both
+`() -> ()`, returning 8-byte little-endian results via `env.value_return`; never
+`env::prepaid_gas()`). `scripts/near_sandbox_smoke.sh` builds/deploys/calls it in
+a local near-sandbox and prints the expected output and Tgas.
 
 ### OpenRattle compiler (Nix)
 
