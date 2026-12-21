@@ -234,8 +234,12 @@ On `RETURN` (0x0000):
    callee's frame marks (call entry, freeing the callee's heap/WithStorage
    blocks), and leave the result on the caller's operand stack.
 3. If `frames` is empty: for a non-zero aggregate return, validate the source
-   pointer's readable region/bounds without copying; for zero-size aggregate,
-   keep the popped slot. Set `state.halted = Some(ExitReason::Return(value))`.
+   pointer's readable region/bounds without copying, then charge the read
+   overlay (including cold-page first-touch) plus `mem_copy_per_32b *
+   words32(size)` before halting; the host copies the returned block out. A
+   failed charge traps `OutOfGas` with `halted` unchanged. For zero-size
+   aggregate, keep the popped slot. Set `state.halted =
+   Some(ExitReason::Return(value))`.
 
 `CALL` and aggregate-return copying are implemented; the caller-frame snapshot,
 argument order/marshalling, frame zeroing, aggregate temp-block result, and

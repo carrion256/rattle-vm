@@ -401,7 +401,10 @@ bytecode-v1 §4.5, and does not end the run):
 5. `value_return` the copied bytes, then tear the frame down and restore the
    heap arena (no host state was written except through syscalls).
 
-An empty return (`(0, 0)`) is the empty byte string and is a valid NEAR success
+When the depth-0 entry `return_ty` itself is an aggregate, `vm-exec-core`
+validates the returned block and charges its source read overlay plus
+`mem_copy_per_32b * words32(size)` before halting; the host copies the block
+out. An empty return (`(0, 0)`) is the empty byte string and is a valid NEAR success
 value. `vm_interp::abi::encode_return_descriptor` / `decode_return_descriptor`
 pack and unpack the descriptor word. Logs buffered by the adapter are flushed via
 `log_utf8` immediately before this successful return, never on a trap.
@@ -421,7 +424,11 @@ pack and unpack the descriptor word. Logs buffered by the adapter are flushed vi
 | missing terminator / falling off end | `BadCode` 116 at validation and runtime fetch; `MissingReturn` 210 stays frozen for the MIR `Fault::MissingReturn` mapping |
 | `OUT_OF_GAS` before completing | `400` |
 
-All of these are terminal for the call; none can leave state behind (§11).
+Precedence before exit: `708 ReturnTooLarge` is checked on `out_len` before
+any guest range validation or copy, so an oversized descriptor with an
+invalid/out-of-region pointer reports `708` rather than `3xx`; the descriptor
+is never copied or `value_return`ed when any check fails. All of these are
+terminal for the call; none can leave state behind (§11).
 
 ---
 

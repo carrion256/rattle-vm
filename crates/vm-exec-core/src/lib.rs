@@ -1964,7 +1964,13 @@ fn exec_return(
             }
             value = u64::from(dst);
         } else if let Some(src) = src {
-            memory.internal_preview_read(src, return_size as usize)?;
+            let len = return_size as usize;
+            let record = memory.internal_preview_read(src, len)?;
+            let overlay = overlay_cost_from_record(memory, schedule, src, false, &record)?;
+            let copy = bulk_copy_cost(schedule, return_size)?;
+            let total = overlay.checked_add(copy).ok_or(ErrorCode::GasOverflow)?;
+            gas.charge(total)?;
+            memory.internal_record_read(src, len)?;
         }
     }
 
@@ -3724,6 +3730,84 @@ mod tests {
             memory.internal_slice(caller_temp, 8).unwrap(),
             &[1, 2, 3, 4, 5, 6, 7, 8]
         );
+    }
+
+    #[test]
+    fn entry_aggregate_return_charges_copy_and_cold_overlay_before_halt() {
+        const PTR: u32 = 4096;
+        let make_program = || {
+            let mut code = Vec::new();
+            op_const(&mut code, 0);
+            op_none(&mut code, Opcode::Return);
+            let record = record_fields_type(8, 8, vec![FieldInfo { offset: 0, ty: 0 }]);
+            let functions = vec![FunctionInfo {
+                code_offset: 0,
+                code_len: code.len() as u32,
+                param_count: 0,
+                local_count: 0,
+                local_bytes: 0,
+                temp_bytes: 8,
+                max_stack: 1,
+                max_storage_depth: 0,
+                return_ty: 1,
+                locals: vec![],
+            }];
+            let mut program = multi_function_program(code, functions, vec![int_type(8, 8), record]);
+            program.consts.push(u64::from(PTR));
+            program
+        };
+        let layout = MemoryLayout {
+            heap_base: 4096,
+            heap_limit: 8192,
+            storage_base: 8192,
+            storage_limit: 12288,
+            stack_base: 12288,
+            stack_limit: 16384,
+            ..MemoryLayout::default()
+        };
+        let mut memory = LinearMemory::new(16384);
+        memory.set_region(4096, 4096, PageRegion::Heap).unwrap();
+        memory
+            .set_region(8192, 4096, PageRegion::StorageStack)
+            .unwrap();
+        memory.set_region(12288, 4096, PageRegion::Stack).unwrap();
+        let schedule = GasSchedule::v1();
+
+        let read_rec = memory.internal_preview_read(PTR, 8).unwrap();
+        let expected_overlay =
+            overlay_cost_from_record(&memory, &schedule, PTR, false, &read_rec).unwrap();
+        let expected_copy = bulk_copy_cost(&schedule, 8).unwrap();
+        let dispatch_return =
+            2 * schedule.category(GasCategory::PredecodePerByte) + schedule.opcode(Opcode::Return);
+
+        let mut state = VmState::new(make_program(), 0, layout).expect("state");
+        let mut gas = GasMeter::new(1_000_000);
+        let mut syscalls = TestSyscallHandler::new();
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("push const"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.stack, vec![u64::from(PTR)]);
+        let before_return = gas.consumed();
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+                .expect("entry aggregate return"),
+            StepOutcome::Halted(ExitReason::Return(u64::from(PTR)))
+        );
+        assert_eq!(
+            gas.consumed() - before_return,
+            dispatch_return + expected_overlay + expected_copy
+        );
+
+        // Insufficient gas for the copy-out charge traps before halting.
+        let mut state = VmState::new(make_program(), 0, layout).expect("state");
+        state.pc = 6;
+        state.stack.push(u64::from(PTR));
+        let mut gas = GasMeter::new(dispatch_return);
+        let err = step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+            .expect_err("copy-out gas");
+        assert_eq!(err.code(), ErrorCode::OutOfGas);
+        assert_eq!(state.halted, None);
     }
 
     #[test]

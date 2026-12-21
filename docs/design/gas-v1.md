@@ -251,7 +251,9 @@ plus `mem_copy_per_32b * words32(field_bytes)` for copied aggregate fields.
 with `mem_zero_per_32b * words32(frame_bytes)` and charges/marks the Stack
 page overlay (first-touch + dirty) before copying aggregate parameters with
 `mem_copy_per_32b`; `RETURN` aggregate copy-out pays `mem_copy_per_32b` plus
-the combined source/destination overlay; scalar return has no memory copy.
+the combined source/destination overlay; scalar return has no memory copy. A
+depth-0 aggregate return (no caller frame) charges the source read overlay plus
+`mem_copy_per_32b * words32(size)` before halting.
 Aggregate copies additionally pay `mem_copy_per_32b * words32(bytes_copied)`
 at every copy site: aggregate `LOAD`, aggregate `STORE` source, aggregate
 `SET_LOCAL`, `CONSTRUCT` fields, `EXTRACT`, `CALL` parameter copies, and
