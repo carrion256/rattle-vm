@@ -466,6 +466,30 @@ impl LinearMemory {
         self.slice(addr, len)
     }
 
+    /// Allocation-free guest read into a caller-provided buffer.
+    ///
+    /// Requires `[addr, addr + out.len())` to lie inside one readable guest
+    /// region; unmaterialized pages fill the buffer with zeros.
+    pub fn read_into(&self, addr: GuestAddr, out: &mut [u8]) -> Result<(), ErrorCode> {
+        let range = self.checked_range_guest(addr, out.len(), false)?;
+        out.fill(0);
+        if !range.is_empty() {
+            self.copy_out(&range, out)?;
+        }
+        Ok(())
+    }
+
+    /// Internal VM allocation-free read into a caller-provided buffer (may
+    /// read frame `Stack` memory).
+    pub fn internal_read_into(&self, addr: GuestAddr, out: &mut [u8]) -> Result<(), ErrorCode> {
+        let range = self.checked_range_internal(addr, out.len(), false)?;
+        out.fill(0);
+        if !range.is_empty() {
+            self.copy_out(&range, out)?;
+        }
+        Ok(())
+    }
+
     /// Validate a write access without touching memory.
     ///
     /// A zero-length access performs no access and is always `Ok(())`.
@@ -1330,11 +1354,16 @@ pub struct ShadowStackArena {
 impl ShadowStackArena {
     /// Create an arena over `[base, limit)` (limit exclusive).
     pub fn new(base: GuestAddr, limit: GuestAddr) -> Self {
+        Self::with_capacity(base, limit, 0)
+    }
+
+    /// Create an arena with preallocated block-mark capacity.
+    pub fn with_capacity(base: GuestAddr, limit: GuestAddr, capacity: usize) -> Self {
         Self {
             base,
             limit,
             cursor: base,
-            frames: Vec::new(),
+            frames: Vec::with_capacity(capacity),
         }
     }
 

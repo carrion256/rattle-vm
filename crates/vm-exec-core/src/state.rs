@@ -268,8 +268,14 @@ impl VmState {
         }
         let mut locals = Vec::with_capacity(max_locals);
         locals.resize(local_count, 0);
-        let max_frames = vm_spec::limits::ResourceLimits::default().max_frames;
+        let defaults = vm_spec::limits::ResourceLimits::default();
+        let max_frames = defaults.max_frames;
         let stack_slots = (layout.stack_limit.saturating_sub(layout.stack_base) as usize) / 8;
+        let marks_bound = u64::from(defaults.max_frames)
+            .saturating_mul(u64::from(defaults.max_storage_depth_per_frame));
+        let marks_capacity = (max_marks as u64)
+            .saturating_mul(u64::from(max_frames))
+            .min(marks_bound) as usize;
         Ok(Self {
             program,
             fn_index: entry_fn,
@@ -279,10 +285,14 @@ impl VmState {
             frames: Vec::with_capacity(max_frames as usize),
             halted: None,
             slab: Vec::with_capacity(stack_slots),
-            marks_slab: Vec::with_capacity(max_frames as usize),
+            marks_slab: Vec::with_capacity(marks_capacity),
             frame_base,
             heap_arena: BumpArena::new(layout.heap_base, layout.heap_limit),
-            storage_arena: ShadowStackArena::new(layout.storage_base, layout.storage_limit),
+            storage_arena: ShadowStackArena::with_capacity(
+                layout.storage_base,
+                layout.storage_limit,
+                marks_capacity,
+            ),
             heap_mark: layout.heap_base,
             storage_marks: Vec::with_capacity(max_marks),
             storage_mark: (layout.storage_base, 0),

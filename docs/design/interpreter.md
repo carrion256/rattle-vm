@@ -527,6 +527,11 @@ produces `libvm_interp.rlib`: a `no_std` library compilation for wasm32, not a
   NEAR_LEAF_FIXED_OVERHEAD_BYTES_V1 <= 128 MiB`; custom limits near 128 MiB
   that leave no headroom are rejected with `MalformedContainer` (100). Default
   limits use about 42 MiB of the 128 MiB leaf budget.
+- **Step allocation:** decode and execution paths avoid heap allocation per
+  instruction: zero-copy `PlaceView`/`SwitchView`, preallocated slab,
+  marks, arena, and current-frame buffers, `copy_within` aggregate copies,
+  and fixed-buffer scalar/tag reads (`LinearMemory::read_into` /
+  `internal_read_into`). Syscall host handlers own any allocation they do.
 - **Profile**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`,
   `panic = "abort"`, `strip = true` (workspace `Cargo.toml`). Target size
   budget < ~300 KB wasm (`CONVENTIONS.md` §14, `docs/open-questions.md` Q3);

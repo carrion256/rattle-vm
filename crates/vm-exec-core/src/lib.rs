@@ -1046,27 +1046,9 @@ fn exec_load(
     let cost = overlay_cost_from_record(memory, schedule, addr, false, &record)?;
     gas.charge(cost)?;
     memory.record_read(addr, size_usize)?;
-    let bytes = memory.slice(addr, size_usize)?;
-    let value = match kind {
-        TypeKind::Bool => {
-            let byte = bytes.first().copied().ok_or(ErrorCode::BadLayout)?;
-            if byte > 1 {
-                return Err(ErrorCode::InvalidOperand.into());
-            }
-            u64::from(byte)
-        }
-        TypeKind::Int | TypeKind::Ref => {
-            let mut value = 0u64;
-            for (i, byte) in bytes.iter().enumerate() {
-                if i >= 8 {
-                    return Err(ErrorCode::BadLayout.into());
-                }
-                value |= u64::from(*byte) << (8 * i);
-            }
-            value
-        }
-        _ => return Err(ErrorCode::BadLayout.into()),
-    };
+    let mut raw = [0u8; 8];
+    memory.read_into(addr, &mut raw[..size_usize])?;
+    let value = decode_scalar_slot(meta, &raw[..size_usize])?;
     push_slot(state, value)?;
     Ok(())
 }
@@ -1181,11 +1163,8 @@ fn exec_variant_at(
     let cost = overlay_cost_from_record(memory, schedule, tag_addr, false, &record)?;
     gas.charge(cost)?;
     memory.record_read(tag_addr, tag_len)?;
-    let bytes = memory.slice(tag_addr, tag_len)?;
     let mut raw = [0u8; 8];
-    raw.get_mut(..tag_len)
-        .ok_or(ErrorCode::BadLayout)?
-        .copy_from_slice(&bytes);
+    memory.read_into(tag_addr, &mut raw[..tag_len])?;
     push_slot(state, u64::from_le_bytes(raw))?;
     Ok(())
 }
@@ -1505,8 +1484,9 @@ fn exec_extract(
                 let cost = overlay_cost_from_record(memory, schedule, addr, false, &record)?;
                 gas.charge(cost)?;
                 memory.internal_record_read(addr, len)?;
-                let bytes = memory.internal_slice(addr, len)?;
-                decode_scalar_slot(field_meta, &bytes).map_err(VmError::from)
+                let mut raw = [0u8; 8];
+                memory.internal_read_into(addr, &mut raw[..len])?;
+                decode_scalar_slot(field_meta, &raw[..len]).map_err(VmError::from)
             }
         }
     })()?;
@@ -1562,11 +1542,8 @@ fn exec_variant_of(
             let cost = overlay_cost_from_record(memory, schedule, tag_addr, false, &record)?;
             gas.charge(cost)?;
             memory.internal_record_read(tag_addr, len)?;
-            let bytes = memory.internal_slice(tag_addr, len)?;
             let mut raw = [0u8; 8];
-            raw.get_mut(..len)
-                .ok_or(ErrorCode::BadLayout)?
-                .copy_from_slice(&bytes);
+            memory.internal_read_into(tag_addr, &mut raw[..len])?;
             u64::from_le_bytes(raw)
         }
     };
@@ -3490,6 +3467,15 @@ mod tests {
             ..MemoryLayout::default()
         };
         let mut state = VmState::new(program, 0, layout).expect("state");
+        let stack_slots = ((layout.stack_limit - layout.stack_base) / 8) as usize;
+        assert!(state.slab.capacity() >= stack_slots);
+        assert!(state.frames.capacity() >= state.max_frames as usize);
+        assert!(state.marks_slab.capacity() >= state.max_frames as usize);
+        let slab_cap = state.slab.capacity();
+        let frames_cap = state.frames.capacity();
+        let marks_cap = state.marks_slab.capacity();
+        let locals_cap = state.locals.capacity();
+        let stack_cap = state.stack.capacity();
         state.locals[0] = 77;
         let caller_storage = state.storage_arena.alloc(8, 8).expect("caller storage");
         state.storage_marks.push(caller_storage);
@@ -3565,6 +3551,11 @@ mod tests {
             step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f0 RETURN"),
             StepOutcome::Halted(ExitReason::Return(7))
         );
+        assert_eq!(state.slab.capacity(), slab_cap);
+        assert_eq!(state.frames.capacity(), frames_cap);
+        assert_eq!(state.marks_slab.capacity(), marks_cap);
+        assert_eq!(state.locals.capacity(), locals_cap);
+        assert_eq!(state.stack.capacity(), stack_cap);
     }
 
     #[test]
