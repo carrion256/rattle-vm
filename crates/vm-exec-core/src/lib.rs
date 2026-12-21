@@ -4580,7 +4580,7 @@ mod tests {
         );
         assert_eq!(result.expect("positive further"), StepOutcome::Continue);
         ok_consts = alloc_vec(&[16, u64::MAX]);
-        let (result, _, _) = step_place(
+        let (result, state, _) = step_place(
             Opcode::AddressOf,
             types.clone(),
             ok_consts,
@@ -4593,6 +4593,7 @@ mod tests {
             1_000_000,
         );
         assert_eq!(result.expect("negative further"), StepOutcome::Continue);
+        assert_eq!(state.stack, alloc_vec(&[12]));
         for count in [0u64, u32::MAX as u64, u64::MAX] {
             let (result, state, _) = step_place(
                 Opcode::AddressOf,
@@ -5228,6 +5229,74 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidOperand);
+    }
+
+    #[test]
+    fn eight_byte_enum_tags_construct_and_variant_of_cover_widening() {
+        let discriminant = (1u64 << 40) + 3;
+        let mut enum_ty = enum_type(16, 8, 8, 8);
+        enum_ty.variants = vec![
+            VariantInfo {
+                discriminant: 0,
+                fields: vec![],
+            },
+            VariantInfo {
+                discriminant,
+                fields: vec![FieldInfo { offset: 0, ty: 1 }],
+            },
+        ];
+
+        // CONSTRUCT variant 1 writes payload at 0..8 and the full 64-bit tag at 8..16.
+        let mut code = Vec::new();
+        op_construct(&mut code, 0, 1);
+        let (result, state, _, memory) = run_agg_step(
+            alloc_vec(&[enum_ty.clone(), int_type(8, 8)]),
+            code,
+            alloc_vec(&[0x0102_0304_0506_0708]),
+            16,
+            1_000_000,
+        );
+        assert_eq!(
+            result.expect("construct tagged enum"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.stack, alloc_vec(&[4096]));
+        let bytes = memory.internal_slice(4096, 16).expect("enum temp");
+        assert_eq!(&bytes[..8], &[8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(&bytes[8..], &discriminant.to_le_bytes());
+
+        // VARIANT_OF reads the 64-bit tag and zero-extends it.
+        let mut variant_code = Vec::new();
+        op_variant_of(&mut variant_code, 0);
+        let layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 8192,
+            ..MemoryLayout::default()
+        };
+        let mut memory = LinearMemory::new(8192);
+        memory
+            .copy_into(24, &discriminant.to_le_bytes())
+            .expect("tag bytes");
+        let mut program = program_with(
+            variant_code,
+            vec![],
+            alloc_vec(&[enum_ty, int_type(8, 8)]),
+            vec![],
+        );
+        program.functions[0].temp_bytes = 0;
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        state.stack.push(16);
+        let mut gas = GasMeter::new(1_000_000);
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        step(
+            &mut state,
+            &mut memory,
+            &mut syscalls,
+            &mut gas,
+            GasSchedule::v1(),
+        )
+        .expect("variant_of 64-bit tag");
+        assert_eq!(state.stack, alloc_vec(&[discriminant]));
     }
 
     #[test]
