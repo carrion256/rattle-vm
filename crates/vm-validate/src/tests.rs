@@ -1336,7 +1336,7 @@ fn validator_enforces_storage_lifo_balance_and_depth() {
         &types,
         &[(1, 0)],
         &[],
-        &[spec_one.clone()],
+        core::slice::from_ref(&spec_one),
         nested.clone(),
         None,
     );

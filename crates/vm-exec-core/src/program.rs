@@ -239,7 +239,7 @@ impl Program {
     /// and branch targets not on an instruction boundary (`BadBranchTarget`).
     pub fn compute_boundaries(slice: &[u8]) -> Result<Vec<u64>, ErrorCode> {
         let len = slice.len();
-        let mut bits = alloc::vec![0u64; (len + 63) / 64];
+        let mut bits = alloc::vec![0u64; len.div_ceil(64)];
         let mut pos = 0usize;
         while pos < len {
             let op = decode_at(slice, pos as u32).map_err(|err| err.code())?;

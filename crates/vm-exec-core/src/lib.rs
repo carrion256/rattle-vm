@@ -1204,7 +1204,7 @@ fn exec_set_local(
             .program
             .type_info(local.ty)
             .ok_or(ErrorCode::BadLayout)?;
-        if !is_canonical_scalar(&meta, value) {
+        if !is_canonical_scalar(meta, value) {
             return Err(ErrorCode::InvalidOperand.into());
         }
         let slot = state
