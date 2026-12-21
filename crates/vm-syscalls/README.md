@@ -12,8 +12,10 @@ Stable **syscall ABI v1** host boundary for rattle-vm (`docs/design/CONVENTIONS.
 - Helpers: `arity(id)`, `gas_cost_name_v1(id)`, `storage_read_cost_name(warm)`,
   `charge_syscall` / `charge_syscall_cost` (dispatch base + entry base + per-32B input/output),
   `read_guest_bytes` / `write_guest_bytes` (pointer/length argument helpers).
-- `NullSyscallHandler` (rejects everything) and `TestSyscallHandler` (implements `GAS_LEFT` and
-  `READ_CONTEXT`, records the last call) are available for tests and conformance harnesses.
+- `NullSyscallHandler` (rejects everything) and `TestSyscallHandler` (shared test host;
+  `TestSyscallMode::{Reference, RejectAll, DeterministicTestHost}`, records the last call and a
+  call trace) are available for tests and conformance harnesses. The deterministic mode validates,
+  charges, and returns mock results (empty storage, warm writes, accepted logs).
 
 What is trusted here: nothing executes and no concrete chain is implemented; the trait is the
 boundary the interpreter calls and a host adapter implements. `no_std`, `forbid(unsafe_code)`,

@@ -49,10 +49,11 @@ Reconciled against the landed crates (`vm-interp`, `vm-exec-core`, `vm-gas`,
   `Decode`); a normal `RETURN` is `Ok(ExitReason::Return(Word))`.
 - `Interpreter::new(bytecode, memory_size, gas_limit)` and
   `run(&mut host, max_steps: u64)` / `gas_remaining()` match the context API.
-- `TestSyscallHost` charges dispatch + entry + declared-byte costs, tracks
+- `TestSyscallHost` delegates to the shared `vm_syscalls::TestSyscallHandler`
+  in deterministic mode: charges dispatch + entry + declared-byte costs, tracks
   per-call key warmth and returns post-charge gas for `GAS_LEFT`; budget 30
   retains 25 when its handler charge fails. Other calls are zero-result mocks,
-  not a full buffer-validation or storage/context/log reference.
+  not a full storage/context/log reference.
 - `TestSyscallHost::ecall` matches `vm_syscalls::SyscallHandler` exactly
   (`ecall(&mut self, id, args: &[u64], memory, gas, schedule) -> Result<u64, ErrorCode>`).
 - `gas_tests.rs` uses the landed `vm-gas` API: `GasSchedule::v1() ->
