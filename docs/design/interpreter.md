@@ -319,9 +319,29 @@ projections: PlaceProjections }`). Semantics follow bytecode-v1 §6.1–§6.3 an
 6. `VARIANT_AT` (0→1): final place type must be `Enum`; reads `tag_size` bytes
    LE at `addr + tag_offset` with alignment/region checks (the tag access is
    the accessed range for check 2) and pushes the discriminant zero-extended.
-7. `CONSTRUCT` / `EXTRACT` / `VARIANT_OF` use `TYPES[ty]` layouts and the temp
-   block (bytecode-v1 §6.6); `SIZE_OF` / `ALIGN_OF` push `TYPES[ty].size` /
-   `.align` and are implemented.
+7. `CONSTRUCT` / `EXTRACT` / `VARIANT_OF` (bytecode-v1 §6.6) validate
+   `TYPES`/variant/field indices and field `offset + size <= TYPES[ty].size`
+   (`BadLayout` 109), enforce stack depth (`InternalError` 602) and
+   `temp_bytes` for nonzero aggregate producers.
+   - `CONSTRUCT`: one pre-effect charge combines the destination temp write
+     overlay (processed first) and aggregate-field source read overlays (field
+     order, shared cold/dirty pages counted once), `mem_zero_per_32b *
+     words32(size)`, and `mem_copy_per_32b * words32(field_bytes)` per
+     aggregate field. Then zero the temp block, write scalar low bytes,
+     copy aggregate fields overlap-safely, write the Enum tag discriminant,
+     and push the temp address.
+   - `EXTRACT`: aggregate pointer > `u32::MAX` → `BadAddress` (302);
+     unaligned pointer → `UnalignedAccess` (301); whole aggregate block must
+     be internally readable/in bounds. Scalar field reads its bytes with one
+     read overlay and decodes canonically (`Bool` noncanonical →
+     `InvalidOperand`); aggregate field copies to the temp block with
+     read/write overlay plus bulk copy and pushes the temp address.
+   - `VARIANT_OF`: `TYPES[ty]` must be Enum with a valid tag layout;
+     `tag_size == 0` requires tag_offset 0, at most one variant with
+     discriminant 0, and pushes 0 with no access. Otherwise the pointer is
+     aligned/readable for the tag bytes, read with a read overlay, and pushed
+     zero-extended.
+   `SIZE_OF` / `ALIGN_OF` push `TYPES[ty].size` / `.align`.
    Zero-size rule (A.14/J.9): if the final `TYPES` size is 0, place evaluation
    still runs (pointer slot > `u32::MAX`/projection overflow → `BadAddress`;
    invalid projections → `OutOfBounds`), but access checks, overlay charge and
@@ -457,7 +477,7 @@ Halt conditions (`Interpreter::run`):
 | `LOAD`, `STORE`, `ADDRESS_OF`, `VARIANT_AT` | implemented, tested (place projections/errors, alignment → region/bounds → permission order, zero-size and address-0 rules, scalar/aggregate copy, enum tags) |
 | `ALLOC_STORAGE`, `FREE_STORAGE` | implemented, tested (strict-LIFO StorageStack arena, zeroing/overlay gas, underflow trap) |
 | `CALL`, aggregate `RETURN` | implemented, tested (argument order/canonical checks, aggregate argument copy, caller-frame snapshot, call-entry heap/storage marks, zeroed/charged callee frames, aggregate return to caller temp block, depth/stack traps) |
-| `CONSTRUCT`, `EXTRACT`, `VARIANT_OF` | decoder complete + tested; execute arm is `todo!("SPEC: ...")` pointing at bytecode-v1 §6 |
+| `CONSTRUCT`, `EXTRACT`, `VARIANT_OF` | implemented, tested (layout/field bounds checks, temp zero/copy and combined overlay charging, enum tags, scalar extraction, pointer alignment/bounds, zero-size rules) |
 
 Assumptions recorded for the implemented arithmetic (bytecode-v1 §6.4):
 `UNARY_NEG` on unsigned types is strict mathematical negation (only `0` fits;

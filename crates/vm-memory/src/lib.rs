@@ -161,6 +161,25 @@ pub struct AccessRecord {
     pub newly_dirty_pages: u32,
 }
 
+/// One range in a batched access preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessSpec {
+    pub addr: GuestAddr,
+    pub len: usize,
+    pub write: bool,
+    pub internal: bool,
+}
+
+impl AccessSpec {
+    /// Zero-length placeholder for fixed-size caller arrays.
+    pub const EMPTY: Self = Self {
+        addr: 0,
+        len: 0,
+        write: false,
+        internal: false,
+    };
+}
+
 /// Single linear guest memory for rattle-vm v1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinearMemory {
@@ -174,6 +193,10 @@ pub struct LinearMemory {
     warm_bits: Vec<u64>,
     /// Bit vector of dirty logical pages (bit `p` = page `p` has been written).
     dirty_bits: Vec<u64>,
+    /// Scratch union bitsets used by [`Self::preview_union_accesses`];
+    /// always zero outside a call.
+    scratch_touched: Vec<u64>,
+    scratch_dirty: Vec<u64>,
     /// Limits used to size/clamp the memory; returned by [`Self::limits`].
     limits: ResourceLimits,
 }
@@ -217,6 +240,8 @@ impl LinearMemory {
         let bit_words = bit_words_for_pages(page_count);
         let warm_bits = vec![0u64; bit_words];
         let dirty_bits = vec![0u64; bit_words];
+        let scratch_touched = vec![0u64; bit_words];
+        let scratch_dirty = vec![0u64; bit_words];
 
         Self {
             virtual_len: len,
@@ -224,6 +249,8 @@ impl LinearMemory {
             chunks,
             warm_bits,
             dirty_bits,
+            scratch_touched,
+            scratch_dirty,
             limits,
         }
     }
@@ -935,6 +962,99 @@ impl LinearMemory {
             }
         }
         Ok((read_record, write_record))
+    }
+
+    /// Preview a sequence of accesses as one combined pre-effect charge.
+    ///
+    /// Each spec is validated in order (internal/guest permission per
+    /// `internal`); every non-empty range then reports its `AccessRecord`
+    /// with cold/dirty page counts shared across earlier specs in the batch:
+    /// each cold page contributes `newly_touched_pages` once and each clean
+    /// written page contributes `newly_dirty_pages` once. The visitor receives
+    /// `(is_heap_region, write, record)`; warm/dirty bits are not mutated and
+    /// the scratch union bitsets are cleared on both success and error.
+    pub fn preview_union_accesses<F>(
+        &mut self,
+        specs: &[AccessSpec],
+        mut visit: F,
+    ) -> Result<(), ErrorCode>
+    where
+        F: FnMut(bool, bool, &AccessRecord) -> Result<(), ErrorCode>,
+    {
+        for word in self.scratch_touched.iter_mut() {
+            *word = 0;
+        }
+        for word in self.scratch_dirty.iter_mut() {
+            *word = 0;
+        }
+        let mut outcome = Ok(());
+        for spec in specs {
+            let range = if spec.internal {
+                self.checked_range_internal(spec.addr, spec.len, spec.write)
+            } else {
+                self.checked_range_guest(spec.addr, spec.len, spec.write)
+            };
+            let range = match range {
+                Ok(range) => range,
+                Err(code) => {
+                    outcome = Err(code);
+                    break;
+                }
+            };
+            if range.is_empty() {
+                continue;
+            }
+            let is_heap = matches!(
+                self.page_region(spec.addr),
+                Some(PageRegion::Heap) | Some(PageRegion::StorageStack)
+            );
+            let start_page = (range.start / LOGICAL_PAGE_BYTES) as u32;
+            let end_page = ((range.end - 1) / LOGICAL_PAGE_BYTES) as u32;
+            let mut newly_touched = 0u32;
+            let mut newly_dirty = 0u32;
+            let mut page = start_page;
+            while page <= end_page {
+                let word_idx = (page / 64) as usize;
+                let mask = 1u64 << (page % 64);
+                let warm = self.warm_bits.get(word_idx).copied().unwrap_or(0) & mask != 0;
+                let seen = self.scratch_touched.get(word_idx).copied().unwrap_or(0) & mask != 0;
+                if !warm && !seen {
+                    newly_touched += 1;
+                    if let Some(word) = self.scratch_touched.get_mut(word_idx) {
+                        *word |= mask;
+                    }
+                }
+                if spec.write {
+                    let dirty = self.dirty_bits.get(word_idx).copied().unwrap_or(0) & mask != 0;
+                    let seen_dirty =
+                        self.scratch_dirty.get(word_idx).copied().unwrap_or(0) & mask != 0;
+                    if !dirty && !seen_dirty {
+                        newly_dirty += 1;
+                        if let Some(word) = self.scratch_dirty.get_mut(word_idx) {
+                            *word |= mask;
+                        }
+                    }
+                }
+                page += 1;
+            }
+            let record = AccessRecord {
+                is_cold: newly_touched > 0,
+                crosses_page_boundary: start_page != end_page,
+                newly_touched_pages: newly_touched,
+                newly_dirty_pages: newly_dirty,
+            };
+            if let Err(code) = visit(is_heap, spec.write, &record) {
+                outcome = Err(code);
+                break;
+            }
+        }
+        for word in self.scratch_touched.iter_mut() {
+            *word = 0;
+        }
+        for word in self.scratch_dirty.iter_mut() {
+            *word = 0;
+        }
+        outcome
     }
 
     /// Validate `[addr, addr + len)` and return its byte range.
@@ -1800,6 +1920,68 @@ mod tests {
         // Arena with limit below base is empty.
         let mut empty = BumpArena::new(10, 5);
         assert_eq!(empty.alloc(1, 1), Err(ErrorCode::HeapOverflow));
+    }
+
+    #[test]
+    fn preview_union_accesses_shares_cold_and_dirty_pages_and_clears_scratch() {
+        let mut memory = LinearMemory::new(8192);
+        let specs = [
+            AccessSpec {
+                addr: 0,
+                len: 8,
+                write: false,
+                internal: false,
+            },
+            AccessSpec {
+                addr: 16,
+                len: 8,
+                write: false,
+                internal: false,
+            },
+            AccessSpec {
+                addr: 4096,
+                len: 8,
+                write: true,
+                internal: false,
+            },
+            AccessSpec {
+                addr: 4104,
+                len: 8,
+                write: true,
+                internal: false,
+            },
+            AccessSpec::EMPTY,
+        ];
+        let mut seen = Vec::new();
+        memory
+            .preview_union_accesses(&specs, |is_heap, write, record| {
+                seen.push((is_heap, write, *record));
+                Ok(())
+            })
+            .expect("preview");
+        assert_eq!(seen.len(), 4);
+        assert!(seen[0].0 && !seen[0].1 && seen[0].2.is_cold);
+        assert_eq!(seen[0].2.newly_touched_pages, 1);
+        assert_eq!(seen[0].2.newly_dirty_pages, 0);
+        assert!(seen[1].0 && !seen[1].1 && !seen[1].2.is_cold);
+        assert_eq!(seen[1].2.newly_touched_pages, 0);
+        assert!(seen[2].0 && seen[2].1 && seen[2].2.is_cold);
+        assert_eq!(seen[2].2.newly_touched_pages, 1);
+        assert_eq!(seen[2].2.newly_dirty_pages, 1);
+        assert!(seen[3].0 && seen[3].1 && !seen[3].2.is_cold);
+        assert_eq!(seen[3].2.newly_touched_pages, 0);
+        assert_eq!(seen[3].2.newly_dirty_pages, 0);
+        assert!(!memory.is_warm(0) && !memory.is_dirty(0));
+        assert!(!memory.is_warm(1) && !memory.is_dirty(1));
+        let mut again = Vec::new();
+        memory
+            .preview_union_accesses(&specs, |_, _, record| {
+                again.push(*record);
+                Ok(())
+            })
+            .expect("repeat");
+        let first: Vec<_> = seen.iter().map(|(_, _, record)| *record).collect();
+        assert_eq!(again, first);
     }
 
     #[test]

@@ -31,12 +31,12 @@
 //! stack/const `PUSH_CONST`, `PUSH_STATIC`, `POP`, `DUP`, `SWAP`; locals
 //! `GET_LOCAL`, `SET_LOCAL` (scalar and aggregate); memory `LOAD`, `STORE`,
 //! `ADDRESS_OF` (place projections, alignment/region/permission checks,
-//! zero-size and address-0 rules); all 0x04xx integer unary/binary ops except
-//! `BIT_DEPOSIT`/`BIT_EXTRACT`/`CARRYLESS_MUL`; `SIZE_OF`, `ALIGN_OF`;
-//! `SYSCALL` wiring; `CALL` with argument marshalling, caller-frame snapshot,
-//! zeroed/charged callee frames, and aggregate return copying;
-//! `ALLOC_STORAGE`/`FREE_STORAGE`. `todo!("SPEC: ...")` stubs: `SWITCH`,
-//! `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`, all four casts.
+//! zero-size and address-0 rules); all 0x04xx integer unary/binary ops;
+//! `SIZE_OF`, `ALIGN_OF`; `SWITCH`; `SYSCALL` wiring; `CALL` with argument
+//! marshalling, caller-frame snapshot, zeroed/charged callee frames, and
+//! aggregate return copying; `ALLOC_STORAGE`/`FREE_STORAGE`;
+//! `CONSTRUCT`/`EXTRACT`/`VARIANT_OF` with layout bounds checks and the
+//! combined temp/source overlay charge; all four casts.
 //!
 //! Evidence: `rattle: compiler/mir/src/body.rt` (`AbortKind`), `rattle:
 //! compiler/interpreter/src/language/operators.rt` (integer operator
@@ -48,8 +48,9 @@ extern crate alloc;
 extern crate std;
 
 use vm_gas::{GasCategory, GasMeter, GasSchedule};
-use vm_memory::{LinearMemory, PageRegion};
+use vm_memory::{AccessSpec, LinearMemory, PageRegion};
 use vm_spec::bytecode::TypeKind;
+use vm_spec::limits::MAX_FIELDS_PER_TYPE_V1;
 use vm_spec::opcodes::{AbortKind, ArithMode, ArithType, Opcode};
 use vm_spec::ErrorCode;
 use vm_syscalls::SyscallHandler;
@@ -870,11 +871,19 @@ fn overlay_cost_from_record(
     write: bool,
     record: &vm_memory::AccessRecord,
 ) -> Result<u64, ErrorCode> {
-    use vm_memory::PageRegion;
     let heap = matches!(
         memory.page_region(addr),
         Some(PageRegion::Heap) | Some(PageRegion::StorageStack)
     );
+    overlay_cost_from_record_class(schedule, heap, write, record)
+}
+
+fn overlay_cost_from_record_class(
+    schedule: &GasSchedule,
+    heap: bool,
+    write: bool,
+    record: &vm_memory::AccessRecord,
+) -> Result<u64, ErrorCode> {
     let category = match (write, heap, record.is_cold) {
         (false, false, false) => GasCategory::LoadWarmStackRodataAligned,
         (false, false, true) => GasCategory::LoadColdStackRodata,
@@ -1178,6 +1187,391 @@ fn exec_variant_at(
         .ok_or(ErrorCode::BadLayout)?
         .copy_from_slice(&bytes);
     push_slot(state, u64::from_le_bytes(raw))?;
+    Ok(())
+}
+
+fn decode_scalar_slot(meta: &TypeInfo, bytes: &[u8]) -> Result<Word, ErrorCode> {
+    let size = scalar_size(meta)? as usize;
+    if size == 0 {
+        return Ok(0);
+    }
+    if bytes.len() < size {
+        return Err(ErrorCode::BadLayout);
+    }
+    if meta.kind == TypeKind::Bool {
+        let byte = *bytes.first().ok_or(ErrorCode::BadLayout)?;
+        if byte > 1 {
+            return Err(ErrorCode::InvalidOperand);
+        }
+        return Ok(u64::from(byte));
+    }
+    let mut value = 0u64;
+    let mut i = 0usize;
+    while i < size {
+        let byte = bytes.get(i).copied().ok_or(ErrorCode::BadLayout)?;
+        if i >= 8 {
+            return Err(ErrorCode::BadLayout);
+        }
+        value |= u64::from(byte) << (8 * i);
+        i += 1;
+    }
+    Ok(value)
+}
+
+fn variant_fields<'a>(meta: &'a TypeInfo, variant: u32) -> Result<&'a [FieldInfo], ErrorCode> {
+    match meta.kind {
+        TypeKind::Record => {
+            if variant != 0 {
+                return Err(ErrorCode::BadLayout);
+            }
+            Ok(&meta.fields)
+        }
+        TypeKind::Enum => {
+            let v = meta
+                .variants
+                .get(variant as usize)
+                .ok_or(ErrorCode::BadLayout)?;
+            Ok(&v.fields)
+        }
+        _ => Err(ErrorCode::BadLayout),
+    }
+}
+
+fn exec_construct(
+    state: &mut VmState,
+    memory: &mut LinearMemory,
+    gas: &mut GasMeter,
+    schedule: &GasSchedule,
+    ty: u32,
+    variant: u32,
+) -> Result<(), VmError> {
+    let (temp, stack_start) = (|| -> Result<(GuestAddr, usize), VmError> {
+        let meta = state.program.type_info(ty).ok_or(ErrorCode::BadLayout)?;
+        let fields = variant_fields(meta, variant)?;
+        if fields.len() > MAX_FIELDS_PER_TYPE_V1 as usize {
+            return Err(ErrorCode::BadLayout.into());
+        }
+        let nfields = fields.len();
+        if state.stack.len() < nfields {
+            return Err(ErrorCode::InternalError.into());
+        }
+        let stack_start = state.stack.len() - nfields;
+        let function = state
+            .program
+            .function(state.fn_index)
+            .ok_or(ErrorCode::InternalError)?;
+        let temp = state
+            .frame_base
+            .checked_add(function.local_bytes)
+            .ok_or(ErrorCode::BadAddress)?;
+        let size = meta.size;
+
+        for (i, field) in fields.iter().enumerate() {
+            let field_meta = state
+                .program
+                .type_info(field.ty)
+                .ok_or(ErrorCode::BadLayout)?;
+            let end = u64::from(field.offset)
+                .checked_add(u64::from(field_meta.size))
+                .ok_or(ErrorCode::BadLayout)?;
+            if end > u64::from(size) {
+                return Err(ErrorCode::BadLayout.into());
+            }
+            let value = state.stack[stack_start + i];
+            if field_meta.is_aggregate() {
+                if field_meta.size != 0 && value > u64::from(u32::MAX) {
+                    return Err(ErrorCode::BadAddress.into());
+                }
+            } else {
+                let _ = scalar_size(field_meta)?;
+                if field_meta.kind == TypeKind::Bool && value > 1 {
+                    return Err(ErrorCode::InvalidOperand.into());
+                }
+            }
+        }
+
+        let tag = if meta.kind == TypeKind::Enum {
+            let tag_size = meta.tag_size;
+            if !matches!(tag_size, 0 | 1 | 2 | 4 | 8) {
+                return Err(ErrorCode::BadLayout.into());
+            }
+            let v = meta
+                .variants
+                .get(variant as usize)
+                .ok_or(ErrorCode::BadLayout)?;
+            let discriminant = v.discriminant;
+            if tag_size == 0 {
+                if meta.tag_offset != 0 || meta.variants.len() > 1 || discriminant != 0 {
+                    return Err(ErrorCode::BadLayout.into());
+                }
+                None
+            } else {
+                let end = u64::from(meta.tag_offset)
+                    .checked_add(u64::from(tag_size))
+                    .ok_or(ErrorCode::BadLayout)?;
+                if end > u64::from(size) {
+                    return Err(ErrorCode::BadLayout.into());
+                }
+                let bits = u64::from(tag_size) * 8;
+                if bits < 64 && discriminant >= (1u64 << bits) {
+                    return Err(ErrorCode::BadLayout.into());
+                }
+                Some((meta.tag_offset, tag_size, discriminant))
+            }
+        } else {
+            None
+        };
+
+        if size == 0 {
+            return Ok((temp, stack_start));
+        }
+        if u64::from(size) > u64::from(function.temp_bytes) {
+            return Err(ErrorCode::InternalError.into());
+        }
+
+        let mut specs = [AccessSpec::EMPTY; MAX_FIELDS_PER_TYPE_V1 as usize + 1];
+        let mut spec_count = 1usize;
+        specs[0] = AccessSpec {
+            addr: temp,
+            len: size as usize,
+            write: true,
+            internal: true,
+        };
+        for (i, field) in fields.iter().enumerate() {
+            let field_meta = state
+                .program
+                .type_info(field.ty)
+                .ok_or(ErrorCode::BadLayout)?;
+            if field_meta.is_aggregate() && field_meta.size != 0 {
+                specs[spec_count] = AccessSpec {
+                    addr: state.stack[stack_start + i] as GuestAddr,
+                    len: field_meta.size as usize,
+                    write: false,
+                    internal: true,
+                };
+                spec_count += 1;
+            }
+        }
+
+        let mut overlay_total = 0u64;
+        memory.preview_union_accesses(&specs[..spec_count], |is_heap, write, record| {
+            let cost = overlay_cost_from_record_class(schedule, is_heap, write, record)?;
+            overlay_total = overlay_total
+                .checked_add(cost)
+                .ok_or(ErrorCode::GasOverflow)?;
+            Ok(())
+        })?;
+        let zero_cost = bulk_zero_cost(schedule, size)?;
+        let mut copy_total = 0u64;
+        for field in fields.iter() {
+            let field_meta = state
+                .program
+                .type_info(field.ty)
+                .ok_or(ErrorCode::BadLayout)?;
+            if field_meta.is_aggregate() && field_meta.size != 0 {
+                let cost = bulk_copy_cost(schedule, field_meta.size)?;
+                copy_total = copy_total.checked_add(cost).ok_or(ErrorCode::GasOverflow)?;
+            }
+        }
+        let total = overlay_total
+            .checked_add(zero_cost)
+            .and_then(|cost| cost.checked_add(copy_total))
+            .ok_or(ErrorCode::GasOverflow)?;
+        gas.charge(total)?;
+
+        memory.internal_record_write(temp, size as usize)?;
+        for (i, field) in fields.iter().enumerate() {
+            let field_meta = state
+                .program
+                .type_info(field.ty)
+                .ok_or(ErrorCode::BadLayout)?;
+            if field_meta.is_aggregate() && field_meta.size != 0 {
+                let src = state.stack[stack_start + i] as GuestAddr;
+                memory.internal_record_read(src, field_meta.size as usize)?;
+            }
+        }
+        memory.internal_zero_range(temp, size as usize)?;
+
+        for (i, field) in fields.iter().enumerate() {
+            let field_meta = state
+                .program
+                .type_info(field.ty)
+                .ok_or(ErrorCode::BadLayout)?;
+            let dst = temp
+                .checked_add(field.offset)
+                .ok_or(ErrorCode::BadAddress)?;
+            let value = state.stack[stack_start + i];
+            if field_meta.is_aggregate() {
+                if field_meta.size != 0 {
+                    let src = value as GuestAddr;
+                    memory.copy_within(src, dst, field_meta.size as usize)?;
+                }
+            } else {
+                let field_size = scalar_size(field_meta)? as usize;
+                if field_size == 0 {
+                    continue;
+                }
+                let encoded = value.to_le_bytes();
+                let payload = match field_meta.kind {
+                    TypeKind::Bool => encoded.get(0..1).ok_or(ErrorCode::BadLayout)?,
+                    TypeKind::Int => encoded.get(0..field_size).ok_or(ErrorCode::BadLayout)?,
+                    TypeKind::Ref => encoded.get(0..4).ok_or(ErrorCode::BadLayout)?,
+                    _ => return Err(ErrorCode::BadLayout.into()),
+                };
+                memory.internal_copy_into(dst, payload)?;
+            }
+        }
+        if let Some((tag_offset, tag_size, discriminant)) = tag {
+            let tag_dst = temp.checked_add(tag_offset).ok_or(ErrorCode::BadAddress)?;
+            let encoded = discriminant.to_le_bytes();
+            let payload = encoded
+                .get(0..usize::from(tag_size))
+                .ok_or(ErrorCode::BadLayout)?;
+            memory.internal_copy_into(tag_dst, payload)?;
+        }
+        Ok((temp, stack_start))
+    })()?;
+    state.stack.truncate(stack_start);
+    push_slot(state, u64::from(temp))?;
+    Ok(())
+}
+
+fn exec_extract(
+    state: &mut VmState,
+    memory: &mut LinearMemory,
+    gas: &mut GasMeter,
+    schedule: &GasSchedule,
+    ty: u32,
+    variant: u32,
+    field_index: u32,
+) -> Result<(), VmError> {
+    let value = *state.stack.last().ok_or(ErrorCode::InternalError)?;
+    let result = (|| -> Result<Word, VmError> {
+        let meta = state.program.type_info(ty).ok_or(ErrorCode::BadLayout)?;
+        let fields = variant_fields(meta, variant)?;
+        let field = fields
+            .get(field_index as usize)
+            .copied()
+            .ok_or(ErrorCode::BadLayout)?;
+        let field_meta = state
+            .program
+            .type_info(field.ty)
+            .ok_or(ErrorCode::BadLayout)?;
+        let end = u64::from(field.offset)
+            .checked_add(u64::from(field_meta.size))
+            .ok_or(ErrorCode::BadLayout)?;
+        if end > u64::from(meta.size) {
+            return Err(ErrorCode::BadLayout.into());
+        }
+        let function = state
+            .program
+            .function(state.fn_index)
+            .ok_or(ErrorCode::InternalError)?;
+        let temp = state
+            .frame_base
+            .checked_add(function.local_bytes)
+            .ok_or(ErrorCode::BadAddress)?;
+        if meta.size == 0 {
+            if field_meta.is_aggregate() {
+                return Ok(u64::from(temp));
+            }
+            let _ = scalar_size(field_meta)?;
+            return Ok(0);
+        }
+        if value > u64::from(u32::MAX) {
+            return Err(ErrorCode::BadAddress.into());
+        }
+        let p = value as GuestAddr;
+        check_place_alignment(p, meta, false)?;
+        memory.internal_preview_read(p, meta.size as usize)?;
+        let addr = p.checked_add(field.offset).ok_or(ErrorCode::BadAddress)?;
+        if field_meta.is_aggregate() {
+            if field_meta.size == 0 {
+                Ok(u64::from(temp))
+            } else {
+                if u64::from(field_meta.size) > u64::from(function.temp_bytes) {
+                    return Err(ErrorCode::InternalError.into());
+                }
+                exec_copy_aggregate_bytes(memory, gas, schedule, addr, temp, field_meta.size)?;
+                Ok(u64::from(temp))
+            }
+        } else {
+            let field_size = scalar_size(field_meta)?;
+            if field_size == 0 {
+                Ok(0)
+            } else {
+                let len = field_size as usize;
+                let record = memory.internal_preview_read(addr, len)?;
+                let cost = overlay_cost_from_record(memory, schedule, addr, false, &record)?;
+                gas.charge(cost)?;
+                memory.internal_record_read(addr, len)?;
+                let bytes = memory.internal_slice(addr, len)?;
+                decode_scalar_slot(field_meta, &bytes).map_err(VmError::from)
+            }
+        }
+    })()?;
+    let _ = pop_slot(state)?;
+    push_slot(state, result)?;
+    Ok(())
+}
+
+fn exec_variant_of(
+    state: &mut VmState,
+    memory: &mut LinearMemory,
+    gas: &mut GasMeter,
+    schedule: &GasSchedule,
+    ty: u32,
+) -> Result<(), VmError> {
+    let value = *state.stack.last().ok_or(ErrorCode::InternalError)?;
+    let discriminant = {
+        let meta = state.program.type_info(ty).ok_or(ErrorCode::BadLayout)?;
+        if meta.kind != TypeKind::Enum {
+            return Err(ErrorCode::BadLayout.into());
+        }
+        let tag_size = meta.tag_size;
+        if !matches!(tag_size, 0 | 1 | 2 | 4 | 8) {
+            return Err(ErrorCode::BadLayout.into());
+        }
+        if tag_size == 0 {
+            if meta.tag_offset != 0 || meta.variants.len() > 1 {
+                return Err(ErrorCode::BadLayout.into());
+            }
+            if let Some(variant) = meta.variants.first() {
+                if variant.discriminant != 0 {
+                    return Err(ErrorCode::BadLayout.into());
+                }
+            }
+            0
+        } else {
+            let end = u64::from(meta.tag_offset)
+                .checked_add(u64::from(tag_size))
+                .ok_or(ErrorCode::BadLayout)?;
+            if end > u64::from(meta.size) {
+                return Err(ErrorCode::BadLayout.into());
+            }
+            if value > u64::from(u32::MAX) {
+                return Err(ErrorCode::BadAddress.into());
+            }
+            let p = value as GuestAddr;
+            check_place_alignment(p, meta, false)?;
+            let tag_addr = p
+                .checked_add(meta.tag_offset)
+                .ok_or(ErrorCode::BadAddress)?;
+            let len = usize::from(tag_size);
+            let record = memory.internal_preview_read(tag_addr, len)?;
+            let cost = overlay_cost_from_record(memory, schedule, tag_addr, false, &record)?;
+            gas.charge(cost)?;
+            memory.internal_record_read(tag_addr, len)?;
+            let bytes = memory.internal_slice(tag_addr, len)?;
+            let mut raw = [0u8; 8];
+            raw.get_mut(..len)
+                .ok_or(ErrorCode::BadLayout)?
+                .copy_from_slice(&bytes);
+            u64::from_le_bytes(raw)
+        }
+    };
+    let _ = pop_slot(state)?;
+    push_slot(state, discriminant)?;
     Ok(())
 }
 
@@ -1918,8 +2312,23 @@ fn execute<H: SyscallHandler>(
         Opcode::FreeStorage => {
             exec_free_storage(state)?;
         }
-        Opcode::Construct | Opcode::Extract | Opcode::VariantOf => {
-            todo!("SPEC: docs/design/bytecode-v1.md §6.6 aggregate CONSTRUCT/EXTRACT/VARIANT_OF using TYPES layouts and the temp block")
+        Opcode::Construct => {
+            let (ty, variant) = match op.operand {
+                Operand::Construct { ty, variant } => (ty, variant),
+                _ => return Err(ErrorCode::InvalidOperand.into()),
+            };
+            exec_construct(state, memory, gas, schedule, ty, variant)?;
+        }
+        Opcode::Extract => {
+            let (ty, variant, field) = match op.operand {
+                Operand::Extract { ty, variant, field } => (ty, variant, field),
+                _ => return Err(ErrorCode::InvalidOperand.into()),
+            };
+            exec_extract(state, memory, gas, schedule, ty, variant, field)?;
+        }
+        Opcode::VariantOf => {
+            let ty = operand_type_index(op)?;
+            exec_variant_of(state, memory, gas, schedule, ty)?;
         }
         Opcode::Cast | Opcode::TruncatingCast | Opcode::SaturatingCast | Opcode::BitCast => {
             let (from_ty, to_ty) = match op.operand {
@@ -4170,6 +4579,521 @@ mod tests {
         assert_eq!(memory.read_u8(0), Ok(0));
         assert!(!memory.is_warm(0));
         assert!(!memory.is_dirty(0));
+    }
+
+    fn op_construct(code: &mut Vec<u8>, ty: u32, variant: u32) {
+        enc_u16(code, Opcode::Construct.to_u16());
+        enc_u32(code, ty);
+        enc_u32(code, variant);
+    }
+
+    fn op_extract(code: &mut Vec<u8>, ty: u32, variant: u32, field: u32) {
+        enc_u16(code, Opcode::Extract.to_u16());
+        enc_u32(code, ty);
+        enc_u32(code, variant);
+        enc_u32(code, field);
+    }
+
+    fn op_variant_of(code: &mut Vec<u8>, ty: u32) {
+        enc_u16(code, Opcode::VariantOf.to_u16());
+        enc_u32(code, ty);
+    }
+
+    fn run_agg_step(
+        types: Vec<TypeInfo>,
+        code: Vec<u8>,
+        stack: Vec<Word>,
+        temp_bytes: u32,
+        budget: u64,
+    ) -> (
+        Result<StepOutcome, VmError>,
+        VmState,
+        GasMeter,
+        LinearMemory,
+    ) {
+        let mut memory = LinearMemory::new(8192);
+        memory
+            .set_region(4096, 4096, PageRegion::Stack)
+            .expect("stack");
+        let layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 8192,
+            ..MemoryLayout::default()
+        };
+        let mut program = program_with(code, vec![], types, vec![]);
+        program.functions[0].temp_bytes = temp_bytes;
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        for value in stack {
+            state.stack.push(value);
+        }
+        let mut gas = GasMeter::new(budget);
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        let result = step(
+            &mut state,
+            &mut memory,
+            &mut syscalls,
+            &mut gas,
+            GasSchedule::v1(),
+        );
+        (result, state, gas, memory)
+    }
+
+    fn aggregate_test_types() -> Vec<TypeInfo> {
+        vec![
+            record_fields_type(
+                16,
+                8,
+                vec![
+                    FieldInfo { offset: 0, ty: 2 },
+                    FieldInfo { offset: 8, ty: 1 },
+                ],
+            ),
+            record_fields_type(8, 8, vec![FieldInfo { offset: 0, ty: 2 }]),
+            int_type(8, 8),
+        ]
+    }
+
+    #[test]
+    fn construct_record_writes_fields_zeroes_padding_and_charges() {
+        let types = vec![
+            record_fields_type(
+                24,
+                8,
+                vec![
+                    FieldInfo { offset: 0, ty: 2 },
+                    FieldInfo { offset: 8, ty: 1 },
+                ],
+            ),
+            record_fields_type(8, 8, vec![FieldInfo { offset: 0, ty: 2 }]),
+            int_type(8, 8),
+        ];
+        let mut memory = LinearMemory::new(8192);
+        memory
+            .copy_into(16, &[9, 8, 7, 6, 5, 4, 3, 2])
+            .expect("source");
+        memory
+            .set_region(4096, 4096, PageRegion::Stack)
+            .expect("stack");
+        memory
+            .internal_copy_into(4096, &[0xAA; 24])
+            .expect("prefill");
+        let layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 8192,
+            ..MemoryLayout::default()
+        };
+        let mut code = Vec::new();
+        op_construct(&mut code, 0, 0);
+        let code_len = code.len() as u32;
+        let mut program = program_with(code, vec![], types, vec![]);
+        program.functions[0].temp_bytes = 24;
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        state.stack.push(0x0102_0304_0506_0708);
+        state.stack.push(16);
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        let outcome =
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("construct");
+        assert_eq!(outcome, StepOutcome::Continue);
+        assert_eq!(state.pc, code_len);
+        assert_eq!(state.stack, vec![4096]);
+        assert_eq!(
+            memory.internal_slice(4096, 24).expect("temp"),
+            &[8, 7, 6, 5, 4, 3, 2, 1, 9, 8, 7, 6, 5, 4, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert!(memory.is_warm(0) && !memory.is_dirty(0));
+        assert!(memory.is_warm(1) && memory.is_dirty(1));
+        let touch = schedule.category(GasCategory::PageFaultFirstTouch);
+        let dirty = schedule.category(GasCategory::DirtyPageFirstWrite);
+        let expected_overlay = schedule.category(GasCategory::StoreWarmStack)
+            + touch
+            + dirty
+            + schedule.category(GasCategory::LoadColdHeapData)
+            + touch;
+        let zero = vm_gas::words32(24) * schedule.memory("mem_zero_per_32b").expect("zero rate");
+        let copy = vm_gas::words32(8) * schedule.category(GasCategory::MemCopyPer32b);
+        let dispatch = u64::from(code_len) * schedule.category(GasCategory::PredecodePerByte)
+            + schedule.opcode(Opcode::Construct);
+        assert_eq!(gas.consumed(), dispatch + expected_overlay + zero + copy);
+    }
+
+    #[test]
+    fn construct_rejects_bad_layout_indices_and_bad_sources() {
+        let mut code = Vec::new();
+        op_construct(&mut code, 0, 0);
+
+        let mut bad_ty_code = Vec::new();
+        op_construct(&mut bad_ty_code, 99, 0);
+        let (res, state, _, _) = run_agg_step(
+            aggregate_test_types(),
+            bad_ty_code,
+            vec![1, 16],
+            16,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+        assert_eq!(state.stack, vec![1, 16]);
+
+        let mut code_bad_variant = Vec::new();
+        op_construct(&mut code_bad_variant, 0, 1);
+        let (res, _, _, _) = run_agg_step(
+            aggregate_test_types(),
+            code_bad_variant,
+            vec![1, 16],
+            16,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+
+        let bad_field = record_fields_type(16, 8, vec![FieldInfo { offset: 0, ty: 99 }]);
+        let (res, _, _, _) = run_agg_step(vec![bad_field], code.clone(), vec![1], 16, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+        let bad_offset = record_fields_type(8, 8, vec![FieldInfo { offset: 4, ty: 1 }]);
+        let (res, _, _, _) = run_agg_step(
+            vec![bad_offset, int_type(8, 8)],
+            code.clone(),
+            vec![1],
+            16,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+
+        let (res, state, _, _) =
+            run_agg_step(aggregate_test_types(), code.clone(), vec![1], 16, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::InternalError);
+        assert_eq!(state.stack, vec![1]);
+
+        let (res, _, _, _) = run_agg_step(
+            aggregate_test_types(),
+            code.clone(),
+            vec![1, 16],
+            8,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::InternalError);
+
+        let (res, _, _, _) = run_agg_step(
+            aggregate_test_types(),
+            code.clone(),
+            vec![1, u64::from(u32::MAX) + 1],
+            16,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadAddress);
+        let (res, _, _, _) = run_agg_step(
+            aggregate_test_types(),
+            code.clone(),
+            vec![1, 8190],
+            16,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::OutOfBounds);
+
+        let mut bool_ty = int_type(1, 1);
+        bool_ty.kind = vm_spec::bytecode::TypeKind::Bool;
+        let bool_record = record_fields_type(1, 1, vec![FieldInfo { offset: 0, ty: 1 }]);
+        let (res, _, _, _) = run_agg_step(
+            vec![bool_record, bool_ty],
+            code.clone(),
+            vec![2],
+            1,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::InvalidOperand);
+
+        let mut enum_ty = enum_type(8, 4, 4, 1);
+        enum_ty.variants = vec![VariantInfo {
+            discriminant: 0,
+            fields: vec![],
+        }];
+        let mut bad_enum_code = Vec::new();
+        op_construct(&mut bad_enum_code, 0, 1);
+        let (res, _, _, _) = run_agg_step(vec![enum_ty], bad_enum_code, vec![], 8, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+    }
+
+    #[test]
+    fn construct_out_of_gas_leaves_fields_and_temp_unchanged() {
+        let types = vec![
+            record_fields_type(16, 8, vec![FieldInfo { offset: 0, ty: 2 }]),
+            record_fields_type(8, 8, vec![FieldInfo { offset: 0, ty: 2 }]),
+            int_type(8, 8),
+        ];
+        let mut code = Vec::new();
+        op_construct(&mut code, 0, 0);
+        let dispatch = u64::from(code.len() as u32) * 1 + 4;
+        let (res, state, gas, memory) =
+            run_agg_step(types, code.clone(), vec![1], 16, dispatch + 1);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::OutOfGas);
+        assert_eq!(state.stack, vec![1]);
+        assert_eq!(gas.consumed(), dispatch);
+        assert!(!memory.is_warm(0) && !memory.is_warm(1));
+    }
+
+    #[test]
+    fn construct_zero_size_aggregate_pushes_temp_without_memory_access() {
+        let zero_record = record_fields_type(0, 1, vec![]);
+        let mut code = Vec::new();
+        op_construct(&mut code, 0, 0);
+        let (res, state, gas, memory) =
+            run_agg_step(vec![zero_record], code.clone(), vec![], 0, 1_000_000);
+        assert_eq!(res.expect("step"), StepOutcome::Continue);
+        assert_eq!(state.stack, vec![4096]);
+        assert!(!memory.is_warm(0) && !memory.is_warm(1));
+        let schedule = GasSchedule::v1();
+        let dispatch = u64::from(code.len() as u32)
+            * schedule.category(GasCategory::PredecodePerByte)
+            + schedule.opcode(Opcode::Construct);
+        assert_eq!(gas.consumed(), dispatch);
+    }
+
+    #[test]
+    fn extract_scalar_and_aggregate_fields() {
+        let types = aggregate_test_types();
+        let layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 8192,
+            ..MemoryLayout::default()
+        };
+        let schedule = GasSchedule::v1();
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+
+        let mut scalar_code = Vec::new();
+        op_extract(&mut scalar_code, 0, 0, 0);
+        let mut preloaded = LinearMemory::new(8192);
+        preloaded
+            .copy_into(32, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+            .expect("block");
+        preloaded
+            .set_region(4096, 4096, PageRegion::Stack)
+            .expect("stack");
+        let mut program = program_with(scalar_code, vec![], types.clone(), vec![]);
+        program.functions[0].temp_bytes = 8;
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        state.stack.push(32);
+        let mut gas = GasMeter::new(1_000_000);
+        step(
+            &mut state,
+            &mut preloaded,
+            &mut syscalls,
+            &mut gas,
+            &schedule,
+        )
+        .expect("extract scalar");
+        assert_eq!(state.stack, vec![0x0807_0605_0403_0201]);
+        assert!(preloaded.is_warm(0) && !preloaded.is_dirty(0));
+
+        let mut agg_code = Vec::new();
+        op_extract(&mut agg_code, 0, 0, 1);
+        let mut memory = LinearMemory::new(8192);
+        memory
+            .copy_into(32, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+            .expect("block");
+        memory
+            .set_region(4096, 4096, PageRegion::Stack)
+            .expect("stack");
+        let mut program = program_with(agg_code, vec![], types, vec![]);
+        program.functions[0].temp_bytes = 8;
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        state.stack.push(32);
+        let mut gas = GasMeter::new(1_000_000);
+        step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+            .expect("extract aggregate");
+        assert_eq!(state.stack, vec![4096]);
+        assert_eq!(
+            memory.internal_slice(4096, 8).expect("temp"),
+            &[9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        assert!(memory.is_warm(0) && memory.is_warm(1));
+        assert!(memory.is_dirty(1));
+    }
+
+    #[test]
+    fn extract_rejects_bad_layout_pointers_and_noncanonical_bool() {
+        let types = aggregate_test_types();
+
+        let mut bad_ty = Vec::new();
+        op_extract(&mut bad_ty, 99, 0, 0);
+        let (res, _, _, _) = run_agg_step(types.clone(), bad_ty, vec![32], 8, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+
+        let mut bad_variant = Vec::new();
+        op_extract(&mut bad_variant, 0, 1, 0);
+        let (res, _, _, _) = run_agg_step(types.clone(), bad_variant, vec![32], 8, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+
+        let mut bad_field = Vec::new();
+        op_extract(&mut bad_field, 0, 0, 2);
+        let (res, _, _, _) = run_agg_step(types.clone(), bad_field, vec![32], 8, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+
+        let mut valid = Vec::new();
+        op_extract(&mut valid, 0, 0, 0);
+        let (res, _, _, _) = run_agg_step(
+            types.clone(),
+            valid.clone(),
+            vec![u64::from(u32::MAX) + 1],
+            8,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadAddress);
+        let (res, _, _, _) = run_agg_step(types.clone(), valid.clone(), vec![33], 8, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::UnalignedAccess);
+        let (res, _, _, _) = run_agg_step(types.clone(), valid, vec![8184], 8, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::OutOfBounds);
+
+        let mut bool_ty = int_type(1, 1);
+        bool_ty.kind = vm_spec::bytecode::TypeKind::Bool;
+        let bool_record = record_fields_type(1, 1, vec![FieldInfo { offset: 0, ty: 1 }]);
+        let mut code = Vec::new();
+        op_extract(&mut code, 0, 0, 0);
+        let layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 8192,
+            ..MemoryLayout::default()
+        };
+        let mut memory = LinearMemory::new(8192);
+        memory.copy_into(32, &[2]).expect("bool byte");
+        memory
+            .set_region(4096, 4096, PageRegion::Stack)
+            .expect("stack");
+        let program = program_with(code, vec![], vec![bool_record, bool_ty], vec![]);
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        state.stack.push(32);
+        let mut gas = GasMeter::new(1_000_000);
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        let err = step(
+            &mut state,
+            &mut memory,
+            &mut syscalls,
+            &mut gas,
+            GasSchedule::v1(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidOperand);
+    }
+
+    #[test]
+    fn variant_of_enum_reads_tag_and_checks_layout_and_pointer() {
+        let mut enum_ty = enum_type(8, 4, 4, 1);
+        enum_ty.variants = vec![
+            VariantInfo {
+                discriminant: 0,
+                fields: vec![],
+            },
+            VariantInfo {
+                discriminant: 2,
+                fields: vec![],
+            },
+        ];
+        let mut code = Vec::new();
+        op_variant_of(&mut code, 0);
+        let code_len = code.len() as u32;
+        let layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 8192,
+            ..MemoryLayout::default()
+        };
+        let mut memory = LinearMemory::new(8192);
+        memory.write_u8(20, 2).expect("tag");
+        let mut program = program_with(code, vec![], vec![enum_ty.clone()], vec![]);
+        program.functions[0].temp_bytes = 0;
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        state.stack.push(16);
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("variant_of");
+        assert_eq!(state.pc, code_len);
+        assert_eq!(state.stack, vec![2]);
+        assert!(memory.is_warm(0) && !memory.is_dirty(0));
+        let dispatch = u64::from(code_len) * schedule.category(GasCategory::PredecodePerByte)
+            + schedule.opcode(Opcode::VariantOf);
+        let expected = dispatch
+            + schedule.category(GasCategory::LoadColdHeapData)
+            + schedule.category(GasCategory::PageFaultFirstTouch);
+        assert_eq!(gas.consumed(), expected);
+
+        let mut bad_ty = Vec::new();
+        op_variant_of(&mut bad_ty, 99);
+        let (res, _, _, _) = run_agg_step(vec![enum_ty.clone()], bad_ty, vec![16], 0, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+
+        let mut non_enum = Vec::new();
+        op_variant_of(&mut non_enum, 0);
+        let (res, _, _, _) = run_agg_step(
+            vec![int_type(8, 8)],
+            non_enum.clone(),
+            vec![16],
+            0,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+
+        let mut bad_tag_size = enum_type(8, 4, 4, 3);
+        bad_tag_size.variants = vec![VariantInfo {
+            discriminant: 0,
+            fields: vec![],
+        }];
+        let (res, _, _, _) =
+            run_agg_step(vec![bad_tag_size], non_enum.clone(), vec![16], 0, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+
+        let mut bad_tag_offset = enum_type(8, 4, 6, 4);
+        bad_tag_offset.variants = vec![VariantInfo {
+            discriminant: 0,
+            fields: vec![],
+        }];
+        let (res, _, _, _) = run_agg_step(
+            vec![bad_tag_offset],
+            non_enum.clone(),
+            vec![16],
+            0,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadLayout);
+
+        let (res, _, _, _) = run_agg_step(
+            vec![enum_ty.clone()],
+            non_enum.clone(),
+            vec![u64::from(u32::MAX) + 1],
+            0,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::BadAddress);
+        let (res, _, _, _) = run_agg_step(
+            vec![enum_ty.clone()],
+            non_enum.clone(),
+            vec![17],
+            0,
+            1_000_000,
+        );
+        assert_eq!(res.unwrap_err().code(), ErrorCode::UnalignedAccess);
+        let (res, _, _, _) = run_agg_step(vec![enum_ty], non_enum, vec![8188], 0, 1_000_000);
+        assert_eq!(res.unwrap_err().code(), ErrorCode::OutOfRegion);
+
+        let mut tagless = enum_type(0, 1, 0, 0);
+        tagless.variants = vec![VariantInfo {
+            discriminant: 0,
+            fields: vec![],
+        }];
+        let mut tagless_code = Vec::new();
+        op_variant_of(&mut tagless_code, 0);
+        let (res, state, gas, memory) = run_agg_step(
+            vec![tagless],
+            tagless_code.clone(),
+            vec![u64::MAX],
+            0,
+            1_000_000,
+        );
+        assert_eq!(res.expect("tagless"), StepOutcome::Continue);
+        assert_eq!(state.stack, vec![0]);
+        assert!(!memory.is_warm(0) && !memory.is_warm(1));
+        let dispatch = u64::from(tagless_code.len() as u32)
+            * GasSchedule::v1().category(GasCategory::PredecodePerByte)
+            + GasSchedule::v1().opcode(Opcode::VariantOf);
+        assert_eq!(gas.consumed(), dispatch);
     }
 
     #[test]
