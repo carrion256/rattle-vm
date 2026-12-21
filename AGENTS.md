@@ -14,8 +14,9 @@ MIR subset into `.rvm` bytecode, and a `no_std` interpreter runs it in a
 skeletons. `cargo check --workspace` is clean, `cargo test --workspace`
 passes 178 tests, and `vm-interp` builds for
 `wasm32-unknown-unknown --release` as `libvm_interp.rlib` (a `no_std` library,
-not a `.wasm`/cdylib contract). The deployable NEAR wrapper crate is Phase 0
-work, not yet implemented. The public APIs, containers, gas tables,
+not a `.wasm`/cdylib contract); the minimal NEAR wrapper crate `rattle-near`
+builds a `wasm32` cdylib and exports `rattle_run` (sandbox deployment not yet
+done). The public APIs, containers, gas tables,
 validator, gate and much of the interpreter exist and are tested; the lowerer
 and heavy interpreter ops are `todo!("SPEC: ...")` stubs. Nothing executes a
 real Rattle program yet.

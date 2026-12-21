@@ -90,8 +90,9 @@ cargo build --target wasm32-unknown-unknown -p vm-interp --release   # no_std wa
 `vm-*` library crates — `vm-conformance` may use `serde_json` in dev-deps to check
 `gas-v1.json` against the compiled-in schedule.)
 
-This produces `libvm_interp.rlib`, not a `.wasm`/cdylib. The deployable NEAR
-wrapper contract crate is Phase 0 work, not yet implemented.
+This produces `libvm_interp.rlib`, not a `.wasm`/cdylib. The minimal NEAR
+wrapper crate `rattle-near` builds a `wasm32` cdylib (`rattle_near.wasm`) that
+exports `rattle_run`; sandbox deployment is not yet done.
 
 ### OpenRattle compiler (Nix)
 

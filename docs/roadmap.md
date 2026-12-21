@@ -34,12 +34,11 @@ does one MIR op cost in Tgas?
   under `tests/fixtures/` with the pack format notes (field order, `mir_encoding`).
 - A hand-written `.rvm` for the same function (no lowerer yet) plus a note of
   every instruction used; this doubles as the first conformance vector.
-- A minimal NEAR wrapper/cdylib crate (not yet implemented) around `vm-interp`,
-  built for `wasm32-unknown-unknown --release`, actual `.wasm` size measured,
-  deployed to a local NEAR sandbox (`near-sandbox` / `near-workspaces`);
-  the current `cargo build -p vm-interp --target wasm32-unknown-unknown --release`
-  only compiles a `no_std` library (`libvm_interp.rlib`), not a deployable contract;
-  one call that executes the hand-lowered program and returns the expected bytes.
+- A minimal NEAR wrapper/cdylib crate around `vm-interp`: `rattle-near` builds
+  for `wasm32-unknown-unknown --release` as `rattle_near.wasm` (65,278 bytes at
+  this revision) and exports `rattle_run`; its host unit test executes the
+  hand-lowered program and returns the expected bytes. Local NEAR sandbox
+  deployment (`near-sandbox` / `near-workspaces`) is not yet performed.
 - A benchmark: Tgas per MIR op (empty loop, arithmetic, call, memory load/store,
   one storage read) measured over enough iterations; report the 50–200× overhead
   estimate against the feasibility brief. Also measure: interpreter wasm size,
