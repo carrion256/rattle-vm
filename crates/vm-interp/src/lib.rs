@@ -826,6 +826,19 @@ mod tests {
     }
 
     #[test]
+    fn gas_bounds_production_run_before_step_limit() {
+        // Production callers pass u64::MAX: gas, not the budget, must end the call.
+        let bytes = build_container(1);
+        let expected_load = expected_load_cost(&bytes);
+        let mut interp = Interpreter::new(&bytes, 131_072, expected_load).expect("load");
+        let mut syscalls = TestSyscallHandler::new();
+        let err = interp
+            .run(&mut syscalls, u64::MAX)
+            .expect_err("gas must bound the run");
+        assert_eq!(expect_trap(err).code(), ErrorCode::OutOfGas);
+    }
+
+    #[test]
     fn enter_resets_stack_heap_storage_and_memory_page_state() {
         let bytes = build_container_with_locals(42, &[], None, &[(0, 8, 0), (8, 8, 0)]);
         let mut interp = Interpreter::new(&bytes, 4_194_304, 1_000_000).expect("load");
