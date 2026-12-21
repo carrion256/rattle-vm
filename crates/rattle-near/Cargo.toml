@@ -1,0 +1,18 @@
+[package]
+name = "rattle-near"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Minimal NEAR cdylib wrapper around vm-interp (Phase 0 smoke contract)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vm-interp = { workspace = true }
+vm-syscalls = { workspace = true }
+vm-memory = { workspace = true }
+vm-gas = { workspace = true }
+vm-spec = { workspace = true }
+vm-types = { workspace = true }
+vm-exec-core = { workspace = true }
