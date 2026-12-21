@@ -11,6 +11,7 @@ members = [
     "crates/vm-validate",
     "crates/vm-conformance",
     "crates/rattle-mir-lower",
+    "crates/rattle-near",
 ]
 
 [workspace.package]
