@@ -127,6 +127,7 @@ cover every placement".
 |---|---|---|---|
 | report output | `rattle interpret` stdout bytes | `VmReport.logs` flattened in order | byte-exact (no untyped hex scrubbing, no stdout-vs-return comparison) |
 | exit / fault class | `faulted: <Fault>` line or completion | `ExpectedExit::{Ok, Trap(ErrorCode)}` | `Completed` ↔ `Ok`; `Fault(name)` ↔ mapped `ErrorCode` via `map_rattle_fault` (`Overflow`→207, `DivisionByZero`→206, `ShiftOutOfRange`→208, `MissingReturn`→210, `Unreachable`→205, aborts→200..204); unknown fault name is a divergence, not a pass |
+| returned value | `returned <value>` result-file line | `VmReport.returned` (from `ExitReason::Return(Word)`) | exact `u64` equality on normal completion; a discarded/different VM return word is a divergence |
 | host trace | program's printed host-call block / oracle fixture | `vm-interp` syscall trace | element-wise byte-exact |
 | post-state (stateful programs) | ordered storage reads/writes/scans, logs, context reads under the same fixture | same trace from `vm-interp` | values compared; keys/values/logs byte-equal; *not* memory dumps |
 
@@ -159,9 +160,10 @@ exist. `RATTLE_BIN` names the `rattle` binary; `build_interpret_command`
 constructs `rattle interpret <crate> --seed <N> [--max-interpreted-steps <n>]`,
 `parse_oracle_output` extracts stdout/exit/`faulted:` class, and
 `compare_oracle_and_vm` compares exact flattened `VmReport.logs` against oracle
-stdout, exit class and caller-supplied host-event strings. Oracle trace
-extraction and post-state comparison remain pending; the table above is the
-intended contract, not implemented evidence.
+stdout, exit class, `returned <value>` against `VmReport.returned`, and
+caller-supplied host-event strings. Oracle trace extraction and post-state
+comparison remain pending; the table above is the intended contract, not
+implemented evidence.
 
 **Caveats to write in test READMEs** (roadmap Phase 1): the oracle is proved
 safe, not proved faithful; x86-64 target only; no foreign code; limited system

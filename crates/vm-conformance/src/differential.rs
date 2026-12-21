@@ -41,8 +41,8 @@
 //! universal quantification.
 //!
 //! Current comparison flattens `VmReport.logs` byte-for-byte against oracle
-//! stdout; oracle trace extraction and post-state comparison remain pending.
-//! Return values are captured separately by `RunResult::returned`. These are
+//! stdout and compares `returned <value>` against `VmReport.returned`; oracle
+//! trace extraction and post-state comparison remain pending. These are
 //! pending evidence, not guarantees.
 //!
 //! The runner itself is a `todo!` until the `rattle` toolchain build (Phase 0,
@@ -102,6 +102,8 @@ pub struct OracleRun {
     pub exit_code: Option<i32>,
     /// Parsed fault class.
     pub fault_class: FaultClass,
+    /// Parsed return word from the `returned <value>` result-file line.
+    pub returned: Option<u64>,
     /// Normalized host-call trace extracted from the oracle's output block
     /// (empty unless the runner/caller attached one).
     pub host_trace: Vec<String>,
@@ -112,6 +114,8 @@ pub struct OracleRun {
 pub struct VmReport {
     /// Terminal outcome (`Ok` / `Trap(code)`).
     pub exit: ExpectedExit,
+    /// Returned word when the VM halted normally (never discarded).
+    pub returned: Option<u64>,
     /// Normalized host-call trace (canonical event strings).
     pub host_trace: Vec<String>,
     /// Emitted log payloads in order; flattened byte-for-byte against oracle
@@ -126,6 +130,11 @@ pub enum Divergence {
     LogsMismatch {
         oracle: Vec<u8>,
         vm_logs: Vec<Vec<u8>>,
+    },
+    /// Normal-completion return word differs from `returned <value>`.
+    ReturnValueMismatch {
+        oracle: Option<u64>,
+        vm: Option<u64>,
     },
     /// Fault class and VM exit disagree.
     ExitClassMismatch {
@@ -156,6 +165,9 @@ impl fmt::Display for Divergence {
                     .map(|log| String::from_utf8_lossy(log).into_owned())
                     .collect::<Vec<_>>()
             ),
+            Divergence::ReturnValueMismatch { oracle, vm } => {
+                write!(f, "return value mismatch: oracle={oracle:?} vm={vm:?}")
+            }
             Divergence::ExitClassMismatch { oracle, vm } => {
                 write!(f, "exit mismatch: oracle={oracle:?} vm={vm:?}")
             }
@@ -288,18 +300,26 @@ pub fn parse_oracle_output(
 ) -> OracleRun {
     let text = String::from_utf8_lossy(result_file);
     let mut fault_class = FaultClass::Completed;
+    let mut returned = None;
     for line in text.lines() {
         let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("faulted:") {
             fault_class = FaultClass::Fault(rest.trim().to_string());
             break;
         }
+        if let Some(rest) = trimmed.strip_prefix("returned ") {
+            returned = rest.trim().parse::<u64>().ok();
+        }
+    }
+    if !matches!(fault_class, FaultClass::Completed) {
+        returned = None;
     }
     OracleRun {
         seed,
         stdout: stdout.to_vec(),
         exit_code,
         fault_class,
+        returned,
         host_trace: Vec::new(),
     }
 }
@@ -360,6 +380,16 @@ pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergenc
             oracle: oracle.fault_class.clone(),
             vm: vm.exit,
         }),
+    }
+    if matches!(
+        (&oracle.fault_class, vm.exit),
+        (FaultClass::Completed, ExpectedExit::Ok)
+    ) && oracle.returned != vm.returned
+    {
+        divergences.push(Divergence::ReturnValueMismatch {
+            oracle: oracle.returned,
+            vm: vm.returned,
+        });
     }
 
     // Host trace is placed in the oracle stdout under a canonical block when
@@ -492,6 +522,7 @@ mod tests {
         assert_eq!(run.stdout, b"faulted: StaleStdout\n");
         assert_eq!(run.exit_code, Some(0));
         assert_eq!(run.fault_class, FaultClass::Completed);
+        assert_eq!(run.returned, Some(42));
     }
 
     #[test]
@@ -501,10 +532,12 @@ mod tests {
             stdout: b"hello".to_vec(),
             exit_code: Some(0),
             fault_class: FaultClass::Completed,
+            returned: Some(7),
             host_trace: Vec::new(),
         };
         let vm = VmReport {
             exit: ExpectedExit::Ok,
+            returned: Some(7),
             host_trace: Vec::new(),
             logs: vec![b"hel".to_vec(), b"lo".to_vec()],
         };
@@ -512,6 +545,7 @@ mod tests {
 
         let mismatch = VmReport {
             exit: ExpectedExit::Ok,
+            returned: Some(7),
             host_trace: Vec::new(),
             logs: vec![b"bye".to_vec()],
         };
@@ -523,6 +557,21 @@ mod tests {
                 oracle: b"hello".to_vec(),
                 vm_logs: vec![b"bye".to_vec()],
             }
+        );
+
+        let wrong_return = VmReport {
+            exit: ExpectedExit::Ok,
+            returned: Some(0),
+            host_trace: Vec::new(),
+            logs: vec![b"hel".to_vec(), b"lo".to_vec()],
+        };
+        let divergences = compare_oracle_and_vm(&oracle, &wrong_return);
+        assert_eq!(
+            divergences,
+            vec![Divergence::ReturnValueMismatch {
+                oracle: Some(7),
+                vm: Some(0),
+            }]
         );
     }
 
@@ -539,5 +588,6 @@ mod tests {
             FaultClass::Fault("DivisionByZero".to_string())
         );
         assert_eq!(run.exit_code, Some(0));
+        assert_eq!(run.returned, None);
     }
 }
