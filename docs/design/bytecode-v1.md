@@ -827,11 +827,12 @@ equal size or `Ref`→`Ref` (no-op, address masked to 32 bits). Produce:
 - `CONSTRUCT ty, variant`: let layout = `TYPES[ty]`. For `Record`, variant must
   be 0 and fields = layout.fields; for `Enum`, variant selects
   `layout.variants[variant]`; fields = that variant's fields. Pop `nfields`
-  slots (field 0 was pushed first, field `nfields-1` is top). Zero-fill the temp
-  block `layout.size` bytes; for each field `i`: if field type scalar, write low
-  `field_size` bytes of slot `i` at `temp + offset_i`; if aggregate, slot `i` is
-  a source pointer (readable region/bounds for `field_size` bytes), copy bytes
-  to `temp + offset_i`. For `Enum`, write `discriminant` LE in `tag_size` bytes
+  slots (field 0 was pushed first, field `nfields-1` is top). For each aggregate
+  field `i`: slot `i` is a source pointer (readable region/bounds for
+  `field_size` bytes); copy its bytes overlap-safely to `temp + offset_i` first,
+  so sources aliasing the temp block are not clobbered. Then write scalar low
+  `field_size` bytes of slot `i` at `temp + offset_i`, zero all temp bytes not
+  covered by fields, and for `Enum` write `discriminant` LE in `tag_size` bytes
   at `temp + tag_offset`. Push `temp` address (u32).
 - `EXTRACT ty, variant, field`: pop aggregate pointer `p` (check readable
   region/bounds for `TYPES[ty].size` bytes, and alignment? aggregate value

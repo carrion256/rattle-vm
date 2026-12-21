@@ -331,9 +331,10 @@ projections: PlaceProjections }`). Semantics follow bytecode-v1 §6.1–§6.3 an
      overlay (processed first) and aggregate-field source read overlays (field
      order, shared cold/dirty pages counted once), `mem_zero_per_32b *
      words32(size)`, and `mem_copy_per_32b * words32(field_bytes)` per
-     aggregate field. Then zero the temp block, write scalar low bytes,
-     copy aggregate fields overlap-safely, write the Enum tag discriminant,
-     and push the temp address.
+     aggregate field. Then copy aggregate fields overlap-safely first (so a
+     source pointer aliasing the temp block is not clobbered by zero-fill),
+     write scalar low bytes, zero only non-field padding, write the Enum tag
+     discriminant, and push the temp address.
    - `EXTRACT`: aggregate pointer > `u32::MAX` → `BadAddress` (302);
      unaligned pointer → `UnalignedAccess` (301); whole aggregate block must
      be internally readable/in bounds. Scalar field reads its bytes with one

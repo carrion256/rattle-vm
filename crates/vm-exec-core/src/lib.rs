@@ -1369,36 +1369,84 @@ fn exec_construct(
                 memory.internal_record_read(src, field_meta.size as usize)?;
             }
         }
-        memory.internal_zero_range(temp, size as usize)?;
-
+        // Copy aggregate fields before zeroing padding so a source pointer that
+        // aliases this temp block is not clobbered, and record each destination
+        // field range so only padding/tag bytes are zeroed after all copies.
+        let mut field_ranges: [(u32, u32); MAX_FIELDS_PER_TYPE_V1 as usize] =
+            [(0, 0); MAX_FIELDS_PER_TYPE_V1 as usize];
+        let mut range_count = 0usize;
         for (i, field) in fields.iter().enumerate() {
             let field_meta = state
                 .program
                 .type_info(field.ty)
                 .ok_or(ErrorCode::BadLayout)?;
+            let field_end = field
+                .offset
+                .checked_add(field_meta.size)
+                .ok_or(ErrorCode::BadLayout)?;
+            if field_end > size {
+                return Err(ErrorCode::BadLayout.into());
+            }
+            if field_meta.size != 0 {
+                field_ranges[range_count] = (field.offset, field_end);
+                range_count += 1;
+            }
+            if field_meta.is_aggregate() && field_meta.size != 0 {
+                let dst = temp
+                    .checked_add(field.offset)
+                    .ok_or(ErrorCode::BadAddress)?;
+                let src = state.stack[stack_start + i] as GuestAddr;
+                memory.copy_within(src, dst, field_meta.size as usize)?;
+            }
+        }
+        for (i, field) in fields.iter().enumerate() {
+            let field_meta = state
+                .program
+                .type_info(field.ty)
+                .ok_or(ErrorCode::BadLayout)?;
+            if field_meta.is_aggregate() {
+                continue;
+            }
+            let field_size = scalar_size(field_meta)? as usize;
+            if field_size == 0 {
+                continue;
+            }
             let dst = temp
                 .checked_add(field.offset)
                 .ok_or(ErrorCode::BadAddress)?;
             let value = state.stack[stack_start + i];
-            if field_meta.is_aggregate() {
-                if field_meta.size != 0 {
-                    let src = value as GuestAddr;
-                    memory.copy_within(src, dst, field_meta.size as usize)?;
-                }
-            } else {
-                let field_size = scalar_size(field_meta)? as usize;
-                if field_size == 0 {
-                    continue;
-                }
-                let encoded = value.to_le_bytes();
-                let payload = match field_meta.kind {
-                    TypeKind::Bool => encoded.get(0..1).ok_or(ErrorCode::BadLayout)?,
-                    TypeKind::Int => encoded.get(0..field_size).ok_or(ErrorCode::BadLayout)?,
-                    TypeKind::Ref => encoded.get(0..4).ok_or(ErrorCode::BadLayout)?,
-                    _ => return Err(ErrorCode::BadLayout.into()),
-                };
-                memory.internal_copy_into(dst, payload)?;
+            let encoded = value.to_le_bytes();
+            let payload = match field_meta.kind {
+                TypeKind::Bool => encoded.get(0..1).ok_or(ErrorCode::BadLayout)?,
+                TypeKind::Int => encoded.get(0..field_size).ok_or(ErrorCode::BadLayout)?,
+                TypeKind::Ref => encoded.get(0..4).ok_or(ErrorCode::BadLayout)?,
+                _ => return Err(ErrorCode::BadLayout.into()),
+            };
+            memory.internal_copy_into(dst, payload)?;
+        }
+        for i in 1..range_count {
+            let key = field_ranges[i];
+            let mut j = i;
+            while j > 0 && field_ranges[j - 1].0 > key.0 {
+                field_ranges[j] = field_ranges[j - 1];
+                j -= 1;
             }
+            field_ranges[j] = key;
+        }
+        let mut cursor = 0u32;
+        for i in 0..range_count {
+            let (start, end) = field_ranges[i];
+            if start > cursor {
+                let dst = temp.checked_add(cursor).ok_or(ErrorCode::BadAddress)?;
+                memory.internal_zero_range(dst, (start - cursor) as usize)?;
+            }
+            if end > cursor {
+                cursor = end;
+            }
+        }
+        if cursor < size {
+            let dst = temp.checked_add(cursor).ok_or(ErrorCode::BadAddress)?;
+            memory.internal_zero_range(dst, (size - cursor) as usize)?;
         }
         if let Some((tag_offset, tag_size, discriminant)) = tag {
             let tag_dst = temp.checked_add(tag_offset).ok_or(ErrorCode::BadAddress)?;
@@ -4791,6 +4839,52 @@ mod tests {
         let dispatch = u64::from(code_len) * schedule.category(GasCategory::PredecodePerByte)
             + schedule.opcode(Opcode::Construct);
         assert_eq!(gas.consumed(), dispatch + expected_overlay + zero + copy);
+    }
+
+    #[test]
+    fn construct_copies_aggregate_sources_before_zeroing_temp() {
+        let types = vec![
+            record_fields_type(
+                24,
+                8,
+                vec![
+                    FieldInfo { offset: 0, ty: 2 },
+                    FieldInfo { offset: 8, ty: 1 },
+                ],
+            ),
+            record_fields_type(8, 8, vec![FieldInfo { offset: 0, ty: 2 }]),
+            int_type(8, 8),
+        ];
+        let mut memory = LinearMemory::new(8192);
+        memory
+            .set_region(4096, 4096, PageRegion::Stack)
+            .expect("stack");
+        let mut prefill = [0xAAu8; 24];
+        prefill[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        memory.internal_copy_into(4096, &prefill).expect("prefill");
+        let layout = MemoryLayout {
+            stack_base: 4096,
+            stack_limit: 8192,
+            ..MemoryLayout::default()
+        };
+        let mut code = Vec::new();
+        op_construct(&mut code, 0, 0);
+        let mut program = program_with(code, vec![], types, vec![]);
+        program.functions[0].temp_bytes = 24;
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        state.stack.push(0x0102_0304_0506_0708);
+        state.stack.push(4096);
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        let mut syscalls = vm_syscalls::NullSyscallHandler;
+        let outcome =
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("construct");
+        assert_eq!(outcome, StepOutcome::Continue);
+        assert_eq!(state.stack, vec![4096]);
+        assert_eq!(
+            memory.internal_slice(4096, 24).expect("temp"),
+            &[8, 7, 6, 5, 4, 3, 2, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
     }
 
     #[test]
