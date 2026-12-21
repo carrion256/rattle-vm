@@ -661,10 +661,9 @@ impl SyscallHandler for NullSyscallHandler {
     }
 }
 
-/// Allocation-free test handler.
+/// Test syscall handler with reference-rejection and deterministic modes.
 ///
-/// Records the last call (`calls`, `last_id`, `last_args`, `last_arg_count`)
-/// and implements the two syscalls that need no host state:
+/// Records the last call (`calls`, `last_id`, `last_args`, `last_arg_count`).
 ///
 /// - `GAS_LEFT` (1): charges schedule cost, returns `gas.remaining()`.
 /// - `READ_CONTEXT` (2, arity 3): validates static arguments (mask bits,
@@ -674,11 +673,14 @@ impl SyscallHandler for NullSyscallHandler {
 ///   mask/undersized output is 501; a context/account encode failure is 600
 ///   after the charge.
 ///
-/// `STORAGE_READ`/`STORAGE_WRITE`/`STORAGE_REMOVE`/`EMIT_LOG` perform static
-/// argument/cap validation and charge their declared schedule cost, then fail
-/// with `UnsupportedHostOperation` (603). `STORAGE_SCAN_RANGE` is unsupported
-/// in v1 and returns 603 without charging (no `gas-v1` entry).
-/// Unassigned/reserved IDs fail with `IllegalSyscall` (500).
+/// In `Reference` mode, `STORAGE_READ`/`STORAGE_WRITE`/`STORAGE_REMOVE`/
+/// `EMIT_LOG` perform static argument/cap validation and charge their declared
+/// schedule cost, then fail with `UnsupportedHostOperation` (603).
+/// `DeterministicTestHost` mode serves a state-backed in-memory KV store and
+/// records emitted log payloads (matching `syscalls-v1` §4.2–§4.6 semantics).
+/// `STORAGE_SCAN_RANGE` is unsupported in v1 and returns 603 without charging
+/// (no `gas-v1` entry). Unassigned/reserved IDs fail with `IllegalSyscall`
+/// (500).
 /// Behavior mode for the built-in test syscall handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestSyscallMode {
@@ -687,8 +689,8 @@ pub enum TestSyscallMode {
     Reference,
     /// Record the call and reject everything with 500.
     RejectAll,
-    /// Record the call, validate/charge, and return deterministic host values
-    /// (empty storage, writes warm keys, logs accepted).
+    /// Record the call, validate/charge, and serve state-backed deterministic
+    /// in-memory KV/context values, warm keys, and captured log payloads.
     DeterministicTestHost,
 }
 
@@ -719,6 +721,7 @@ pub struct TestSyscallHandler {
     log_budget: CumulativeLogBudget,
     storage_io_budget: CumulativeStorageIoBudget,
     logs: Vec<Vec<u8>>,
+    storage: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl TestSyscallHandler {
@@ -754,6 +757,7 @@ impl TestSyscallHandler {
             log_budget: CumulativeLogBudget::new(),
             storage_io_budget: CumulativeStorageIoBudget::new(),
             logs: Vec::new(),
+            storage: Vec::new(),
         }
     }
 
@@ -765,6 +769,11 @@ impl TestSyscallHandler {
     /// Captured `EMIT_LOG` data payloads in call order (deterministic mode).
     pub fn logs(&self) -> &[Vec<u8>] {
         self.logs.as_slice()
+    }
+
+    /// In-memory `(key, value)` entries in insertion order (deterministic mode).
+    pub fn storage(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        self.storage.as_slice()
     }
 
     fn ecall_deterministic(
@@ -787,33 +796,38 @@ impl TestSyscallHandler {
             return Err(ErrorCode::UnsupportedHostOperation);
         }
 
-        let (input, output, key, topics, log_data) = match id {
-            v1::GAS_LEFT => (0, 0, None, None, None),
+        let (input, output, key, topics, log_data, stored_value) = match id {
+            v1::GAS_LEFT => (0, 0, None, None, None, None),
             v1::READ_CONTEXT => {
+                if args[0] & !READ_CONTEXT_FIELDS_KNOWN_V1 != 0 {
+                    return Err(ErrorCode::BadSyscallArgument);
+                }
                 validate_read_context_out_len(args[2])?;
-                (0, args[2], None, None, None)
+                validate_output_capacity(memory, args[1], args[2])?;
+                (0, args[2], None, None, None, None)
             }
             v1::STORAGE_READ => {
                 validate_storage_key_len(args[1])?;
                 let key = read_guest_bytes(memory, args[0], args[1])?;
+                validate_output_capacity(memory, args[2], args[3])?;
                 let output = storage_read_charge_bytes(args[3], &limits)?;
                 self.storage_io_budget
                     .check_io(args[1] + limits.max_storage_value_bytes)?;
-                (args[1], output, Some(key), None, None)
+                (args[1], output, Some(key), None, None, None)
             }
             v1::STORAGE_WRITE => {
                 let input = storage_write_charge_bytes(args[1], args[3], &limits)?;
                 let key = read_guest_bytes(memory, args[0], args[1])?;
-                let _ = read_guest_bytes(memory, args[2], args[3])?;
+                let value = read_guest_bytes(memory, args[2], args[3])?;
                 self.storage_io_budget.check_io(input)?;
-                (input, 0, Some(key), None, None)
+                (input, 0, Some(key), None, None, Some(value.to_vec()))
             }
             v1::STORAGE_REMOVE => {
                 validate_storage_key_len(args[1])?;
                 let key = read_guest_bytes(memory, args[0], args[1])?;
                 self.storage_io_budget
                     .check_io(args[1] + limits.max_storage_value_bytes)?;
-                (args[1], 0, Some(key), None, None)
+                (args[1], 0, Some(key), None, None, None)
             }
             v1::EMIT_LOG => {
                 let topics = read_guest_bytes(memory, args[0], args[1])?;
@@ -821,7 +835,14 @@ impl TestSyscallHandler {
                 let data = read_guest_bytes(memory, args[2], args[3])?;
                 self.log_budget.check_log(args[1], args[3])?;
                 let input = emit_log_topic_input_bytes(topic_count);
-                (input, args[3], None, Some(topics), Some(data.to_vec()))
+                (
+                    input,
+                    args[3],
+                    None,
+                    Some(topics),
+                    Some(data.to_vec()),
+                    None,
+                )
             }
             _ => return Err(ErrorCode::IllegalSyscall),
         };
@@ -838,26 +859,47 @@ impl TestSyscallHandler {
         }
 
         match id {
-            v1::STORAGE_READ | v1::STORAGE_REMOVE => {
+            v1::STORAGE_READ => {
                 self.storage_io_budget
                     .commit_io(args[1] + limits.max_storage_value_bytes)?;
-            }
-            v1::STORAGE_WRITE => {
-                let bytes = storage_write_charge_bytes(args[1], args[3], &limits)?;
-                self.storage_io_budget.commit_io(bytes)?;
-            }
-            v1::EMIT_LOG => {
-                self.log_budget.commit_log(args[1], args[3])?;
-                if let Some(data) = log_data {
-                    self.logs.push(data);
+                if let Some(key) = key.as_ref() {
+                    if let Some((_, value)) = self
+                        .storage
+                        .iter()
+                        .find(|(k, _)| k.as_slice() == key.as_slice())
+                    {
+                        if value.len() <= args[3] as usize {
+                            write_guest_bytes(memory, args[2], args[3], value)?;
+                        }
+                        let len = u32::try_from(value.len())
+                            .map_err(|_| ErrorCode::BadSyscallArgument)?;
+                        return Ok(storage_read_result(true, len));
+                    }
                 }
+                Ok(0)
             }
-            _ => {}
-        }
-
-        match id {
+            v1::STORAGE_REMOVE => {
+                self.storage_io_budget
+                    .commit_io(args[1] + limits.max_storage_value_bytes)?;
+                if let Some(key) = key.as_ref() {
+                    self.warm_keys
+                        .retain(|seen| seen.as_slice() != key.as_slice());
+                    self.storage.retain(|(k, _)| k.as_slice() != key.as_slice());
+                }
+                Ok(0)
+            }
             v1::STORAGE_WRITE => {
-                if let Some(key) = key {
+                self.storage_io_budget.commit_io(input)?;
+                if let (Some(key), Some(value)) = (key, stored_value) {
+                    if let Some(entry) = self
+                        .storage
+                        .iter_mut()
+                        .find(|(k, _)| k.as_slice() == key.as_slice())
+                    {
+                        entry.1 = value;
+                    } else {
+                        self.storage.push((key.clone(), value));
+                    }
                     if !self
                         .warm_keys
                         .iter()
@@ -868,14 +910,23 @@ impl TestSyscallHandler {
                 }
                 Ok(0)
             }
-            v1::STORAGE_REMOVE => {
-                if let Some(key) = key.as_ref() {
-                    self.warm_keys
-                        .retain(|seen| seen.as_slice() != key.as_slice());
+            v1::READ_CONTEXT => {
+                let mut buf = [0u8; READ_CONTEXT_BORSH_MAX_LEN];
+                let needed = self
+                    .context
+                    .encode_selected(args[0], &mut buf)
+                    .map_err(|_| ErrorCode::ContextFault)?;
+                if args[2] < needed as u64 {
+                    return Err(ErrorCode::BadSyscallArgument);
                 }
-                Ok(0)
+                write_guest_bytes(memory, args[1], args[2], &buf[..needed])?;
+                Ok(needed as u64)
             }
             v1::EMIT_LOG => {
+                self.log_budget.commit_log(args[1], args[3])?;
+                if let Some(data) = log_data {
+                    self.logs.push(data);
+                }
                 let _ = topics;
                 Ok(0)
             }
@@ -1622,5 +1673,124 @@ mod tests {
             Err(ErrorCode::BadSyscallArgument)
         );
         assert_eq!(budget.used_bytes(), 14);
+    }
+
+    #[test]
+    fn deterministic_host_serves_stateful_storage_roundtrip() {
+        let mut memory = LinearMemory::new(4096);
+        memory.copy_into(100, b"key").expect("key bytes");
+        memory.copy_into(200, b"value").expect("value bytes");
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        let mut host = TestSyscallHandler::new_with_mode(TestSyscallMode::DeterministicTestHost);
+
+        assert_eq!(
+            host.ecall(
+                v1::STORAGE_WRITE,
+                &[100, 3, 200, 5],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert_eq!(host.storage().len(), 1);
+        assert_eq!(host.storage()[0], (b"key".to_vec(), b"value".to_vec()));
+
+        let read = host
+            .ecall(
+                v1::STORAGE_READ,
+                &[100, 3, 300, 16],
+                &mut memory,
+                &mut gas,
+                schedule,
+            )
+            .expect("storage read");
+        assert_eq!(decode_storage_read_result(read), Some((true, 5)));
+        assert_eq!(memory.internal_slice(300, 5).expect("out bytes"), b"value");
+
+        assert_eq!(
+            host.ecall(
+                v1::STORAGE_REMOVE,
+                &[100, 3],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert!(host.storage().is_empty());
+        let missing = host
+            .ecall(
+                v1::STORAGE_READ,
+                &[100, 3, 300, 16],
+                &mut memory,
+                &mut gas,
+                schedule,
+            )
+            .expect("missing read");
+        assert_eq!(decode_storage_read_result(missing), Some((false, 0)));
+    }
+
+    #[test]
+    fn deterministic_host_encodes_context_and_checks_output_before_charge() {
+        let mut memory = LinearMemory::new(4096);
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        let mut host = TestSyscallHandler::new_with_mode(TestSyscallMode::DeterministicTestHost);
+        host.context.predecessor_account_id =
+            AccountIdV1::from_bytes(b"bob").expect("valid precedence");
+        host.context.signer_account_id = AccountIdV1::from_bytes(b"alice").expect("valid signer");
+        host.context.current_account_id =
+            AccountIdV1::from_bytes(b"contract.near").expect("valid account");
+        let mask = vm_types::READ_CONTEXT_FIELD_BLOCK_HEIGHT
+            | vm_types::READ_CONTEXT_FIELD_PREDECESSOR
+            | vm_types::READ_CONTEXT_FIELD_CURRENT_ACCOUNT;
+
+        let before = gas.consumed();
+        assert_eq!(
+            host.ecall(
+                v1::READ_CONTEXT,
+                &[1u64 << 63, 0, 1024],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(gas.consumed(), before);
+
+        let needed = host
+            .ecall(
+                v1::READ_CONTEXT,
+                &[mask, 0, READ_CONTEXT_BORSH_MAX_LEN as u64],
+                &mut memory,
+                &mut gas,
+                schedule,
+            )
+            .expect("read context");
+        let mut expected = [0u8; READ_CONTEXT_BORSH_MAX_LEN];
+        let encoded = host
+            .context
+            .encode_selected(mask, &mut expected)
+            .expect("encode");
+        assert_eq!(needed, encoded as u64);
+        assert_eq!(
+            memory.internal_slice(0, encoded).expect("context bytes"),
+            &expected[..encoded]
+        );
+
+        let before = gas.consumed();
+        assert_eq!(
+            host.ecall(
+                v1::READ_CONTEXT,
+                &[mask, 0, 1],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert!(gas.consumed() > before);
     }
 }

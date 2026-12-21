@@ -14,12 +14,14 @@ Stable **syscall ABI v1** host boundary for rattle-vm (`docs/design/CONVENTIONS.
   `read_guest_bytes` / `write_guest_bytes` (pointer/length argument helpers).
 - `NullSyscallHandler` (rejects everything) and `TestSyscallHandler` (shared test host;
   `TestSyscallMode::{Reference, RejectAll, DeterministicTestHost}`, records the last call and a
-  call trace) are available for tests and conformance harnesses. The deterministic mode validates,
-  charges, and returns mock results (empty storage, warm writes, accepted logs).
+  call trace) are available for tests and conformance harnesses. Deterministic mode validates,
+  charges, and serves a state-backed in-memory KV/context/log mock matching `syscalls-v1`
+  §4.2–§4.6.
 
 What is trusted here: nothing executes and no concrete chain is implemented; the trait is the
 boundary the interpreter calls and a host adapter implements. `no_std`, `forbid(unsafe_code)`,
-no external dependencies; the only allocations are none (handlers are allocation-free).
+no external dependencies; test handlers allocate trace/log/KV state, while core interpreter
+step paths remain allocation-free.
 
 Byte encodings of arguments/outputs and per-syscall semantics live in
 `docs/design/syscalls-v1.md`.

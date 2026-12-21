@@ -130,7 +130,9 @@ with checked arithmetic (`GasOverflow` 402) and one `GasMeter::charge` call
 **Order:** `vm-exec-core::step` charges opcode + predecode together before
 executing the instruction. The executor does not charge syscall costs.
 Inside `ecall`, the handler follows this order (production storage/context/log
-adapters remain unimplemented; `TestSyscallHandler` implements `READ_CONTEXT`):
+adapters remain unimplemented; `TestSyscallHandler` deterministic mode serves
+an in-memory KV store, encodes `READ_CONTEXT`, warms keys, and records log data
+payloads):
 
 1. validate the ID (`IllegalSyscall` 500) and arity (`501`);
 2. **static validation only** (no host lookup): validate argument shape,

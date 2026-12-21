@@ -30,7 +30,8 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
   `TestSyscallHost` is a thin wrapper over the shared
   `vm_syscalls::TestSyscallHandler` (`TestSyscallMode`) and records every call.
   The shared handler charges dispatch + entry + declared-byte costs before mock
-  effects/results, tracks per-call storage-key warmth, and returns the post-charge
+  effects/results, tracks storage-key warmth, serves a state-backed in-memory
+  KV/context/log mock matching `syscalls-v1` §4.2–§4.6, and returns the post-charge
   remainder for `GAS_LEFT` (other calls return 0). It is not a production
   storage/context/log implementation or complete argument-validation reference.
 - Bytecode is assembled in-process by helpers from the `vm-spec` encodings
