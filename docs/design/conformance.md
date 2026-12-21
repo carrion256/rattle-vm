@@ -144,6 +144,13 @@ then the differential sweep is limited to programs whose observable output is
 placement-independent. Counterexample tests for integer/hex collisions are
 required before any normalization is reintroduced.
 
+**Oracle width restriction.** The pinned OpenRattle `interpret` build targets
+64-bit (`x86_64-linux`); it does not accept a `bits32` rattle-vm-v1 target.
+Differential sweeps therefore exclude pointer/usize-width-dependent programs
+(or isolate their width-observable results) until a `bits32` target build is
+pinned; such differences are not oracle evidence for this 32-bit guest ABI
+(`docs/open-questions.md` Q6).
+
 **Corpus generation (Phase 1/2).** Source crates covering every kept MIR
 construct (`CONVENTIONS.md` §5): each statement/rvalue/type in
 `docs/design/mir-subset-v1.md`, plus VM-level stateful fixtures (storage

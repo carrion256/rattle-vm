@@ -33,6 +33,11 @@
 //!      encoding). Host responses are pinned by both sides using the same
 //!      fixture storage/context so only the program's requests are compared.
 //!
+//! Oracle width restriction: the pinned OpenRattle `interpret` build targets
+//! 64-bit; pointer/usize-width-dependent programs are excluded from differential
+//! sweeps until a `bits32` target build is pinned (`docs/design/conformance.md`
+//! §(b)).
+//!
 //! Seeds decide "every choice that the semantics leaves open"
 //! (`rattle: compiler/interpreter/README.md`), such as allocation addresses and
 //! the interleaving schedule (single-threaded here, so only allocation/placement
