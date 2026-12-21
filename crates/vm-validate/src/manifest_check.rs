@@ -15,7 +15,7 @@
 //!   a non-empty profile/hash matches the verdict is attested off-chain);
 //! - `bytecode_hash` must equal the hash of the canonical container without
 //!   its `MANIFEST` section (computed by the deploy tool; this crate has no
-//!   blake3 dependency — see [`crate::canonical_hash_bytes`]);
+//!   blake3 dependency — see [`crate::canonical_hash_parts`]);
 //! - `entry_points` indices must be in range of the program's `FUNCTIONS`
 //!   table (checked by [`validate_manifest_for_program`]).
 //!
@@ -41,7 +41,8 @@ pub fn validate_manifest_fields(manifest: &ContractDeployManifestV1) -> Result<(
 /// Validate the manifest fields and the bytecode hash commitment.
 ///
 /// `bytecode_hash` is the 32-byte blake3 digest of
-/// [`crate::canonical_hash_bytes`]'s output, computed by the deploy tooling.
+/// [`crate::canonical_hash_parts`]'s prefix then payload, computed by the
+/// deploy tooling.
 pub fn validate_manifest(
     manifest: &ContractDeployManifestV1,
     bytecode_hash: &[u8; 32],

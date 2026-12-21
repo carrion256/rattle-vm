@@ -444,7 +444,8 @@ pub fn parse_header(data: &[u8]) -> Result<BytecodeHeader, ErrorCode> {
     })
 }
 
-/// Parse and validate the section directory of a `.rvm` container.
+/// Parse and validate the section directory of a `.rvm` container into a
+/// caller-supplied fixed buffer, returning the entry count.
 ///
 /// Enforces the canonical v1 layout:
 /// - `section_count <= 8`, entries in strictly increasing tag order;
@@ -456,7 +457,10 @@ pub fn parse_header(data: &[u8]) -> Result<BytecodeHeader, ErrorCode> {
 ///
 /// Does not check that mandatory sections are present (that is
 /// `vm-validate`'s job; see [`find_section`]/[`section_slice`]).
-pub fn parse_directory(data: &[u8]) -> Result<Vec<SectionEntry>, ErrorCode> {
+pub fn parse_directory_into(
+    data: &[u8],
+    out: &mut [SectionEntry; MAX_SECTIONS_V1],
+) -> Result<usize, ErrorCode> {
     if data.len() < HEADER_LEN + 4 {
         return Err(ErrorCode::MalformedContainer);
     }
@@ -475,11 +479,10 @@ pub fn parse_directory(data: &[u8]) -> Result<Vec<SectionEntry>, ErrorCode> {
     if data.len() < dir_end {
         return Err(ErrorCode::BadSectionDirectory);
     }
-    let mut entries = Vec::with_capacity(count_usize);
     let mut cursor = DIRECTORY_ENTRIES_OFFSET;
     let mut prev_tag: u16 = 0;
     let mut prev_end = dir_end;
-    for _ in 0..count_usize {
+    for entry in out.iter_mut().take(count_usize) {
         let tag_raw = read_u16_le(data, cursor).ok_or(ErrorCode::BadSectionDirectory)?;
         let offset = read_u32_le(data, cursor + 2).ok_or(ErrorCode::BadSectionDirectory)?;
         let len = read_u32_le(data, cursor + 6).ok_or(ErrorCode::BadSectionDirectory)?;
@@ -515,13 +518,26 @@ pub fn parse_directory(data: &[u8]) -> Result<Vec<SectionEntry>, ErrorCode> {
         if end > data.len() {
             return Err(ErrorCode::BadSectionDirectory);
         }
-        entries.push(SectionEntry { tag, offset, len });
+        *entry = SectionEntry { tag, offset, len };
         prev_end = end;
     }
     if prev_end != data.len() {
         return Err(ErrorCode::BadSectionDirectory);
     }
-    Ok(entries)
+    Ok(count_usize)
+}
+
+/// Parse and validate the section directory of a `.rvm` container.
+///
+/// Same checks as [`parse_directory_into`], returning an owned entry list.
+pub fn parse_directory(data: &[u8]) -> Result<Vec<SectionEntry>, ErrorCode> {
+    let mut entries = [SectionEntry {
+        tag: SectionTag::Functions,
+        offset: 0,
+        len: 0,
+    }; MAX_SECTIONS_V1];
+    let count = parse_directory_into(data, &mut entries)?;
+    Ok(entries[..count].to_vec())
 }
 
 /// Find the first entry with `tag`.

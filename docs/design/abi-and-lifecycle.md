@@ -114,7 +114,7 @@ branch targets) while still enforcing every dynamic trap (bytecode-v1 §0).
   `allowed_axiom_profile` + `axiom_manifest_hash` (axiom pin; §5 of
   `validation-and-manifest.md`), `bytecode_hash` (32 bytes), `entry_points`
   (off-chain/registry **mirror** of the `.rvm` `EXPORTS` function indices).
-- **`bytecode_hash`** = `blake3(vm_validate::canonical_hash_bytes(bytecode))`:
+- **`bytecode_hash`** = `blake3(vm_validate::canonical_hash_parts(bytecode))`:
   the reconstructed canonical container **without** optional `MANIFEST`, with
   a seven-entry directory and tags 1..=7 (`FUNCTIONS..EXPORTS`; not simple
   truncation), avoiding self-reference (bytecode-v1 §3.10). The hash is also
@@ -159,7 +159,7 @@ do not authenticate metadata or preserve selector meaning.
    embedded `MANIFEST` section (`vm_validate::validate_manifest_free`,
    `BadManifest` 113 / `705`). Install requires the seven-section
    `FUNCTIONS..EXPORTS` `.rvm`, so
-   `blake3(vm_validate::canonical_hash_bytes(bytecode))` hashes the exact
+   `blake3(vm_validate::canonical_hash_parts(bytecode))` hashes the exact
    stored bytes and cannot disagree with an external manifest.
    Then `blake3(... ) == manifest.bytecode_hash` — else `705 InstallRejected`.
    A zero `bytecode_hash` is rejected (it is the reserved "embedded" program id,
@@ -297,7 +297,7 @@ Rules:
     constants; `translator_version` must be in `1..=current` (`704 ProgramMismatch`).
     Equality is reserved for future runtime-verification claims (§14.3),
   - manifest `bytecode_hash` must equal
-    `blake3(vm_validate::canonical_hash_bytes(bytecode))` for the stored control
+    `blake3(vm_validate::canonical_hash_parts(bytecode))` for the stored control
     key bytes (`0x00 || program_id || ..`; reconstructing the canonical
     manifest-less container over tags 1..=7). v1 policy: the hash is verified at
     install only; call time performs a cheap header/directory/`EXPORTS`/`SUBSET`
@@ -754,7 +754,7 @@ Rules:
    confined to `0x01 || program_id || guest_key`.
 4. **Content addressing.** A program is
    `(0x00 || hash || 0x01.., 0x00 || hash || 0x02..)`; `<hash>` =
-   `manifest.bytecode_hash` = `blake3(vm_validate::canonical_hash_bytes(bytecode))`. Swapping
+   `manifest.bytecode_hash` = `blake3(vm_validate::canonical_hash_parts(bytecode))`. Swapping
    bytecode for another program's bytecode is detected by the hash check
    (install and, if enabled, call time). The hash excludes MANIFEST: identical
    bytecode with a different valid manifest (e.g. `entry_points`) is not

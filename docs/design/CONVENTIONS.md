@@ -320,7 +320,7 @@ Mirrors ashen `crates/vm-elf-validate/src/manifest.rs` but for `.rvm`:
 | `proof_status` | enum | `Unproven` (default), `VerifiedSource`, `VerifiedRuntime` |
 | `allowed_axiom_profile` | enum | `Unspecified` (default; `Unproven` only), `Empty`, `SyscallsV1Pure`, `SyscallsV1` — the allowed `NAME.verdict.axioms` set |
 | `axiom_manifest_hash` | `[u8; 32]` | blake3 of the canonical sorted `NAME.verdict.axioms` list; all-zero for `Unproven`; `Empty` must equal the pinned empty-list digest `vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1` |
-| `bytecode_hash` | `[u8; 32]` | `blake3(vm_validate::canonical_hash_bytes(bytecode))`, the reconstructed manifest-less canonical container |
+| `bytecode_hash` | `[u8; 32]` | `blake3(vm_validate::canonical_hash_parts(bytecode))`, the reconstructed manifest-less canonical container |
 | `entry_points` | `Vec<u32>` | off-chain/registry **mirror** of the mandatory `.rvm` `EXPORTS` function indices; `vm-validate` rejects a mismatch; the interpreter never consults the manifest |
 
 `proof_status` semantics:

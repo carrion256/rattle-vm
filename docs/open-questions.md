@@ -91,7 +91,7 @@ in the deploy tool, and who attests the manifest?**
   anyone can type into a JSON field without accountability.
 - *Default:* Off-chain `vm-validate` runs in the deploy tool and produces the
   manifest; on-chain install must re-check container structure and
-  `blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash`
+  `blake3(vm_validate::canonical_hash_parts(bytecode)) == manifest.bytecode_hash`
   before storing bytes. Only full opcode validation remains optional on-chain. No
   trusted attestor exists in v1; `proof_status` defaults to `Unproven`, and
   `VerifiedSource` requires an attestation process (who runs `rattle` and
@@ -195,7 +195,7 @@ registry contract, or something else?**
   build; programs installed by writing `(bytecode, manifest)` to contract
   storage under a keyed prefix (or compiled into data section for single-program
   contracts), with the deploy tool computing
-  `blake3(vm_validate::canonical_hash_bytes(bytecode))` and the install
+  `blake3(vm_validate::canonical_hash_parts(bytecode))` and the install
   call checking that digest and structure before storing. No separate registry contract, no upgrade
   authority, no on-chain attestation of `proof_status`. Revisit when Q5's
   attestation process exists and when multiple programs share a contract in

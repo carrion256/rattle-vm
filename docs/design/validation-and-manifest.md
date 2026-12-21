@@ -98,9 +98,11 @@ Notes:
 - **Manifest hash is not checked here.** `validate()` has no blake3
   dependency; `validate_manifest` / `validate_manifest_for_program` take the
   digest from the deploy tooling (§6, §7).
-- `canonical_hash_bytes(bytes)` rejects inputs over the default
+- `canonical_hash_parts(bytes)` rejects inputs over the default
   `max_bytecode_bytes` (1 MiB) with `MalformedContainer` before parsing; it
-  reconstructs the seven-section canonical container from either the
+  returns `(prefix, payload)` and blake3 is fed prefix then payload (written
+  `blake3(canonical_hash_parts(X))` below). It reconstructs the seven-section
+  canonical container from either the
   manifest-free seven-section or embedded eight-section shape (removing the
   optional embedded `MANIFEST` and its directory entry) and
   the embedded-manifest round-trip test asserts the canonical bytes equal the
@@ -155,7 +157,9 @@ pub fn validate_manifest_for_program(manifest: &ContractDeployManifestV1,
                                      function_count: u32) -> Result<(), ErrorCode>;
 pub fn validate_manifest_fields(manifest: &ContractDeployManifestV1) -> Result<(), ErrorCode>;
 
-pub fn canonical_hash_bytes(bytes: &[u8]) -> Result<Vec<u8>, ErrorCode>;
+pub const CANONICAL_HASH_PREFIX_LEN: usize;
+pub fn canonical_hash_parts(bytes: &[u8])
+    -> Result<([u8; CANONICAL_HASH_PREFIX_LEN], &[u8]), ErrorCode>;
 ```
 
 `ValidatedProgram<'a>` (lifetime tied to the input bytes; bytecode slices are
@@ -278,7 +282,7 @@ Default (Q5/Q10, `CONVENTIONS.md` §14):
 
 1. **Off-chain deploy tooling** runs the pipeline: `rattle-mir-lower` → `.rvm`
    → `vm-validate::validate(&rvm)` → compute
-   `hash = blake3(canonical_hash_bytes(&rvm))` → build manifest →
+   `hash = blake3(prefix || payload of canonical_hash_parts(&rvm))` → build manifest →
    `vm-validate::validate_manifest_for_program(&manifest, &hash, fn_count)`.
    The validator is a library (optionally a CLI) in the deploy tool.
 2. **On-chain install** (`__vm_install` / `__vm_validate`) runs the **same
@@ -289,7 +293,7 @@ Default (Q5/Q10, `CONVENTIONS.md` §14):
    off-chain/embedded inspection). Install performs the full container/opcode/
    EXPORTS validation once before storing `(bytecode, manifest)` under the
    domain-separated control prefix (`0x00 || program_id || key`) and checking
-   `blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash`.
+   `blake3(vm_validate::canonical_hash_parts(bytecode)) == manifest.bytecode_hash`.
    Rejecting embedded manifests prevents the embedded/external split-brain and
    manifest front-running: the mandatory hashed `EXPORTS` table, not the
    manifest, defines selectors at runtime.
@@ -334,7 +338,8 @@ payloads, canonically packed and truncated at the end of `EXPORTS`. This avoids
 a self-referential hash when the manifest is embedded. Because a container with
 an embedded `MANIFEST` has an 8-entry directory and therefore different section
 offsets, the hashable bytes are *reconstructed*, not simply truncated:
-`vm_validate::canonical_hash_bytes(bytes)` returns exactly those bytes for
+`vm_validate::canonical_hash_parts(bytes)` returns exactly those bytes as
+`(prefix, payload)` for
 either an embedded or external manifest container. `vm-validate` has no blake3
 dependency: the deploy tooling hashes the returned bytes and passes the digest
 to `validate_manifest` (where equality with `manifest.bytecode_hash` is

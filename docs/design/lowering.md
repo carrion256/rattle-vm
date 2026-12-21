@@ -739,7 +739,7 @@ them:
 | `proof_status` | `Unproven` by default; `VerifiedSource` **only if** the Rattle verdict is proved and an attestation is verified (`deploy::proof_status_for_verdict(true, true)`); never `VerifiedRuntime` in v1 (`build_manifest` rejects it) |
 | `allowed_axiom_profile` | `Unspecified` for `Unproven`; for `VerifiedSource`, the allowed `NAME.verdict.axioms` profile (`Empty`, `SyscallsV1Pure`, `SyscallsV1`) from the attestation; validated structurally |
 | `axiom_manifest_hash` | 32-byte blake3 of the canonical sorted `NAME.verdict.axioms` list (all-zero for `Unproven`; `Empty` must equal the pinned empty-list digest); supplied by the deploy tooling, `vm-spec` has no hash dependency |
-| `bytecode_hash` | 32-byte blake3 over `vm_validate::canonical_hash_bytes(bytecode)` (the reconstructed canonical `.rvm` container **without** `MANIFEST`; equivalent to manifest-less `ProgramImage::encode()`), computed by the deploy tooling and set with `deploy::set_bytecode_hash` (this crate has no hash dependency; `vm-spec` has none) |
+| `bytecode_hash` | 32-byte blake3 over `vm_validate::canonical_hash_parts(bytecode)` (the reconstructed canonical `.rvm` container **without** `MANIFEST`; equivalent to manifest-less `ProgramImage::encode()`), computed by the deploy tooling and set with `deploy::set_bytecode_hash` (this crate has no hash dependency; `vm-spec` has none) |
 | `entry_points` | `Vec<u32>` of `FUNCTIONS` indices callable from the host (sorted, unique, each `< function_count`) |
 
 Options for the embed: the pipeline may attach the manifest externally or
@@ -749,7 +749,7 @@ never covers the `MANIFEST` section (avoids self-reference), and embedding
 shifts the section directory and offsets by one 10-byte entry, so the hash
 input is always the **manifest-less** `image.encode()` bytes. `vm-validate`
 re-checks embedded manifest fields/entry indices but does not hash. Deploy
-tooling must separately compute `blake3(vm_validate::canonical_hash_bytes(bytes))`
+tooling must separately compute `blake3(vm_validate::canonical_hash_parts(bytes))`
 and supply it to `validate_manifest_for_program` to check digest equality. `ProofStatus` labels:
 `Unproven` = nothing checked; `VerifiedSource` = Rattle checked MIR
 contracts/proofs for this source, the VM refinement theorem does **not** cover

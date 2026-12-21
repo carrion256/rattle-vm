@@ -699,13 +699,13 @@ ValidBytecode B M ≡
      in the mandatory set or 8-section with optional MANIFEST last) ×
   (manifest.entry_points strictly increasing, < function_count, and equal to
      the EXPORTS func_idx list) ×
-  (M bytecode_hash = blake3(vm_validate::canonical_hash_bytes(B)); ids match)
+  (M bytecode_hash = blake3(vm_validate::canonical_hash_parts(B)); ids match)
 ```
 
 Source-layout equality is an obligation of `LoweredTo`/T2, with an explicit
 MIR-type-to-`TYPES` mapping, not structural validation: the validator has no MIR
 input. Hash equality additionally requires deploy tooling to supply the digest
-of `vm_validate::canonical_hash_bytes(B)` to `validate_manifest_for_program`;
+of `vm_validate::canonical_hash_parts(B)` to `validate_manifest_for_program`;
 `validate(B)` alone checks embedded-manifest structure, not the hash.
 
 T7(b) must prove this combined validation pipeline implements the predicate and never

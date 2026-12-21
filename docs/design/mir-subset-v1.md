@@ -708,7 +708,7 @@ do not establish every lowerer promise:
 - If a `MANIFEST` is embedded: structure/fields validate; `entry_points`
   are strictly increasing, unique and < `function_count`. `validate()` does
   not check hash equality: deploy tooling must compute
-  `blake3(vm_validate::canonical_hash_bytes(bytecode))` and separately call
+  `blake3(vm_validate::canonical_hash_parts(bytecode))` and separately call
   `validate_manifest_for_program` with that digest.
 - `proof_status` is only as honest as its attestation: v1 claims at most
   `VerifiedSource`, and only when the Rattle verdict said the program is proved.

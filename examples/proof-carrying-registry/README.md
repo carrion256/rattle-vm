@@ -77,7 +77,7 @@ contract.
 ```text
 install(bytecode: bytes, manifest: Manifest) -> Ok(hash)
     require: manifest.proof_status ∈ {Unproven, VerifiedSource}
-    require: blake3(vm_validate::canonical_hash_bytes(bytecode)) == manifest.bytecode_hash
+    require: blake3(vm_validate::canonical_hash_parts(bytecode)) == manifest.bytecode_hash
     require: existing manifest at this hash is absent or byte-identical
     // Hash addresses canonical bytecode, not the whole manifest-bearing record.
     require: manifest.profile_id == "rattle-vm-v1"

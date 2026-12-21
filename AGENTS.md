@@ -109,7 +109,7 @@ the same change**. Unverified claims are a bug.
   `gas_schedule_id`. Old interpreter builds must keep old schedules.
 - `bytecode_hash` is the blake3 digest of the canonical container **without**
   the optional `MANIFEST` section, reconstructed by
-  `vm_validate::canonical_hash_bytes` (header + 6-section directory + tags 1–6).
+  `vm_validate::canonical_hash_parts` (header + 7-section directory + tags 1–7, then payload).
   Canonical section order, 4-byte alignment, zero padding, no trailing bytes.
 
 ### Execution and metering
@@ -205,7 +205,7 @@ the same change**. Unverified claims are a bug.
 | `vm-syscalls` | Syscall ABI v1, `SyscallHandler::ecall(id, args, memory, gas, schedule)`, arg validation helpers, statuses | Concrete host implementations |
 | `vm-exec-core` | `step(state, memory, syscalls, gas, schedule)`: decode + one instruction, stack/locals/control/ALU/casts/aggregates/calls/memory; all charge sites | Program loading/validation, host I/O, NEAR |
 | `vm-interp` | Reference interpreter library (future wrapper's core): `Interpreter`, entry points, loading into memory, step loop, `abi::HostCode`, host boundary via `vm_syscalls::SyscallHandler` (defined in `vm-syscalls`), `wasm32` build | NEAR-specific host functions, deploy-time validation |
-| `vm-validate` | Deploy-time structural validator + manifest checks + `canonical_hash_bytes`; off-chain tooling | Proving provenance from MIR, executing programs |
+| `vm-validate` | Deploy-time structural validator + manifest checks + `canonical_hash_parts`; off-chain tooling | Proving provenance from MIR, executing programs |
 | `vm-conformance` | Deterministic vectors, gas snapshot test, differential harness vs `rattle interpret` | Shipped artifact |
 | `rattle-mir-lower` | `rattle verdict --mir` `MirFile` (primary; `bodies` fallback for non-generic programs) decode, subset gate, layout/metadata, lowering to `.rvm` | Runtime execution, proving correctness (Phase 2) |
 

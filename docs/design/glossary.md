@@ -35,7 +35,7 @@ Terms are alphabetical. Acronyms are spelled out on first use.
 *Defined in:* `rattle: logic/semantics/README.md`; `rattle: library/heap/src/alloc.rt` (uses `map_pages`); `docs/design/CONVENTIONS.md` §4; `docs/design/ashen-alignment.md` §2 ("Literal 4 KiB page faults"); `docs/design/bytecode-v1.md` §4.4 (arena).
 *See:* `docs/design/memory-model.md` (planned); "logical page"; "warm/cold".
 
-**bytecode_hash / program id.** The 32-byte blake3 digest of the canonical `.rvm` container *without* its optional `MANIFEST` section (reconstructed by `vm_validate::canonical_hash_bytes(bytecode)` with a seven-entry directory + tags 1..=7, not raw bytes or simple truncation), so a manifest can be embedded without self-reference. It is the manifest's `bytecode_hash`, the state-key suffix of the program record, and the `program_id` a caller passes in `CallRequestV1`. All-zero is reserved (means "the embedded program" in data-section mode).
+**bytecode_hash / program id.** The 32-byte blake3 digest of the prefix then payload returned by `vm_validate::canonical_hash_parts(bytecode)` (header + seven-entry directory + tags 1..=7, then payload; no `MANIFEST` section, not raw bytes or simple truncation), so a manifest can be embedded without self-reference. It is the manifest's `bytecode_hash`, the state-key suffix of the program record, and the `program_id` a caller passes in `CallRequestV1`. All-zero is reserved (means "the embedded program" in data-section mode).
 *Defined in:* `docs/design/bytecode-v1.md` §3.9; `crates/vm-spec/src/manifest.rs` (module docs); `docs/design/abi-and-lifecycle.md` §2.2, §4.
 *See:* "manifest"; "state mode / data-section mode".
 

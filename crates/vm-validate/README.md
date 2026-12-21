@@ -25,11 +25,13 @@ pub fn validate_manifest_fields(manifest: &ContractDeployManifestV1)
     -> Result<(), ErrorCode>;
 
 /// Canonical bytes a manifest's `bytecode_hash` commits to:
-/// header + 6-section directory + FUNCTIONS..SUBSET, no MANIFEST section.
-pub fn canonical_hash_bytes(bytes: &[u8]) -> Result<Vec<u8>, ErrorCode>;
+/// Prefix: header + 7-section directory (tags 1..=7), no MANIFEST section.
+/// Payload: borrowed FUNCTIONS..SUBSET bytes from the input.
+pub fn canonical_hash_parts(bytes: &[u8]) -> Result<([u8; CANONICAL_HASH_PREFIX_LEN], &[u8]), ErrorCode>;
 ```
 
-The deploy tool hashes `canonical_hash_bytes(&container)` with blake3 (this
+The deploy tool hashes the prefix then the payload from
+`canonical_hash_parts(&container)` with blake3 (this
 crate has no hash dependency) and passes the digest to `validate_manifest`.
 For an embedded `MANIFEST` section, `validate()` checks its structure, v1
 fields (including the axiom-pinning coupling: `Unproven` carries no axiom pin,

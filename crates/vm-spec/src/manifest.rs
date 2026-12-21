@@ -39,7 +39,7 @@
 //! embedded in the container; when the manifest is attached externally the
 //! deploy pipeline hashes the same canonical container bytes (which have no
 //! manifest section). Deploy tooling computes blake3 over
-//! `vm_validate::canonical_hash_bytes(bytecode)`; neither `vm-validate` nor
+//! `vm_validate::canonical_hash_parts(bytecode)`; neither `vm-validate` nor
 //! `vm-spec` has a hash dependency.
 //!
 //! ## `proof_status` semantics

@@ -26,8 +26,8 @@
 //!   claim, `Unproven` is the honest v1 default;
 //! - it cannot prove the interpreter implements the bytecode semantics
 //!   (that is `IsRunByVm`, `docs/design/trust-model.md` §4);
-//! - it does not hash bytes: the deploy tooling computes the blake3 digest of
-//!   [`canonical_hash_bytes`] and passes it to [`validate_manifest`].
+//! - it does not hash bytes: the deploy tooling feeds [`canonical_hash_parts`]'s
+//!   prefix and payload to blake3 and passes the digest to [`validate_manifest`].
 //!
 //! This crate is `no_std` + `alloc` (it can run in host tooling or inside a
 //! wasm contract for a cheap on-chain structural re-check) and is compiled into
@@ -45,10 +45,10 @@ extern crate std;
 use alloc::vec::Vec;
 
 use vm_spec::bytecode::{
-    find_section, parse_directory, parse_exports, parse_header, read_u16_le, read_u32_le,
-    section_slice, ExportEntry, SectionEntry, SectionTag, SubsetInfoV1, DIRECTORY_ENTRIES_OFFSET,
-    DIRECTORY_ENTRY_LEN, EXPORT_FLAGS_KNOWN_V1, EXPORT_FLAG_ALLOW_DEPOSIT_V1, HEADER_LEN,
-    MAX_SECTIONS_V1,
+    find_section, parse_directory, parse_directory_into, parse_exports, parse_header,
+    read_u16_le, read_u32_le, section_slice, ExportEntry, SectionEntry, SectionTag, SubsetInfoV1,
+    DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN, EXPORT_FLAGS_KNOWN_V1,
+    EXPORT_FLAG_ALLOW_DEPOSIT_V1, HEADER_LEN, MAX_SECTIONS_V1,
 };
 use vm_spec::error::ErrorCode;
 use vm_spec::limits::ResourceLimits;
@@ -94,9 +94,9 @@ pub fn validate(bytes: &[u8]) -> Result<ValidatedProgram<'_>, ErrorCode> {
 }
 
 /// On-chain install entry: validate a manifest-free .rvm (mandatory seven
-/// sections, no optional embedded MANIFEST) so blake3(canonical_hash_bytes)
-/// hashes the stored bytes and no embedded/external manifest split-brain is
-/// possible. Returns BadManifest (113) if an embedded MANIFEST is present.
+/// sections, no optional embedded MANIFEST) so blake3 over
+/// [`canonical_hash_parts`] hashes the stored bytes and no embedded/external
+/// manifest split-brain is possible. Returns BadManifest (113) if an embedded MANIFEST is present.
 pub fn validate_manifest_free(bytes: &[u8]) -> Result<ValidatedProgram<'_>, ErrorCode> {
     let program = validate(bytes)?;
     if program.manifest_bytes.is_some() {
@@ -300,79 +300,86 @@ fn align_up_4(value: usize) -> Result<usize, ErrorCode> {
     Ok(rounded)
 }
 
-/// The canonical bytes a manifest's `bytecode_hash` commits to:
-/// header + directory for the seven mandatory sections (FUNCTIONS..EXPORTS)
-///
-/// Plus their payloads, canonically packed (4-byte aligned, zero padding, no
-/// trailing bytes).
+/// Length of the canonical header, seven-entry directory, and first-section
+/// alignment padding returned by [`canonical_hash_parts`].
+pub const CANONICAL_HASH_PREFIX_LEN: usize =
+    (HEADER_LEN + 4 + MANDATORY_TAGS.len() * DIRECTORY_ENTRY_LEN + 3) & !3;
+
+/// The two borrowed parts a manifest's `bytecode_hash` commits to:
+/// a fixed canonical header + seven-entry directory prefix (`[u8; 104]`,
+/// including zero alignment padding before `FUNCTIONS`), followed by the
+/// borrowed canonical payload of sections `FUNCTIONS..EXPORTS` (4-byte
+/// aligned, zero padding between sections, no trailing bytes).
 ///
 /// A container with an embedded `MANIFEST` section has an 8-entry directory
 /// and therefore different section offsets, so the hashable form is
-/// *reconstructed* without that section (this is the "canonical `.rvm`
-/// container without its optional `MANIFEST` section" of
-/// `vm_spec::manifest` docs). Deploy tooling hashes the returned bytes with
-/// blake3 and compares the digest with `manifest.bytecode_hash` via
-/// [`validate_manifest`].
-pub fn canonical_hash_bytes(bytes: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+/// *reconstructed* without that section. The mandatory payload bytes are
+/// identical in both layouts (the directory shrinks by one 10-byte entry and
+/// offsets shift by 8), so this function returns them borrowed directly from
+/// `bytes` with no heap allocation. Deploy tooling feeds `prefix` then
+/// `payload` to blake3 in order and compares the digest with
+/// `manifest.bytecode_hash`.
+pub fn canonical_hash_parts(
+    bytes: &[u8],
+) -> Result<([u8; CANONICAL_HASH_PREFIX_LEN], &[u8]), ErrorCode> {
     if bytes.len() as u64 > ResourceLimits::default_limits().max_bytecode_bytes {
         return Err(ErrorCode::MalformedContainer);
     }
     let _header = parse_header(bytes)?;
-    let entries = parse_directory(bytes)?;
+    let mut directory = [SectionEntry {
+        tag: SectionTag::Functions,
+        offset: 0,
+        len: 0,
+    }; MAX_SECTIONS_V1];
+    let count = parse_directory_into(bytes, &mut directory)?;
+    let entries = &directory[..count];
 
     let section_count = MANDATORY_TAGS.len();
-    let dir_end = HEADER_LEN
-        .checked_add(4)
-        .and_then(|v| v.checked_add(section_count * DIRECTORY_ENTRY_LEN))
-        .ok_or(ErrorCode::BadSectionDirectory)?;
+    let mut prefix = [0u8; CANONICAL_HASH_PREFIX_LEN];
+    prefix[..HEADER_LEN].copy_from_slice(&bytes[..HEADER_LEN]);
+    prefix[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&(section_count as u32).to_le_bytes());
 
-    // First pass: resolve slices and compute canonical offsets.
-    let mut placements: Vec<(SectionTag, u32, u32)> = Vec::with_capacity(section_count);
-    let mut cursor = align_up_4(dir_end)?;
-    for tag in MANDATORY_TAGS.iter() {
-        let slice = section_slice(bytes, &entries, *tag).ok_or(ErrorCode::MissingSection)?;
-        if cursor > u32::MAX as usize {
+    let mut cursor = CANONICAL_HASH_PREFIX_LEN;
+    let mut payload_start = usize::MAX;
+    let mut payload_end = 0usize;
+    let mut canonical_end = 0usize;
+    for (index, tag) in MANDATORY_TAGS.iter().enumerate() {
+        let entry = find_section(entries, *tag).ok_or(ErrorCode::MissingSection)?;
+        let slice = section_slice(bytes, entries, *tag).ok_or(ErrorCode::MissingSection)?;
+        if slice.len() > u32::MAX as usize || cursor > u32::MAX as usize {
             return Err(ErrorCode::BadSectionDirectory);
         }
-        if cursor.checked_add(slice.len()).is_none() {
-            return Err(ErrorCode::BadSectionDirectory);
+        let end = cursor
+            .checked_add(slice.len())
+            .ok_or(ErrorCode::BadSectionDirectory)?;
+        let directory_pos = DIRECTORY_ENTRIES_OFFSET + index * DIRECTORY_ENTRY_LEN;
+        prefix[directory_pos..directory_pos + 2].copy_from_slice(&tag.as_u16().to_le_bytes());
+        prefix[directory_pos + 2..directory_pos + 6].copy_from_slice(&(cursor as u32).to_le_bytes());
+        prefix[directory_pos + 6..directory_pos + 10]
+            .copy_from_slice(&(slice.len() as u32).to_le_bytes());
+        if index == 0 {
+            payload_start = entry.offset as usize;
         }
-        placements.push((*tag, cursor as u32, slice.len() as u32));
-        cursor = align_up_4(cursor + slice.len())?;
-    }
-
-    // Second pass: emit header, directory, padding, section payloads.
-    let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(&bytes[..HEADER_LEN]);
-    out.extend_from_slice(&(section_count as u32).to_le_bytes());
-    for (tag, offset, len) in placements.iter() {
-        out.extend_from_slice(&tag.as_u16().to_le_bytes());
-        out.extend_from_slice(&offset.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-    }
-    let first_section_offset = placements
-        .first()
-        .map(|entry| entry.1 as usize)
-        .ok_or(ErrorCode::BadSectionDirectory)?;
-    while out.len() < first_section_offset {
-        out.push(0);
-    }
-    for (index, (tag, offset, _len)) in placements.iter().enumerate() {
-        let slice = section_slice(bytes, &entries, *tag).ok_or(ErrorCode::MissingSection)?;
-        let target = *offset as usize;
-        if out.len() > target {
-            return Err(ErrorCode::BadSectionDirectory);
-        }
-        while out.len() < target {
-            out.push(0);
-        }
-        out.extend_from_slice(slice);
+        payload_end = entry
+            .offset
+            .checked_add(entry.len)
+            .ok_or(ErrorCode::BadSectionDirectory)? as usize;
+        canonical_end = end;
         if index + 1 < section_count {
-            let next = align_up_4(out.len())?;
-            while out.len() < next {
-                out.push(0);
-            }
+            cursor = align_up_4(end)?;
         }
     }
-    Ok(out)
+    if payload_start > payload_end || payload_end > bytes.len() {
+        return Err(ErrorCode::BadSectionDirectory);
+    }
+    let payload_len = payload_end
+        .checked_sub(payload_start)
+        .ok_or(ErrorCode::BadSectionDirectory)?;
+    let expected_end = CANONICAL_HASH_PREFIX_LEN
+        .checked_add(payload_len)
+        .ok_or(ErrorCode::BadSectionDirectory)?;
+    if canonical_end != expected_end {
+        return Err(ErrorCode::BadSectionDirectory);
+    }
+    Ok((prefix, &bytes[payload_start..payload_end]))
 }

@@ -276,7 +276,7 @@ Phase 1 exit criteria):
 6. Kani harnesses for decode safety and gas arithmetic no-overflow, as
    blocking regression checks (supplemental).
 7. Reproducible build + `bytecode_hash` manifest commitment checks
-   (`vm-validate::validate_manifest_for_program` + `canonical_hash_bytes`).
+   (`vm-validate::validate_manifest_for_program` + `canonical_hash_parts`).
 
 **What green does NOT prove**:
 

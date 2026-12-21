@@ -394,7 +394,7 @@ reserved zero bytes), then length-prefixed `u16` strings `profile_id`,
 `gas_schedule_id`, `rattle_commit`, then `bytecode_hash: [u8;32]`,
 `axiom_manifest_hash: [u8;32]`, then `entry_points: u32 count + count*u32`. See
 `manifest.rs` for the exact table and axiom-pinning rules. `bytecode_hash` is
-`blake3(vm_validate::canonical_hash_bytes(bytecode))`: the reconstructed
+`blake3(vm_validate::canonical_hash_parts(bytecode))`: the reconstructed
 canonical container **without MANIFEST**, with a seven-entry directory
 (`FUNCTIONS..EXPORTS`), avoiding self-reference (not a raw-file hash or simple
 truncation). `entry_points` is an off-chain/registry **mirror** of `EXPORTS`'

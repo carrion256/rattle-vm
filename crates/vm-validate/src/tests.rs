@@ -2,8 +2,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{
-    canonical_hash_bytes, validate, validate_manifest, validate_manifest_for_program,
-    validate_manifest_free,
+    canonical_hash_parts, validate, validate_manifest, validate_manifest_for_program,
+    validate_manifest_free, CANONICAL_HASH_PREFIX_LEN,
 };
 use vm_spec::bytecode::{
     find_section, parse_directory, profile_id_field, SectionTag, TypeKind,
@@ -1036,18 +1036,30 @@ fn embedded_manifest_round_trip_and_canonical_hash() {
     assert_eq!(program.manifest, Some(manifest));
 
     // The manifest's bytecode_hash commits to the container without MANIFEST.
-    let canonical = canonical_hash_bytes(&embedded).expect("canonical bytes");
+    let (prefix, payload) = canonical_hash_parts(&embedded).expect("canonical parts");
+    assert_eq!(prefix.len(), CANONICAL_HASH_PREFIX_LEN);
+    assert_eq!(prefix.len(), 104);
+    // The payload is borrowed from the input, not copied.
+    let input_start = embedded.as_ptr() as usize;
+    let payload_start = payload.as_ptr() as usize;
+    assert!(payload_start >= input_start && payload_start < input_start + embedded.len());
+    let mut canonical = Vec::from(prefix);
+    canonical.extend_from_slice(payload);
+    assert_eq!(canonical, base);
     let oversize =
         vec![
             0u8;
             vm_spec::limits::ResourceLimits::default_limits().max_bytecode_bytes as usize + 1
         ];
     assert_eq!(
-        canonical_hash_bytes(&oversize).unwrap_err(),
+        canonical_hash_parts(&oversize).unwrap_err(),
         ErrorCode::MalformedContainer
     );
-    assert_eq!(canonical, base);
-    assert_eq!(canonical_hash_bytes(&base).expect("canonical bytes"), base);
+    let (base_prefix, base_payload) = canonical_hash_parts(&base).expect("canonical parts");
+    assert_eq!(base_prefix.len(), CANONICAL_HASH_PREFIX_LEN);
+    let mut roundtrip = Vec::from(base_prefix);
+    roundtrip.extend_from_slice(base_payload);
+    assert_eq!(roundtrip, base);
 
     // Manifest entry point out of range is caught at validation.
     let bad_manifest = sample_manifest(vec![4], ProofStatus::Unproven);

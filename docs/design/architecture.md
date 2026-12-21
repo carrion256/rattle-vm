@@ -184,7 +184,7 @@ boundary with consistent operand-stack depth, and code slices in bounds. Manifes
 v1 (`CONVENTIONS.md` §10) records `profile_id`, `rattle_commit`, `mir_encoding`,
 `abi_version`, `gas_schedule_id`, `translator_version`, `proof_status`,
 `allowed_axiom_profile`, `axiom_manifest_hash`, the
-`bytecode_hash` (`blake3(vm_validate::canonical_hash_bytes(bytecode))`, the
+`bytecode_hash` (`blake3(vm_validate::canonical_hash_parts(bytecode))`, the
 reconstructed manifest-less container over the seven mandatory sections
 `FUNCTIONS..EXPORTS`), and `entry_points` as an off-chain/registry **mirror** of
 `EXPORTS` that `vm-validate` checks for equality. The `.rvm` `EXPORTS` table is
