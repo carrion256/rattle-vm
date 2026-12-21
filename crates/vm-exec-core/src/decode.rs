@@ -18,6 +18,7 @@
 //! `vm-validate` at deploy time (`docs/design/bytecode-v1.md` §6.7: "illegal/
 //! unassigned ID → IllegalSyscall (500) (also rejected by validation)").
 
+#[cfg(test)]
 use alloc::vec::Vec;
 
 use vm_spec::bytecode::read_u64_le;
@@ -26,7 +27,9 @@ use vm_spec::error::ErrorCode;
 use vm_spec::limits::{MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ENTRIES_V1};
 use vm_spec::opcodes::{AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag};
 
-use crate::op::{DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchTable};
+use crate::op::{
+    DecodedOp, Operand, OperandRef, PlaceEnc, PlaceProjections, Projection, SwitchTable,
+};
 use crate::state::VmError;
 
 /// Bounds-checked little-endian cursor over an instruction stream.
@@ -87,7 +90,7 @@ impl<'a> Cursor<'a> {
         if nprj > MAX_PROJECTIONS_PER_PLACE_V1 {
             return Err(ErrorCode::BadCode);
         }
-        let mut projections: Vec<Projection> = Vec::new();
+        let mut projections = PlaceProjections::new();
         let mut i: u32 = 0;
         while i < nprj as u32 {
             let tag_raw = self.u8()?;
@@ -102,7 +105,9 @@ impl<'a> Cursor<'a> {
                 ProjectionTag::Further => Projection::Further(self.operand_ref()?),
                 ProjectionTag::Unaligned => Projection::Unaligned,
             };
-            projections.push(projection);
+            if !projections.try_push(projection) {
+                return Err(ErrorCode::BadCode);
+            }
             i += 1;
         }
         Ok(PlaceEnc {

@@ -6,8 +6,10 @@
 //! `SWITCH` arm tables, and fixed-width immediates. All multi-byte integers
 //! are little-endian. Every field is a decoded value; no raw bytes remain.
 
-use alloc::vec::Vec;
+use core::fmt;
+use core::ops::Index;
 
+use vm_spec::limits::MAX_PROJECTIONS_PER_PLACE_V1;
 use vm_spec::opcodes::{AbortKind, ArithMode, ArithType, Opcode};
 
 /// Inline `OperandRef` (5 bytes: `u8` tag + `u32` index), `vm_spec::opcodes::OperandTag`.
@@ -47,7 +49,85 @@ pub enum Projection {
     Unaligned,
 }
 
-/// Decoded `PlaceEnc`: `ptr: OperandRef`, `ty: u32`, `projections: Vec<Projection>`.
+/// Inline decoded PlaceEnc projections, bounded by
+/// `MAX_PROJECTIONS_PER_PLACE_V1` (no heap allocation).
+#[derive(Clone)]
+pub struct PlaceProjections {
+    entries: [Projection; MAX_PROJECTIONS_PER_PLACE_V1 as usize],
+    len: u8,
+}
+
+impl PlaceProjections {
+    /// Empty projection list.
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [Projection::Unaligned; MAX_PROJECTIONS_PER_PLACE_V1 as usize],
+            len: 0,
+        }
+    }
+
+    /// Append one projection; returns `false` if the inline cap is reached.
+    pub(crate) fn try_push(&mut self, projection: Projection) -> bool {
+        let index = self.len as usize;
+        if index >= MAX_PROJECTIONS_PER_PLACE_V1 as usize {
+            return false;
+        }
+        self.entries[index] = projection;
+        self.len += 1;
+        true
+    }
+
+    /// Number of decoded projections.
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// True when no projections are present.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Decoded projections in encoding order.
+    pub fn as_slice(&self) -> &[Projection] {
+        match self.entries.get(..self.len as usize) {
+            Some(slice) => slice,
+            None => &[],
+        }
+    }
+}
+
+impl Index<usize> for PlaceProjections {
+    type Output = Projection;
+
+    fn index(&self, index: usize) -> &Projection {
+        &self.as_slice()[index]
+    }
+}
+
+impl<'a> IntoIterator for &'a PlaceProjections {
+    type Item = &'a Projection;
+    type IntoIter = core::slice::Iter<'a, Projection>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl PartialEq for PlaceProjections {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for PlaceProjections {}
+
+impl fmt::Debug for PlaceProjections {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+/// Decoded `PlaceEnc`: `ptr: OperandRef`, `ty: u32`, inline projections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaceEnc {
     /// Pointer operand (local or const) holding the base guest address.
@@ -55,7 +135,7 @@ pub struct PlaceEnc {
     /// `TYPES` index the pointer points to.
     pub ty: u32,
     /// Projections in encoding order (applied left to right).
-    pub projections: Vec<Projection>,
+    pub projections: PlaceProjections,
 }
 
 /// One flattened `SWITCH` entry: a 64-bit test key and its target.

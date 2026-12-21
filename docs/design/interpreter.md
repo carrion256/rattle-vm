@@ -243,7 +243,7 @@ per-block header.
 ## 6. Memory ops: `LOAD` / `STORE` / `ADDRESS_OF` / `VARIANT_AT` and projections
 
 All four take a `PlaceEnc` (decoded to `PlaceEnc { ptr: OperandRef, ty: u32,
-projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
+projections: PlaceProjections }`). Semantics follow bytecode-v1 §6.1–§6.3 and
 §6.6 (all four operations are implemented and tested):
 
 1. **Place evaluation** (inline operands only): resolve `ptr` (local slot or
@@ -399,10 +399,11 @@ Halt conditions (`Interpreter::run`):
   `return_ty`, `locals`), `types` (`TypeInfo` with kind/flags/size/align/fields/
   enum tag/variants/array info), `consts` (slot values), `statics` and `code`.
   Zero runtime parsing of JSON. Additional allocations include guest backing
-  memory/page metadata, frame/slot Vecs, aggregate `SET_LOCAL`'s temporary
-  `size`-byte copy, and per-decode projection/arm/key Vecs bounded by encoded
-  instruction length. Peak wasm memory must account for these, not only the
-  guest region sum.
+  memory/page metadata, frame/slot Vecs, and aggregate `SET_LOCAL`'s temporary
+  `size`-byte copy. Decode allocates nothing: place projections live in an
+  inline fixed array bounded by `MAX_PROJECTIONS_PER_PLACE_V1`, and `SWITCH`
+  entries are read by index from the instruction's CODE slice.
+  Peak wasm memory must account for these, not only the guest region sum.
 - `SYSCALL` (0x0800, **implemented**): `id = syscall_id as u32`; arity from
   `vm_spec::syscalls::v1::arity(id)` (unassigned/reserved → `IllegalSyscall` 500);
   pop `arity` slots into `args` (a0 deepest … a{arity-1} top); call
@@ -482,11 +483,11 @@ produces `libvm_interp.rlib`: a `no_std` library compilation for wasm32, not a
   belongs in the lowerer. No full register ISA, JIT/AOT tier or partial
   evaluation in v1. AOT would still need explicit deterministic gas/overlay
   accounting; eliminating dispatch does not solve gas determinism.
-- Phase 1 candidates: no-allocation decode and per-frame cached function
-  metadata, preserving decode/step semantics and all dynamic checks. Current
-  decoder allocates projection/arm/key Vecs (`vm-exec-core/src/decode.rs`);
-  stack helpers re-fetch function metadata (`vm-exec-core/src/lib.rs`). Do not
-  remove bounds/stack checks or arbitrary-input robustness for speed.
+- Phase 1 candidates: per-frame cached function metadata, preserving
+  decode/step semantics and all dynamic checks. Decode is already
+  allocation-free (`vm-exec-core/src/decode.rs`); stack helpers re-fetch
+  function metadata (`vm-exec-core/src/lib.rs`). Do not remove bounds/stack
+  checks or arbitrary-input robustness for speed.
 - Consider a predecode cache only if Phase 0 shows decode dominates; any cache
   would additionally need deterministic load-time accounting and a T4
   refinement lemma to decode+step. Load-time work is already charged as
@@ -507,9 +508,8 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError>;
 // op.rs
 pub enum OperandRef { Local(u32), Const(u32) }
 pub enum Projection { Field{variant:u32, field:u32}, Element(OperandRef), Further(OperandRef), Unaligned }
-pub struct PlaceEnc { pub ptr: OperandRef, pub ty: u32, pub projections: Vec<Projection> }
-pub struct SwitchArm { pub keys: Vec<u64>, pub target: u32 }
-pub struct SwitchTable { pub arms: Vec<SwitchArm>, pub otherwise_target: u32 }
+pub struct PlaceEnc { pub ptr: OperandRef, pub ty: u32, pub projections: PlaceProjections }
+pub struct SwitchTable { pub entries_offset: u32, pub n_entries: u16, pub otherwise_target: u32 }
 pub enum Operand { None, Target(u32), Label(u32), Abort(AbortKind), ConstIndex(u32),
                    StaticIndex(u32), Local(u32), Place(PlaceEnc), AllocStorage{ty:u32, local:u32},
                    UnaryArith{ty:ArithType}, UnaryAbs{ty:ArithType, mode:ArithMode},
