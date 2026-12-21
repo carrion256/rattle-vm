@@ -69,7 +69,7 @@ pub use crate::program::{
     FieldInfo, FunctionInfo, LocalInfo, Program, StaticInfo, TypeInfo, VariantInfo,
 };
 pub use crate::state::{
-    frame_bytes_for, ExitReason, Frame, MemoryLayout, StepOutcome, VmError, VmState,
+    frame_bytes_for, ExitReason, FrameRecord, MemoryLayout, StepOutcome, VmError, VmState,
 };
 
 /// Decode the instruction at `state.pc` from the current function's `CODE`
@@ -1383,7 +1383,6 @@ fn exec_call(
     let callee = state
         .program
         .function(fn_index)
-        .cloned()
         .ok_or(ErrorCode::InvalidOperand)?;
     let param_count = callee.param_count as usize;
     if param_count > callee.locals.len()
@@ -1396,7 +1395,7 @@ fn exec_call(
         return Err(ErrorCode::StackOverflow.into());
     }
 
-    let frame_bytes = frame_bytes_for(&callee);
+    let frame_bytes = frame_bytes_for(callee);
     let frame_base = state.stack_top;
     let stack_top = frame_base
         .checked_add(frame_bytes)
@@ -1404,51 +1403,73 @@ fn exec_call(
     if stack_top > state.layout.stack_limit {
         return Err(ErrorCode::StackOverflow.into());
     }
-
-    // Resolve every parameter's local/type metadata before touching the
-    // callee frame, so layout faults cannot leave a half-marshalled frame.
-    let mut param_meta = alloc::vec::Vec::with_capacity(param_count);
-    for i in 0..param_count {
-        let local = callee.locals.get(i).copied().ok_or(ErrorCode::BadLayout)?;
-        let meta = state
-            .program
-            .type_info(local.ty)
-            .cloned()
-            .ok_or(ErrorCode::BadLayout)?;
-        if meta.is_aggregate() && meta.size != 0 {
-            let end = u64::from(local.offset)
-                .checked_add(u64::from(meta.size))
-                .ok_or(ErrorCode::BadAddress)?;
-            if end > u64::from(callee.local_bytes) {
-                return Err(ErrorCode::BadLayout.into());
-            }
-        }
-        param_meta.push((local, meta));
+    if state.stack.len() < param_count {
+        return Err(ErrorCode::InternalError.into());
     }
 
-    // Arguments are popped top-first into locals[param_count - 1 .. 0].
-    let mut args = alloc::vec![0u64; param_count];
+    // Snapshot the caller's locals and remaining operand stack (args excluded)
+    // onto the preallocated slab before reusing the current-frame buffers.
+    let caller_local_count = state
+        .program
+        .function(state.fn_index)
+        .map(|f| f.local_count as usize)
+        .ok_or(ErrorCode::InternalError)?;
+    if state.locals.len() != caller_local_count {
+        return Err(ErrorCode::InternalError.into());
+    }
+    let remaining_stack = state.stack.len() - param_count;
+    let locals_base = state.slab.len();
+    state.slab.extend_from_slice(&state.locals);
+    let stack_base_idx = state.slab.len();
+    state
+        .slab
+        .extend_from_slice(&state.stack[..remaining_stack]);
+
+    // Reuse the preallocated current-locals buffer for the callee's zeroed
+    // locals; aggregate source pointers are held here until frame zeroing.
+    state.locals.clear();
+    state.locals.resize(callee.local_count as usize, 0);
+
     let mut i = param_count;
     while i > 0 {
         i -= 1;
-        args[i] = pop_slot(state)?;
-    }
-
-    // Validate arguments before zeroing the frame or charging.
-    for i in 0..param_count {
-        let (_, meta) = &param_meta[i];
-        let value = args[i];
-        if meta.is_aggregate() {
-            if meta.size != 0 {
+        let value = state.stack.pop().ok_or(ErrorCode::InternalError)?;
+        let local = callee.locals.get(i).copied().ok_or(ErrorCode::BadLayout)?;
+        let (is_agg, size) = {
+            let meta = state
+                .program
+                .type_info(local.ty)
+                .ok_or(ErrorCode::BadLayout)?;
+            let is_agg = meta.is_aggregate();
+            if !is_agg && !is_canonical_scalar(meta, value) {
+                return Err(ErrorCode::InvalidOperand.into());
+            }
+            (is_agg, meta.size)
+        };
+        if is_agg {
+            if size != 0 {
+                let end = u64::from(local.offset)
+                    .checked_add(u64::from(size))
+                    .ok_or(ErrorCode::BadAddress)?;
+                if end > u64::from(callee.local_bytes) {
+                    return Err(ErrorCode::BadLayout.into());
+                }
                 if value > u64::from(u32::MAX) {
                     return Err(ErrorCode::BadAddress.into());
                 }
-                memory.internal_preview_read(value as GuestAddr, meta.size as usize)?;
+                memory.internal_preview_read(value as GuestAddr, size as usize)?;
+                state.locals[i] = value;
             }
-        } else if !is_canonical_scalar(meta, value) {
-            return Err(ErrorCode::InvalidOperand.into());
+        } else {
+            state.locals[i] = value;
         }
     }
+
+    // Snapshot the caller's WithStorage marks onto the preallocated slab.
+    let marks_base_idx = state.marks_slab.len();
+    state.marks_slab.extend_from_slice(&state.storage_marks);
+    state.storage_marks.clear();
+    state.stack.clear();
 
     // Zero the whole callee frame, charging the write overlay and zero-fill
     // cost before the effect. Stack pages are addressed internally.
@@ -1462,35 +1483,39 @@ fn exec_call(
         memory.internal_zero_range(frame_base, frame_bytes as usize)?;
     }
 
-    // Marshal parameters into callee locals. Scalars have canonical slots in
-    // state.locals; aggregates are copied into their inline Stack local.
-    let mut callee_locals = alloc::vec![0u64; callee.local_count as usize];
+    // Marshal aggregate parameters into their Stack locals and clear the
+    // temporary pointer slots; scalars are already in state.locals.
     for i in 0..param_count {
-        let (local, meta) = &param_meta[i];
-        if meta.is_aggregate() {
-            if meta.size != 0 {
-                let src = args[i] as GuestAddr;
+        let local = callee.locals.get(i).copied().ok_or(ErrorCode::BadLayout)?;
+        let (is_agg, size) = {
+            let meta = state
+                .program
+                .type_info(local.ty)
+                .ok_or(ErrorCode::BadLayout)?;
+            (meta.is_aggregate(), meta.size)
+        };
+        if is_agg {
+            if size != 0 {
+                let src = state.locals[i] as GuestAddr;
                 let dst = frame_base
                     .checked_add(local.offset)
                     .ok_or(ErrorCode::BadAddress)?;
-                exec_copy_aggregate_bytes(memory, gas, schedule, src, dst, meta.size)?;
+                exec_copy_aggregate_bytes(memory, gas, schedule, src, dst, size)?;
             }
-        } else {
-            callee_locals[i] = args[i];
+            state.locals[i] = 0;
         }
     }
 
     // Snapshot the caller BEFORE any callee-field assignment overwrites it.
-    let caller_frame = Frame {
+    let caller_frame = FrameRecord {
         fn_index: state.fn_index,
-        pc: next_pc,
-        locals: core::mem::take(&mut state.locals),
-        stack: core::mem::take(&mut state.stack),
+        resume_pc: next_pc,
         frame_base: state.frame_base,
-        stack_top: state.stack_top,
-        heap_mark: state.heap_mark,
-        storage_mark: state.storage_mark,
-        storage_marks: core::mem::take(&mut state.storage_marks),
+        entry_heap_mark: state.heap_mark,
+        locals_base,
+        stack_base_idx,
+        marks_base_idx,
+        entry_storage_mark: state.storage_mark,
     };
     // Call-site arena marks become the callee's frame-entry marks.
     let callee_heap_mark = state.heap_arena.cursor();
@@ -1499,8 +1524,6 @@ fn exec_call(
     state.frames.push(caller_frame);
     state.fn_index = fn_index;
     state.pc = 0;
-    state.locals = callee_locals;
-    state.stack = alloc::vec::Vec::new();
     state.frame_base = frame_base;
     state.stack_top = stack_top;
     state.heap_mark = callee_heap_mark;
@@ -1514,18 +1537,19 @@ fn exec_return(
     gas: &mut GasMeter,
     schedule: &GasSchedule,
 ) -> Result<(), VmError> {
-    let function = state
+    let return_ty = state
         .program
         .function(state.fn_index)
-        .cloned()
+        .map(|f| f.return_ty)
         .ok_or(ErrorCode::InternalError)?;
-    let return_meta = state.program.type_info(function.return_ty).cloned();
-    let return_aggregate = return_meta.as_ref().is_some_and(|meta| meta.is_aggregate());
+    let (return_aggregate, return_size) = match state.program.type_info(return_ty) {
+        Some(meta) => (meta.is_aggregate(), meta.size),
+        None => (false, 0),
+    };
     let mut value = pop_slot(state)?;
 
     if return_aggregate {
-        let size = return_meta.as_ref().map(|m| m.size).unwrap_or(0);
-        let src = if size > 0 {
+        let src = if return_size > 0 {
             if value > u64::from(u32::MAX) {
                 return Err(ErrorCode::BadAddress.into());
             }
@@ -1533,28 +1557,43 @@ fn exec_return(
         } else {
             None
         };
-        if let Some(frame) = state.frames.last() {
-            let caller = state
+        if let Some(frame) = state.frames.last().copied() {
+            let caller_local_bytes = state
                 .program
                 .function(frame.fn_index)
-                .cloned()
+                .map(|f| f.local_bytes)
                 .ok_or(ErrorCode::InternalError)?;
-            if size > caller.temp_bytes {
+            let caller_temp_bytes = state
+                .program
+                .function(frame.fn_index)
+                .map(|f| f.temp_bytes)
+                .ok_or(ErrorCode::InternalError)?;
+            let caller_stack_top = {
+                let caller = state
+                    .program
+                    .function(frame.fn_index)
+                    .ok_or(ErrorCode::InternalError)?;
+                frame
+                    .frame_base
+                    .checked_add(frame_bytes_for(caller))
+                    .ok_or(ErrorCode::BadAddress)?
+            };
+            if return_size > caller_temp_bytes {
                 return Err(ErrorCode::InternalError.into());
             }
             let dst = frame
                 .frame_base
-                .checked_add(caller.local_bytes)
+                .checked_add(caller_local_bytes)
                 .ok_or(ErrorCode::BadAddress)?;
-            if u64::from(dst) + u64::from(size) > u64::from(frame.stack_top) {
+            if u64::from(dst) + u64::from(return_size) > u64::from(caller_stack_top) {
                 return Err(ErrorCode::InternalError.into());
             }
             if let Some(src) = src {
-                exec_copy_aggregate_bytes(memory, gas, schedule, src, dst, size)?;
+                exec_copy_aggregate_bytes(memory, gas, schedule, src, dst, return_size)?;
             }
             value = u64::from(dst);
         } else if let Some(src) = src {
-            memory.internal_preview_read(src, size as usize)?;
+            memory.internal_preview_read(src, return_size as usize)?;
         }
     }
 
@@ -1567,15 +1606,54 @@ fn exec_return(
             let callee_storage_mark = state.storage_mark;
             state.heap_arena.restore(callee_heap_mark);
             state.storage_arena.restore(callee_storage_mark)?;
-            state.heap_mark = frame.heap_mark;
-            state.storage_mark = frame.storage_mark;
-            state.storage_marks = frame.storage_marks;
+            state.heap_mark = frame.entry_heap_mark;
+            state.storage_mark = frame.entry_storage_mark;
+
+            let marks_end = state.marks_slab.len();
+            if frame.marks_base_idx > marks_end {
+                return Err(ErrorCode::InternalError.into());
+            }
+            state.storage_marks.clear();
+            state
+                .storage_marks
+                .extend_from_slice(&state.marks_slab[frame.marks_base_idx..marks_end]);
+            state.marks_slab.truncate(frame.marks_base_idx);
+
+            let caller_local_count = state
+                .program
+                .function(frame.fn_index)
+                .map(|f| f.local_count as usize)
+                .ok_or(ErrorCode::InternalError)?;
+            if frame.locals_base > frame.stack_base_idx
+                || frame.stack_base_idx > state.slab.len()
+                || frame.stack_base_idx - frame.locals_base != caller_local_count
+            {
+                return Err(ErrorCode::InternalError.into());
+            }
+            state.locals.clear();
+            state
+                .locals
+                .extend_from_slice(&state.slab[frame.locals_base..frame.stack_base_idx]);
+            state.stack.clear();
+            state
+                .stack
+                .extend_from_slice(&state.slab[frame.stack_base_idx..]);
+            state.slab.truncate(frame.locals_base);
+
+            let caller_stack_top = {
+                let caller = state
+                    .program
+                    .function(frame.fn_index)
+                    .ok_or(ErrorCode::InternalError)?;
+                frame
+                    .frame_base
+                    .checked_add(frame_bytes_for(caller))
+                    .ok_or(ErrorCode::BadAddress)?
+            };
             state.fn_index = frame.fn_index;
-            state.pc = frame.pc;
-            state.locals = frame.locals;
-            state.stack = frame.stack;
+            state.pc = frame.resume_pc;
             state.frame_base = frame.frame_base;
-            state.stack_top = frame.stack_top;
+            state.stack_top = caller_stack_top;
             push_slot(state, value)?;
         }
         None => {
@@ -2738,16 +2816,16 @@ mod tests {
         state.storage_arena.alloc(8, 8).expect("callee storage");
         state.storage_marks.push(8256);
 
-        state.frames.push(Frame {
+        state.marks_slab.push(caller_storage);
+        state.frames.push(FrameRecord {
             fn_index: 0,
-            pc: 1,
-            locals: Vec::new(),
-            stack: Vec::new(),
+            resume_pc: 1,
             frame_base: layout.stack_base,
-            stack_top: layout.stack_base,
-            heap_mark: caller_heap_entry_mark,
-            storage_mark: (layout.storage_base, 0),
-            storage_marks: alloc::vec![caller_storage],
+            entry_heap_mark: caller_heap_entry_mark,
+            locals_base: 0,
+            stack_base_idx: 0,
+            marks_base_idx: 0,
+            entry_storage_mark: (layout.storage_base, 0),
         });
         state.stack.push(7);
 
@@ -2882,16 +2960,21 @@ mod tests {
         assert_eq!(state.storage_mark, call_site_storage_mark);
         assert!(state.storage_marks.is_empty());
 
-        let frame = &state.frames[0];
+        let frame = state.frames[0];
         assert_eq!(frame.fn_index, 0);
-        assert_eq!(frame.pc, 6);
-        assert_eq!(frame.locals, vec![77]);
-        assert!(frame.stack.is_empty());
+        assert_eq!(frame.resume_pc, 6);
+        assert_eq!(
+            state.slab[frame.locals_base..frame.stack_base_idx],
+            vec![77]
+        );
+        assert_eq!(frame.stack_base_idx, state.slab.len());
         assert_eq!(frame.frame_base, caller_frame_base);
-        assert_eq!(frame.stack_top, caller_stack_top);
-        assert_eq!(frame.heap_mark, caller_heap_entry_mark);
-        assert_eq!(frame.storage_mark, caller_storage_entry_mark);
-        assert_eq!(frame.storage_marks, vec![caller_storage]);
+        assert_eq!(frame.entry_heap_mark, caller_heap_entry_mark);
+        assert_eq!(frame.entry_storage_mark, caller_storage_entry_mark);
+        assert_eq!(
+            state.marks_slab[frame.marks_base_idx..],
+            vec![caller_storage]
+        );
 
         assert_eq!(
             step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("get_local"),
@@ -2920,6 +3003,158 @@ mod tests {
             step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
                 .expect("entry return"),
             StepOutcome::Halted(ExitReason::Return(11))
+        );
+    }
+
+    #[test]
+    fn nested_call_restores_slab_locals_stack_and_marks() {
+        // f0: CALL 1; RETURN.  f1: PUSH_CONST 0; CALL 2; RETURN.
+        // f2: PUSH_CONST 1; RETURN.  consts = [5, 7].
+        let mut code = Vec::new();
+        enc_u16(&mut code, Opcode::Call.to_u16());
+        enc_u32(&mut code, 1);
+        op_none(&mut code, Opcode::Return);
+        let f1_offset = code.len() as u32;
+        op_const(&mut code, 0);
+        enc_u16(&mut code, Opcode::Call.to_u16());
+        enc_u32(&mut code, 2);
+        op_none(&mut code, Opcode::Return);
+        let f2_offset = code.len() as u32;
+        op_const(&mut code, 1);
+        op_none(&mut code, Opcode::Return);
+
+        let functions = vec![
+            FunctionInfo {
+                code_offset: 0,
+                code_len: f1_offset,
+                param_count: 0,
+                local_count: 1,
+                local_bytes: 8,
+                temp_bytes: 0,
+                max_stack: 2,
+                max_storage_depth: 1,
+                return_ty: 0,
+                locals: vec![LocalInfo {
+                    offset: 0,
+                    size: 8,
+                    ty: 0,
+                }],
+            },
+            FunctionInfo {
+                code_offset: f1_offset,
+                code_len: f2_offset - f1_offset,
+                param_count: 0,
+                local_count: 1,
+                local_bytes: 8,
+                temp_bytes: 0,
+                max_stack: 2,
+                max_storage_depth: 0,
+                return_ty: 0,
+                locals: vec![LocalInfo {
+                    offset: 0,
+                    size: 8,
+                    ty: 0,
+                }],
+            },
+            FunctionInfo {
+                code_offset: f2_offset,
+                code_len: 8,
+                param_count: 0,
+                local_count: 0,
+                local_bytes: 0,
+                temp_bytes: 0,
+                max_stack: 1,
+                max_storage_depth: 0,
+                return_ty: 0,
+                locals: vec![],
+            },
+        ];
+        let mut program = multi_function_program(code, functions, vec![int_type(8, 8)]);
+        program.consts = vec![5, 7];
+        let layout = MemoryLayout {
+            heap_base: 4096,
+            heap_limit: 8192,
+            storage_base: 8192,
+            storage_limit: 12288,
+            stack_base: 12288,
+            stack_limit: 16384,
+            ..MemoryLayout::default()
+        };
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        state.locals[0] = 77;
+        let caller_storage = state.storage_arena.alloc(8, 8).expect("caller storage");
+        state.storage_marks.push(caller_storage);
+
+        let mut memory = LinearMemory::new(16384);
+        memory.set_region(4096, 4096, PageRegion::Heap).unwrap();
+        memory
+            .set_region(8192, 4096, PageRegion::StorageStack)
+            .unwrap();
+        memory.set_region(12288, 4096, PageRegion::Stack).unwrap();
+        let schedule = GasSchedule::v1();
+        let mut gas = GasMeter::new(1_000_000);
+        let mut syscalls = TestSyscallHandler::new();
+
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f0 CALL"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.fn_index, 1);
+        assert_eq!(state.frames.len(), 1);
+        assert_eq!(state.locals, vec![0]);
+        assert!(state.stack.is_empty());
+        assert!(state.storage_marks.is_empty());
+        assert_eq!(state.slab, vec![77]);
+        assert_eq!(state.marks_slab, vec![caller_storage]);
+
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f1 const"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.stack, vec![5]);
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f1 CALL"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.fn_index, 2);
+        assert_eq!(state.frames.len(), 2);
+        assert_eq!(state.slab, vec![77, 0, 5]);
+        assert_eq!(state.marks_slab, vec![caller_storage]);
+        assert_eq!(state.frames[1].marks_base_idx, 1);
+
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f2 const"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.stack, vec![7]);
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f2 RETURN"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.fn_index, 1);
+        assert_eq!(state.pc, 12);
+        assert_eq!(state.stack, vec![5, 7]);
+        assert_eq!(state.locals, vec![0]);
+        assert!(state.storage_marks.is_empty());
+        assert_eq!(state.slab, vec![77]);
+        assert_eq!(state.marks_slab, vec![caller_storage]);
+
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f1 RETURN"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.fn_index, 0);
+        assert_eq!(state.pc, 6);
+        assert_eq!(state.stack, vec![7]);
+        assert_eq!(state.locals, vec![77]);
+        assert_eq!(state.storage_marks, vec![caller_storage]);
+        assert!(state.slab.is_empty());
+        assert!(state.marks_slab.is_empty());
+        assert_eq!(state.storage_arena.mark(), (8200, 1));
+
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f0 RETURN"),
+            StepOutcome::Halted(ExitReason::Return(7))
         );
     }
 

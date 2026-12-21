@@ -99,23 +99,29 @@ pub enum VmError { Trap(ErrorCode), Memory(ErrorCode), Gas(ErrorCode),
   bit pattern in the low N bits, zero-extended to 64 (`i8(-1)` is `0x00FF`);
   pointers/`u32` are in the low 32 bits, upper bits zero; aggregates are a
   `u32` guest address of an aggregate block in memory.
-- **Operand stack**: `VmState::stack: Vec<Word>` for the current frame (callers'
-  stacks live in `Frame::stack`). Depth is bounded by the function's
+- **Operand stack**: `VmState::stack: Vec<Word>` for the current frame;
+  suspended caller stacks live in the flat `VmState::slab: Vec<Word>` indexed by
+  `FrameRecord::stack_base_idx`. The current-frame buffer is preallocated to the
+  largest `FUNCTIONS.max_stack` and reused across calls, so CALL/RETURN do not
+  allocate per-frame `Vec`s. Depth is bounded by the function's
   `FUNCTIONS.max_stack`; pushing past it traps `StackOverflow` (200). Two-operand
   instructions pop right (top) then left; pushes for multi-argument pushes are
   in order, first deepest. A pop on an empty stack traps `InternalError` (602) —
   unreachable for validated bytecode.
   - *Implementation note (deviation from bytecode-v1 §4.1):* the reference
     implementation keeps scalar slot stacks in interpreter-owned `Vec<Word>`
-    rather than in the guest `Stack` region. The operand stack is not guest-
-    addressable (pointer-observing intrinsics are rejected, CONVENTIONS §5, and
-    no instruction observes the stack's address), so this is not observable by a
-    program. Aggregate local storage and temp blocks **do** live in the guest
-    `Stack` region (below). Both storage strategies must reserve `max_stack * 8`
-    logical guest Stack bytes in every frame (`state::frame_bytes_for`); using Vecs cannot bypass
-    `StackOverflow` or change resource accounting.
-- **Locals**: one slot per local in `VmState::locals: Vec<Word>` (and
-  `Frame::locals`), zeroed on frame entry (bytecode-v1 §4.2). `GET_LOCAL i`:
+    buffers rather than in the guest `Stack` region. The operand stack is not
+    guest-addressable (pointer-observing intrinsics are rejected, CONVENTIONS §5,
+    and no instruction observes the stack's address), so this is not observable
+    by a program. Aggregate local storage and temp blocks **do** live in the
+    guest `Stack` region (below). Both storage strategies must reserve
+    `max_stack * 8` logical guest Stack bytes in every frame
+    (`state::frame_bytes_for`); using Vecs cannot bypass `StackOverflow` or
+    change resource accounting.
+- **Locals**: one slot per local in `VmState::locals: Vec<Word>` for the
+  current frame (suspended caller locals live in `VmState::slab` from
+  `FrameRecord::locals_base` to `stack_base_idx`), zeroed on frame entry
+  (bytecode-v1 §4.2). `GET_LOCAL i`:
   - scalar/Unit (`TypeKind::{Unit,Bool,Int,Ref}`): push `locals[i]`;
   - aggregate (`Record`, `Enum`, `Array`): push `frame_base + local.offset`
     (`u32` zero-extended) — the aggregate's storage in the Stack region.
@@ -161,20 +167,24 @@ function iterating `step`; nested MIR calls are modelled by an explicit stack:
 ```rust
 pub struct VmState {
     pub program: Program, pub fn_index: u32, pub pc: u32,
-    pub locals: Vec<Word>, pub stack: Vec<Word>,   // current frame
-    pub frames: Vec<Frame>,                    // suspended callers, bottom = outermost
+    pub locals: Vec<Word>, pub stack: Vec<Word>,   // current frame (reused buffers)
+    pub frames: Vec<FrameRecord>,              // suspended callers, bottom = outermost
+    pub slab: Vec<Word>,                       // suspended locals + operand slots
+    pub marks_slab: Vec<GuestAddr>,            // suspended WithStorage marks
     pub halted: Option<ExitReason>,
     pub frame_base: GuestAddr, pub heap_mark: GuestAddr,
     pub storage_marks: Vec<GuestAddr>,
     pub stack_top: GuestAddr, pub layout: MemoryLayout, pub max_frames: u32,
 }
 
-pub struct Frame {
-    pub fn_index: u32, pub pc: u32,            // caller fn and resume offset (after CALL)
-    pub locals: Vec<Word>, pub stack: Vec<Word>,
-    pub frame_base: GuestAddr, pub stack_top: GuestAddr,
-    pub heap_mark: GuestAddr, pub storage_mark: (GuestAddr, usize),
-    pub storage_marks: Vec<GuestAddr>,
+pub struct FrameRecord {                       // fixed-size, Copy; no per-frame Vecs
+    pub fn_index: u32, pub resume_pc: u32,     // caller fn and resume offset (after CALL)
+    pub frame_base: GuestAddr,
+    pub entry_heap_mark: GuestAddr,
+    pub locals_base: usize,                    // slab index of caller locals
+    pub stack_base_idx: usize,                 // slab index of caller operand stack
+    pub marks_base_idx: usize,                 // marks_slab index of caller marks
+    pub entry_storage_mark: (GuestAddr, usize),
 }
 ```
 
@@ -194,14 +204,18 @@ On `CALL fn_index` (0x0700):
    aggregate → the popped slot is a source pointer (canonical u32; readable
    region/bounds for `TYPES[ty].size` bytes), charge and copy those bytes into
    the local's Stack storage. Zero-size aggregates access no memory.
-5. Snapshot the caller into
-   `Frame { fn_index, pc: next_pc, locals, stack, frame_base, stack_top, heap_mark,
-   storage_mark, storage_marks }` **before** switching state; the snapshot marks
-   are the caller frame's entry marks. Then switch to the callee:
-   `fn_index = fn_index`, `pc = 0`, empty operand stack, `heap_mark = heap
-   arena cursor at call entry`, `storage_mark = shadow-stack arena mark at call
-   entry`, and `storage_marks = []`. The callee marks are call-site marks, so
-   restoring them on return preserves caller allocations made before `CALL`.
+5. Snapshot the caller **before** switching state: append the caller's
+   locals and remaining operand slots to the preallocated `VmState::slab`
+   (args already popped) and its `WithStorage` marks to `VmState::marks_slab`,
+   then record `FrameRecord { fn_index, resume_pc: next_pc, frame_base,
+   entry_heap_mark, locals_base, stack_base_idx, marks_base_idx,
+   entry_storage_mark }`. Reuse the preallocated current-frame `locals`,
+   `stack`, and `storage_marks` buffers for the callee (zeroed locals, empty
+   stack/marks). Then switch: `fn_index = fn_index`, `pc = 0`,
+   `heap_mark = heap arena cursor at call entry`, `storage_mark = shadow-stack
+   arena mark at call entry`. The caller snapshot keeps the caller's own
+   entry marks; the callee marks are call-site marks, so restoring them on
+   return preserves caller allocations made before `CALL`.
 
 On `RETURN` (0x0000):
 
@@ -212,11 +226,13 @@ On `RETURN` (0x0000):
    **caller's** temp block at `caller.frame_base + caller.local_bytes`. For size
    zero, perform no memory access; either way push the caller temp address as the
    result slot (bytecode-v1 §4.5). For scalar/Unit push the popped word. Then
-   pop the `Frame`, restore its `fn_index`, `pc`, `locals`, `stack`,
-   `frame_base`, `stack_top`, `heap_mark`, `storage_mark`, and
-   `storage_marks`, restore the heap and shadow-stack arenas to the callee's
-   frame marks (call entry, freeing the callee's heap/WithStorage blocks), and
-   leave the result on the caller's operand stack.
+   pop the `FrameRecord`, truncate `slab`/`marks_slab` back to the
+   recorded bases while copying the caller's locals, operand stack, and marks
+   back into the reused current-frame buffers, restore `fn_index`,
+   `resume_pc`, `frame_base`, derived caller `stack_top`, `entry_heap_mark`,
+   and `entry_storage_mark`, restore the heap and shadow-stack arenas to the
+   callee's frame marks (call entry, freeing the callee's heap/WithStorage
+   blocks), and leave the result on the caller's operand stack.
 3. If `frames` is empty: for a non-zero aggregate return, validate the source
    pointer's readable region/bounds without copying; for zero-size aggregate,
    keep the popped slot. Set `state.halted = Some(ExitReason::Return(value))`.
@@ -542,8 +558,11 @@ impl Program { pub fn parse(container: &[u8]) -> Result<Self, ErrorCode>; pub fn
                pub fn type_info(&self, i: u32) -> Option<&TypeInfo>; pub fn statics_data_bytes(&self) -> u64; }
 // state.rs
 pub struct MemoryLayout { pub readonly_base, heap_base, heap_limit, stack_base, stack_limit: GuestAddr }
-pub struct Frame { pub fn_index: u32, pub pc: u32, pub locals: Vec<Word>, pub stack: Vec<Word>,
-                   pub frame_base: GuestAddr, pub heap_mark: GuestAddr, pub storage_marks: Vec<GuestAddr> }
+pub struct FrameRecord { pub fn_index: u32, pub resume_pc: u32, pub frame_base: GuestAddr,
+                          pub entry_heap_mark: GuestAddr, pub locals_base: usize,
+                          pub stack_base_idx: usize, pub marks_base_idx: usize,
+                          pub entry_storage_mark: (GuestAddr, usize) }
+pub struct VmState { pub slab: Vec<Word>, pub marks_slab: Vec<GuestAddr>, /* current-frame fields above */ }
 pub enum ExitReason { Return(Word) }
 pub enum StepOutcome { Continue, Halted(ExitReason) }
 pub enum VmError { Trap(ErrorCode), Memory(ErrorCode), Gas(ErrorCode), Syscall(ErrorCode), Decode(ErrorCode) }

@@ -132,8 +132,8 @@ pub record FrameRecord : Type 0 where
   pub entry_heap_mark : ℕ      -- arena cursor at call entry (restored on RETURN)
   pub locals_base   : ℕ        -- offset of locals inside VmState.mem Stack bytes
   pub stack_base_idx: ℕ        -- slab index of operand stack slots
-  pub marks_base_idx: ℕ        -- slab index of storage marks
-  pub storage_marks : List ℕ   -- StorageStack marks active in this frame (LIFO)
+  pub marks_base_idx: ℕ        -- marks-slab index of storage marks
+  pub entry_storage_mark : ℕ × ℕ -- StorageStack mark at frame entry (cursor, depth)
 
 pub record VmState : Type 0 where
   pub pc        : ℕ                     -- byte offset in the current CODE slice

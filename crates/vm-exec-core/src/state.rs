@@ -4,7 +4,7 @@
 //! `docs/design/bytecode-v1.md` §4; Q9 in `docs/open-questions.md` (guest
 //! calls never use wasm recursion). The current frame's `pc`, `locals` and
 //! operand `stack` live directly on `VmState`; suspended caller frames live in
-//! the explicit `frames: Vec<Frame>` stack. `Frame`s hold no wasm call state,
+//! the explicit `frames: Vec<FrameRecord>` slab-backed stack. `FrameRecord`s hold no wasm call state,
 //! so guest call depth is bounded by `ResourceLimits::max_frames` and the
 //! `Stack` region, never by the 8 KiB wasm operand stack
 //! (`docs/research/near-constraints.md`).
@@ -120,34 +120,32 @@ pub struct MemoryLayout {
     pub stack_limit: GuestAddr,
 }
 
-/// A suspended caller frame: everything needed to resume the caller after
-/// its `CALL` returns. No `pc` of the callee is stored — the callee's state is
-/// the live fields on `VmState`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Frame {
+/// A suspended caller frame stored as a fixed-size record on preallocated
+/// slabs (`docs/design/interpreter.md` §4). No per-frame `Vec`s are owned;
+/// locals, operand slots, and `WithStorage` marks live in the flat slabs on
+/// `VmState` at the recorded base indices. No `pc` of the callee is stored —
+/// the callee's state is the live fields on `VmState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRecord {
     /// Function index of the suspended caller.
     pub fn_index: u32,
     /// Resume offset (byte offset into the caller's `CODE` slice) — the
     /// instruction after the `CALL`.
-    pub pc: u32,
-    /// Caller's local slots (one `Word` per local; scalar/Unit slots, zero
-    /// for aggregate locals — their storage lives in the Stack region).
-    pub locals: Vec<Word>,
-    /// Caller's operand stack (slots; depth <= caller's `max_stack`).
-    pub stack: Vec<Word>,
+    pub resume_pc: u32,
     /// Caller's frame base in the Stack region (aggregate local/temp storage).
     pub frame_base: GuestAddr,
-    /// Caller's Stack-region bump cursor at the time of the call; restored on
-    /// return so temporary storage allocated by the callee is reclaimed.
-    pub stack_top: GuestAddr,
     /// Dynamic Heap bump-arena mark at caller entry; restored when the callee
     /// returns (frees callee allocations only — never `WithStorage`).
-    pub heap_mark: GuestAddr,
+    pub entry_heap_mark: GuestAddr,
+    /// Slab index where the caller's local slots begin.
+    pub locals_base: usize,
+    /// Slab index where the caller's operand stack begins.
+    pub stack_base_idx: usize,
+    /// Marks-slab index where the caller's `WithStorage` marks begin.
+    pub marks_base_idx: usize,
     /// `StorageStack` shadow-stack mark `(cursor, depth)` at caller entry;
     /// restored when the callee returns to pop every callee `WithStorage` block.
-    pub storage_mark: (GuestAddr, usize),
-    /// `WithStorage` block-start marks pushed by `ALLOC_STORAGE` in the caller.
-    pub storage_marks: Vec<GuestAddr>,
+    pub entry_storage_mark: (GuestAddr, usize),
 }
 
 /// Why a run halted cleanly.
@@ -200,9 +198,16 @@ pub struct VmState {
     /// Current frame's operand stack of `Word` slots (`docs/design/CONVENTIONS.md` §6).
     pub stack: Vec<Word>,
     /// Explicit call-frame stack of suspended callers (no wasm recursion, Q9).
-    pub frames: Vec<Frame>,
+    /// Each record indexes the flat `slab`/`marks_slab`; `Vec::with_capacity`
+    /// preallocates the frame slab so CALL/RETURN do not allocate per call.
+    pub frames: Vec<FrameRecord>,
     /// Set when the entry function returns; `None` while running.
     pub halted: Option<ExitReason>,
+    /// Suspended caller locals and operand slots, packed per frame by CALL and
+    /// truncated on RETURN. Preallocated to the Stack region's slot capacity.
+    pub slab: Vec<Word>,
+    /// Suspended caller `WithStorage` block-start marks (`ALLOC_STORAGE`).
+    pub marks_slab: Vec<GuestAddr>,
     /// Current frame's base address in the `Stack` region (local/temp storage).
     pub frame_base: GuestAddr,
     /// Dynamic Heap bump arena for guest allocations (separate from
@@ -253,29 +258,37 @@ impl VmState {
             }
         }
         let local_count = function.local_count as usize;
-        let mut locals = Vec::with_capacity(local_count);
-        let mut i = 0usize;
-        while i < local_count {
-            locals.push(0);
-            i += 1;
+        let mut max_locals = local_count;
+        let mut max_stack = function.max_stack as usize;
+        let mut max_marks = function.max_storage_depth as usize;
+        for f in &program.functions {
+            max_locals = max_locals.max(f.local_count as usize);
+            max_stack = max_stack.max(f.max_stack as usize);
+            max_marks = max_marks.max(f.max_storage_depth as usize);
         }
+        let mut locals = Vec::with_capacity(max_locals);
+        locals.resize(local_count, 0);
+        let max_frames = vm_spec::limits::ResourceLimits::default().max_frames;
+        let stack_slots = (layout.stack_limit.saturating_sub(layout.stack_base) as usize) / 8;
         Ok(Self {
             program,
             fn_index: entry_fn,
             pc: 0,
             locals,
-            stack: Vec::new(),
-            frames: Vec::new(),
+            stack: Vec::with_capacity(max_stack),
+            frames: Vec::with_capacity(max_frames as usize),
             halted: None,
+            slab: Vec::with_capacity(stack_slots),
+            marks_slab: Vec::with_capacity(max_frames as usize),
             frame_base,
             heap_arena: BumpArena::new(layout.heap_base, layout.heap_limit),
             storage_arena: ShadowStackArena::new(layout.storage_base, layout.storage_limit),
             heap_mark: layout.heap_base,
-            storage_marks: Vec::new(),
+            storage_marks: Vec::with_capacity(max_marks),
             storage_mark: (layout.storage_base, 0),
             stack_top,
             layout,
-            max_frames: vm_spec::limits::ResourceLimits::default().max_frames,
+            max_frames,
         })
     }
 
