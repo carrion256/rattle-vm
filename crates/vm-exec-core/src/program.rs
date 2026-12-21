@@ -257,7 +257,8 @@ impl Program {
             match &op.operand {
                 Operand::Target(target) => check_boundary(&bits, len, *target)?,
                 Operand::Switch(table) => {
-                    for entry in table.entries.iter() {
+                    for index in 0..table.len() {
+                        let entry = table.entry(slice, index).ok_or(ErrorCode::BadCode)?;
                         check_boundary(&bits, len, entry.target)?;
                     }
                     check_boundary(&bits, len, table.otherwise_target)?;

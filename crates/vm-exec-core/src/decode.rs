@@ -26,7 +26,7 @@ use vm_spec::error::ErrorCode;
 use vm_spec::limits::{MAX_PROJECTIONS_PER_PLACE_V1, MAX_SWITCH_ENTRIES_V1};
 use vm_spec::opcodes::{AbortKind, ArithMode, ArithType, Opcode, OperandTag, ProjectionTag};
 
-use crate::op::{DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchEntry, SwitchTable};
+use crate::op::{DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchTable};
 use crate::state::VmError;
 
 /// Bounds-checked little-endian cursor over an instruction stream.
@@ -113,7 +113,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn decode_switch(cur: &mut Cursor<'_>) -> Result<SwitchTable, ErrorCode> {
+fn decode_switch(cur: &mut Cursor<'_>, base_offset: u32) -> Result<SwitchTable, ErrorCode> {
     let n_entries = cur.u16()?;
     if n_entries > MAX_SWITCH_ENTRIES_V1 {
         return Err(ErrorCode::BadCode);
@@ -123,24 +123,26 @@ fn decode_switch(cur: &mut Cursor<'_>) -> Result<SwitchTable, ErrorCode> {
     if (n_entries as usize) > cur.remaining() / 12 {
         return Err(ErrorCode::BadCode);
     }
-    let mut entries: Vec<SwitchEntry> = Vec::with_capacity(n_entries as usize);
+    let entries_offset = base_offset
+        .checked_add(u32::try_from(cur.pos).map_err(|_| ErrorCode::BadCode)?)
+        .ok_or(ErrorCode::BadCode)?;
     let mut i: u32 = 0;
     let mut prev: Option<u64> = None;
     while i < n_entries as u32 {
         let key = cur.u64()?;
-        let target = cur.u32()?;
+        let _target = cur.u32()?;
         if let Some(p) = prev {
             if key <= p {
                 return Err(ErrorCode::BadCode);
             }
         }
         prev = Some(key);
-        entries.push(SwitchEntry { key, target });
         i += 1;
     }
     let otherwise_target = cur.u32()?;
     Ok(SwitchTable {
-        entries,
+        entries_offset,
+        n_entries,
         otherwise_target,
     })
 }
@@ -174,7 +176,7 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
             let kind = AbortKind::from_u8(raw_kind).ok_or(ErrorCode::BadOpcode)?;
             Operand::Abort(kind)
         }
-        Opcode::Switch => Operand::Switch(decode_switch(&mut cur)?),
+        Opcode::Switch => Operand::Switch(decode_switch(&mut cur, offset)?),
 
         // 0x01xx stack / const / exchange
         Opcode::PushConst => Operand::ConstIndex(cur.u32()?),
@@ -525,9 +527,10 @@ mod tests {
         assert_eq!(op.len, 20);
         match &op.operand {
             Operand::Switch(table) => {
-                assert_eq!(table.entries.len(), 1);
-                assert_eq!(table.entries[0].key, 5u64);
-                assert_eq!(table.entries[0].target, 36);
+                assert_eq!(table.len(), 1);
+                let entry = table.entry(&bytes, 0).expect("entry 0");
+                assert_eq!(entry.key, 5u64);
+                assert_eq!(entry.target, 36);
                 assert_eq!(table.otherwise_target, 40);
             }
             other => panic!("expected switch, got {:?}", other),

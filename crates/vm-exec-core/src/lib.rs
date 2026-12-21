@@ -63,9 +63,7 @@ pub mod state;
 mod kani;
 
 pub use crate::decode::decode_at;
-pub use crate::op::{
-    DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchEntry, SwitchTable,
-};
+pub use crate::op::{DecodedOp, Operand, OperandRef, PlaceEnc, Projection, SwitchTable};
 pub use crate::program::{
     FieldInfo, FunctionInfo, LocalInfo, Program, StaticInfo, TypeInfo, VariantInfo,
 };
@@ -75,7 +73,7 @@ pub use crate::state::{
 
 /// Decode the instruction at `state.pc` from the current function's `CODE`
 /// slice.
-fn fetch_decode(state: &VmState) -> Result<DecodedOp, VmError> {
+fn function_code(state: &VmState) -> Result<&[u8], ErrorCode> {
     let function = state
         .program
         .function(state.fn_index)
@@ -84,11 +82,15 @@ fn fetch_decode(state: &VmState) -> Result<DecodedOp, VmError> {
     let end = start
         .checked_add(function.code_len as usize)
         .ok_or(ErrorCode::BadFunctionTable)?;
-    let code = state
+    state
         .program
         .code
         .get(start..end)
-        .ok_or(ErrorCode::BadFunctionTable)?;
+        .ok_or(ErrorCode::BadFunctionTable)
+}
+
+fn fetch_decode(state: &VmState) -> Result<DecodedOp, VmError> {
+    let code = function_code(state)?;
     decode::decode_at(code, state.pc)
 }
 
@@ -1539,20 +1541,31 @@ fn execute<H: SyscallHandler>(
                 _ => return Err(ErrorCode::InvalidOperand.into()),
             };
             let test = pop_slot(state)?;
+            let code = function_code(state)?;
             // Binary search over strictly ascending keys: <= 16 comparisons
             // for the full u16 entry count (bounds the outer-meter ratio k).
             let mut lo = 0usize;
-            let mut hi = table.entries.len();
+            let mut hi = table.len() as usize;
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if table.entries[mid].key < test {
+                let entry = table
+                    .entry(code, mid as u16)
+                    .ok_or(ErrorCode::InternalError)?;
+                if entry.key < test {
                     lo = mid + 1;
                 } else {
                     hi = mid;
                 }
             }
-            let target = if lo < table.entries.len() && table.entries[lo].key == test {
-                table.entries[lo].target
+            let target = if lo < table.len() as usize {
+                let entry = table
+                    .entry(code, lo as u16)
+                    .ok_or(ErrorCode::InternalError)?;
+                if entry.key == test {
+                    entry.target
+                } else {
+                    table.otherwise_target
+                }
             } else {
                 table.otherwise_target
             };

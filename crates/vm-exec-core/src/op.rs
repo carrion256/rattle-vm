@@ -71,10 +71,41 @@ pub struct SwitchEntry {
 /// strictly ascending keys, binary-searched in O(log K) comparisons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchTable {
-    /// Entries sorted by strictly increasing key.
-    pub entries: Vec<SwitchEntry>,
+    /// Byte offset of the first 12-byte entry inside the instruction's CODE slice.
+    pub entries_offset: u32,
+    /// Number of entries in the inline table.
+    pub n_entries: u16,
     /// Target when no entry matches.
     pub otherwise_target: u32,
+}
+
+impl SwitchTable {
+    /// Number of inline entries.
+    pub const fn len(&self) -> u16 {
+        self.n_entries
+    }
+
+    /// True when there are no inline entries.
+    pub const fn is_empty(&self) -> bool {
+        self.n_entries == 0
+    }
+
+    /// Decode entry `index` from `code` without allocating.
+    pub fn entry(&self, code: &[u8], index: u16) -> Option<SwitchEntry> {
+        if index >= self.n_entries {
+            return None;
+        }
+        let start = self.entries_offset as usize + (index as usize) * 12;
+        let bytes = code.get(start..start.checked_add(12)?)?;
+        let mut key_bytes = [0u8; 8];
+        key_bytes.copy_from_slice(&bytes[..8]);
+        let mut target_bytes = [0u8; 4];
+        target_bytes.copy_from_slice(&bytes[8..12]);
+        Some(SwitchEntry {
+            key: u64::from_le_bytes(key_bytes),
+            target: u32::from_le_bytes(target_bytes),
+        })
+    }
 }
 
 /// Decoded inline operands of one instruction.
