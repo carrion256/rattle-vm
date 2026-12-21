@@ -25,8 +25,9 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
   expected_logs: Vec<Vec<u8>>, expected_host_events: Vec<SyscallCall> }`.
 - `ExpectedExit { Ok, Trap(ErrorCode), StepLimit }`.
 - `SyscallStrategy { RejectAll, DeterministicTestHost }`; the reference host
-  `TestSyscallHost` implements `vm_syscalls::SyscallHandler::ecall` and records
-  every call. It charges dispatch + entry + declared-byte costs before mock
+  `TestSyscallHost` is a thin wrapper over the shared
+  `vm_syscalls::TestSyscallHandler` (`TestSyscallMode`) and records every call.
+  The shared handler charges dispatch + entry + declared-byte costs before mock
   effects/results, tracks per-call storage-key warmth, and returns the post-charge
   remainder for `GAS_LEFT` (other calls return 0). It is not a production
   storage/context/log implementation or complete argument-validation reference.

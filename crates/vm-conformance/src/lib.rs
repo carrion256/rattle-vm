@@ -29,7 +29,7 @@ use vm_gas::{GasMeter, GasSchedule};
 use vm_interp::RunError;
 use vm_memory::LinearMemory;
 use vm_spec::ErrorCode;
-use vm_syscalls::{v1, SyscallHandler};
+use vm_syscalls::SyscallHandler;
 use vm_types::{Gas, GuestAddr, SyscallId, Word};
 
 pub mod corpus;
@@ -108,41 +108,30 @@ impl ConformanceVector {
 }
 
 /// One observed syscall call (recorded by [`TestSyscallHost`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyscallCall {
-    /// Numeric syscall ID.
-    pub id: SyscallId,
-    /// Argument slots in `a0..` order.
-    pub args: Vec<u64>,
-}
+pub type SyscallCall = vm_syscalls::TestSyscallCall;
 
 /// Deterministic reference host for vector execution.
+///
+/// Thin wrapper over `vm_syscalls::TestSyscallHandler` so conformance and
+/// interpreter tests share one state-backed mock implementation.
 #[derive(Debug, Clone)]
-pub struct TestSyscallHost {
-    strategy: SyscallStrategy,
-    calls: Vec<SyscallCall>,
-    /// Keys with a present value touched in this call (writes only in this
-    /// mock; absent reads never insert, docs/design/syscalls-v1.md section 4.3).
-    warm_keys: Vec<Vec<u8>>,
-    log_budget: vm_syscalls::CumulativeLogBudget,
-    storage_io_budget: vm_syscalls::CumulativeStorageIoBudget,
-}
+pub struct TestSyscallHost(vm_syscalls::TestSyscallHandler);
 
 impl TestSyscallHost {
     /// Create a host with a fixed syscall strategy.
     pub fn new(strategy: SyscallStrategy) -> Self {
-        Self {
-            strategy,
-            calls: Vec::new(),
-            warm_keys: Vec::new(),
-            log_budget: vm_syscalls::CumulativeLogBudget::new(),
-            storage_io_budget: vm_syscalls::CumulativeStorageIoBudget::new(),
-        }
+        let mode = match strategy {
+            SyscallStrategy::RejectAll => vm_syscalls::TestSyscallMode::RejectAll,
+            SyscallStrategy::DeterministicTestHost => {
+                vm_syscalls::TestSyscallMode::DeterministicTestHost
+            }
+        };
+        Self(vm_syscalls::TestSyscallHandler::new_with_mode(mode))
     }
 
     /// Every syscall call recorded so far, in order.
     pub fn calls(&self) -> &[SyscallCall] {
-        self.calls.as_slice()
+        self.0.trace()
     }
 }
 
@@ -155,129 +144,7 @@ impl SyscallHandler for TestSyscallHost {
         gas: &mut GasMeter,
         schedule: &GasSchedule,
     ) -> Result<u64, ErrorCode> {
-        self.calls.push(SyscallCall {
-            id,
-            args: args.to_vec(),
-        });
-        if self.strategy == SyscallStrategy::RejectAll {
-            return Err(ErrorCode::IllegalSyscall);
-        }
-        let arity = vm_syscalls::arity(id).ok_or(ErrorCode::IllegalSyscall)?;
-        if args.len() != usize::from(arity) {
-            return Err(ErrorCode::BadSyscallArgument);
-        }
-        let limits = vm_spec::limits::ResourceLimits::default();
-
-        // STORAGE_SCAN_RANGE is unsupported in v1 NEAR: 603, no charge, no
-        // schedule entry.
-        if id == v1::STORAGE_SCAN_RANGE {
-            return Err(ErrorCode::UnsupportedHostOperation);
-        }
-
-        // Step 2: static argument/cap validation and guest-pointer checks.
-        let (input, output, key, topics) = match id {
-            v1::GAS_LEFT => (0, 0, None, None),
-            v1::READ_CONTEXT => {
-                vm_syscalls::validate_read_context_out_len(args[2])?;
-                (0, args[2], None, None)
-            }
-            v1::STORAGE_READ => {
-                vm_syscalls::validate_storage_key_len(args[1])?;
-                let key = vm_syscalls::read_guest_bytes(memory, args[0], args[1])?;
-                let output = vm_syscalls::storage_read_charge_bytes(args[3], &limits)?;
-                self.storage_io_budget
-                    .check_io(args[1] + limits.max_storage_value_bytes)?;
-                (args[1], output, Some(key), None)
-            }
-            v1::STORAGE_WRITE => {
-                let input = vm_syscalls::storage_write_charge_bytes(args[1], args[3], &limits)?;
-                let key = vm_syscalls::read_guest_bytes(memory, args[0], args[1])?;
-                let _ = vm_syscalls::read_guest_bytes(memory, args[2], args[3])?;
-                self.storage_io_budget.check_io(input)?;
-                (input, 0, Some(key), None)
-            }
-            v1::STORAGE_REMOVE => {
-                vm_syscalls::validate_storage_key_len(args[1])?;
-                let key = vm_syscalls::read_guest_bytes(memory, args[0], args[1])?;
-                self.storage_io_budget
-                    .check_io(args[1] + limits.max_storage_value_bytes)?;
-                (args[1], 0, Some(key), None)
-            }
-            v1::EMIT_LOG => {
-                let topics = vm_syscalls::read_guest_bytes(memory, args[0], args[1])?;
-                let topic_count = vm_syscalls::validate_log_topics_blob_count(&topics)?;
-                let _ = vm_syscalls::read_guest_bytes(memory, args[2], args[3])?;
-                self.log_budget.check_log(args[1], args[3])?;
-                let input = vm_syscalls::emit_log_topic_input_bytes(topic_count);
-                (input, args[3], None, Some(topics))
-            }
-            _ => return Err(ErrorCode::IllegalSyscall),
-        };
-
-        // Step 3: charge declared bytes before any host lookup/effect.
-        if id == v1::STORAGE_READ {
-            let warm = key.as_ref().is_some_and(|key| {
-                self.warm_keys
-                    .iter()
-                    .any(|seen| seen.as_slice() == key.as_slice())
-            });
-            vm_syscalls::charge_syscall_cost(
-                gas,
-                schedule,
-                schedule.storage_read(warm),
-                input,
-                output,
-            )?;
-        } else {
-            vm_syscalls::charge_syscall(gas, schedule, id, input, output)?;
-        }
-
-        // Commit budgets only after the charge succeeded.
-        match id {
-            v1::STORAGE_READ | v1::STORAGE_REMOVE => {
-                self.storage_io_budget
-                    .commit_io(args[1] + limits.max_storage_value_bytes)?;
-            }
-            v1::STORAGE_WRITE => {
-                let bytes = vm_syscalls::storage_write_charge_bytes(args[1], args[3], &limits)?;
-                self.storage_io_budget.commit_io(bytes)?;
-            }
-            v1::EMIT_LOG => {
-                self.log_budget.commit_log(args[1], args[3])?;
-            }
-            _ => {}
-        }
-
-        // Step 4: host effect. The mock has no value map: reads are absent and
-        // never insert into the warm set; writes warm their key; removes drop
-        // it. (The frozen result for absent reads is descriptor 0.)
-        match id {
-            v1::STORAGE_WRITE => {
-                if let Some(key) = key {
-                    if !self
-                        .warm_keys
-                        .iter()
-                        .any(|seen| seen.as_slice() == key.as_slice())
-                    {
-                        self.warm_keys.push(key);
-                    }
-                }
-                Ok(0)
-            }
-            v1::STORAGE_REMOVE => {
-                if let Some(key) = key.as_ref() {
-                    self.warm_keys
-                        .retain(|seen| seen.as_slice() != key.as_slice());
-                }
-                Ok(0)
-            }
-            v1::EMIT_LOG => {
-                let _ = topics;
-                Ok(0)
-            }
-            v1::GAS_LEFT => Ok(gas.remaining()),
-            _ => Ok(0),
-        }
+        self.0.ecall(id, args, memory, gas, schedule)
     }
 }
 
@@ -359,6 +226,7 @@ pub fn run_vector(vector: &ConformanceVector) -> Result<RunResult, String> {
 mod tests {
     use super::*;
     use vm_gas::words32;
+    use vm_syscalls::v1;
 
     fn syscall_total(
         schedule: &GasSchedule,

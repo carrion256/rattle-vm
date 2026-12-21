@@ -691,7 +691,29 @@ impl SyscallHandler for NullSyscallHandler {
 /// with `UnsupportedHostOperation` (603). `STORAGE_SCAN_RANGE` is unsupported
 /// in v1 and returns 603 without charging (no `gas-v1` entry).
 /// Unassigned/reserved IDs fail with `IllegalSyscall` (500).
+/// Behavior mode for the built-in test syscall handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestSyscallMode {
+    /// Validate arguments, charge scheduled syscalls, then reject storage/log
+    /// effects with 603; `READ_CONTEXT` and `GAS_LEFT` succeed.
+    Reference,
+    /// Record the call and reject everything with 500.
+    RejectAll,
+    /// Record the call, validate/charge, and return deterministic host values
+    /// (empty storage, writes warm keys, logs accepted).
+    DeterministicTestHost,
+}
+
+/// One recorded syscall call (ID and argument slots in `a0..` order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestSyscallCall {
+    /// Numeric syscall ID.
+    pub id: SyscallId,
+    /// Argument slots in `a0..` order.
+    pub args: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestSyscallHandler {
     /// Number of `ecall` invocations seen (saturating).
     pub calls: u32,
@@ -703,11 +725,21 @@ pub struct TestSyscallHandler {
     pub last_arg_count: usize,
     /// Context returned by `READ_CONTEXT`.
     pub context: ReadContextV1,
+    mode: TestSyscallMode,
+    trace: Vec<TestSyscallCall>,
+    warm_keys: Vec<Vec<u8>>,
+    log_budget: CumulativeLogBudget,
+    storage_io_budget: CumulativeStorageIoBudget,
 }
 
 impl TestSyscallHandler {
-    /// Fresh handler: no calls seen, default (empty) context.
+    /// Fresh reference handler: no calls seen, default (empty) context.
     pub const fn new() -> Self {
+        Self::new_with_mode(TestSyscallMode::Reference)
+    }
+
+    /// Fresh handler with an explicit behavior mode.
+    pub const fn new_with_mode(mode: TestSyscallMode) -> Self {
         Self {
             calls: 0,
             last_id: None,
@@ -727,13 +759,137 @@ impl TestSyscallHandler {
                 storage_usage: 0,
                 account_balance: 0,
             },
+            mode,
+            trace: Vec::new(),
+            warm_keys: Vec::new(),
+            log_budget: CumulativeLogBudget::new(),
+            storage_io_budget: CumulativeStorageIoBudget::new(),
+        }
+    }
+
+    /// Every recorded syscall call so far, in order.
+    pub fn trace(&self) -> &[TestSyscallCall] {
+        self.trace.as_slice()
+    }
+
+    fn ecall_deterministic(
+        &mut self,
+        id: SyscallId,
+        args: &[u64],
+        memory: &mut LinearMemory,
+        gas: &mut GasMeter,
+        schedule: &GasSchedule,
+    ) -> Result<u64, ErrorCode> {
+        let arity = arity(id).ok_or(ErrorCode::IllegalSyscall)?;
+        if args.len() != usize::from(arity) {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        let limits = ResourceLimits::default_limits();
+
+        // STORAGE_SCAN_RANGE is unsupported in v1 NEAR: 603, no charge, no
+        // schedule entry.
+        if id == v1::STORAGE_SCAN_RANGE {
+            return Err(ErrorCode::UnsupportedHostOperation);
+        }
+
+        let (input, output, key, topics) = match id {
+            v1::GAS_LEFT => (0, 0, None, None),
+            v1::READ_CONTEXT => {
+                validate_read_context_out_len(args[2])?;
+                (0, args[2], None, None)
+            }
+            v1::STORAGE_READ => {
+                validate_storage_key_len(args[1])?;
+                let key = read_guest_bytes(memory, args[0], args[1])?;
+                let output = storage_read_charge_bytes(args[3], &limits)?;
+                self.storage_io_budget
+                    .check_io(args[1] + limits.max_storage_value_bytes)?;
+                (args[1], output, Some(key), None)
+            }
+            v1::STORAGE_WRITE => {
+                let input = storage_write_charge_bytes(args[1], args[3], &limits)?;
+                let key = read_guest_bytes(memory, args[0], args[1])?;
+                let _ = read_guest_bytes(memory, args[2], args[3])?;
+                self.storage_io_budget.check_io(input)?;
+                (input, 0, Some(key), None)
+            }
+            v1::STORAGE_REMOVE => {
+                validate_storage_key_len(args[1])?;
+                let key = read_guest_bytes(memory, args[0], args[1])?;
+                self.storage_io_budget
+                    .check_io(args[1] + limits.max_storage_value_bytes)?;
+                (args[1], 0, Some(key), None)
+            }
+            v1::EMIT_LOG => {
+                let topics = read_guest_bytes(memory, args[0], args[1])?;
+                let topic_count = validate_log_topics_blob_count(&topics)?;
+                let _ = read_guest_bytes(memory, args[2], args[3])?;
+                self.log_budget.check_log(args[1], args[3])?;
+                let input = emit_log_topic_input_bytes(topic_count);
+                (input, args[3], None, Some(topics))
+            }
+            _ => return Err(ErrorCode::IllegalSyscall),
+        };
+
+        if id == v1::STORAGE_READ {
+            let warm = key.as_ref().is_some_and(|key| {
+                self.warm_keys
+                    .iter()
+                    .any(|seen| seen.as_slice() == key.as_slice())
+            });
+            charge_syscall_cost(gas, schedule, schedule.storage_read(warm), input, output)?;
+        } else {
+            charge_syscall(gas, schedule, id, input, output)?;
+        }
+
+        match id {
+            v1::STORAGE_READ | v1::STORAGE_REMOVE => {
+                self.storage_io_budget
+                    .commit_io(args[1] + limits.max_storage_value_bytes)?;
+            }
+            v1::STORAGE_WRITE => {
+                let bytes = storage_write_charge_bytes(args[1], args[3], &limits)?;
+                self.storage_io_budget.commit_io(bytes)?;
+            }
+            v1::EMIT_LOG => {
+                self.log_budget.commit_log(args[1], args[3])?;
+            }
+            _ => {}
+        }
+
+        match id {
+            v1::STORAGE_WRITE => {
+                if let Some(key) = key {
+                    if !self
+                        .warm_keys
+                        .iter()
+                        .any(|seen| seen.as_slice() == key.as_slice())
+                    {
+                        self.warm_keys.push(key);
+                    }
+                }
+                Ok(0)
+            }
+            v1::STORAGE_REMOVE => {
+                if let Some(key) = key.as_ref() {
+                    self.warm_keys
+                        .retain(|seen| seen.as_slice() != key.as_slice());
+                }
+                Ok(0)
+            }
+            v1::EMIT_LOG => {
+                let _ = topics;
+                Ok(0)
+            }
+            v1::GAS_LEFT => Ok(gas.remaining()),
+            _ => Ok(0),
         }
     }
 }
 
 impl Default for TestSyscallHandler {
     fn default() -> Self {
-        Self::new()
+        Self::new_with_mode(TestSyscallMode::Reference)
     }
 }
 
@@ -759,6 +915,17 @@ impl SyscallHandler for TestSyscallHandler {
         while i < n {
             self.last_args[i] = args[i];
             i += 1;
+        }
+        self.trace.push(TestSyscallCall {
+            id,
+            args: args.to_vec(),
+        });
+        match self.mode {
+            TestSyscallMode::RejectAll => return Err(ErrorCode::IllegalSyscall),
+            TestSyscallMode::DeterministicTestHost => {
+                return self.ecall_deterministic(id, args, memory, gas, schedule);
+            }
+            TestSyscallMode::Reference => {}
         }
 
         if !vm_spec::syscalls::v1::is_valid_id(id) {
