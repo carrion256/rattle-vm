@@ -43,7 +43,7 @@ Proofs are stated about **MIR**; the target surface is a **MIR subset**, never s
 | `CONTRACT_ABI_VERSION_V1` | `1` | Host-call ABI version (`u16`) — mirrors ashen's `ABI_VERSION` |
 | `GAS_SCHEDULE_ID_V1` | `"gas-v1"` | Versioned gas schedule identifier |
 | `TRANSLATOR_VERSION_V1` | `1` | Lowering pipeline version (bump on any determinism-affecting change) |
-| `MANIFEST_SCHEMA_VERSION_V1` | `1` | Manifest schema version |
+| `MANIFEST_SCHEMA_VERSION_V1` | `2` | Manifest schema version (mir_hash added) |
 
 Bytecode file extension: `.rvm`. Magic bytes: `RVM\x01` (4 bytes: `0x52 0x56 0x4D 0x01`).
 Everything little-endian.
@@ -310,7 +310,7 @@ Mirrors ashen `crates/vm-elf-validate/src/manifest.rs` but for `.rvm`:
 
 | Field | Type | Notes |
 |---|---|---|
-| `schema_version` | `u16` | 1 |
+| `schema_version` | `u16` | 2 |
 | `profile_id` | `String` | `"rattle-vm-v1"` |
 | `rattle_commit` | `String` | 40-hex commit of the Rattle compiler that produced the MIR |
 | `mir_encoding` | `u16` | Rattle MIR encoding version (bump when MIR pack format changes) |
@@ -320,6 +320,7 @@ Mirrors ashen `crates/vm-elf-validate/src/manifest.rs` but for `.rvm`:
 | `proof_status` | enum | `Unproven` (default), `VerifiedSource`, `VerifiedRuntime` |
 | `allowed_axiom_profile` | enum | `Unspecified` (default; `Unproven` only), `Empty`, `SyscallsV1Pure`, `SyscallsV1` — the allowed `NAME.verdict.axioms` set |
 | `axiom_manifest_hash` | `[u8; 32]` | blake3 of the canonical sorted `NAME.verdict.axioms` list; all-zero for `Unproven`; `Empty` must equal the pinned empty-list digest `vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1` |
+| `mir_hash` | `[u8; 32]` | blake3 digest of the attested canonical MIR pack/spec; all-zero for `Unproven`, non-zero for `VerifiedSource`/`VerifiedRuntime` |
 | `bytecode_hash` | `[u8; 32]` | `blake3(vm_validate::canonical_hash_parts(bytecode))`, the reconstructed manifest-less canonical container |
 | `entry_points` | `Vec<u32>` | off-chain/registry **mirror** of the mandatory `.rvm` `EXPORTS` function indices; `vm-validate` rejects a mismatch; the interpreter never consults the manifest |
 
@@ -333,7 +334,8 @@ Mirrors ashen `crates/vm-elf-validate/src/manifest.rs` but for `.rvm`:
 Axiom pinning: Rattle records every `extern`/foreign declaration as an unchecked
 axiom (`NAME.verdict.axioms`), and a single false axiom voids all guarantees.
 `VerifiedSource`/`VerifiedRuntime` manifests must declare
-`allowed_axiom_profile` and a matching `axiom_manifest_hash` (`Empty` must
+`allowed_axiom_profile`, a matching `axiom_manifest_hash`, and a non-zero
+`mir_hash` (`Empty` must
 equal the pinned blake3 digest of the empty sorted list; other profiles need a
 non-zero digest); `Unproven` carries `Unspecified` and an all-zero hash. The
 structural coupling is checked by `vm-spec::manifest::validate`; whether the

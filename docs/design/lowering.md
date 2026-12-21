@@ -729,7 +729,7 @@ them:
 
 | Field | Value |
 |---|---|
-| `schema_version` | `MANIFEST_SCHEMA_VERSION_V1` = 1 |
+| `schema_version` | `MANIFEST_SCHEMA_VERSION_V1` = 2 |
 | `profile_id` | `"rattle-vm-v1"` |
 | `rattle_commit` | 40-hex Rattle compiler commit the MIR came from (from the checkout; `build_manifest` validates the format) |
 | `mir_encoding` | `MIR_ENCODING_V1` = 1 (bump when the MIR pack grammar changes) |
@@ -739,6 +739,7 @@ them:
 | `proof_status` | `Unproven` by default; `VerifiedSource` **only if** the Rattle verdict is proved and an attestation is verified (`deploy::proof_status_for_verdict(true, true)`); never `VerifiedRuntime` in v1 (`build_manifest` rejects it) |
 | `allowed_axiom_profile` | `Unspecified` for `Unproven`; for `VerifiedSource`, the allowed `NAME.verdict.axioms` profile (`Empty`, `SyscallsV1Pure`, `SyscallsV1`) from the attestation; validated structurally |
 | `axiom_manifest_hash` | 32-byte blake3 of the canonical sorted `NAME.verdict.axioms` list (all-zero for `Unproven`; `Empty` must equal the pinned empty-list digest); supplied by the deploy tooling, `vm-spec` has no hash dependency |
+| `mir_hash` | 32-byte blake3 digest of the attested canonical MIR pack/spec (all-zero for `Unproven`; non-zero for `VerifiedSource`); supplied by attestation/deploy tooling |
 | `bytecode_hash` | 32-byte blake3 over `vm_validate::canonical_hash_parts(bytecode)` (the reconstructed canonical `.rvm` container **without** `MANIFEST`; equivalent to manifest-less `ProgramImage::encode()`), computed by the deploy tooling and set with `deploy::set_bytecode_hash` (this crate has no hash dependency; `vm-spec` has none) |
 | `entry_points` | `Vec<u32>` of `FUNCTIONS` indices callable from the host (sorted, unique, each `< function_count`) |
 

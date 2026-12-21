@@ -190,7 +190,7 @@ impl core::fmt::Display for ProofStatus {
 /// Canonical v1 contract deployment manifest for `.rvm` bytecode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractDeployManifestV1 {
-    /// Must equal [`MANIFEST_SCHEMA_VERSION_V1`] (1).
+    /// Must equal [`MANIFEST_SCHEMA_VERSION_V1`] (2).
     pub schema_version: u16,
     /// Must equal [`PROFILE_ID_V1`] (`"rattle-vm-v1"`).
     pub profile_id: String,
@@ -211,6 +211,9 @@ pub struct ContractDeployManifestV1 {
     pub allowed_axiom_profile: AxiomProfile,
     /// blake3 digest of the canonical sorted axiom list; all-zero for Unproven.
     pub axiom_manifest_hash: [u8; 32],
+    /// blake3 digest of the canonical MIR input/spec checked by the attestation;
+    /// all-zero for Unproven.
+    pub mir_hash: [u8; 32],
     /// blake3 digest over canonical bytecode bytes without MANIFEST section.
     pub bytecode_hash: [u8; 32],
     /// Strictly increasing, unique function indices callable from the host.
@@ -230,6 +233,7 @@ impl Default for ContractDeployManifestV1 {
             proof_status: ProofStatus::Unproven,
             allowed_axiom_profile: AxiomProfile::Unspecified,
             axiom_manifest_hash: [0u8; 32],
+            mir_hash: [0u8; 32],
             bytecode_hash: [0u8; 32],
             entry_points: Vec::new(),
         }
@@ -272,14 +276,18 @@ impl ContractDeployManifestV1 {
     /// the blake3 digest of the empty axiom list.
     fn validate_axiom_pin(&self) -> Result<(), ErrorCode> {
         let hash_zero = self.axiom_manifest_hash.iter().all(|b| *b == 0);
+        let mir_zero = self.mir_hash.iter().all(|b| *b == 0);
         if self.proof_status == ProofStatus::Unproven {
-            return if self.allowed_axiom_profile == AxiomProfile::Unspecified && hash_zero {
+            return if self.allowed_axiom_profile == AxiomProfile::Unspecified
+                && hash_zero
+                && mir_zero
+            {
                 Ok(())
             } else {
                 Err(ErrorCode::BadManifest)
             };
         }
-        if self.allowed_axiom_profile == AxiomProfile::Unspecified || hash_zero {
+        if self.allowed_axiom_profile == AxiomProfile::Unspecified || hash_zero || mir_zero {
             return Err(ErrorCode::BadManifest);
         }
         if self.allowed_axiom_profile == AxiomProfile::Empty
@@ -312,7 +320,7 @@ impl ContractDeployManifestV1 {
                 + profile.len()
                 + gas.len()
                 + commit.len()
-                + 64
+                + 96
                 + 4
                 + 4 * self.entry_points.len(),
         );
@@ -328,6 +336,7 @@ impl ContractDeployManifestV1 {
         write_len_prefixed(commit, &mut out)?;
         out.extend_from_slice(&self.bytecode_hash);
         out.extend_from_slice(&self.axiom_manifest_hash);
+        out.extend_from_slice(&self.mir_hash);
         out.extend_from_slice(&entry_count.to_le_bytes());
         for &entry in self.entry_points.iter() {
             out.extend_from_slice(&entry.to_le_bytes());
@@ -372,6 +381,10 @@ impl ContractDeployManifestV1 {
         let mut axiom_manifest_hash = [0u8; 32];
         axiom_manifest_hash.copy_from_slice(axiom_slice);
         pos += 32;
+        let mir_slice = bytes.get(pos..pos + 32).ok_or(ErrorCode::BadManifest)?;
+        let mut mir_hash = [0u8; 32];
+        mir_hash.copy_from_slice(mir_slice);
+        pos += 32;
         let entry_count = read_u32_le(bytes, pos).ok_or(ErrorCode::BadManifest)?;
         pos += 4;
         if entry_count > MAX_ENTRY_POINTS_V1 {
@@ -404,6 +417,7 @@ impl ContractDeployManifestV1 {
             proof_status,
             allowed_axiom_profile,
             axiom_manifest_hash,
+            mir_hash,
             bytecode_hash,
             entry_points,
         })
@@ -459,7 +473,7 @@ mod tests {
 
     fn sample() -> ContractDeployManifestV1 {
         ContractDeployManifestV1 {
-            schema_version: 1,
+            schema_version: 2,
             profile_id: String::from("rattle-vm-v1"),
             rattle_commit: String::from("0123456789abcdef0123456789abcdef01234567"),
             mir_encoding: 3,
@@ -469,6 +483,7 @@ mod tests {
             proof_status: ProofStatus::Unproven,
             allowed_axiom_profile: AxiomProfile::Unspecified,
             axiom_manifest_hash: [0u8; 32],
+            mir_hash: [0u8; 32],
             bytecode_hash: [7u8; 32],
             entry_points: alloc::vec![0u32, 2, 7],
         }
@@ -510,7 +525,7 @@ mod tests {
     fn manifest_layout_prefix() {
         let m = sample();
         let bytes = m.encode().expect("encodes");
-        assert_eq!(read_u16_le(&bytes, 0), Some(1)); // schema
+        assert_eq!(read_u16_le(&bytes, 0), Some(2)); // schema
         assert_eq!(read_u16_le(&bytes, 2), Some(1)); // abi
         assert_eq!(read_u16_le(&bytes, 4), Some(3)); // mir_encoding
         assert_eq!(read_u16_le(&bytes, 6), Some(1)); // translator
@@ -524,7 +539,10 @@ mod tests {
     #[test]
     fn manifest_rejects_bad_fields() {
         let mut m = sample();
-        m.schema_version = 2;
+        m.schema_version = 3;
+        assert_eq!(m.validate(), Err(ErrorCode::BadManifest));
+        let mut m = sample();
+        m.mir_hash = [1u8; 32];
         assert_eq!(m.validate(), Err(ErrorCode::BadManifest));
         let mut m = sample();
         m.profile_id = String::from("other");
@@ -581,12 +599,14 @@ mod tests {
         m.axiom_manifest_hash = AXIOM_MANIFEST_EMPTY_HASH_V1;
         assert_eq!(m.validate(), Err(ErrorCode::BadManifest));
         m.proof_status = ProofStatus::VerifiedSource;
+        m.mir_hash = [5u8; 32];
         m.validate().expect("VerifiedSource + Empty + empty digest");
         let bytes = m.encode().expect("encodes");
         let decoded = ContractDeployManifestV1::decode_valid(&bytes).expect("decodes");
         assert_eq!(decoded, m);
         assert_eq!(decoded.allowed_axiom_profile, AxiomProfile::Empty);
         assert_eq!(decoded.axiom_manifest_hash, AXIOM_MANIFEST_EMPTY_HASH_V1);
+        assert_eq!(decoded.mir_hash, [5u8; 32]);
 
         // VerifiedSource needs a declared profile, a non-zero digest, and the
         // pinned empty-list digest for the Empty profile.
@@ -598,8 +618,10 @@ mod tests {
         m.axiom_manifest_hash = [9u8; 32];
         assert_eq!(m.validate(), Err(ErrorCode::BadManifest)); // wrong Empty digest
         m.allowed_axiom_profile = AxiomProfile::SyscallsV1Pure;
+        assert_eq!(m.validate(), Err(ErrorCode::BadManifest)); // zero mir_hash
+        m.mir_hash = [5u8; 32];
         m.validate()
-            .expect("non-empty profile accepts a non-zero digest");
+            .expect("non-empty profile accepts non-zero digests");
 
         // VerifiedRuntime is structurally pinnable; vm-validate rejects it.
         m.proof_status = ProofStatus::VerifiedRuntime;

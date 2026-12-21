@@ -197,7 +197,7 @@ big-endian; intentionally not mirrored, `CONVENTIONS.md` §14).
 
 | # | Field | Type | Rule (v1) |
 |---|---|---|---|
-| 1 | `schema_version` | `u16` | `MANIFEST_SCHEMA_VERSION_V1` = 1 |
+| 1 | `schema_version` | `u16` | `MANIFEST_SCHEMA_VERSION_V1` = 2 |
 | 2 | `abi_version` | `u16` | `CONTRACT_ABI_VERSION_V1` = 1 |
 | 3 | `mir_encoding` | `u16` | Rattle MIR pack encoding version; `vm-validate` requires non-zero (0 is the unset default; Q6 pins the value per Rattle commit) |
 | 4 | `translator_version` | `u16` | `1..=TRANSLATOR_VERSION_V1` (currently 1); equality reserved for future runtime-verification claims |
@@ -209,7 +209,8 @@ big-endian; intentionally not mirrored, `CONVENTIONS.md` §14).
 | 10 | `rattle_commit` | `u16` len + UTF-8 | exactly 40 ASCII hex chars (Rattle compiler commit that produced the MIR) |
 | 11 | `bytecode_hash` | 32 bytes | blake3 digest of canonical container without `MANIFEST` (§7) |
 | 12 | `axiom_manifest_hash` | 32 bytes | blake3 of canonical sorted `NAME.verdict.axioms`; all-zero for `Unproven`; `Empty` must equal the pinned empty-list digest |
-| 13 | `entry_points` | `u32` count + `count * u32` | off-chain/registry **mirror** of `.rvm` `EXPORTS` function indices; count `<= 4096`; strictly increasing and unique; each `< function_count`; must equal the `EXPORTS` `func_idx` list or validation fails `BadManifest` |
+| 13 | `mir_hash` | 32 bytes | blake3 digest of the attested canonical MIR pack/spec; all-zero for `Unproven`, non-zero for `VerifiedSource`/`VerifiedRuntime` |
+| 14 | `entry_points` | `u32` count + `count * u32` | off-chain/registry **mirror** of `.rvm` `EXPORTS` function indices; count `<= 4096`; strictly increasing and unique; each `< function_count`; must equal the `EXPORTS` `func_idx` list or validation fails `BadManifest` |
 
 Encoding (all little-endian, no trailing bytes; `encode` validates fields
 first; `decode` checks structure/lengths/UTF-8 and `decode_valid` also checks
@@ -219,7 +220,7 @@ v1 constants — all failures `BadManifest` 113):
 u16 schema_version | u16 abi_version | u16 mir_encoding | u16 translator_version
 u8 proof_status | u8 allowed_axiom_profile | 2 zero bytes
 u16 profile_len + profile_id | u16 gas_len + gas_schedule_id | u16 commit_len + rattle_commit
-bytecode_hash[32] | axiom_manifest_hash[32]
+bytecode_hash[32] | axiom_manifest_hash[32] | mir_hash[32]
 u32 entry_count | entry_count * u32 entry_point
 ```
 
@@ -261,11 +262,12 @@ list encodes to zero bytes, digest
 
 Rules enforced by `vm-spec::manifest::validate` (and therefore `vm-validate`):
 
-- `Unproven`: `allowed_axiom_profile == Unspecified` and `axiom_manifest_hash`
-  all-zero.
-- `VerifiedSource`/`VerifiedRuntime`: profile != `Unspecified`, digest non-zero,
-  and if profile is `Empty` the digest must equal the pinned empty-list digest
-  (`vm-validate` still rejects `VerifiedRuntime`).
+- `Unproven`: `allowed_axiom_profile == Unspecified`, `axiom_manifest_hash`
+  and `mir_hash` all-zero.
+- `VerifiedSource`/`VerifiedRuntime`: profile != `Unspecified`, both
+  `axiom_manifest_hash` and `mir_hash` non-zero, and if profile is `Empty` the
+  axiom digest must equal the pinned empty-list digest (`vm-validate` still
+  rejects `VerifiedRuntime`).
 
 What the data does **not** prove: whether the attested digest/profile match the
 real Rattle verdict. That is the attestation process's job (Q5/Q10): the attestor
@@ -449,7 +451,7 @@ takes limits as a parameter so a host adapter can tighten them; the default
 
 - **Profile / bytecode / ABI / manifest schema** are frozen ids:
   `PROFILE_ID_V1 = "rattle-vm-v1"`, `BYTECODE_VERSION_V1 = 1`,
-  `CONTRACT_ABI_VERSION_V1 = 1`, `MANIFEST_SCHEMA_VERSION_V1 = 1`. A change to
+  `CONTRACT_ABI_VERSION_V1 = 1`, `MANIFEST_SCHEMA_VERSION_V1 = 2` (mir_hash field added). A change to
   header/container/opcode shape bumps `BYTECODE_VERSION_V1` (and profile when
   semantics change); opcode numbers are never reused (`CONVENTIONS.md` §6).
 - **`gas_schedule_id`** is pinned in the manifest and checked by validation;

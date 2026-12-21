@@ -63,7 +63,7 @@ pub const GAS_SCHEDULE_ID_V1: &str = "gas-v1";
 pub const TRANSLATOR_VERSION_V1: u16 = 1;
 
 /// Manifest schema version (`u16`), CONVENTIONS §10.
-pub const MANIFEST_SCHEMA_VERSION_V1: u16 = 1;
+pub const MANIFEST_SCHEMA_VERSION_V1: u16 = 2;
 
 /// Magic bytes at offset 0 of every `.rvm` container: `RVM\x01`.
 pub const BYTECODE_MAGIC: [u8; 4] = [0x52, 0x56, 0x4D, 0x01];
@@ -94,7 +94,7 @@ mod tests {
         assert_eq!(CONTRACT_ABI_VERSION_V1, 1);
         assert_eq!(GAS_SCHEDULE_ID_V1, "gas-v1");
         assert_eq!(TRANSLATOR_VERSION_V1, 1);
-        assert_eq!(MANIFEST_SCHEMA_VERSION_V1, 1);
+        assert_eq!(MANIFEST_SCHEMA_VERSION_V1, 2);
         assert_eq!(BYTECODE_MAGIC, [0x52, 0x56, 0x4D, 0x01]);
         assert_eq!(BYTECODE_EXTENSION, "rvm");
         assert_eq!(LOGICAL_PAGE_BYTES_V1, 4096);

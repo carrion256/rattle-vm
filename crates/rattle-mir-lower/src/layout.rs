@@ -783,6 +783,7 @@ mod tests {
             vm_spec::manifest::ProofStatus::VerifiedSource,
             vm_spec::manifest::AxiomProfile::Empty,
             vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1,
+            [5u8; 32],
         )
         .expect("manifest");
         crate::deploy::set_bytecode_hash(&mut manifest, [7u8; 32]);

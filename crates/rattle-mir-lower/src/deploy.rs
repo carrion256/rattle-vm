@@ -50,6 +50,7 @@ pub fn build_manifest(
     proof_status: ProofStatus,
     allowed_axiom_profile: AxiomProfile,
     axiom_manifest_hash: [u8; 32],
+    mir_hash: [u8; 32],
 ) -> Result<ContractDeployManifestV1, LowerError> {
     if proof_status == ProofStatus::VerifiedRuntime {
         return Err(LowerError::malformed(
@@ -67,6 +68,7 @@ pub fn build_manifest(
         proof_status,
         allowed_axiom_profile,
         axiom_manifest_hash,
+        mir_hash,
         bytecode_hash: [0u8; 32],
         entry_points,
     };
@@ -114,6 +116,7 @@ mod tests {
             ProofStatus::VerifiedSource,
             AxiomProfile::Empty,
             vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1,
+            [5u8; 32],
         )
         .expect("valid manifest");
         assert_eq!(manifest.schema_version, MANIFEST_SCHEMA_VERSION_V1);
@@ -129,6 +132,7 @@ mod tests {
             manifest.axiom_manifest_hash,
             vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1
         );
+        assert_eq!(manifest.mir_hash, [5u8; 32]);
         assert_eq!(manifest.bytecode_hash, [0u8; 32]);
         assert_eq!(manifest.entry_points, vec![0, 2]);
         manifest.validate().expect("validates");
@@ -149,6 +153,7 @@ mod tests {
                 ProofStatus::VerifiedRuntime,
                 unproven_pin.0,
                 unproven_pin.1,
+                unproven_pin.1,
             )
             .map(|_| ()),
             Err(LowerError::malformed(
@@ -161,6 +166,7 @@ mod tests {
             Vec::new(),
             ProofStatus::Unproven,
             unproven_pin.0,
+            unproven_pin.1,
             unproven_pin.1
         )
         .is_err());
@@ -171,6 +177,7 @@ mod tests {
             ProofStatus::Unproven,
             unproven_pin.0,
             unproven_pin.1,
+            unproven_pin.1,
         )
         .is_err());
         // A VerifiedSource manifest without an axiom pin is refused.
@@ -180,6 +187,7 @@ mod tests {
             Vec::new(),
             ProofStatus::VerifiedSource,
             unproven_pin.0,
+            unproven_pin.1,
             unproven_pin.1,
         )
         .is_err());
@@ -193,6 +201,7 @@ mod tests {
             vec![0],
             ProofStatus::Unproven,
             AxiomProfile::Unspecified,
+            [0u8; 32],
             [0u8; 32],
         )
         .expect("valid");

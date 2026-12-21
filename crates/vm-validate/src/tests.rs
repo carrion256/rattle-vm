@@ -579,12 +579,12 @@ fn subset_section_offset(bytes: &[u8]) -> usize {
 }
 
 fn sample_manifest(entry_points: Vec<u32>, proof: ProofStatus) -> ContractDeployManifestV1 {
-    let (allowed_axiom_profile, axiom_manifest_hash) = match proof {
-        ProofStatus::Unproven => (AxiomProfile::Unspecified, [0u8; 32]),
-        _ => (AxiomProfile::Empty, AXIOM_MANIFEST_EMPTY_HASH_V1),
+    let (allowed_axiom_profile, axiom_manifest_hash, mir_hash) = match proof {
+        ProofStatus::Unproven => (AxiomProfile::Unspecified, [0u8; 32], [0u8; 32]),
+        _ => (AxiomProfile::Empty, AXIOM_MANIFEST_EMPTY_HASH_V1, [5u8; 32]),
     };
     ContractDeployManifestV1 {
-        schema_version: 1,
+        schema_version: 2,
         profile_id: alloc::string::String::from(PROFILE_ID_V1),
         rattle_commit: alloc::string::String::from("0123456789abcdef0123456789abcdef01234567"),
         mir_encoding: 1,
@@ -594,6 +594,7 @@ fn sample_manifest(entry_points: Vec<u32>, proof: ProofStatus) -> ContractDeploy
         proof_status: proof,
         allowed_axiom_profile,
         axiom_manifest_hash,
+        mir_hash,
         bytecode_hash: [7u8; 32],
         entry_points,
     }
@@ -922,7 +923,7 @@ fn assert_bad_manifest(mutate: impl FnOnce(&mut ContractDeployManifestV1)) {
 
 #[test]
 fn manifest_rejects_invalid_fields() {
-    assert_bad_manifest(|m| m.schema_version = 2);
+    assert_bad_manifest(|m| m.schema_version = 3);
     assert_bad_manifest(|m| m.profile_id = alloc::string::String::from("other"));
     assert_bad_manifest(|m| m.gas_schedule_id = alloc::string::String::from("gas-v2"));
     assert_bad_manifest(|m| m.abi_version = 2);

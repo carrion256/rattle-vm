@@ -107,12 +107,13 @@ branch targets) while still enforcing every dynamic trap (bytecode-v1 §0).
   padding, no relocations, no trailing bytes; bytecode-v1 §3). The file extension
   is `.rvm`, magic `RVM\x01`.
 - **`manifest`** — `ContractDeployManifestV1` (CONVENTIONS §10; bytecode-v1 §3.10;
-  canonical LE encoding in `vm-spec::manifest`). Fields: `schema_version` = 1,
+  canonical LE encoding in `vm-spec::manifest`). Fields: `schema_version` = 2,
   `profile_id` = `rattle-vm-v1`, `rattle_commit` (40 hex), `mir_encoding` = 1,
   `abi_version` = 1, `gas_schedule_id` = `gas-v1`, `translator_version` = 1,
   `proof_status` ∈ {`Unproven`, `VerifiedSource`, `VerifiedRuntime`},
   `allowed_axiom_profile` + `axiom_manifest_hash` (axiom pin; §5 of
-  `validation-and-manifest.md`), `bytecode_hash` (32 bytes), `entry_points`
+  `validation-and-manifest.md`), `bytecode_hash` (32 bytes), `mir_hash` (32 bytes),
+  `entry_points`
   (off-chain/registry **mirror** of the `.rvm` `EXPORTS` function indices).
 - **`bytecode_hash`** = `blake3(vm_validate::canonical_hash_parts(bytecode))`:
   the reconstructed canonical container **without** optional `MANIFEST`, with

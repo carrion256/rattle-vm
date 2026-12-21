@@ -101,9 +101,10 @@ in the deploy tool, and who attests the manifest?**
   guarantees; `validation-and-manifest.md` §5). The attestation must bind the
   verdict to a digest of the MIR input and contract specification checked by a
   clean, uncached AnTT run, not to surface `.rt` source or a user-supplied proof
-  cache. No MIR/spec digest field exists in the manifest yet; adding one bumps
-  `MANIFEST_SCHEMA_VERSION_V1`. Open until Phase 1's deploy flow is exercised
-  (Q10).
+  cache. The manifest now carries `mir_hash` (schema_version 2); structural
+  validation requires it all-zero for `Unproven` and non-zero for attested
+  statuses, while whether it matches the real verdict remains the attestor's
+  responsibility. Open until Phase 1's deploy flow is exercised (Q10).
 
 **Q6. Which Rattle commit / MIR encoding do we pin, and how do we adopt
 [OpenRattle](https://github.com/openrattleorg/rattle) updates?**
