@@ -103,7 +103,7 @@ differential conformance harness.
 ```sh
 nix build .#openrattle             # result/bin/rattle
 nix profile install .#openrattle   # optional: install rattle on PATH
-nix develop --no-pure-eval .#default -c bash -lc 'rattle --version; echo "$RATTLE_BIN"'
+nix develop --no-pure-eval .#default -c bash -lc 'command -v rattle; rattle --help | head -1; echo "$RATTLE_BIN"'
 ```
 
 The build is reproducible: OpenRattle source, the `nightly-2026-08-15` Rust

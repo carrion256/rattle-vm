@@ -218,7 +218,7 @@ the AnTT VM semantics. The guarantee is the Phase 2 AnTT theorem (`IsRunByVm` +
 
 - Canonical artifact: `docs/gas-schedules/gas-v1.json` (schema `id`,
   `version`, `schema_version`, `notes`, `tables{opcode_costs, memory_costs,
-  syscall_costs}` — same keys as `ashen: docs/gas-schedules/gas-v1.json`, which
+  syscall_costs, opcode_category_map}` — same keys as `ashen: docs/gas-schedules/gas-v1.json`, which
   stores each table as an array of `{name, cost}` / `{name, base, per_32b?, ...}`
   entries); human table `docs/gas-schedules/gas-v1.md`. Denominations are
   abstract cycles (`CONVENTIONS.md` §9).

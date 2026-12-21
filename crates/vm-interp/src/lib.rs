@@ -836,13 +836,23 @@ mod tests {
         let initial_frame_base = interp.state.frame_base;
 
         // Dirty all per-frame and memory state, then re-enter with new args.
-        interp.memory.copy_into(layout.heap_base, b"dirty!").expect("dirty heap");
-        interp.memory.mark_range_warm(layout.heap_base, 6).expect("warm");
+        interp
+            .memory
+            .copy_into(layout.heap_base, b"dirty!")
+            .expect("dirty heap");
+        interp
+            .memory
+            .mark_range_warm(layout.heap_base, 6)
+            .expect("warm");
         let heap_page = (layout.heap_base as usize / vm_memory::LOGICAL_PAGE_BYTES) as u32;
         interp.memory.mark_dirty(heap_page);
         interp.state.heap_arena.restore(layout.heap_base + 32);
         interp.state.heap_mark = layout.heap_base + 32;
-        interp.state.storage_arena.alloc(8, 8).expect("storage push");
+        interp
+            .state
+            .storage_arena
+            .alloc(8, 8)
+            .expect("storage push");
         interp.state.storage_marks.push(layout.storage_base);
         interp.state.stack_top = layout.stack_base + 64;
         interp.state.stack.push(0x55);
@@ -871,7 +881,10 @@ mod tests {
         assert_eq!(interp.state.heap_arena.cursor(), initial_heap_mark);
         assert!(interp.state.storage_marks.is_empty());
         assert_eq!(interp.state.storage_arena.mark(), (layout.storage_base, 0));
-        assert_eq!(interp.memory.read_bytes(layout.heap_base, 6).expect("read"), [0u8; 6]);
+        assert_eq!(
+            interp.memory.read_bytes(layout.heap_base, 6).expect("read"),
+            [0u8; 6]
+        );
         assert!(!interp.memory.is_warm(heap_page));
         assert!(!interp.memory.is_dirty(heap_page));
     }
@@ -973,6 +986,49 @@ mod tests {
         assert_eq!(interp.state.layout.stack_base, fixed);
         assert_eq!(interp.state.layout.stack_limit, fixed + 4096);
         assert_eq!(interp.state.stack_top, fixed + 32);
+    }
+
+    #[test]
+    fn malformed_and_mutated_containers_are_structured_errors() {
+        let original = build_container(42);
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for len in 0..original.len() {
+            cases.push(original[..len].to_vec());
+        }
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..2 {
+            for offset in 0..original.len() {
+                for replacement in [0x00u8, 0xFFu8] {
+                    let mut bytes = original.clone();
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    bytes[offset] = replacement ^ ((state >> 32) as u8);
+                    cases.push(bytes);
+                }
+                let mut bytes = original.clone();
+                bytes[offset] ^= 1 << (offset % 8);
+                cases.push(bytes);
+            }
+        }
+        for bytes in cases {
+            if validate_bytecode(&bytes).is_err() {
+                continue;
+            }
+            let mut interp = match Interpreter::new(&bytes, 196_608, 10_000) {
+                Ok(interp) => interp,
+                Err(err) => {
+                    assert_ne!(err.code(), ErrorCode::InternalError);
+                    continue;
+                }
+            };
+            let mut syscalls = TestSyscallHandler::new();
+            if let Err(err) = interp.run(&mut syscalls, 32) {
+                let vm_err = match err {
+                    RunError::Trap(err) => err,
+                    RunError::StepLimit => continue,
+                };
+                assert_ne!(vm_err.code(), ErrorCode::InternalError);
+            }
+        }
     }
 
     #[test]

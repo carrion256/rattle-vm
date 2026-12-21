@@ -374,7 +374,9 @@ projections: Vec<Projection> }`). Semantics follow bytecode-v1 §6.1–§6.3 and
 `Interpreter::enter(fn_index, args)` restarts at an entry function with scalar
 argument slots placed in its parameter locals (the host adapter's marshalling
 hook; aggregate entry parameters and values outside the parameter type's
-canonical slot range are rejected with `InvalidOperand`).
+canonical slot range are rejected with `InvalidOperand`). A successful
+`enter` also clears warm/dirty accounting and drops writable backing chunks
+(they are re-zeroed on next write) while preserving `ReadOnly` statics.
 
 Halt conditions (`Interpreter::run`):
 
