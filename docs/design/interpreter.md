@@ -178,39 +178,52 @@ pub struct Frame {
 }
 ```
 
-On `CALL fn_index` (0x0700, **`todo!("SPEC: ...")` in the skeleton**):
+On `CALL fn_index` (0x0700):
 
-1. Look up `param_count` from `FUNCTIONS[fn_index]`.
+1. Look up `param_count`, locals, and the callee frame size from
+   `FUNCTIONS[fn_index]`.
 2. Check `frames.len() < max_frames` and that the callee frame
    (`align_up(local_bytes + temp_bytes + max_stack * 8, 8)` bytes at `stack_top`) fits
    `stack_limit`; otherwise trap `StackOverflow` (200).
-3. Pop `param_count` argument slots (top = last argument). Allocate the callee
-   frame: zero its locals, `frame_base = stack_top`, `heap_mark = state.heap_top`,
-   advance `stack_top`.
-4. Marshal each parameter local `i = param_count-1 .. 0` (popping order): scalar
-   → store the slot word; aggregate → popped slot is a source pointer, check
-   readable region/bounds for `TYPES[ty].size` bytes, copy into the local's
-   storage.
-5. Push `Frame { fn_index: caller, pc: next_pc (after CALL), locals, stack,
-   frame_base, heap_mark, storage_marks }` and switch the current frame to the
-   callee (`fn_index = fn_index`, `pc = 0`, empty stack).
+3. Pop `param_count` argument slots (top = last argument), then allocate the
+   callee frame: charge and record the Stack page overlay plus
+   `mem_zero_per_32b * words32(frame_bytes)`, zero the frame, set
+   `frame_base = stack_top`, and advance `stack_top`.
+4. Marshal each parameter local `i = 0 .. param_count-1` from the popped list:
+   scalar/Unit → check the slot is canonical for its type and store the word;
+   aggregate → the popped slot is a source pointer (canonical u32; readable
+   region/bounds for `TYPES[ty].size` bytes), charge and copy those bytes into
+   the local's Stack storage. Zero-size aggregates access no memory.
+5. Snapshot the caller into
+   `Frame { fn_index, pc: next_pc, locals, stack, frame_base, stack_top, heap_mark,
+   storage_mark, storage_marks }` **before** switching state; the snapshot marks
+   are the caller frame's entry marks. Then switch to the callee:
+   `fn_index = fn_index`, `pc = 0`, empty operand stack, `heap_mark = heap
+   arena cursor at call entry`, `storage_mark = shadow-stack arena mark at call
+   entry`, and `storage_marks = []`. The callee marks are call-site marks, so
+   restoring them on return preserves caller allocations made before `CALL`.
 
 On `RETURN` (0x0000):
 
-1. Pop one slot (the return value).
-2. If `frames` is non-empty: pop the `Frame`, restore it as the current frame
-   (`fn_index`, `pc`, `locals`, `stack`, `frame_base`, `heap_mark`,
-   `storage_marks`), restore the heap arena to the callee's frame `heap_mark`
-   (freeing its `WithStorage` blocks), and push the return slot on the caller's
-   stack. For an aggregate `return_ty`, the popped slot is a pointer to the
-   callee's block: check readable region/bounds for `size` bytes, copy into the
-   **caller's** temp block, push the caller temp address (bytecode-v1 §4.5).
-3. If `frames` is empty: set `state.halted = Some(ExitReason::Return(value))`.
+1. Read the current function's `return_ty` and pop one slot (the return value).
+2. If `frames` is non-empty: for an aggregate `return_ty`, the popped slot is a
+   pointer to the callee's block. For non-zero `size`, check readable
+   region/bounds, charge read/write overlays plus bulk copy, and copy into the
+   **caller's** temp block at `caller.frame_base + caller.local_bytes`. For size
+   zero, perform no memory access; either way push the caller temp address as the
+   result slot (bytecode-v1 §4.5). For scalar/Unit push the popped word. Then
+   pop the `Frame`, restore its `fn_index`, `pc`, `locals`, `stack`,
+   `frame_base`, `stack_top`, `heap_mark`, `storage_mark`, and
+   `storage_marks`, restore the heap and shadow-stack arenas to the callee's
+   frame marks (call entry, freeing the callee's heap/WithStorage blocks), and
+   leave the result on the caller's operand stack.
+3. If `frames` is empty: for a non-zero aggregate return, validate the source
+   pointer's readable region/bounds without copying; for zero-size aggregate,
+   keep the popped slot. Set `state.halted = Some(ExitReason::Return(value))`.
 
-Implemented now: `RETURN` restores caller fields, `stack_top`, and the heap
-and storage arena marks, then pushes a raw slot. `CALL` remains a stub and
-aggregate-return copying is unfinished. Aggregate-return and repeated-call
-integration tests are required before claiming the protocol complete.
+`CALL` and aggregate-return copying are implemented; the caller-frame snapshot,
+argument order/marshalling, frame zeroing, aggregate temp-block result, and
+heap/storage mark restoration are covered by unit tests.
 
 ## 5. `WithStorage`: `ALLOC_STORAGE` / `FREE_STORAGE` (arena blocks)
 
@@ -427,7 +440,8 @@ Halt conditions (`Interpreter::run`):
 | `SYSCALL` wiring | implemented, tested (`TestSyscallHandler` / `NullSyscallHandler`) |
 | `LOAD`, `STORE`, `ADDRESS_OF`, `VARIANT_AT` | implemented, tested (place projections/errors, alignment → region/bounds → permission order, zero-size and address-0 rules, scalar/aggregate copy, enum tags) |
 | `ALLOC_STORAGE`, `FREE_STORAGE` | implemented, tested (strict-LIFO StorageStack arena, zeroing/overlay gas, underflow trap) |
-| `CALL`, `CONSTRUCT`, `EXTRACT`, `VARIANT_OF` | decoder complete + tested; execute arm is `todo!("SPEC: ...")` pointing at the section above / bytecode-v1 §6 |
+| `CALL`, aggregate `RETURN` | implemented, tested (argument order/canonical checks, aggregate argument copy, caller-frame snapshot, call-entry heap/storage marks, zeroed/charged callee frames, aggregate return to caller temp block, depth/stack traps) |
+| `CONSTRUCT`, `EXTRACT`, `VARIANT_OF` | decoder complete + tested; execute arm is `todo!("SPEC: ...")` pointing at bytecode-v1 §6 |
 
 Assumptions recorded for the implemented arithmetic (bytecode-v1 §6.4):
 `UNARY_NEG` on unsigned types is strict mathematical negation (only `0` fits;

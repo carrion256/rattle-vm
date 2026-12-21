@@ -146,9 +146,10 @@ On lilith (`/var/lib/hermes/projects/rattle-vm`, `rustc 1.99.0`):
 
 Code status: `vm-spec`/`vm-types`/`vm-memory`/`vm-gas`/`vm-syscalls`/`vm-validate`
 /`rattle-mir-lower` have real logic + tests; `vm-exec-core`/`vm-interp` implement
-control flow, locals, integer ALU and `SYSCALL` wiring with `todo!()` on the heavy
-ops (aggregates, `LOAD`/`STORE` projections, casts, `CALL`, `SWITCH`,
-`ALLOC_STORAGE`/`FREE_STORAGE`). Nothing here executes a real Rattle program yet;
+control flow, locals, integer ALU, `SYSCALL` wiring, memory projections,
+`ALLOC_STORAGE`/`FREE_STORAGE`, and `CALL`/aggregate `RETURN`, with `todo!()` on
+`SWITCH`, aggregate `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`, and casts. Nothing here
+executes a real Rattle program yet;
 the only honest `proof_status` is `Unproven` (or `VerifiedSource` once Rattle has
 checked the MIR contracts — which no pipeline has done here yet).
 

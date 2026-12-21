@@ -33,9 +33,10 @@
 //! `ADDRESS_OF` (place projections, alignment/region/permission checks,
 //! zero-size and address-0 rules); all 0x04xx integer unary/binary ops except
 //! `BIT_DEPOSIT`/`BIT_EXTRACT`/`CARRYLESS_MUL`; `SIZE_OF`, `ALIGN_OF`;
-//! `SYSCALL` wiring. `todo!("SPEC: ...")` stubs: `SWITCH`, `CALL`,
-//! `ALLOC_STORAGE`/`FREE_STORAGE`, `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`, all
-//! four casts.
+//! `SYSCALL` wiring; `CALL` with argument marshalling, caller-frame snapshot,
+//! zeroed/charged callee frames, and aggregate return copying;
+//! `ALLOC_STORAGE`/`FREE_STORAGE`. `todo!("SPEC: ...")` stubs: `SWITCH`,
+//! `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`, all four casts.
 //!
 //! Evidence: `rattle: compiler/mir/src/body.rt` (`AbortKind`), `rattle:
 //! compiler/interpreter/src/language/operators.rt` (integer operator
@@ -920,6 +921,38 @@ fn bulk_copy_cost(schedule: &GasSchedule, size: u32) -> Result<u64, ErrorCode> {
         .ok_or(ErrorCode::GasOverflow)
 }
 
+/// Charge and copy \`size\` bytes between two internal/opaque-addressable
+/// ranges (CALL aggregate arguments and aggregate RETURN). Both ends are
+/// checked with the internal range rules, charged for read/write overlays plus
+/// \`mem_copy_per_32b\`, and charged before the memmove.
+fn exec_copy_aggregate_bytes(
+    memory: &mut LinearMemory,
+    gas: &mut GasMeter,
+    schedule: &GasSchedule,
+    src: GuestAddr,
+    dst: GuestAddr,
+    size: u32,
+) -> Result<(), VmError> {
+    if size == 0 {
+        return Ok(());
+    }
+    let size = size as usize;
+    let (read_record, write_record) =
+        memory.preview_copy_records_with(src, size, true, dst, size, true)?;
+    let read = overlay_cost_from_record(memory, schedule, src, false, &read_record)?;
+    let write = overlay_cost_from_record(memory, schedule, dst, true, &write_record)?;
+    let copy = bulk_copy_cost(schedule, size as u32)?;
+    let total = read
+        .checked_add(write)
+        .and_then(|cost| cost.checked_add(copy))
+        .ok_or(ErrorCode::GasOverflow)?;
+    gas.charge(total)?;
+    memory.internal_record_read(src, size)?;
+    memory.internal_record_write(dst, size)?;
+    memory.copy_within(src, dst, size)?;
+    Ok(())
+}
+
 /// Guest Place/syscall accesses must never target the VM-internal Stack
 /// region (valid MIR Place pointers live in Heap/ReadOnly).
 fn reject_stack_place(memory: &LinearMemory, addr: GuestAddr) -> Result<(), VmError> {
@@ -1329,8 +1362,202 @@ fn exec_syscall<H: SyscallHandler>(
 
 // ---- instruction execution --------------------------------------------------
 
-fn exec_return(state: &mut VmState) -> Result<(), VmError> {
-    let value = pop_slot(state)?;
+/// \`CALL fn_index\` (bytecode-v1 §4.5, interpreter.md §4.4): check frame depth
+/// and Stack space, pop arguments last-to-first, zero the callee frame (with
+/// overlay and bulk-zero gas charged before the zeroing), marshal scalar and
+/// aggregate parameters into the callee locals, then snapshot the caller into
+/// a \`Frame\` and switch to the callee state.
+///
+/// Frame marks: the saved \`Frame\` keeps the caller's own frame-entry marks;
+/// the callee's entry marks (call-site arena positions) are installed in
+/// \`state.heap_mark\` / \`state.storage_mark\` so RETURN can restore the arenas
+/// to the call site and preserve allocations the caller made before CALL.
+fn exec_call(
+    state: &mut VmState,
+    memory: &mut LinearMemory,
+    gas: &mut GasMeter,
+    schedule: &GasSchedule,
+    fn_index: u32,
+    next_pc: u32,
+) -> Result<(), VmError> {
+    let callee = state
+        .program
+        .function(fn_index)
+        .cloned()
+        .ok_or(ErrorCode::InvalidOperand)?;
+    let param_count = callee.param_count as usize;
+    if param_count > callee.locals.len()
+        || param_count > callee.local_count as usize
+        || callee.local_count as usize > callee.locals.len()
+    {
+        return Err(ErrorCode::BadLayout.into());
+    }
+    if state.frames.len() >= state.max_frames as usize {
+        return Err(ErrorCode::StackOverflow.into());
+    }
+
+    let frame_bytes = frame_bytes_for(&callee);
+    let frame_base = state.stack_top;
+    let stack_top = frame_base
+        .checked_add(frame_bytes)
+        .ok_or(ErrorCode::BadAddress)?;
+    if stack_top > state.layout.stack_limit {
+        return Err(ErrorCode::StackOverflow.into());
+    }
+
+    // Resolve every parameter's local/type metadata before touching the
+    // callee frame, so layout faults cannot leave a half-marshalled frame.
+    let mut param_meta = alloc::vec::Vec::with_capacity(param_count);
+    for i in 0..param_count {
+        let local = callee.locals.get(i).copied().ok_or(ErrorCode::BadLayout)?;
+        let meta = state
+            .program
+            .type_info(local.ty)
+            .cloned()
+            .ok_or(ErrorCode::BadLayout)?;
+        if meta.is_aggregate() && meta.size != 0 {
+            let end = u64::from(local.offset)
+                .checked_add(u64::from(meta.size))
+                .ok_or(ErrorCode::BadAddress)?;
+            if end > u64::from(callee.local_bytes) {
+                return Err(ErrorCode::BadLayout.into());
+            }
+        }
+        param_meta.push((local, meta));
+    }
+
+    // Arguments are popped top-first into locals[param_count - 1 .. 0].
+    let mut args = alloc::vec![0u64; param_count];
+    let mut i = param_count;
+    while i > 0 {
+        i -= 1;
+        args[i] = pop_slot(state)?;
+    }
+
+    // Validate arguments before zeroing the frame or charging.
+    for i in 0..param_count {
+        let (_, meta) = &param_meta[i];
+        let value = args[i];
+        if meta.is_aggregate() {
+            if meta.size != 0 {
+                if value > u64::from(u32::MAX) {
+                    return Err(ErrorCode::BadAddress.into());
+                }
+                memory.internal_preview_read(value as GuestAddr, meta.size as usize)?;
+            }
+        } else if !is_canonical_scalar(meta, value) {
+            return Err(ErrorCode::InvalidOperand.into());
+        }
+    }
+
+    // Zero the whole callee frame, charging the write overlay and zero-fill
+    // cost before the effect. Stack pages are addressed internally.
+    if frame_bytes != 0 {
+        let record = memory.internal_preview_write(frame_base, frame_bytes as usize)?;
+        let overlay = overlay_cost_from_record(memory, schedule, frame_base, true, &record)?;
+        let zero = bulk_zero_cost(schedule, frame_bytes)?;
+        let total = overlay.checked_add(zero).ok_or(ErrorCode::GasOverflow)?;
+        gas.charge(total)?;
+        memory.internal_record_write(frame_base, frame_bytes as usize)?;
+        memory.internal_zero_range(frame_base, frame_bytes as usize)?;
+    }
+
+    // Marshal parameters into callee locals. Scalars have canonical slots in
+    // state.locals; aggregates are copied into their inline Stack local.
+    let mut callee_locals = alloc::vec![0u64; callee.local_count as usize];
+    for i in 0..param_count {
+        let (local, meta) = &param_meta[i];
+        if meta.is_aggregate() {
+            if meta.size != 0 {
+                let src = args[i] as GuestAddr;
+                let dst = frame_base
+                    .checked_add(local.offset)
+                    .ok_or(ErrorCode::BadAddress)?;
+                exec_copy_aggregate_bytes(memory, gas, schedule, src, dst, meta.size)?;
+            }
+        } else {
+            callee_locals[i] = args[i];
+        }
+    }
+
+    // Snapshot the caller BEFORE any callee-field assignment overwrites it.
+    let caller_frame = Frame {
+        fn_index: state.fn_index,
+        pc: next_pc,
+        locals: core::mem::take(&mut state.locals),
+        stack: core::mem::take(&mut state.stack),
+        frame_base: state.frame_base,
+        stack_top: state.stack_top,
+        heap_mark: state.heap_mark,
+        storage_mark: state.storage_mark,
+        storage_marks: core::mem::take(&mut state.storage_marks),
+    };
+    // Call-site arena marks become the callee's frame-entry marks.
+    let callee_heap_mark = state.heap_arena.cursor();
+    let callee_storage_mark = state.storage_arena.mark();
+
+    state.frames.push(caller_frame);
+    state.fn_index = fn_index;
+    state.pc = 0;
+    state.locals = callee_locals;
+    state.stack = alloc::vec::Vec::new();
+    state.frame_base = frame_base;
+    state.stack_top = stack_top;
+    state.heap_mark = callee_heap_mark;
+    state.storage_mark = callee_storage_mark;
+    Ok(())
+}
+
+fn exec_return(
+    state: &mut VmState,
+    memory: &mut LinearMemory,
+    gas: &mut GasMeter,
+    schedule: &GasSchedule,
+) -> Result<(), VmError> {
+    let function = state
+        .program
+        .function(state.fn_index)
+        .cloned()
+        .ok_or(ErrorCode::InternalError)?;
+    let return_meta = state.program.type_info(function.return_ty).cloned();
+    let return_aggregate = return_meta.as_ref().is_some_and(|meta| meta.is_aggregate());
+    let mut value = pop_slot(state)?;
+
+    if return_aggregate {
+        let size = return_meta.as_ref().map(|m| m.size).unwrap_or(0);
+        let src = if size > 0 {
+            if value > u64::from(u32::MAX) {
+                return Err(ErrorCode::BadAddress.into());
+            }
+            Some(value as GuestAddr)
+        } else {
+            None
+        };
+        if let Some(frame) = state.frames.last() {
+            let caller = state
+                .program
+                .function(frame.fn_index)
+                .cloned()
+                .ok_or(ErrorCode::InternalError)?;
+            if size > caller.temp_bytes {
+                return Err(ErrorCode::InternalError.into());
+            }
+            let dst = frame
+                .frame_base
+                .checked_add(caller.local_bytes)
+                .ok_or(ErrorCode::BadAddress)?;
+            if u64::from(dst) + u64::from(size) > u64::from(frame.stack_top) {
+                return Err(ErrorCode::InternalError.into());
+            }
+            if let Some(src) = src {
+                exec_copy_aggregate_bytes(memory, gas, schedule, src, dst, size)?;
+            }
+            value = u64::from(dst);
+        } else if let Some(src) = src {
+            memory.internal_preview_read(src, size as usize)?;
+        }
+    }
+
     match state.frames.pop() {
         Some(frame) => {
             // `state.*_mark` still holds this callee's entry marks: restore the
@@ -1374,7 +1601,7 @@ fn execute<H: SyscallHandler>(
     match op.opcode {
         // ---- control ------------------------------------------------------
         Opcode::Return => {
-            return exec_return(state);
+            return exec_return(state, memory, gas, schedule);
         }
         Opcode::Jump | Opcode::Exit => {
             let target = operand_target(op)?;
@@ -1581,10 +1808,10 @@ fn execute<H: SyscallHandler>(
                 Operand::Call(i) => i,
                 _ => return Err(ErrorCode::InternalError.into()),
             };
-            if state.program.function(fn_index).is_none() {
-                return Err(ErrorCode::InvalidOperand.into());
-            }
-            todo!("SPEC: docs/design/interpreter.md §CALL protocol (explicit frame stack, arg/result marshalling, heap_mark restore)")
+            exec_call(state, memory, gas, schedule, fn_index, next_pc)?;
+            // Callee resumes at pc 0; generic next_pc assignment must not
+            // overwrite it.
+            return Ok(());
         }
         Opcode::Load => {
             let place = operand_place(op)?;
@@ -2116,6 +2343,29 @@ mod tests {
         }
     }
 
+    fn multi_function_program(
+        code: Vec<u8>,
+        functions: Vec<FunctionInfo>,
+        types: Vec<TypeInfo>,
+    ) -> Program {
+        let boundaries = functions
+            .iter()
+            .map(|f| {
+                let start = f.code_offset as usize;
+                let end = start + f.code_len as usize;
+                Program::compute_boundaries(&code[start..end]).unwrap_or_default()
+            })
+            .collect();
+        Program {
+            functions,
+            types,
+            consts: Vec::new(),
+            statics: Vec::new(),
+            code,
+            boundaries,
+        }
+    }
+
     fn test_layout() -> MemoryLayout {
         MemoryLayout {
             stack_limit: 4096,
@@ -2501,7 +2751,10 @@ mod tests {
         });
         state.stack.push(7);
 
-        exec_return(&mut state).expect("return");
+        let mut memory = LinearMemory::new(16384);
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        exec_return(&mut state, &mut memory, &mut gas, &schedule).expect("return");
 
         assert_eq!(state.stack, alloc::vec![7]);
         assert_eq!(state.heap_arena.cursor(), callee_heap_entry_mark);
@@ -2509,6 +2762,249 @@ mod tests {
         assert_eq!(state.storage_arena.mark(), callee_storage_entry_mark);
         assert_eq!(state.storage_mark, (layout.storage_base, 0));
         assert_eq!(state.storage_marks, alloc::vec![caller_storage]);
+    }
+
+    #[test]
+    fn call_snapshots_caller_marshals_args_and_restores_marks() {
+        let mut caller_code = Vec::new();
+        enc_u16(&mut caller_code, Opcode::Call.to_u16());
+        enc_u32(&mut caller_code, 1);
+        op_none(&mut caller_code, Opcode::Return);
+        let mut code = caller_code;
+        let callee_offset = code.len() as u32;
+        op_local(&mut code, Opcode::GetLocal, 0);
+        op_none(&mut code, Opcode::Return);
+        let functions = vec![
+            FunctionInfo {
+                code_offset: 0,
+                code_len: callee_offset,
+                param_count: 0,
+                local_count: 1,
+                local_bytes: 8,
+                temp_bytes: 0,
+                max_stack: 2,
+                max_storage_depth: 1,
+                return_ty: 0,
+                locals: vec![LocalInfo {
+                    offset: 0,
+                    size: 8,
+                    ty: 0,
+                }],
+            },
+            FunctionInfo {
+                code_offset: callee_offset,
+                code_len: 8,
+                param_count: 2,
+                local_count: 2,
+                local_bytes: 16,
+                temp_bytes: 0,
+                max_stack: 2,
+                max_storage_depth: 0,
+                return_ty: 0,
+                locals: vec![
+                    LocalInfo {
+                        offset: 0,
+                        size: 8,
+                        ty: 0,
+                    },
+                    LocalInfo {
+                        offset: 8,
+                        size: 8,
+                        ty: 0,
+                    },
+                ],
+            },
+        ];
+        let program = multi_function_program(code, functions, vec![int_type(8, 8)]);
+        let layout = MemoryLayout {
+            heap_base: 4096,
+            heap_limit: 8192,
+            storage_base: 8192,
+            storage_limit: 12288,
+            stack_base: 12288,
+            stack_limit: 16384,
+            ..MemoryLayout::default()
+        };
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        state.locals[0] = 77;
+        state.heap_arena.alloc(8, 8).expect("caller heap");
+        let caller_heap_entry_mark = state.heap_mark;
+        let call_site_heap_mark = state.heap_arena.cursor();
+        let caller_storage = state.storage_arena.alloc(8, 8).expect("caller storage");
+        state.storage_marks.push(caller_storage);
+        let caller_storage_entry_mark = state.storage_mark;
+        let call_site_storage_mark = state.storage_arena.mark();
+        let caller_frame_base = state.frame_base;
+        let caller_stack_top = state.stack_top;
+        state.stack.push(11);
+        state.stack.push(22);
+
+        let mut memory = LinearMemory::new(16384);
+        memory.set_region(4096, 4096, PageRegion::Heap).unwrap();
+        memory
+            .set_region(8192, 4096, PageRegion::StorageStack)
+            .unwrap();
+        memory.set_region(12288, 4096, PageRegion::Stack).unwrap();
+        let schedule = GasSchedule::v1();
+        let mut gas = GasMeter::new(1_000_000);
+        let mut syscalls = TestSyscallHandler::new();
+
+        let outcome =
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("call step");
+        assert_eq!(outcome, StepOutcome::Continue);
+        assert_eq!(state.frames.len(), 1);
+        assert_eq!(state.fn_index, 1);
+        assert_eq!(state.pc, 0);
+        assert_eq!(state.locals, vec![11, 22]);
+        assert!(state.stack.is_empty());
+        assert_eq!(state.frame_base, caller_stack_top);
+        let callee_size = frame_bytes_for(&state.program.function(1).unwrap());
+        assert_eq!(state.stack_top, caller_stack_top + callee_size);
+        assert_eq!(state.heap_mark, call_site_heap_mark);
+        assert_eq!(state.heap_arena.cursor(), call_site_heap_mark);
+        assert_eq!(state.storage_mark, call_site_storage_mark);
+        assert!(state.storage_marks.is_empty());
+
+        let frame = &state.frames[0];
+        assert_eq!(frame.fn_index, 0);
+        assert_eq!(frame.pc, 6);
+        assert_eq!(frame.locals, vec![77]);
+        assert!(frame.stack.is_empty());
+        assert_eq!(frame.frame_base, caller_frame_base);
+        assert_eq!(frame.stack_top, caller_stack_top);
+        assert_eq!(frame.heap_mark, caller_heap_entry_mark);
+        assert_eq!(frame.storage_mark, caller_storage_entry_mark);
+        assert_eq!(frame.storage_marks, vec![caller_storage]);
+
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("get_local"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.stack, vec![11]);
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+                .expect("callee return"),
+            StepOutcome::Continue
+        );
+        assert!(state.frames.is_empty());
+        assert_eq!(state.fn_index, 0);
+        assert_eq!(state.pc, 6);
+        assert_eq!(state.locals, vec![77]);
+        assert_eq!(state.stack, vec![11]);
+        assert_eq!(state.frame_base, caller_frame_base);
+        assert_eq!(state.stack_top, caller_stack_top);
+        assert_eq!(state.heap_mark, caller_heap_entry_mark);
+        assert_eq!(state.heap_arena.cursor(), call_site_heap_mark);
+        assert_eq!(state.storage_mark, caller_storage_entry_mark);
+        assert_eq!(state.storage_arena.mark(), call_site_storage_mark);
+        assert_eq!(state.storage_marks, vec![caller_storage]);
+
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+                .expect("entry return"),
+            StepOutcome::Halted(ExitReason::Return(11))
+        );
+    }
+
+    #[test]
+    fn call_copies_aggregate_arg_and_return_to_caller_temp() {
+        let mut caller_code = Vec::new();
+        enc_u16(&mut caller_code, Opcode::Call.to_u16());
+        enc_u32(&mut caller_code, 1);
+        op_none(&mut caller_code, Opcode::Return);
+        let mut code = caller_code;
+        let callee_offset = code.len() as u32;
+        op_local(&mut code, Opcode::GetLocal, 0);
+        op_none(&mut code, Opcode::Return);
+        let record = record_fields_type(8, 8, vec![FieldInfo { offset: 0, ty: 0 }]);
+        let functions = vec![
+            FunctionInfo {
+                code_offset: 0,
+                code_len: callee_offset,
+                param_count: 0,
+                local_count: 0,
+                local_bytes: 0,
+                temp_bytes: 8,
+                max_stack: 1,
+                max_storage_depth: 0,
+                return_ty: 0,
+                locals: vec![],
+            },
+            FunctionInfo {
+                code_offset: callee_offset,
+                code_len: 8,
+                param_count: 1,
+                local_count: 1,
+                local_bytes: 8,
+                temp_bytes: 0,
+                max_stack: 1,
+                max_storage_depth: 0,
+                return_ty: 1,
+                locals: vec![LocalInfo {
+                    offset: 0,
+                    size: 8,
+                    ty: 1,
+                }],
+            },
+        ];
+        let program = multi_function_program(code, functions, vec![int_type(8, 8), record]);
+        let layout = MemoryLayout {
+            heap_base: 4096,
+            heap_limit: 8192,
+            storage_base: 8192,
+            storage_limit: 12288,
+            stack_base: 12288,
+            stack_limit: 16384,
+            ..MemoryLayout::default()
+        };
+        let mut state = VmState::new(program, 0, layout).expect("state");
+        let mut memory = LinearMemory::new(16384);
+        memory.set_region(4096, 4096, PageRegion::Heap).unwrap();
+        memory
+            .set_region(8192, 4096, PageRegion::StorageStack)
+            .unwrap();
+        memory.set_region(12288, 4096, PageRegion::Stack).unwrap();
+        memory
+            .internal_copy_into(4096, &[1, 2, 3, 4, 5, 6, 7, 8])
+            .unwrap();
+        state.stack.push(4096);
+        let caller_temp = state.frame_base + state.program.function(0).unwrap().local_bytes;
+        let schedule = GasSchedule::v1();
+        let mut gas = GasMeter::new(1_000_000);
+        let mut syscalls = TestSyscallHandler::new();
+
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("call step"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.fn_index, 1);
+        assert_eq!(state.stack, Vec::<Word>::new());
+        let callee_local = state.frame_base;
+        assert_eq!(
+            memory.internal_slice(callee_local, 8).unwrap(),
+            &[1, 2, 3, 4, 5, 6, 7, 8]
+        );
+
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("get_local"),
+            StepOutcome::Continue
+        );
+        assert_eq!(state.stack, vec![u64::from(callee_local)]);
+        let before_return = gas.consumed();
+        assert_eq!(
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+                .expect("aggregate return"),
+            StepOutcome::Continue
+        );
+        assert!(gas.consumed() > before_return);
+        assert!(state.frames.is_empty());
+        assert_eq!(state.fn_index, 0);
+        assert_eq!(state.pc, 6);
+        assert_eq!(state.stack, vec![u64::from(caller_temp)]);
+        assert_eq!(
+            memory.internal_slice(caller_temp, 8).unwrap(),
+            &[1, 2, 3, 4, 5, 6, 7, 8]
+        );
     }
 
     #[test]

@@ -486,9 +486,10 @@ at call entry.
 
 ### 4.5 Call/return marshalling
 
-Required protocol; `CALL` and aggregate-return copying remain unfinished
+Required protocol; implemented in `vm-exec-core` and covered by unit tests
 (`interpreter.md` §4). `RETURN` restores the caller's frame, dynamic heap mark,
-and `StorageStack` mark/cursor.
+and `StorageStack` mark/cursor; the callee's call-entry marks are restored into
+the arenas first, preserving caller allocations made before `CALL`.
 
 - `CALL fn_index`: pop `param_count` argument slots (top = last argument).
   Allocate callee frame (locals zeroed). For each parameter local
@@ -500,8 +501,10 @@ and `StorageStack` mark/cursor.
   `CALL` then: for scalar/Unit return type, the slot word is pushed on the
   caller's stack; for aggregate return type, the slot is a pointer to the
   callee's block (check region/bounds for `size` bytes), copy `size` bytes into
-  the caller's temp block, push the caller temp address. Finally pop the callee
-  frame and restore `heap_mark`. The result is pushed on the caller's operand
+  the caller's temp block, push the caller temp address (no memory access is
+  performed for `size == 0`, but the temp address is still pushed). Finally pop
+  the callee frame and restore the caller's stack_top, heap/storage marks, and the
+  callee call-entry arena marks. The result is pushed on the caller's operand
   stack (stack effect of `CALL`: pops `param_count`, pushes 1).
 
 ---
