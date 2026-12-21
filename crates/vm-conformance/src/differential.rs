@@ -83,12 +83,12 @@ pub struct SweepConfig {
     pub vm_gas_limit: Gas,
 }
 
-/// Oracle fault classification parsed from `rattle interpret` stdout.
+/// Oracle fault classification parsed from `rattle interpret`'s output file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FaultClass {
     /// The interpreter finished a run without a fault.
     Completed,
-    /// The interpreter printed `faulted: <name>` (e.g. `Overflow`).
+    /// The interpreter wrote `faulted: <name>` (e.g. `Overflow`) to `--output`.
     Fault(String),
 }
 
@@ -239,35 +239,50 @@ pub fn rattle_bin_from_env() -> Result<PathBuf, DifferentialError> {
     }
 }
 
-/// Build the `rattle interpret` command for one seed.
+/// Build the pinned OpenRattle `rattle interpret` command for one seed.
 ///
-/// Arguments follow the CLI in `rattle: compiler/cli/src/arguments.rt`:
-/// `rattle interpret ROOT --seed N`, with optional `--max-interpreted-steps`.
+/// OpenRattle 163b039 takes a step, not a source crate:
+/// `rattle interpret --crate-name NAME --output FILE [--seed N] [--max-interpreted-steps]`
+/// followed by one or more packed MIR files. `--output` is the run-result file
+/// (for example `returned 42` or `faulted: DivisionByZero`).
 pub fn build_interpret_command(
     rattle_bin: &Path,
-    source_crate: &Path,
+    crate_name: &str,
+    output: &Path,
+    mir_inputs: &[PathBuf],
     seed: u64,
     max_interpreted_steps: Option<u64>,
 ) -> Command {
     let mut command = Command::new(rattle_bin);
     command.arg("interpret");
-    command.arg(source_crate);
+    command.arg("--crate-name");
+    command.arg(crate_name);
+    command.arg("--output");
+    command.arg(output);
     command.arg("--seed");
     command.arg(seed.to_string());
     if let Some(max_steps) = max_interpreted_steps {
         command.arg(RATTLE_MAX_STEPS_FLAG);
         command.arg(max_steps.to_string());
     }
+    for input in mir_inputs {
+        command.arg(input);
+    }
     command
 }
 
-/// Parse `rattle interpret`'s stdout into an [`OracleRun`].
+/// Parse the `--output` run-result file of OpenRattle `rattle interpret`.
 ///
-/// Evidence for the output shape: `rattle: compiler/interpreter/README.md`
-/// shows `faulted: Overflow` followed by an indented location line; a normal
-/// run prints the program's own output and a completion line.
-pub fn parse_oracle_output(seed: u64, exit_code: Option<i32>, stdout: &[u8]) -> OracleRun {
-    let text = String::from_utf8_lossy(stdout);
+/// The pinned CLI writes `returned <value>` or `faulted: <Fault>` plus an
+/// indented location line to `--output`; stdout carries only the program's own
+/// output. `exit_code` remains the process status.
+pub fn parse_oracle_output(
+    seed: u64,
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    result_file: &[u8],
+) -> OracleRun {
+    let text = String::from_utf8_lossy(result_file);
     let mut fault_class = FaultClass::Completed;
     for line in text.lines() {
         let trimmed = line.trim_start();
@@ -427,4 +442,104 @@ pub fn lower_source_for_vm(_source_crate: &Path) -> Result<Vec<u8>, Differential
 pub fn run_seed_sweep(config: &SweepConfig) -> Result<SweepReport, DifferentialError> {
     let _ = config;
     todo!("SPEC: conformance.md (b) — run rattle interpret per seed via RATTLE_BIN, lower, run vm-interp, compare_oracle_and_vm")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn args(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn expected(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn interpret_command_uses_openrattle_mir_cli() {
+        let command = build_interpret_command(
+            Path::new("/nix/store/rattle/bin/rattle"),
+            "app",
+            Path::new("/tmp/app.result"),
+            &[
+                PathBuf::from("/tmp/core.rtm"),
+                PathBuf::from("/tmp/app.rtm"),
+            ],
+            7,
+            Some(1_000_000),
+        );
+        assert_eq!(
+            command.get_program(),
+            OsStr::new("/nix/store/rattle/bin/rattle")
+        );
+        assert_eq!(
+            args(&command),
+            expected(&[
+                "interpret",
+                "--crate-name",
+                "app",
+                "--output",
+                "/tmp/app.result",
+                "--seed",
+                "7",
+                "--max-interpreted-steps",
+                "1000000",
+                "/tmp/core.rtm",
+                "/tmp/app.rtm"
+            ])
+        );
+    }
+
+    #[test]
+    fn interpret_command_omits_step_limit_by_default() {
+        let command = build_interpret_command(
+            Path::new("/tmp/rattle"),
+            "app",
+            Path::new("/tmp/app.result"),
+            &[PathBuf::from("/tmp/app.rtm")],
+            0,
+            None,
+        );
+        assert_eq!(
+            args(&command),
+            expected(&[
+                "interpret",
+                "--crate-name",
+                "app",
+                "--output",
+                "/tmp/app.result",
+                "--seed",
+                "0",
+                "/tmp/app.rtm"
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_oracle_output_uses_result_file_not_stdout() {
+        let run = parse_oracle_output(3, Some(0), b"faulted: StaleStdout\n", b"returned 42\n");
+        assert_eq!(run.stdout, b"faulted: StaleStdout\n");
+        assert_eq!(run.exit_code, Some(0));
+        assert_eq!(run.fault_class, FaultClass::Completed);
+    }
+
+    #[test]
+    fn parse_oracle_output_reads_fault_from_result_file() {
+        let run = parse_oracle_output(
+            3,
+            Some(0),
+            b"",
+            b"faulted: DivisionByZero\n  thread 0, in app::main at [1]: an assignment\n",
+        );
+        assert_eq!(
+            run.fault_class,
+            FaultClass::Fault("DivisionByZero".to_string())
+        );
+        assert_eq!(run.exit_code, Some(0));
+    }
 }
