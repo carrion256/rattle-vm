@@ -326,7 +326,11 @@ requires the raw-bytes signature `(input_ptr: u32, input_len: u32) -> u64`:
 and `return_ty` a scalar integer slot. A mismatched entry signature is
 `RVM-HOST-ERR 703 BadEntryArgs` before the VM starts (the container validator
 enforces structural invariants; the host adapter enforces this calling
-convention). The top-level frame is built exactly like a `CALL` target
+convention). Structurally, `vm-validate` requires every exported entry's
+parameter locals and `return_ty` to be transitively `Ref`-free (no
+`NonNull`/`&mut`/`RawPointer`-derived `Ref`, directly or through an aggregate;
+`BadFunctionTable` 110); aggregate-typed parameter locals of any function are
+also transitively `Ref`-free. The top-level frame is built exactly like a `CALL` target
 (bytecode-v1 §4.5) with those two scalar slots; no caller frame exists, and the
 depth-0 return slot is interpreted by the host as the packed return descriptor
 (§5.4).

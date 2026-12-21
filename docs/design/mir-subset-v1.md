@@ -454,6 +454,14 @@ Kept: **8**; rejected: **2**. `MAX_INT_WIDTH_BITS_V1 = 64`. `ArithType` in
 
 Kept: **7** of 10 variants, and 8 of 10 `IntTy` values.
 
+**Ref position rule:** `RawPointer`/`NonNull` map to `TypeKind::Ref` and are
+kept only as internal scalar values and place pointers. The gate rejects a root
+(external entry) function's parameters or result if they contain `Ref` directly
+or through an aggregate, and rejects any aggregate-typed function parameter
+whose type transitively contains `Ref` (`UnsupportedType`). `vm-validate`
+enforces the same `Ref`-free exported signature and aggregate-parameter rule
+(`BadFunctionTable` 110).
+
 ### 7.4 `Term` — 11 variants (generic terms)
 
 | Variant | v1 | Reason |
@@ -584,7 +592,9 @@ everything that *creates* tables.
 lowered `Function` has a body and `Entry::Start`; v1 has no bodyless extern
 host imports because host syscalls enter through the `Intrinsic::SystemCall`
 allowlist (§6.9). Parameters, result and variables are gated `Ty` after
-contextual generic resolution. `local_count = parameters.len() +
+contextual generic resolution. Root (external entry) `parameters`/`result` and
+aggregate-typed `parameters` of any function must be transitively `Ref`-free
+(§7.3). `local_count = parameters.len() +
 variables.len()` must be ≤ `MAX_LOCALS_V1` (4096,
 `ResourceLimits::max_locals_per_function`). Generics must be concrete: every
 `generics.terms` entry is gated/resolved (§7.4, §10), every

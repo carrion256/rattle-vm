@@ -232,8 +232,21 @@ fn shape_caps_place_projections() {
         code.extend(core::iter::repeat_n(3, count as usize)); // Unaligned
         push_u16(&mut code, 0); // RETURN
         let mut spec = return_const_spec();
+        spec.code_offset = 8;
         spec.code_len = code.len() as u32;
-        let bytes = build(&[ref_type()], &[(0, 0)], &[], &[spec], code, None);
+        let mut dummy = return_const_spec();
+        dummy.return_ty = 1;
+        let mut all_code = code_return_const(1);
+        all_code.extend(code);
+        let bytes = build_with_exports(
+            &[ref_type(), int_type(8, false)],
+            &[(0, 0), (1, 7)],
+            &[],
+            &[dummy, spec],
+            all_code,
+            &[(0, 0, 0)],
+            None,
+        );
         if count == MAX_PROJECTIONS_PER_PLACE_V1 {
             assert!(validate(&bytes).is_ok());
         } else {
@@ -264,7 +277,111 @@ fn place_pointer_operand_must_be_ref() {
         None,
     );
     assert_eq!(validate(&bytes), Err(ErrorCode::BadOpcode));
-    let bytes = build(&[ref_type()], &[(0, 0)], &[], &[spec], code, None);
+    spec.code_offset = 8;
+    let mut dummy = return_const_spec();
+    dummy.return_ty = 1;
+    let mut all_code = code_return_const(1);
+    all_code.extend(code);
+    let bytes = build_with_exports(
+        &[ref_type(), int_type(8, false)],
+        &[(0, 0), (1, 7)],
+        &[],
+        &[dummy, spec],
+        all_code,
+        &[(0, 0, 0)],
+        None,
+    );
+    assert!(validate(&bytes).is_ok());
+}
+
+#[test]
+fn entry_signatures_and_aggregate_params_are_ref_free() {
+    fn unreachable_spec(return_ty: u32, param: bool) -> FnSpec {
+        FnSpec {
+            code_offset: 0,
+            code_len: 2,
+            param_count: u32::from(param),
+            local_count: u32::from(param),
+            local_bytes: if param { 8 } else { 0 },
+            temp_bytes: 0,
+            max_stack: 0,
+            max_storage_depth: 0,
+            return_ty,
+            locals: if param { vec![(0, 8, 0)] } else { vec![] },
+        }
+    }
+    let mut unreachable = Vec::new();
+    push_u16(&mut unreachable, 0x0007);
+
+    // Exported Ref result.
+    let bytes = build(
+        &[ref_type()],
+        &[],
+        &[],
+        &[unreachable_spec(0, false)],
+        unreachable.clone(),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadFunctionTable));
+
+    // Exported Ref parameter.
+    let bytes = build(
+        &[ref_type(), int_type(8, false)],
+        &[],
+        &[],
+        &[unreachable_spec(1, true)],
+        unreachable.clone(),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadFunctionTable));
+
+    // Exported aggregate result transitively containing Ref.
+    let types = vec![ref_type(), int_type(8, false), record_type(8, 4, &[(0, 0)])];
+    let bytes = build(
+        &types,
+        &[],
+        &[],
+        &[unreachable_spec(2, false)],
+        unreachable.clone(),
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadFunctionTable));
+
+    // Internal aggregate parameter containing Ref is rejected even when the
+    // exported function has a Ref-free signature.
+    let mut dummy = return_const_spec();
+    dummy.return_ty = 1;
+    let mut helper = unreachable_spec(1, false);
+    helper.code_offset = 8;
+    helper.param_count = 1;
+    helper.local_count = 1;
+    helper.local_bytes = 8;
+    helper.locals = vec![(0, 8, 2)];
+    let mut code = code_return_const(0);
+    code.extend(unreachable.clone());
+    let bytes = build_with_exports(
+        &types,
+        &[(1, 7)],
+        &[],
+        &[dummy.clone(), helper.clone()],
+        code.clone(),
+        &[(0, 0, 0)],
+        None,
+    );
+    assert_eq!(validate(&bytes), Err(ErrorCode::BadFunctionTable));
+
+    // The same internal signature without Ref is accepted.
+    let mut ok_types = types;
+    ok_types[2] = record_type(8, 4, &[(0, 1)]);
+    let bytes = build_with_exports(
+        &ok_types,
+        &[(1, 7)],
+        &[],
+        &[dummy, helper],
+        code,
+        &[(0, 0, 0)],
+        None,
+    );
     assert!(validate(&bytes).is_ok());
 }
 
@@ -449,6 +566,31 @@ fn exports_body(entries: &[(u32, u32, u32)]) -> Vec<u8> {
     body
 }
 
+/// Assemble a complete container from typed parts with an explicit export list.
+fn build_with_exports(
+    types: &[Vec<u8>],
+    consts: &[(u32, u64)],
+    statics: &[(u32, u32, Vec<u8>)],
+    specs: &[FnSpec],
+    code: Vec<u8>,
+    exports: &[(u32, u32, u32)],
+    manifest: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let mut sections: Vec<(SectionTag, Vec<u8>)> = vec![
+        (SectionTag::Functions, functions_body(specs)),
+        (SectionTag::Types, types_body(types)),
+        (SectionTag::Consts, consts_body(consts)),
+        (SectionTag::Statics, statics_body(statics)),
+        (SectionTag::Code, code),
+        (SectionTag::Subset, valid_subset()),
+        (SectionTag::Exports, exports_body(exports)),
+    ];
+    if let Some(m) = manifest {
+        sections.push((SectionTag::Manifest, m));
+    }
+    build_container_raw(&sections)
+}
+
 /// Assemble a complete container from typed parts.
 fn build(
     types: &[Vec<u8>],
@@ -463,19 +605,7 @@ fn build(
     } else {
         vec![(0, 0, 0)]
     };
-    let mut sections: Vec<(SectionTag, Vec<u8>)> = vec![
-        (SectionTag::Functions, functions_body(specs)),
-        (SectionTag::Types, types_body(types)),
-        (SectionTag::Consts, consts_body(consts)),
-        (SectionTag::Statics, statics_body(statics)),
-        (SectionTag::Code, code),
-        (SectionTag::Subset, valid_subset()),
-        (SectionTag::Exports, exports_body(&exports)),
-    ];
-    if let Some(m) = manifest {
-        sections.push((SectionTag::Manifest, m));
-    }
-    build_container_raw(&sections)
+    build_with_exports(types, consts, statics, specs, code, &exports, manifest)
 }
 
 fn code_return_const(const_index: u32) -> Vec<u8> {
@@ -1530,11 +1660,13 @@ fn typed_stack_checks_locals_returns_casts_and_switches() {
     let mut switch_spec = return_const_spec();
     switch_spec.code_len = switch_code.len() as u32;
     switch_spec.max_stack = 1;
+    let mut bad_switch_spec = switch_spec.clone();
+    bad_switch_spec.return_ty = 1;
     let bad_switch = build(
         &[ref_type(), int8.clone()],
         &[(0, 0)],
         &[],
-        &[switch_spec.clone()],
+        &[bad_switch_spec],
         switch_code.clone(),
         None,
     );

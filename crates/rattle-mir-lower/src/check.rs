@@ -997,6 +997,171 @@ fn gate_body_in(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct SignatureTypeFacts {
+    aggregate: bool,
+    contains_ref: bool,
+}
+
+fn signature_degree_error(context: &str) -> LowerError {
+    reject(
+        RejectionReason::GenericNotEliminated,
+        format!("{context}: type signature resolution exceeded depth"),
+    )
+}
+
+fn signature_ty_facts(
+    ty: Ty,
+    generics: &Generics,
+    declarations: &[crate::mir::Declaration],
+    depth: usize,
+    context: &str,
+) -> Result<SignatureTypeFacts, LowerError> {
+    if depth > MAX_TERM_DEPTH {
+        return Err(signature_degree_error(context));
+    }
+    match ty {
+        Ty::RawPointer | Ty::NonNull => Ok(SignatureTypeFacts {
+            aggregate: false,
+            contains_ref: true,
+        }),
+        Ty::Term(index) => {
+            let term = generics.term_at(index).ok_or_else(|| {
+                reject(
+                    RejectionReason::GenericNotEliminated,
+                    format!("{context}: generic term {index} is unresolved"),
+                )
+            })?;
+            signature_term_facts(term, generics, declarations, depth + 1, context)
+        }
+        _ => Ok(SignatureTypeFacts {
+            aggregate: false,
+            contains_ref: false,
+        }),
+    }
+}
+
+fn signature_term_facts(
+    term: &Term,
+    generics: &Generics,
+    declarations: &[crate::mir::Declaration],
+    depth: usize,
+    context: &str,
+) -> Result<SignatureTypeFacts, LowerError> {
+    if depth > MAX_TERM_DEPTH {
+        return Err(signature_degree_error(context));
+    }
+    match term {
+        Term::Type(ty) => signature_ty_facts(*ty, generics, declarations, depth, context),
+        Term::FixedArray(ty, _) => {
+            let inner = signature_ty_facts(*ty, generics, declarations, depth + 1, context)?;
+            Ok(SignatureTypeFacts {
+                aggregate: true,
+                contains_ref: inner.contains_ref,
+            })
+        }
+        Term::Array(elem, _) => {
+            let elem_term = generics.term_at(*elem).ok_or_else(|| {
+                reject(
+                    RejectionReason::GenericNotEliminated,
+                    format!("{context}: generic term {elem} is unresolved"),
+                )
+            })?;
+            let inner =
+                signature_term_facts(elem_term, generics, declarations, depth + 1, context)?;
+            Ok(SignatureTypeFacts {
+                aggregate: true,
+                contains_ref: inner.contains_ref,
+            })
+        }
+        Term::Named(id, args) => {
+            let mut contains_ref = false;
+            for arg in args {
+                let arg_term = generics.term_at(*arg).ok_or_else(|| {
+                    reject(
+                        RejectionReason::GenericNotEliminated,
+                        format!("{context}: generic term {arg} is unresolved"),
+                    )
+                })?;
+                if signature_term_facts(arg_term, generics, declarations, depth + 1, context)?
+                    .contains_ref
+                {
+                    contains_ref = true;
+                }
+            }
+            if let Some(declaration) = declarations
+                .iter()
+                .find(|declaration| declaration.id == *id)
+            {
+                if let DeclarationKind::Type(definition) = &declaration.kind {
+                    for variant in &definition.variants {
+                        for field_ty in variant {
+                            if signature_ty_facts(
+                                *field_ty,
+                                &definition.generics,
+                                declarations,
+                                depth + 1,
+                                context,
+                            )?
+                            .contains_ref
+                            {
+                                contains_ref = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(SignatureTypeFacts {
+                aggregate: true,
+                contains_ref,
+            })
+        }
+        _ => Ok(SignatureTypeFacts {
+            aggregate: false,
+            contains_ref: false,
+        }),
+    }
+}
+
+fn gate_function_signature(
+    function: &Function,
+    is_entry: bool,
+    declarations: &[crate::mir::Declaration],
+) -> Result<(), LowerError> {
+    let context = format!("fn {}", function.name);
+    for ty in &function.parameters {
+        let facts = signature_ty_facts(*ty, &function.generics, declarations, 0, &context)?;
+        if is_entry && facts.contains_ref {
+            return Err(reject(
+                RejectionReason::UnsupportedType,
+                format!("{context}: external entry parameter contains Ref"),
+            ));
+        }
+        if facts.aggregate && facts.contains_ref {
+            return Err(reject(
+                RejectionReason::UnsupportedType,
+                format!("{context}: aggregate parameter contains Ref"),
+            ));
+        }
+    }
+    if is_entry {
+        let facts = signature_ty_facts(
+            function.result,
+            &function.generics,
+            declarations,
+            0,
+            &context,
+        )?;
+        if facts.contains_ref {
+            return Err(reject(
+                RejectionReason::UnsupportedType,
+                format!("{context}: external entry result contains Ref"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn gate_function(function: &Function) -> Result<(), LowerError> {
     let context = format!("fn {}", function.name);
     if function.generics.parameter_count != 0 {
@@ -1261,6 +1426,8 @@ pub fn gate_program(program: &MirProgram) -> Result<(), LowerError> {
     for function in &program.functions {
         if reachable.contains(&function.id) {
             gate_function(function)?;
+            let is_entry = program.roots.contains(&function.id);
+            gate_function_signature(function, is_entry, &program.declarations)?;
         }
     }
     Ok(())
@@ -1869,8 +2036,8 @@ mod tests {
         assert_eq!(gate_program(&program_with(f)), Ok(()));
 
         let mut f = base_function();
-        f.parameters = vec![Ty::RawPointer, Ty::NonNull];
-        f.variables = vec![Ty::Bool, Ty::NonNull];
+        f.parameters = vec![];
+        f.variables = vec![Ty::RawPointer, Ty::NonNull, Ty::Bool, Ty::NonNull];
         f.body = vec![
             Statement::Assign(
                 2,
@@ -1900,6 +2067,142 @@ mod tests {
         )];
         f.variables = vec![Ty::Int(IntTy::U32)];
         assert_eq!(gate_program(&program_with(f)), Ok(()));
+    }
+
+    #[test]
+    fn gate_rejects_ref_in_entry_signatures_and_aggregate_params() {
+        fn assert_unsupported(err: LowerError) {
+            match err {
+                LowerError::Gate(failure) => {
+                    assert_eq!(failure.reason, RejectionReason::UnsupportedType)
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        // Direct scalar Ref in an external entry parameter/result.
+        let mut f = base_function();
+        f.parameters = vec![Ty::RawPointer];
+        f.body = vec![Statement::Return(Operand::Constant(Ty::Int(IntTy::U32), 0))];
+        assert_unsupported(
+            gate_program(&program_with(f)).expect_err("entry RawPointer param rejected"),
+        );
+        let mut f = base_function();
+        f.result = Ty::NonNull;
+        f.body = vec![Statement::Return(Operand::Constant(Ty::Int(IntTy::U32), 0))];
+        assert_unsupported(
+            gate_program(&program_with(f)).expect_err("entry NonNull result rejected"),
+        );
+        let mut f = base_function();
+        f.generics.terms = vec![Term::Type(Ty::RawPointer)];
+        f.parameters = vec![Ty::Term(0)];
+        f.body = vec![Statement::Return(Operand::Constant(Ty::Int(IntTy::U32), 0))];
+        assert_unsupported(
+            gate_program(&program_with(f)).expect_err("entry term RawPointer param rejected"),
+        );
+
+        // Aggregate parameter/result containing Ref.
+        let mut f = base_function();
+        f.generics.terms = vec![Term::FixedArray(Ty::NonNull, 2)];
+        f.parameters = vec![Ty::Term(0)];
+        f.body = vec![Statement::Return(Operand::Constant(Ty::Int(IntTy::U32), 0))];
+        assert_unsupported(
+            gate_program(&program_with(f)).expect_err("entry aggregate Ref param rejected"),
+        );
+        let mut f = base_function();
+        f.generics.terms = vec![Term::FixedArray(Ty::RawPointer, 2)];
+        f.result = Ty::Term(0);
+        f.body = vec![Statement::Return(Operand::Constant(Ty::Int(IntTy::U32), 0))];
+        assert_unsupported(
+            gate_program(&program_with(f)).expect_err("entry aggregate Ref result rejected"),
+        );
+
+        // Non-entry aggregate parameter containing Ref through FixedArray/Named.
+        let mut root = base_function();
+        root.body = vec![
+            Statement::Call(
+                0,
+                FunctionRef::Function(2, Vec::new()),
+                vec![Operand::Copy(0)],
+            ),
+            Statement::Return(Operand::Copy(0)),
+        ];
+        let helper = Function {
+            id: 2,
+            name: String::from("helper"),
+            generics: Generics {
+                parameter_count: 0,
+                terms: vec![Term::FixedArray(Ty::RawPointer, 2)],
+            },
+            parameters: vec![Ty::Term(0)],
+            result: Ty::Int(IntTy::U32),
+            variables: Vec::new(),
+            entry: Entry::Start,
+            body: vec![Statement::Return(Operand::Constant(Ty::Int(IntTy::U32), 0))],
+        };
+        let program = MirProgram {
+            functions: vec![root.clone(), helper.clone()],
+            declarations: Vec::new(),
+            roots: vec![1],
+        };
+        assert_unsupported(
+            gate_program(&program).expect_err("non-entry aggregate Ref param rejected"),
+        );
+
+        let mut allowed = helper.clone();
+        allowed.generics.terms = vec![Term::FixedArray(Ty::Int(IntTy::U32), 2)];
+        let program = MirProgram {
+            functions: vec![root.clone(), allowed],
+            declarations: Vec::new(),
+            roots: vec![1],
+        };
+        assert_eq!(gate_program(&program), Ok(()));
+
+        let pair_id: ItemId = 9;
+        let named = Function {
+            generics: Generics {
+                parameter_count: 0,
+                terms: vec![Term::Named(pair_id, Vec::new())],
+            },
+            ..helper.clone()
+        };
+        let declaration = crate::mir::Declaration {
+            id: pair_id,
+            name: String::from("Pair"),
+            kind: DeclarationKind::Type(crate::mir::TypeDefinition {
+                generics: Generics {
+                    parameter_count: 0,
+                    terms: Vec::new(),
+                },
+                variants: vec![vec![Ty::Int(IntTy::U32), Ty::RawPointer]],
+                repr: crate::mir::Repr::default(),
+                hides_niche: false,
+            }),
+        };
+        let program = MirProgram {
+            functions: vec![root.clone(), named],
+            declarations: vec![declaration],
+            roots: vec![1],
+        };
+        assert_unsupported(
+            gate_program(&program).expect_err("non-entry Named aggregate Ref param rejected"),
+        );
+
+        // Scalar Ref parameters are still allowed on non-entry helpers.
+        let scalar_helper = Function {
+            generics: Generics {
+                parameter_count: 0,
+                terms: Vec::new(),
+            },
+            parameters: vec![Ty::RawPointer],
+            ..helper
+        };
+        let program = MirProgram {
+            functions: vec![root, scalar_helper],
+            declarations: Vec::new(),
+            roots: vec![1],
+        };
+        assert_eq!(gate_program(&program), Ok(()));
     }
 
     #[test]

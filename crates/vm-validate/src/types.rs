@@ -116,6 +116,42 @@ pub(crate) fn parse_types(
     Ok(types)
 }
 
+/// For each `TYPES` entry, whether its value bytes may contain a `Ref` slot,
+/// transitively through aggregate fields/elements. Requires the canonical
+/// child-before-container order enforced by `validate_layouts`.
+pub(crate) fn type_ref_flags(types: &[TypeMeta]) -> Vec<bool> {
+    let mut flags: Vec<bool> = Vec::with_capacity(types.len());
+    for meta in types.iter() {
+        let has_ref = match meta.kind {
+            TypeKind::Ref => true,
+            TypeKind::Record => match &meta.layout {
+                TypeLayout::Record { fields } => fields
+                    .iter()
+                    .any(|field| flags.get(field.ty as usize).copied().unwrap_or(false)),
+                _ => false,
+            },
+            TypeKind::Enum => match &meta.layout {
+                TypeLayout::Enum { variants, .. } => variants.iter().any(|variant| {
+                    variant
+                        .fields
+                        .iter()
+                        .any(|field| flags.get(field.ty as usize).copied().unwrap_or(false))
+                }),
+                _ => false,
+            },
+            TypeKind::Array => match &meta.layout {
+                TypeLayout::Array { elem_ty, .. } => {
+                    flags.get(*elem_ty as usize).copied().unwrap_or(false)
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        flags.push(has_ref);
+    }
+    flags
+}
+
 fn validate_layouts(types: &[TypeMeta]) -> Result<(), ErrorCode> {
     for (index, meta) in types.iter().enumerate() {
         match meta.kind {

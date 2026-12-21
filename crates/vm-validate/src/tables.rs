@@ -137,6 +137,7 @@ pub(crate) fn parse_functions(
     }
     let mut out = Vec::with_capacity(count as usize);
     let mut running_code: u64 = 0;
+    let ref_flags = crate::types::type_ref_flags(types);
 
     for _ in 0..count {
         let code_offset = rd.read_u32(ErrorCode::BadFunctionTable)?;
@@ -213,6 +214,16 @@ pub(crate) fn parse_functions(
         }
         if local_bytes as u64 != running_local {
             return Err(ErrorCode::BadFunctionTable);
+        }
+        for local in locals.iter().take(param_count as usize) {
+            let meta = types
+                .get(local.ty as usize)
+                .ok_or(ErrorCode::BadFunctionTable)?;
+            if is_aggregate_kind(meta.kind)
+                && ref_flags.get(local.ty as usize).copied().unwrap_or(false)
+            {
+                return Err(ErrorCode::BadFunctionTable);
+            }
         }
 
         // Frame bytes = local_bytes + temp_bytes + max_stack * 8 must fit the

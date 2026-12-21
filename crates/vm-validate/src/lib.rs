@@ -45,8 +45,8 @@ extern crate std;
 use alloc::vec::Vec;
 
 use vm_spec::bytecode::{
-    find_section, parse_directory, parse_directory_into, parse_exports, parse_header,
-    read_u16_le, read_u32_le, section_slice, ExportEntry, SectionEntry, SectionTag, SubsetInfoV1,
+    find_section, parse_directory, parse_directory_into, parse_exports, parse_header, read_u16_le,
+    read_u32_le, section_slice, ExportEntry, SectionEntry, SectionTag, SubsetInfoV1,
     DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN, EXPORT_FLAGS_KNOWN_V1,
     EXPORT_FLAG_ALLOW_DEPOSIT_V1, HEADER_LEN, MAX_SECTIONS_V1,
 };
@@ -164,6 +164,24 @@ pub fn validate_with_limits<'a>(
     )?;
 
     let exports = validate_exports(exports_bytes, functions.len() as u32, limits.max_exports)?;
+    let ref_flags = crate::types::type_ref_flags(&type_table);
+    for entry in exports.iter() {
+        let func = functions
+            .get(entry.func_idx as usize)
+            .ok_or(ErrorCode::BadFunctionTable)?;
+        if ref_flags
+            .get(func.return_ty as usize)
+            .copied()
+            .unwrap_or(false)
+        {
+            return Err(ErrorCode::BadFunctionTable);
+        }
+        for local in func.locals.iter().take(func.param_count as usize) {
+            if ref_flags.get(local.ty as usize).copied().unwrap_or(false) {
+                return Err(ErrorCode::BadFunctionTable);
+            }
+        }
+    }
 
     for func in functions.iter() {
         let start = func.code_offset as usize;
@@ -354,7 +372,8 @@ pub fn canonical_hash_parts(
             .ok_or(ErrorCode::BadSectionDirectory)?;
         let directory_pos = DIRECTORY_ENTRIES_OFFSET + index * DIRECTORY_ENTRY_LEN;
         prefix[directory_pos..directory_pos + 2].copy_from_slice(&tag.as_u16().to_le_bytes());
-        prefix[directory_pos + 2..directory_pos + 6].copy_from_slice(&(cursor as u32).to_le_bytes());
+        prefix[directory_pos + 2..directory_pos + 6]
+            .copy_from_slice(&(cursor as u32).to_le_bytes());
         prefix[directory_pos + 6..directory_pos + 10]
             .copy_from_slice(&(slice.len() as u32).to_le_bytes());
         if index == 0 {
