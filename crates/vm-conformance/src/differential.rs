@@ -146,6 +146,13 @@ pub enum Divergence {
         oracle: FaultClass,
         vm: ExpectedExit,
     },
+    /// Oracle result-file verdict and process exit status disagree: a
+    /// `Completed` run must exit 0, while a `faulted:` verdict must exit
+    /// non-zero. A signal termination (`None`) is never a normal completion.
+    OracleExitStatus {
+        fault_class: FaultClass,
+        exit_code: Option<i32>,
+    },
     /// Oracle faulted with a name this harness does not map.
     UnmappedFaultClass { name: String },
     /// Host-call traces differ at index.
@@ -176,6 +183,13 @@ impl fmt::Display for Divergence {
             Divergence::ExitClassMismatch { oracle, vm } => {
                 write!(f, "exit mismatch: oracle={oracle:?} vm={vm:?}")
             }
+            Divergence::OracleExitStatus {
+                fault_class,
+                exit_code,
+            } => write!(
+                f,
+                "oracle exit-status mismatch: verdict={fault_class:?} exit_code={exit_code:?}"
+            ),
             Divergence::UnmappedFaultClass { name } => {
                 write!(f, "oracle faulted with unmapped class `{name}`")
             }
@@ -373,16 +387,35 @@ pub fn map_rattle_fault(name: &str) -> Option<ErrorCode> {
     }
 }
 
+/// True when the structured `--output` verdict agrees with the oracle process
+/// exit status: normal completion requires exit `0`; a `faulted:` verdict
+/// requires a non-zero exit status (a signal termination is also a mismatch).
+pub fn oracle_exit_status_matches(fault_class: &FaultClass, exit_code: Option<i32>) -> bool {
+    match fault_class {
+        FaultClass::Completed => exit_code == Some(0),
+        FaultClass::Fault(_) => matches!(exit_code, Some(code) if code != 0),
+    }
+}
+
 /// Compare one oracle run with the VM report for the same seed.
 ///
 /// Contract summary:
 /// - oracle stdout must equal flattened `VmReport.logs` byte-for-byte (no
 ///   untyped hex scrubbing or stdout-vs-return comparison);
+/// - the `--output` verdict must agree with the process exit status (see
+///   [`oracle_exit_status_matches`]);
 /// - `Completed` must pair with `ExpectedExit::Ok`; `Fault(name)` must map via
 ///   [`map_rattle_fault`] to exactly the VM trap code;
 /// - host-event traces must match element-wise, byte-for-byte.
 pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergence> {
     let mut divergences: Vec<Divergence> = Vec::new();
+
+    if !oracle_exit_status_matches(&oracle.fault_class, oracle.exit_code) {
+        divergences.push(Divergence::OracleExitStatus {
+            fault_class: oracle.fault_class.clone(),
+            exit_code: oracle.exit_code,
+        });
+    }
 
     let mut vm_logs = Vec::new();
     for log in vm.logs.iter() {
@@ -640,7 +673,7 @@ mod tests {
     fn parse_oracle_output_reads_fault_from_result_file() {
         let run = parse_oracle_output(
             3,
-            Some(0),
+            Some(1),
             b"",
             b"faulted: DivisionByZero\n  thread 0, in app::main at [1]: an assignment\n",
         );
@@ -648,7 +681,37 @@ mod tests {
             run.fault_class,
             FaultClass::Fault("DivisionByZero".to_string())
         );
-        assert_eq!(run.exit_code, Some(0));
+        assert_eq!(run.exit_code, Some(1));
         assert_eq!(run.returned, None);
+        assert!(oracle_exit_status_matches(&run.fault_class, run.exit_code));
+        assert!(!oracle_exit_status_matches(&run.fault_class, Some(0)));
+        assert!(!oracle_exit_status_matches(&FaultClass::Completed, Some(1)));
+        assert!(oracle_exit_status_matches(&FaultClass::Completed, Some(0)));
+    }
+
+    #[test]
+    fn compare_requires_structured_verdict_to_match_exit_status() {
+        let oracle = OracleRun {
+            seed: 4,
+            stdout: Vec::new(),
+            exit_code: Some(0),
+            fault_class: FaultClass::Fault("DivisionByZero".to_string()),
+            returned: None,
+            host_trace: Vec::new(),
+        };
+        let vm = VmReport {
+            exit: ExpectedExit::Trap(ErrorCode::DivisionByZero),
+            returned: None,
+            host_trace: Vec::new(),
+            logs: Vec::new(),
+        };
+        let divergences = compare_oracle_and_vm(&oracle, &vm);
+        assert_eq!(
+            divergences,
+            vec![Divergence::OracleExitStatus {
+                fault_class: FaultClass::Fault("DivisionByZero".to_string()),
+                exit_code: Some(0),
+            }]
+        );
     }
 }

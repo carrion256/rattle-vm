@@ -130,6 +130,7 @@ sensitive `Unreachable`/`MissingReturn` outcomes are not cross-seed assertions.
 | Observable | Oracle | VM | Rule |
 |---|---|---|---|
 | report output | `rattle interpret` stdout bytes | `VmReport.logs` flattened in order | byte-exact (no untyped hex scrubbing, no stdout-vs-return comparison) |
+| oracle process status | process exit code | structured `--output` verdict (`returned <value>` or `faulted: <Fault>`) | `Completed` requires exit 0; `faulted:` requires non-zero exit (signal/`None` is a divergence); checked by `oracle_exit_status_matches` before exit-class comparison |
 | exit / fault class | `faulted: <Fault>` line or completion | `ExpectedExit::{Ok, Trap(ErrorCode)}` | `Completed` ↔ `Ok`; `Fault(name)` ↔ mapped `ErrorCode` via `map_rattle_fault` (`Overflow`→207, `DivisionByZero`→206, `ShiftOutOfRange`→208, `MissingReturn`→210, `Unreachable`→205, aborts→200..204); unknown fault name is a divergence, not a pass |
 | returned value | `returned <value>` result-file line | `VmReport.returned` (from `ExitReason::Return(Word)`) | exact `u64` equality on normal completion; a discarded/different VM return word is a divergence |
 | host trace | program's printed host-call block / oracle fixture | `vm-interp` syscall trace | element-wise byte-exact |
@@ -170,7 +171,11 @@ generator's test-side code is ours; the oracle is Rattle's interpreter.
 exist. `RATTLE_BIN` names the `rattle` binary; `build_interpret_command`
 constructs `rattle interpret <crate> --seed <N> [--max-interpreted-steps <n>]`,
 `parse_oracle_output` extracts stdout/exit/`faulted:` class, and
-`compare_oracle_and_vm` compares exact flattened `VmReport.logs` against oracle
+`parse_oracle_output` extracts stdout/exit/`faulted:` verdict and the
+structured `returned <value>` line; `compare_oracle_and_vm` additionally enforces
+that the structured verdict agrees with the oracle process exit status (
+`oracle_exit_status_matches`: `Completed` needs exit 0, `faulted:` needs a
+non-zero exit), and compares exact flattened `VmReport.logs` against oracle
 stdout, exit class, `returned <value>` against `VmReport.returned`, and
 caller-supplied host-event strings. Oracle trace extraction and post-state
 comparison remain pending; the table above is the intended contract, not
