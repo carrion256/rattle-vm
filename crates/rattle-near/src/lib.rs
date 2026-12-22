@@ -15,6 +15,7 @@ extern crate alloc;
 
 pub mod abi_wire;
 pub mod storage_keys;
+pub mod view_policy;
 
 use vm_exec_core::ExitReason;
 use vm_gas::GasMeter;
