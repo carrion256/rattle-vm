@@ -88,6 +88,14 @@ impl<'a> InstallRequestV1<'a> {
             manifest,
         })
     }
+
+    /// Validate the install payload before persisting any program bytes.
+    pub fn validate(&self) -> Result<(), HostCode> {
+        vm_spec::manifest::ContractDeployManifestV1::decode_valid(self.manifest)
+            .map_err(|_| HostCode::InstallRejected)?;
+        vm_interp::validate_bytecode(self.bytecode).map_err(|_| HostCode::InstallRejected)?;
+        Ok(())
+    }
 }
 
 impl<'a> CallRequestV1<'a> {
@@ -192,6 +200,43 @@ pub fn encode_host_error_message(code: HostCode) -> ([u8; MAX_ERROR_MESSAGE_BYTE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
+
+    #[test]
+    fn install_request_validate_rejects_invalid_manifest_or_bytecode() {
+        let bytecode = include_bytes!("../tests/fixtures/return42.rvm");
+        let mut manifest = vm_spec::manifest::ContractDeployManifestV1::default();
+        manifest.rattle_commit = String::from("0123456789abcdef0123456789abcdef01234567");
+        let manifest_bytes = manifest.encode().expect("valid manifest encodes");
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&CONTRACT_ABI_VERSION_V1.to_le_bytes());
+        bytes.extend_from_slice(&(bytecode.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(bytecode);
+        bytes.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&manifest_bytes);
+        let request = InstallRequestV1::decode(&bytes).expect("valid install request decodes");
+        assert_eq!(request.validate(), Ok(()));
+
+        let mut bad_manifest = Vec::new();
+        bad_manifest.extend_from_slice(&CONTRACT_ABI_VERSION_V1.to_le_bytes());
+        bad_manifest.extend_from_slice(&(bytecode.len() as u32).to_le_bytes());
+        bad_manifest.extend_from_slice(bytecode);
+        bad_manifest.extend_from_slice(&3u32.to_le_bytes());
+        bad_manifest.extend_from_slice(b"bad");
+        let request = InstallRequestV1::decode(&bad_manifest).expect("bad manifest decodes opaque");
+        assert_eq!(request.validate(), Err(HostCode::InstallRejected));
+
+        let bad_bytecode = b"\x00";
+        let mut bad_program = Vec::new();
+        bad_program.extend_from_slice(&CONTRACT_ABI_VERSION_V1.to_le_bytes());
+        bad_program.extend_from_slice(&(bad_bytecode.len() as u32).to_le_bytes());
+        bad_program.extend_from_slice(bad_bytecode);
+        bad_program.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+        bad_program.extend_from_slice(&manifest_bytes);
+        let request = InstallRequestV1::decode(&bad_program).expect("bad bytecode decodes opaque");
+        assert_eq!(request.validate(), Err(HostCode::InstallRejected));
+    }
 
     #[test]
     fn canonical_error_messages_encode_without_panic() {
