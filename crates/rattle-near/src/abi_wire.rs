@@ -293,9 +293,28 @@ pub fn encode_host_error_message(code: HostCode) -> ([u8; MAX_ERROR_MESSAGE_BYTE
     (out, len)
 }
 
+/// Encode a return-descriptor copy failure for the host failure path.
+pub fn encode_return_copy_error(error: ReturnCopyError) -> ([u8; MAX_ERROR_MESSAGE_BYTES], usize) {
+    match error {
+        ReturnCopyError::Host(code) => encode_host_error_message(code),
+        ReturnCopyError::Vm(code) => encode_vm_error_message(code),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn return_copy_errors_encode_canonical_host_and_vm_messages() {
+        let (host_out, host_len) =
+            encode_return_copy_error(ReturnCopyError::Host(HostCode::ReturnTooLarge));
+        assert_eq!(&host_out[..host_len], b"RVM-HOST-ERR 708");
+        let (vm_out, vm_len) = encode_return_copy_error(ReturnCopyError::Vm(ErrorCode::BadAddress));
+        assert_eq!(&vm_out[..vm_len], b"RVM-ERR 302");
+        assert!(host_len <= MAX_ERROR_MESSAGE_BYTES);
+        assert!(vm_len <= MAX_ERROR_MESSAGE_BYTES);
+    }
 
     #[test]
     fn call_request_selector_is_bounded_by_manifest_entry_points() {
