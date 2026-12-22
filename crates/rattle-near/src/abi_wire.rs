@@ -5,7 +5,9 @@
 //! manifest itself remains in `vm-spec`/`vm-validate`; decoding failures map to
 //! `HostCode::BadRequest` (700).
 
+use alloc::vec::Vec;
 use vm_interp::abi::HostCode;
+use vm_memory::LinearMemory;
 use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
 use vm_spec::limits::{
     MAX_BYTECODE_BYTES_V1, MAX_CALL_ARGS_BYTES_V1, MAX_GUEST_ADDRESSABLE_BYTES_V1,
@@ -219,6 +221,21 @@ pub fn resolve_export_selector(
     Ok(entry)
 }
 
+pub fn copy_return_bytes_from_guest(
+    descriptor: u64,
+    memory: &LinearMemory,
+) -> Result<Vec<u8>, ReturnCopyError> {
+    let (ptr, len) = vm_interp::abi::decode_return_descriptor(descriptor);
+    if u64::from(len) > MAX_RETURN_BYTES_V1 {
+        return Err(ReturnCopyError::Host(HostCode::ReturnTooLarge));
+    }
+    let end = u64::from(ptr) + u64::from(len);
+    if end > MAX_GUEST_ADDRESSABLE_BYTES_V1 {
+        return Err(ReturnCopyError::Vm(ErrorCode::BadAddress));
+    }
+    memory.slice(ptr, len as usize).map_err(ReturnCopyError::Vm)
+}
+
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 18;
 
 fn append_ascii(out: &mut [u8; MAX_ERROR_MESSAGE_BYTES], len: &mut usize, bytes: &[u8]) {
@@ -268,6 +285,33 @@ pub fn encode_host_error_message(code: HostCode) -> ([u8; MAX_ERROR_MESSAGE_BYTE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_return_copy_handles_valid_slices_and_precedence() {
+        let mut memory = LinearMemory::new(64);
+        memory.copy_into(4, b"abc").expect("init guest bytes");
+        let descriptor = vm_interp::abi::encode_return_descriptor(4, 3);
+        assert_eq!(
+            copy_return_bytes_from_guest(descriptor, &memory).expect("valid return"),
+            b"abc".to_vec()
+        );
+        let over_cap =
+            vm_interp::abi::encode_return_descriptor(u32::MAX, (MAX_RETURN_BYTES_V1 as u32) + 1);
+        assert_eq!(
+            copy_return_bytes_from_guest(over_cap, &memory),
+            Err(ReturnCopyError::Host(HostCode::ReturnTooLarge))
+        );
+        let bad_address = vm_interp::abi::encode_return_descriptor(0x8000_0000, 1);
+        assert_eq!(
+            copy_return_bytes_from_guest(bad_address, &memory),
+            Err(ReturnCopyError::Vm(ErrorCode::BadAddress))
+        );
+        let out_of_bounds = vm_interp::abi::encode_return_descriptor(60, 8);
+        assert_eq!(
+            copy_return_bytes_from_guest(out_of_bounds, &memory),
+            Err(ReturnCopyError::Vm(ErrorCode::OutOfBounds))
+        );
+    }
 
     #[test]
     fn selector_resolution_matches_export_view_flags_and_rejects_missing() {
