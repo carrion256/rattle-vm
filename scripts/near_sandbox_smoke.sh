@@ -24,4 +24,8 @@ mkdir -p "$DIST_DIR"
 grep -q '"rattle_run"' "$DIST_DIR/rattle_near.objdump"
 grep -q '"view"' "$DIST_DIR/rattle_near.objdump"
 
-RATTLE_NEAR_WASM="$DIST_DIR/rattle_near.wasm" NODE_PATH="$TOOLS/node_modules" node "$ROOT/scripts/near_sandbox_smoke.cjs"
+if [ "${1:-smoke}" = "benchmark" ]; then
+  RATTLE_NEAR_WASM="$DIST_DIR/rattle_near.wasm" NODE_PATH="$TOOLS/node_modules" node "$ROOT/scripts/near_gas_benchmark.cjs"
+else
+  RATTLE_NEAR_WASM="$DIST_DIR/rattle_near.wasm" NODE_PATH="$TOOLS/node_modules" node "$ROOT/scripts/near_sandbox_smoke.cjs"
+fi

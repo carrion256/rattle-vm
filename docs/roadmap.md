@@ -36,14 +36,14 @@ does one MIR op cost in Tgas?
   every instruction used; this doubles as the first conformance vector.
 - A minimal NEAR wrapper/cdylib crate around `vm-interp`: `rattle-near` builds
   for `wasm32-unknown-unknown --release` (MVP target normalized through wabt;
-  78,772 bytes raw / 73,355 bytes normalized at this revision) and exports
+  102,962 bytes raw / 95,848 bytes normalized at this revision) and exports
   `rattle_run` plus a dedicated `view` smoke export (both `() -> ()`, writing
   8-byte little-endian results through `env.value_return`); `view` uses fixed
   `VIEW_VM_BUDGET_V1` and never `env::prepaid_gas()`. Its host unit test executes
   the checked-in hand-lowered `return42.rvm` fixture and returns the expected
   bytes. `scripts/near_sandbox_smoke.sh` deploys and calls the wasm in a local
   near-sandbox/near-workspaces and captures output `2a00000000000000` (word 42)
-  and `call_gas_burnt_tgas: 1.322943` (one measurement at this revision).
+  and `call_gas_burnt_tgas: 1.347227` (one measurement at this revision).
 - A benchmark: Tgas per MIR op (empty loop, arithmetic, call, memory load/store,
   one storage read) measured over enough iterations; report the 50–200× overhead
   estimate against the feasibility brief. Also measure: interpreter wasm size,
@@ -55,6 +55,10 @@ does one MIR op cost in Tgas?
   decode/validation/error return and later memory/syscall charge failures.
   Pin `k` conservatively from the worst case, not the average, and reserve
   terminal work in pinned overhead; re-pin per interpreter build/protocol.
+  Measured via `./scripts/near_sandbox_smoke.sh benchmark`: 1000-iteration loops
+  cost 16.806–52.563 Tgas (outer/step 2.285–3.026 Ggas), 30 mock storage reads
+  cost 2.414 Tgas, and worst terminal attempt cost 1.436 Tgas; full tables and
+  the go/no-go memo are in `OPTIMIZATION-NOTES.md`.
 - Inspect actual wrapper wasm dispatch lowering (`match` → `br_table` versus
   a chain) under `opt-level="z"`; compare `"s"` only alongside artifact-size
   measurements. Measure per-step decode allocation counts/bytes, warm-up and

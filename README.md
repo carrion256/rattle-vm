@@ -99,7 +99,10 @@ wrapper crate `rattle-near` builds a `wasm32` cdylib (`rattle_near.wasm`) that
 exports `rattle_run` and a dedicated fixed-budget `view` smoke export (both
 `() -> ()`, returning 8-byte little-endian results via `env.value_return`; never
 `env::prepaid_gas()`). `scripts/near_sandbox_smoke.sh` builds/deploys/calls it in
-a local near-sandbox and prints the expected output and Tgas.
+a local near-sandbox and prints the expected output and Tgas; `./scripts/near_sandbox_smoke.sh benchmark`
+runs the reproducible per-op/terminal gas benchmark and writes
+`target/near-sandbox-tools/gas_benchmark_results.json` (summary and go/no-go in
+`OPTIMIZATION-NOTES.md`).
 
 ### OpenRattle compiler (Nix)
 
