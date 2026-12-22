@@ -93,6 +93,7 @@ vm-validate       (vm-spec, vm-types)
 vm-interp         (vm-types, vm-spec, vm-memory, vm-gas, vm-syscalls, vm-exec-core, vm-validate)
 vm-conformance    (vm-interp, vm-exec-core, vm-spec, vm-types, vm-memory, vm-gas, vm-syscalls; dev: serde_json)
 rattle-mir-lower  (vm-spec, vm-types; std)
+rattle-deploy     (vm-spec, vm-validate, rattle-mir-lower, blake3; std)
 ```
 
 | Crate | Responsible for | Not responsible for |
@@ -107,6 +108,7 @@ rattle-mir-lower  (vm-spec, vm-types; std)
 | `vm-validate` | Deploy-time checker for `.rvm` containers: header/ids, section bounds, mandatory `EXPORTS` table (selector ids, `func_idx`, view/deposit flags), declared metadata, opcode allowlist, subset flags, layout well-formedness, branch targets at instruction boundaries/stack heights, manifest decode/validation and `entry_points`-vs-`EXPORTS` mirror check. `#![no_std]`; shared with `vm-interp` so `__vm_install` runs the exact same parser/validator on-chain once per install (zero per-step cost). | Trusting the lowerer; running the program; treating the optional manifest as the runtime entry table. |
 | `vm-conformance` | Deterministic vectors, gas snapshot tests, differential harness against `rattle interpret --seed N`, JSON-vs-compiled gas-table equality test. | The shipped artifact; no runtime use. |
 | `rattle-mir-lower` | Reads Rattle `verdict --mir` `MirFile` (primary; `bodies` fallback for non-generic programs), applies the **subset gate** (same allowlist as `vm-validate`, enforced again here), lowers to `.rvm`. Determinism-affecting versioning lives in `vm-spec::TRANSLATOR_VERSION_V1`. | Any proof of correctness (theorems come in Phase 2); invoking Rattle at runtime (may shell out only in tools/tests). |
+| `rattle-deploy` | Off-chain deploy tooling: canonical blake3 digest, manifest generation/verification, entry-point mirror check, and deterministic auditor dossier rendering. | Running bytecode, validating proofs, or replacing on-chain install checks. |
 
 Rules that hold across crates: `#![no_std]` + `#![forbid(unsafe_code)]` for every
 `vm-*` crate (tests excepted from panic/unwrap denies), little-endian everywhere,

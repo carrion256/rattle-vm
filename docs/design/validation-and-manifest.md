@@ -289,7 +289,10 @@ Default (Q5/Q10, `CONVENTIONS.md` §14):
    → `vm-validate::validate(&rvm)` → compute
    `hash = blake3(prefix || payload of canonical_hash_parts(&rvm))` → build manifest →
    `vm-validate::validate_manifest_for_program(&manifest, &hash, fn_count)`.
-   The validator is a library (optionally a CLI) in the deploy tool.
+   `crates/rattle-deploy` provides this pipeline
+   (`canonical_bytecode_hash`, `generate_manifest`, `verify_artifact`) plus
+   deterministic `render_attestation_dossier`; the validator remains a library
+   in the deploy tool.
 2. **On-chain install** (`__vm_install` / `__vm_validate`) runs the **same
    canonical validator** on a manifest-free seven-section `.rvm`:
    `vm-interp` depends on `vm-validate` and re-exports

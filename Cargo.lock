@@ -98,6 +98,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rattle-deploy"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rattle-mir-lower",
+ "vm-spec",
+ "vm-validate",
+]
+
+[[package]]
 name = "rattle-mir-lower"
 version = "0.1.0"
 dependencies = [

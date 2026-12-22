@@ -357,6 +357,7 @@ vm-validate    (deps: vm-spec, vm-types; #![no_std], shared with vm-interp for _
 vm-conformance (deps: vm-interp, vm-exec-core, vm-spec, vm-types, vm-memory, vm-gas, vm-syscalls; dev: serde_json)
 rattle-mir-lower (deps: vm-spec, vm-types; std)
 rattle-near (deps: vm-interp, vm-exec-core, vm-syscalls, vm-memory, vm-gas, vm-spec, vm-types; no_std on wasm32, std tests; blake3 no_std-only for canonical bytecode_hash)
+rattle-deploy (deps: vm-spec, vm-validate, rattle-mir-lower, blake3; std off-chain tooling)
 ```
 
 ## 12. Code style (ashen parity)

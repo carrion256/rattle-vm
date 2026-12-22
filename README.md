@@ -47,6 +47,7 @@ Until that theorem exists, attested `VerifiedSource` programs are
 | `crates/vm-validate` | Deploy-time subset checker + manifest (`rattle-vm-validate`) |
 | `crates/vm-conformance` | Deterministic vectors + differential harness vs `rattle interpret --seed` |
 | `crates/rattle-mir-lower` | MIR-subset gate + lowering to bytecode (audit surface, std tools) |
+| `crates/rattle-deploy` | Off-chain manifest generation, canonical digest verification and attestation dossier |
 
 ## Documentation map
 

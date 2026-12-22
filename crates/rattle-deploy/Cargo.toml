@@ -1,0 +1,12 @@
+[package]
+name = "rattle-deploy"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Off-chain deploy tooling: canonical .rvm digest, manifest generation, artifact verification and attestation dossier rendering."
+
+[dependencies]
+vm-spec = { workspace = true }
+vm-validate = { workspace = true }
+rattle-mir-lower = { path = "../rattle-mir-lower" }
+blake3 = "1.8"
