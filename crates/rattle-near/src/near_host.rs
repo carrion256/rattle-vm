@@ -1,0 +1,891 @@
+//! NEAR wasm host backend and v1 syscall adapter
+//! (`docs/design/abi-and-lifecycle.md` §§2.3, 3.1, 4, 6, 7.4;
+//! `docs/design/syscalls-v1.md` §§4, 7; `docs/design/architecture.md` §5).
+//!
+//! What is trusted here: the thin `env` import wrappers and the host-adapter
+//! policy. The VM core remains responsible for memory bounds, gas charging,
+//! stack discipline and traps. `NearHost` implements
+//! `vm_syscalls::SyscallHandler` over a pluggable `NearHostBackend` so the
+//! adapter rules are host-testable; `WasmNearBackend` is the production
+//! `wasm32` backend over NEAR's `env` imports.
+//!
+//! Log framing is pinned as `RVM-LOG <topics_hex>:<data_hex>` (ASCII) and
+//! flushed via `log_utf8` only immediately before a successful
+//! `value_return`; failures discard buffered logs and call `panic_utf8` with
+//! the canonical `RVM-ERR` / `RVM-HOST-ERR` / `RVM-FAIL` message
+//! (`docs/design/abi-and-lifecycle.md` §3.1).
+
+use alloc::vec::Vec;
+
+use vm_gas::{GasMeter, GasSchedule};
+use vm_memory::LinearMemory;
+use vm_spec::syscalls::v1;
+use vm_spec::ErrorCode;
+use vm_syscalls::{
+    charge_syscall, charge_syscall_cost, emit_log_topic_input_bytes, mark_guest_read_pages,
+    read_guest_bytes, storage_read_charge_bytes, storage_read_result, storage_write_charge_bytes,
+    validate_guest_output_capacity, validate_log_topics_blob_count, validate_read_context_out_len,
+    validate_storage_key_len, write_guest_bytes, CumulativeLogBudget, CumulativeStorageIoBudget,
+    SyscallHandler,
+};
+#[cfg(target_arch = "wasm32")]
+use vm_types::{
+    AccountIdV1, READ_CONTEXT_FIELD_ACCOUNT_BALANCE, READ_CONTEXT_FIELD_ATTACHED_DEPOSIT,
+    READ_CONTEXT_FIELD_BLOCK_HEIGHT, READ_CONTEXT_FIELD_BLOCK_INDEX,
+    READ_CONTEXT_FIELD_BLOCK_TIMESTAMP, READ_CONTEXT_FIELD_CURRENT_ACCOUNT,
+    READ_CONTEXT_FIELD_EPOCH_HEIGHT, READ_CONTEXT_FIELD_PREDECESSOR,
+    READ_CONTEXT_FIELD_RANDOM_SEED, READ_CONTEXT_FIELD_SIGNER, READ_CONTEXT_FIELD_STORAGE_USAGE,
+    READ_CONTEXT_VERSION_V1,
+};
+use vm_types::{
+    Gas, ReadContextV1, SyscallId, READ_CONTEXT_BORSH_MAX_LEN, READ_CONTEXT_FIELDS_KNOWN_V1,
+};
+
+use crate::abi_wire::{encode_host_error_message, encode_vm_error_message};
+use crate::storage_keys::guest_storage_key;
+use crate::view_policy::validate_view_syscall;
+use vm_interp::abi::HostCode;
+
+/// Host backend abstraction used by `NearHost`; `WasmNearBackend` is the
+/// production `wasm32` implementation and tests provide a deterministic mock.
+pub trait NearHostBackend {
+    /// Read the current NEAR call input (bounded by `max_len`; oversize is
+    /// `HostCode::BadRequest`).
+    fn input(&mut self, max_len: u64) -> Result<Vec<u8>, HostCode>;
+    /// Current NEAR `prepaid_gas` (call mode only; the adapter guards view mode
+    /// before reaching the backend).
+    fn prepaid_gas(&mut self) -> Result<Gas, HostCode>;
+    /// NEAR `storage_read` a raw key; `None` means absent. `max_len` bounds the
+    /// readable value (oversize/register failures map to `StorageFault` 601).
+    fn storage_read(&mut self, key: &[u8], max_len: u64) -> Result<Option<Vec<u8>>, ErrorCode>;
+    /// NEAR `storage_write` a raw key/value pair; host failure maps to 601.
+    fn storage_write(&mut self, key: &[u8], value: &[u8]) -> Result<(), ErrorCode>;
+    /// NEAR `storage_remove` a raw key; host failure maps to 601.
+    fn storage_remove(&mut self, key: &[u8]) -> Result<(), ErrorCode>;
+    /// Read selected `READ_CONTEXT` fields using only the selected host imports.
+    fn context(&mut self, mask: u64) -> Result<ReadContextV1, ErrorCode>;
+    /// Emit one UTF-8-safe log line via NEAR `log_utf8`.
+    fn log_utf8(&mut self, bytes: &[u8]);
+    /// Return the successful call value via NEAR `value_return`.
+    fn value_return(&mut self, bytes: &[u8]);
+    /// Fail the NEAR call with a fixed short ASCII message via `panic_utf8`;
+    /// the wasm backend diverges and never returns.
+    fn fail_utf8(&mut self, bytes: &[u8]) -> ErrorCode;
+}
+
+#[cfg(target_arch = "wasm32")]
+const REGISTER_INPUT: u64 = 0;
+#[cfg(target_arch = "wasm32")]
+const REGISTER_CONTEXT: u64 = 1;
+#[cfg(target_arch = "wasm32")]
+const REGISTER_STORAGE: u64 = 2;
+#[cfg(target_arch = "wasm32")]
+const REGISTER_RANDOM_SEED: u64 = 3;
+
+/// Production `wasm32` backend over NEAR `env` host imports.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WasmNearBackend;
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "env")]
+extern "C" {
+    fn read_register(register_id: u64, ptr: u64);
+    fn register_len(register_id: u64) -> u64;
+    fn current_account_id(register_id: u64);
+    fn signer_account_id(register_id: u64);
+    fn predecessor_account_id(register_id: u64);
+    fn input(register_id: u64);
+    fn block_height() -> u64;
+    fn block_index() -> u64;
+    fn block_timestamp() -> u64;
+    fn epoch_height() -> u64;
+    fn storage_usage() -> u64;
+    fn account_balance(balance_ptr: u64);
+    fn attached_deposit(balance_ptr: u64);
+    fn prepaid_gas() -> u64;
+    fn random_seed(register_id: u64);
+    fn storage_read(key_len: u64, key_ptr: u64, register_id: u64) -> u64;
+    fn storage_write(
+        key_len: u64,
+        key_ptr: u64,
+        value_len: u64,
+        value_ptr: u64,
+        register_id: u64,
+    ) -> u64;
+    fn storage_remove(key_len: u64, key_ptr: u64, register_id: u64) -> u64;
+    fn log_utf8(len: u64, ptr: u64);
+    fn value_return(value_len: u64, value_ptr: u64);
+    fn panic_utf8(len: u64, ptr: u64) -> !;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_register_limited(register_id: u64, max_len: u64) -> Option<Vec<u8>> {
+    let len = unsafe { register_len(register_id) };
+    if len == u64::MAX || len > max_len {
+        return None;
+    }
+    let size = usize::try_from(len).ok()?;
+    let mut buf = Vec::new();
+    buf.resize(size, 0);
+    if size > 0 {
+        unsafe { read_register(register_id, buf.as_mut_ptr() as u64) };
+    }
+    Some(buf)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_context_account(register_id: u64, which: u8) -> Result<AccountIdV1, ErrorCode> {
+    unsafe {
+        match which {
+            0 => current_account_id(register_id),
+            1 => predecessor_account_id(register_id),
+            _ => signer_account_id(register_id),
+        }
+    }
+    let bytes = read_register_limited(register_id, 64).ok_or(ErrorCode::ContextFault)?;
+    AccountIdV1::from_host_bytes(&bytes).map_err(|_| ErrorCode::ContextFault)
+}
+
+#[cfg(target_arch = "wasm32")]
+impl NearHostBackend for WasmNearBackend {
+    fn input(&mut self, max_len: u64) -> Result<Vec<u8>, HostCode> {
+        unsafe { input(REGISTER_INPUT) };
+        read_register_limited(REGISTER_INPUT, max_len).ok_or(HostCode::BadRequest)
+    }
+
+    fn prepaid_gas(&mut self) -> Result<Gas, HostCode> {
+        Ok(unsafe { prepaid_gas() })
+    }
+
+    fn storage_read(&mut self, key: &[u8], max_len: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
+        let found =
+            unsafe { storage_read(key.len() as u64, key.as_ptr() as u64, REGISTER_STORAGE) };
+        if found == 0 {
+            return Ok(None);
+        }
+        read_register_limited(REGISTER_STORAGE, max_len)
+            .map(Some)
+            .ok_or(ErrorCode::StorageFault)
+    }
+
+    fn storage_write(&mut self, key: &[u8], value: &[u8]) -> Result<(), ErrorCode> {
+        // Returns 0/1 to report whether the key existed; host failures panic.
+        let _ = unsafe {
+            storage_write(
+                key.len() as u64,
+                key.as_ptr() as u64,
+                value.len() as u64,
+                value.as_ptr() as u64,
+                REGISTER_STORAGE,
+            )
+        };
+        Ok(())
+    }
+
+    fn storage_remove(&mut self, key: &[u8]) -> Result<(), ErrorCode> {
+        // Returns 0/1 to report whether the key existed; host failures panic.
+        let _ = unsafe { storage_remove(key.len() as u64, key.as_ptr() as u64, REGISTER_STORAGE) };
+        Ok(())
+    }
+
+    fn context(&mut self, mask: u64) -> Result<ReadContextV1, ErrorCode> {
+        let mut ctx = ReadContextV1 {
+            version: READ_CONTEXT_VERSION_V1,
+            predecessor_account_id: AccountIdV1::empty(),
+            signer_account_id: AccountIdV1::empty(),
+            attached_deposit: 0,
+            block_height: 0,
+            block_timestamp: 0,
+            block_index: 0,
+            epoch_height: 0,
+            random_seed: [0u8; 32],
+            current_account_id: AccountIdV1::empty(),
+            storage_usage: 0,
+            account_balance: 0,
+        };
+        if mask & READ_CONTEXT_FIELD_PREDECESSOR != 0 {
+            ctx.predecessor_account_id = read_context_account(REGISTER_CONTEXT, 1)?;
+        }
+        if mask & READ_CONTEXT_FIELD_SIGNER != 0 {
+            ctx.signer_account_id = read_context_account(REGISTER_CONTEXT, 2)?;
+        }
+        if mask & READ_CONTEXT_FIELD_ATTACHED_DEPOSIT != 0 {
+            let mut buf = [0u8; 16];
+            unsafe { attached_deposit(buf.as_mut_ptr() as u64) };
+            ctx.attached_deposit = u128::from_le_bytes(buf);
+        }
+        if mask & READ_CONTEXT_FIELD_BLOCK_HEIGHT != 0 {
+            ctx.block_height = unsafe { block_height() };
+        }
+        if mask & READ_CONTEXT_FIELD_BLOCK_TIMESTAMP != 0 {
+            ctx.block_timestamp = unsafe { block_timestamp() };
+        }
+        if mask & READ_CONTEXT_FIELD_BLOCK_INDEX != 0 {
+            ctx.block_index = unsafe { block_index() };
+        }
+        if mask & READ_CONTEXT_FIELD_EPOCH_HEIGHT != 0 {
+            ctx.epoch_height = unsafe { epoch_height() };
+        }
+        if mask & READ_CONTEXT_FIELD_RANDOM_SEED != 0 {
+            unsafe { random_seed(REGISTER_RANDOM_SEED) };
+            let seed =
+                read_register_limited(REGISTER_RANDOM_SEED, 32).ok_or(ErrorCode::ContextFault)?;
+            if seed.len() != 32 {
+                return Err(ErrorCode::ContextFault);
+            }
+            ctx.random_seed.copy_from_slice(&seed);
+        }
+        if mask & READ_CONTEXT_FIELD_CURRENT_ACCOUNT != 0 {
+            ctx.current_account_id = read_context_account(REGISTER_CONTEXT, 0)?;
+        }
+        if mask & READ_CONTEXT_FIELD_STORAGE_USAGE != 0 {
+            ctx.storage_usage = unsafe { storage_usage() };
+        }
+        if mask & READ_CONTEXT_FIELD_ACCOUNT_BALANCE != 0 {
+            let mut buf = [0u8; 16];
+            unsafe { account_balance(buf.as_mut_ptr() as u64) };
+            ctx.account_balance = u128::from_le_bytes(buf);
+        }
+        Ok(ctx)
+    }
+
+    fn log_utf8(&mut self, bytes: &[u8]) {
+        unsafe { log_utf8(bytes.len() as u64, bytes.as_ptr() as u64) };
+    }
+
+    fn value_return(&mut self, bytes: &[u8]) {
+        unsafe { value_return(bytes.len() as u64, bytes.as_ptr() as u64) };
+    }
+
+    fn fail_utf8(&mut self, bytes: &[u8]) -> ErrorCode {
+        unsafe { panic_utf8(bytes.len() as u64, bytes.as_ptr() as u64) }
+    }
+}
+
+/// `wasm32` `value_return` helper for existing smoke/benchmark exports.
+#[cfg(target_arch = "wasm32")]
+pub fn near_value_return(bytes: &[u8]) {
+    let mut backend = WasmNearBackend;
+    backend.value_return(bytes);
+}
+
+/// `value_return` / log / error-path adapter policy for a v1 NEAR call.
+pub struct NearHost<B: NearHostBackend> {
+    backend: B,
+    program_id: [u8; 32],
+    view_mode: bool,
+    warm_keys: Vec<Vec<u8>>,
+    log_budget: CumulativeLogBudget,
+    storage_io_budget: CumulativeStorageIoBudget,
+    logs: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl<B: NearHostBackend> NearHost<B> {
+    /// Fresh per-call adapter state: empty storage warm set, empty log/storage
+    /// budgets, and an explicit program namespace for guest storage.
+    pub fn new(backend: B, program_id: [u8; 32], view_mode: bool) -> Self {
+        Self {
+            backend,
+            program_id,
+            view_mode,
+            warm_keys: Vec::new(),
+            log_budget: CumulativeLogBudget::new(),
+            storage_io_budget: CumulativeStorageIoBudget::new(),
+            logs: Vec::new(),
+        }
+    }
+
+    /// Backend accessor for host-side callers/tests.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Mutable backend accessor.
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Read the NEAR call input into host memory, capped at `max_len` bytes.
+    pub fn input(&mut self, max_len: u64) -> Result<Vec<u8>, HostCode> {
+        self.backend.input(max_len)
+    }
+
+    /// Read NEAR `prepaid_gas` in call mode; view mode refuses before calling
+    /// the host import (it must use a pinned view ceiling instead).
+    pub fn prepaid_gas(&mut self) -> Result<Gas, HostCode> {
+        if self.view_mode {
+            return Err(HostCode::BudgetUnavailable);
+        }
+        self.backend.prepaid_gas()
+    }
+
+    /// Flush buffered `EMIT_LOG` events as UTF-8-safe ASCII frames, then
+    /// `value_return` the successful bytes.
+    pub fn finish_success(&mut self, value: &[u8]) {
+        let events = core::mem::take(&mut self.logs);
+        for (topics, data) in events {
+            let frame = encode_log_frame(&topics, &data);
+            self.backend.log_utf8(&frame);
+        }
+        self.backend.value_return(value);
+    }
+
+    /// Discard buffered logs and fail the NEAR call with `RVM-ERR <code>`.
+    /// Never calls `value_return` (that would commit a failed call).
+    pub fn finish_vm_failure(&mut self, code: ErrorCode) -> ErrorCode {
+        self.logs.clear();
+        let (buf, len) = encode_vm_error_message(code);
+        self.backend.fail_utf8(&buf[..len])
+    }
+
+    /// Discard buffered logs and fail the NEAR call with `RVM-HOST-ERR <code>`.
+    pub fn finish_host_failure(&mut self, code: HostCode) -> ErrorCode {
+        self.logs.clear();
+        let (buf, len) = encode_host_error_message(code);
+        self.backend.fail_utf8(&buf[..len])
+    }
+
+    /// Discard buffered logs and fail the NEAR call with `RVM-FAIL`.
+    pub fn finish_plain_failure(&mut self) -> ErrorCode {
+        self.logs.clear();
+        self.backend.fail_utf8(b"RVM-FAIL")
+    }
+}
+
+fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize]);
+        out.push(HEX[(byte & 0x0f) as usize]);
+    }
+}
+
+/// Pinned UTF-8-safe log framing: `RVM-LOG <topics_hex>:<data_hex>`.
+pub fn encode_log_frame(topics: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + 2 * (topics.len() + data.len()) + 1);
+    out.extend_from_slice(b"RVM-LOG ");
+    push_hex(&mut out, topics);
+    out.push(b':');
+    push_hex(&mut out, data);
+    out
+}
+
+fn arg(args: &[u64], index: usize) -> Result<u64, ErrorCode> {
+    args.get(index)
+        .copied()
+        .ok_or(ErrorCode::BadSyscallArgument)
+}
+
+impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
+    fn ecall(
+        &mut self,
+        id: SyscallId,
+        args: &[u64],
+        memory: &mut LinearMemory,
+        gas: &mut GasMeter,
+        schedule: &GasSchedule,
+    ) -> Result<u64, ErrorCode> {
+        let arity = vm_syscalls::arity(id).ok_or(ErrorCode::IllegalSyscall)?;
+        if args.len() != usize::from(arity) {
+            return Err(ErrorCode::BadSyscallArgument);
+        }
+        if id == v1::STORAGE_SCAN_RANGE {
+            return Err(ErrorCode::UnsupportedHostOperation);
+        }
+        if self.view_mode && matches!(id, v1::STORAGE_WRITE | v1::STORAGE_REMOVE) {
+            return Err(ErrorCode::ReadOnlyMode);
+        }
+        let limits = vm_spec::limits::ResourceLimits::default_limits();
+
+        match id {
+            v1::GAS_LEFT => {
+                charge_syscall(gas, schedule, id, 0, 0)?;
+                Ok(gas.remaining())
+            }
+            v1::READ_CONTEXT => {
+                let mask = arg(args, 0)?;
+                let out_ptr = arg(args, 1)?;
+                let out_len = arg(args, 2)?;
+                if mask & !READ_CONTEXT_FIELDS_KNOWN_V1 != 0 {
+                    return Err(ErrorCode::BadSyscallArgument);
+                }
+                validate_read_context_out_len(out_len)?;
+                validate_guest_output_capacity(memory, out_ptr, out_len)?;
+                charge_syscall(gas, schedule, id, 0, out_len)?;
+                if self.view_mode {
+                    validate_view_syscall(id, mask)?;
+                }
+                let ctx = self.backend.context(mask)?;
+                let mut buf = [0u8; READ_CONTEXT_BORSH_MAX_LEN];
+                let needed = ctx
+                    .encode_selected(mask, &mut buf)
+                    .map_err(|_| ErrorCode::ContextFault)?;
+                if out_len < needed as u64 {
+                    return Err(ErrorCode::BadSyscallArgument);
+                }
+                write_guest_bytes(memory, out_ptr, out_len, &buf[..needed])?;
+                Ok(needed as u64)
+            }
+            v1::STORAGE_READ => {
+                let key_ptr = arg(args, 0)?;
+                let key_len = arg(args, 1)?;
+                let out_ptr = arg(args, 2)?;
+                let out_len = arg(args, 3)?;
+                validate_storage_key_len(key_len)?;
+                let key = read_guest_bytes(memory, key_ptr, key_len)?;
+                validate_guest_output_capacity(memory, out_ptr, out_len)?;
+                let output = storage_read_charge_bytes(out_len, &limits)?;
+                let io = key_len
+                    .checked_add(limits.max_storage_value_bytes)
+                    .ok_or(ErrorCode::BadSyscallArgument)?;
+                self.storage_io_budget.check_io(io)?;
+                let warm = self
+                    .warm_keys
+                    .iter()
+                    .any(|seen| seen.as_slice() == key.as_slice());
+                charge_syscall_cost(gas, schedule, schedule.storage_read(warm), key_len, output)?;
+                self.storage_io_budget.commit_io(io)?;
+                mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
+                let prefixed = guest_storage_key(&self.program_id, &key);
+                let value = self
+                    .backend
+                    .storage_read(&prefixed, limits.max_storage_value_bytes)?;
+                match value {
+                    None => Ok(0),
+                    Some(bytes) => {
+                        let actual_len =
+                            u32::try_from(bytes.len()).map_err(|_| ErrorCode::StorageFault)?;
+                        if bytes.len() as u64 <= out_len {
+                            write_guest_bytes(memory, out_ptr, out_len, &bytes)?;
+                        }
+                        if !self
+                            .warm_keys
+                            .iter()
+                            .any(|seen| seen.as_slice() == key.as_slice())
+                        {
+                            self.warm_keys.push(key);
+                        }
+                        Ok(storage_read_result(true, actual_len))
+                    }
+                }
+            }
+            v1::STORAGE_WRITE => {
+                let key_ptr = arg(args, 0)?;
+                let key_len = arg(args, 1)?;
+                let val_ptr = arg(args, 2)?;
+                let val_len = arg(args, 3)?;
+                let input = storage_write_charge_bytes(key_len, val_len, &limits)?;
+                let key = read_guest_bytes(memory, key_ptr, key_len)?;
+                let value = read_guest_bytes(memory, val_ptr, val_len)?;
+                self.storage_io_budget.check_io(input)?;
+                charge_syscall(gas, schedule, id, input, 0)?;
+                self.storage_io_budget.commit_io(input)?;
+                mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
+                mark_guest_read_pages(memory, val_ptr as u32, val_len as usize)?;
+                let prefixed = guest_storage_key(&self.program_id, &key);
+                self.backend.storage_write(&prefixed, &value)?;
+                if !self
+                    .warm_keys
+                    .iter()
+                    .any(|seen| seen.as_slice() == key.as_slice())
+                {
+                    self.warm_keys.push(key);
+                }
+                Ok(0)
+            }
+            v1::STORAGE_REMOVE => {
+                let key_ptr = arg(args, 0)?;
+                let key_len = arg(args, 1)?;
+                validate_storage_key_len(key_len)?;
+                let key = read_guest_bytes(memory, key_ptr, key_len)?;
+                let io = key_len
+                    .checked_add(limits.max_storage_value_bytes)
+                    .ok_or(ErrorCode::BadSyscallArgument)?;
+                self.storage_io_budget.check_io(io)?;
+                charge_syscall(gas, schedule, id, key_len, 0)?;
+                self.storage_io_budget.commit_io(io)?;
+                mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
+                let prefixed = guest_storage_key(&self.program_id, &key);
+                self.backend.storage_remove(&prefixed)?;
+                self.warm_keys
+                    .retain(|seen| seen.as_slice() != key.as_slice());
+                Ok(0)
+            }
+            v1::EMIT_LOG => {
+                let topics_ptr = arg(args, 0)?;
+                let topics_len = arg(args, 1)?;
+                let data_ptr = arg(args, 2)?;
+                let data_len = arg(args, 3)?;
+                let topics = read_guest_bytes(memory, topics_ptr, topics_len)?;
+                let topic_count = validate_log_topics_blob_count(&topics)?;
+                let data = read_guest_bytes(memory, data_ptr, data_len)?;
+                self.log_budget.check_log(topics_len, data_len)?;
+                let input = emit_log_topic_input_bytes(topic_count);
+                charge_syscall(gas, schedule, id, input, data_len)?;
+                self.log_budget.commit_log(topics_len, data_len)?;
+                mark_guest_read_pages(memory, topics_ptr as u32, topics_len as usize)?;
+                mark_guest_read_pages(memory, data_ptr as u32, data_len as usize)?;
+                self.logs.push((topics, data));
+                Ok(0)
+            }
+            _ => Err(ErrorCode::IllegalSyscall),
+        }
+    }
+}
+
+/// Pack the canonical max-length `RVM-ERR`/`RVM-HOST-ERR` framing tests.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use vm_memory::PageRegion;
+    use vm_types::{
+        AccountIdV1, READ_CONTEXT_FIELD_BLOCK_HEIGHT, READ_CONTEXT_FIELD_PREDECESSOR,
+        READ_CONTEXT_VERSION_V1,
+    };
+
+    struct MockBackend {
+        input: Vec<u8>,
+        prepaid: Gas,
+        storage: Vec<(Vec<u8>, Vec<u8>)>,
+        context_mask: u64,
+        context: ReadContextV1,
+        logs: Vec<Vec<u8>>,
+        returned: Option<Vec<u8>>,
+        failure: Option<Vec<u8>>,
+        prepaid_calls: u32,
+    }
+
+    impl MockBackend {
+        fn new() -> Self {
+            Self {
+                input: Vec::new(),
+                prepaid: 1_000_000,
+                storage: Vec::new(),
+                context_mask: 0,
+                context: ReadContextV1 {
+                    version: READ_CONTEXT_VERSION_V1,
+                    predecessor_account_id: AccountIdV1::empty(),
+                    signer_account_id: AccountIdV1::empty(),
+                    attached_deposit: 0,
+                    block_height: 0,
+                    block_timestamp: 0,
+                    block_index: 0,
+                    epoch_height: 0,
+                    random_seed: [0u8; 32],
+                    current_account_id: AccountIdV1::empty(),
+                    storage_usage: 0,
+                    account_balance: 0,
+                },
+                logs: Vec::new(),
+                returned: None,
+                failure: None,
+                prepaid_calls: 0,
+            }
+        }
+    }
+
+    impl NearHostBackend for MockBackend {
+        fn input(&mut self, max_len: u64) -> Result<Vec<u8>, HostCode> {
+            if self.input.len() as u64 > max_len {
+                return Err(HostCode::BadRequest);
+            }
+            Ok(self.input.clone())
+        }
+
+        fn prepaid_gas(&mut self) -> Result<Gas, HostCode> {
+            self.prepaid_calls += 1;
+            Ok(self.prepaid)
+        }
+
+        fn storage_read(&mut self, key: &[u8], max_len: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
+            for (k, v) in &self.storage {
+                if k.as_slice() == key {
+                    if v.len() as u64 > max_len {
+                        return Err(ErrorCode::StorageFault);
+                    }
+                    return Ok(Some(v.clone()));
+                }
+            }
+            Ok(None)
+        }
+
+        fn storage_write(&mut self, key: &[u8], value: &[u8]) -> Result<(), ErrorCode> {
+            for (k, v) in &mut self.storage {
+                if k.as_slice() == key {
+                    *v = value.to_vec();
+                    return Ok(());
+                }
+            }
+            self.storage.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        }
+
+        fn storage_remove(&mut self, key: &[u8]) -> Result<(), ErrorCode> {
+            self.storage.retain(|(k, _)| k.as_slice() != key);
+            Ok(())
+        }
+
+        fn context(&mut self, mask: u64) -> Result<ReadContextV1, ErrorCode> {
+            self.context_mask = mask;
+            Ok(self.context)
+        }
+
+        fn log_utf8(&mut self, bytes: &[u8]) {
+            self.logs.push(bytes.to_vec());
+        }
+
+        fn value_return(&mut self, bytes: &[u8]) {
+            self.returned = Some(bytes.to_vec());
+        }
+
+        fn fail_utf8(&mut self, bytes: &[u8]) -> ErrorCode {
+            self.failure = Some(bytes.to_vec());
+            ErrorCode::HostError
+        }
+    }
+
+    fn make_host(view_mode: bool) -> NearHost<MockBackend> {
+        let pid = [0x11u8; 32];
+        NearHost::new(MockBackend::new(), pid, view_mode)
+    }
+
+    fn mem() -> LinearMemory {
+        let mut memory = LinearMemory::new(1024);
+        memory.set_region(0, 4096, PageRegion::Heap).ok();
+        memory
+    }
+
+    #[test]
+    fn input_and_prepaid_gas_adapters_guard_modes_and_caps() {
+        let mut host = make_host(false);
+        host.backend_mut().input = vec![1, 2, 3];
+        assert_eq!(host.input(3), Ok(vec![1, 2, 3]));
+        assert_eq!(host.input(2), Err(HostCode::BadRequest));
+        assert_eq!(host.prepaid_gas(), Ok(1_000_000));
+        assert_eq!(host.backend().prepaid_calls, 1);
+
+        let mut view = make_host(true);
+        assert_eq!(view.prepaid_gas(), Err(HostCode::BudgetUnavailable));
+        assert_eq!(view.backend().prepaid_calls, 0);
+    }
+
+    #[test]
+    fn storage_is_program_namespaced_warm_and_reads_descriptors() {
+        let mut h = make_host(false);
+        let mut memory = mem();
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        memory.copy_into(0, b"key").expect("key");
+        memory.copy_into(8, b"value").expect("value");
+
+        assert_eq!(
+            h.ecall(
+                v1::STORAGE_WRITE,
+                &[0, 3, 8, 5],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert_eq!(h.backend().storage.len(), 1);
+        assert_eq!(h.backend().storage[0].0.len(), 33 + 3);
+        assert_eq!(h.backend().storage[0].0[0], 0x01);
+        assert_eq!(&h.backend().storage[0].0[1..33], &[0x11; 32]);
+        assert_eq!(&h.backend().storage[0].0[33..], b"key");
+        assert!(h.warm_keys.iter().any(|k| k.as_slice() == b"key"));
+
+        let read_result = h
+            .ecall(
+                v1::STORAGE_READ,
+                &[0, 3, 16, 5],
+                &mut memory,
+                &mut gas,
+                schedule,
+            )
+            .expect("read");
+        assert_eq!(read_result, storage_read_result(true, 5));
+        assert_eq!(memory.slice(16, 5).expect("out"), b"value");
+
+        // Oversized output capacity still returns descriptor and writes nothing.
+        let read_result = h
+            .ecall(
+                v1::STORAGE_READ,
+                &[0, 3, 64, 2],
+                &mut memory,
+                &mut gas,
+                schedule,
+            )
+            .expect("probe read");
+        assert_eq!(read_result, storage_read_result(true, 5));
+        assert_eq!(memory.slice(64, 2).expect("unwritten"), [0, 0]);
+
+        assert_eq!(
+            h.ecall(v1::STORAGE_REMOVE, &[0, 3], &mut memory, &mut gas, schedule),
+            Ok(0)
+        );
+        assert!(h.backend().storage.is_empty());
+        assert!(!h.warm_keys.iter().any(|k| k.as_slice() == b"key"));
+    }
+
+    #[test]
+    fn view_mode_rejects_storage_mutation_before_charge_or_effect() {
+        let mut h = make_host(true);
+        let mut memory = mem();
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        memory.copy_into(0, b"key").expect("key");
+        memory.copy_into(8, b"value").expect("value");
+        let start = gas.remaining();
+        assert_eq!(
+            h.ecall(
+                v1::STORAGE_WRITE,
+                &[0, 3, 8, 5],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::ReadOnlyMode)
+        );
+        assert_eq!(gas.remaining(), start);
+        assert!(h.backend().storage.is_empty());
+        assert_eq!(
+            h.ecall(v1::STORAGE_REMOVE, &[0, 3], &mut memory, &mut gas, schedule),
+            Err(ErrorCode::ReadOnlyMode)
+        );
+    }
+
+    #[test]
+    fn context_selects_host_imports_and_view_mode_rejects_call_only_after_charge() {
+        let mut h = make_host(false);
+        let mut memory = mem();
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        h.backend_mut().context.predecessor_account_id =
+            AccountIdV1::from_bytes(b"bob").expect("id");
+        h.backend_mut().context.block_height = 42;
+        let mask = READ_CONTEXT_FIELD_PREDECESSOR | READ_CONTEXT_FIELD_BLOCK_HEIGHT;
+        let needed = h
+            .ecall(
+                v1::READ_CONTEXT,
+                &[mask, 0, 64],
+                &mut memory,
+                &mut gas,
+                schedule,
+            )
+            .expect("context");
+        assert_eq!(h.backend().context_mask, mask);
+        assert!(needed > 0);
+        assert_eq!(memory.read_u8(0), Ok(1));
+
+        let mut view = make_host(true);
+        let mut vgas = GasMeter::new(1_000_000);
+        let start = vgas.remaining();
+        assert_eq!(
+            view.ecall(
+                v1::READ_CONTEXT,
+                &[READ_CONTEXT_FIELD_PREDECESSOR, 0, 64],
+                &mut memory,
+                &mut vgas,
+                schedule
+            ),
+            Err(ErrorCode::ContextFault)
+        );
+        assert!(vgas.remaining() < start);
+        assert_eq!(view.backend().context_mask, 0);
+
+        // Static unknown bits / bad capacity are 501 before charge.
+        let mut gas2 = GasMeter::new(1_000_000);
+        let start2 = gas2.remaining();
+        assert_eq!(
+            view.ecall(
+                v1::READ_CONTEXT,
+                &[1u64 << 63, 0, 64],
+                &mut memory,
+                &mut gas2,
+                schedule
+            ),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(gas2.remaining(), start2);
+    }
+
+    #[test]
+    fn logs_are_buffered_until_success_and_failures_use_canonical_messages() {
+        let mut h = make_host(false);
+        let mut memory = mem();
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        memory.copy_into(0, b"abc").expect("data");
+        assert_eq!(
+            h.ecall(v1::EMIT_LOG, &[0, 0, 0, 3], &mut memory, &mut gas, schedule),
+            Ok(0)
+        );
+        assert!(h.backend().logs.is_empty());
+        h.finish_success(b"ok");
+        assert_eq!(h.backend().logs, vec![b"RVM-LOG :616263".to_vec()]);
+        assert_eq!(h.backend().returned.as_deref(), Some(&b"ok"[..]));
+
+        let mut vm_fail = make_host(false);
+        assert_eq!(
+            vm_fail.ecall(v1::EMIT_LOG, &[0, 0, 0, 3], &mut memory, &mut gas, schedule),
+            Ok(0)
+        );
+        assert_eq!(
+            vm_fail.finish_vm_failure(ErrorCode::OutOfGas),
+            ErrorCode::HostError
+        );
+        assert!(vm_fail.backend().logs.is_empty());
+        assert_eq!(
+            vm_fail.backend().failure.as_deref(),
+            Some(&b"RVM-ERR 400"[..])
+        );
+        assert!(vm_fail.backend().returned.is_none());
+
+        let mut host_fail = make_host(false);
+        assert_eq!(
+            host_fail.ecall(v1::EMIT_LOG, &[0, 0, 0, 3], &mut memory, &mut gas, schedule),
+            Ok(0)
+        );
+        assert_eq!(
+            host_fail.finish_host_failure(HostCode::InstallRejected),
+            ErrorCode::HostError
+        );
+        assert!(host_fail.backend().logs.is_empty());
+        assert!(host_fail.backend().returned.is_none());
+        assert_eq!(
+            host_fail.backend().failure.as_deref(),
+            Some(&b"RVM-HOST-ERR 705"[..])
+        );
+        let mut plain = make_host(false);
+        assert_eq!(
+            plain.ecall(v1::EMIT_LOG, &[0, 0, 0, 3], &mut memory, &mut gas, schedule),
+            Ok(0)
+        );
+        assert_eq!(plain.finish_plain_failure(), ErrorCode::HostError);
+        assert!(plain.backend().logs.is_empty());
+        assert!(plain.backend().returned.is_none());
+        assert_eq!(plain.backend().failure.as_deref(), Some(&b"RVM-FAIL"[..]));
+    }
+
+    #[test]
+    fn log_frame_is_pinned_ascii_hex_and_unknown_syscalls_fail_before_charge() {
+        assert_eq!(encode_log_frame(&[], &[]), b"RVM-LOG :".to_vec());
+        assert_eq!(
+            encode_log_frame(&[0xFF], &[0, 1]),
+            b"RVM-LOG ff:0001".to_vec()
+        );
+        let mut h = make_host(false);
+        let mut memory = mem();
+        let mut gas = GasMeter::new(1_000_000);
+        let start = gas.remaining();
+        let schedule = GasSchedule::v1();
+        assert_eq!(
+            h.ecall(0, &[], &mut memory, &mut gas, schedule),
+            Err(ErrorCode::IllegalSyscall)
+        );
+        assert_eq!(gas.remaining(), start);
+    }
+}

@@ -270,6 +270,20 @@ pub fn write_guest_bytes(
     Ok(())
 }
 
+/// Validate an output-buffer argument pair without writing it.
+///
+/// Same rules as [`write_guest_bytes`]: `ptr`/`len` must fit `u32`, writable
+/// buffers are restricted to `Heap`/`StorageStack`, and the full declared
+/// capacity must be writable. Adapters call this in step 2 before charging gas
+/// so failed charges/bad arguments leave no side effect.
+pub fn validate_guest_output_capacity(
+    memory: &LinearMemory,
+    ptr: u64,
+    len: u64,
+) -> Result<(), ErrorCode> {
+    validate_output_capacity(memory, ptr, len)
+}
+
 fn validate_output_capacity(memory: &LinearMemory, ptr: u64, len: u64) -> Result<(), ErrorCode> {
     if ptr > u32::MAX as u64 || len > u32::MAX as u64 {
         return Err(ErrorCode::BadSyscallArgument);
