@@ -1900,3 +1900,85 @@ fn typed_stack_checks_store_construct_and_extract_types() {
     let ok_extract = build(&types, &[], &[], &[ok_extract_spec], extract, None);
     assert!(validate(&ok_extract).is_ok());
 }
+
+#[test]
+fn rejects_branch_targets_equal_to_code_len() {
+    // JUMP target == code_len.
+    let mut jump = Vec::new();
+    push_u16(&mut jump, vm_spec::opcodes::Opcode::Jump.to_u16());
+    push_u32(&mut jump, 8);
+    push_u16(&mut jump, vm_spec::opcodes::Opcode::Return.to_u16());
+    let jump_spec = FnSpec {
+        code_offset: 0,
+        code_len: 8,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 0,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![],
+    };
+    let jump_bytes = build(&[int_type(8, false)], &[], &[], &[jump_spec], jump, None);
+    assert_eq!(validate(&jump_bytes), Err(ErrorCode::BadBranchTarget));
+
+    // JUMP_IF_ZERO target == code_len.
+    let mut branch = Vec::new();
+    push_u16(&mut branch, vm_spec::opcodes::Opcode::PushConst.to_u16());
+    push_u32(&mut branch, 0);
+    push_u16(&mut branch, vm_spec::opcodes::Opcode::JumpIfZero.to_u16());
+    push_u32(&mut branch, 14);
+    push_u16(&mut branch, vm_spec::opcodes::Opcode::Return.to_u16());
+    let branch_spec = FnSpec {
+        code_offset: 0,
+        code_len: 14,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 2,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![],
+    };
+    let branch_bytes = build(
+        &[int_type(8, false)],
+        &[(0, 0)],
+        &[],
+        &[branch_spec],
+        branch,
+        None,
+    );
+    assert_eq!(validate(&branch_bytes), Err(ErrorCode::BadBranchTarget));
+
+    // SWITCH otherwise target == code_len.
+    let mut switch = Vec::new();
+    push_u16(&mut switch, vm_spec::opcodes::Opcode::PushConst.to_u16());
+    push_u32(&mut switch, 0);
+    push_u16(&mut switch, vm_spec::opcodes::Opcode::Switch.to_u16());
+    push_u16(&mut switch, 0);
+    push_u32(&mut switch, 16);
+    push_u16(&mut switch, vm_spec::opcodes::Opcode::Return.to_u16());
+    let switch_spec = FnSpec {
+        code_offset: 0,
+        code_len: 16,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 2,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: vec![],
+    };
+    let switch_bytes = build(
+        &[int_type(8, false)],
+        &[(0, 0)],
+        &[],
+        &[switch_spec],
+        switch,
+        None,
+    );
+    assert_eq!(validate(&switch_bytes), Err(ErrorCode::BadBranchTarget));
+}
