@@ -547,7 +547,305 @@ pub fn vectors_v1() -> Vec<ConformanceVector> {
 
 #[cfg(test)]
 mod tests {
-    use super::vectors_v1;
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use vm_spec::bytecode::{
+        SectionTag, DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN, HEADER_LEN, SUBSET_FLAG_THREADS,
+    };
+
+    const SEEDED_PROPERTY_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+    const SEEDED_PROPERTY_CASES: usize = 64;
+    const SEEDED_MAX_STEPS: usize = 128;
+
+    struct SplitMix64 {
+        state: u64,
+    }
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self { state: seed }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn pick(&mut self, bound: usize) -> usize {
+            (self.next_u64() % bound as u64) as usize
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                out.push(self.next_u64() as u8);
+            }
+            out
+        }
+
+        fn random_bytes(&mut self) -> Vec<u8> {
+            let len = self.pick(9);
+            self.bytes(len)
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct GeneratedCase {
+        kind: u8,
+        bytecode: Vec<u8>,
+        entry_fn: u32,
+        raw_input: Option<Vec<u8>>,
+        gas_limit: Gas,
+    }
+
+    fn generated_valid_v1_cases(seed: u64, count: usize) -> Vec<GeneratedCase> {
+        let mut rng = SplitMix64::new(seed);
+        let mut cases = Vec::with_capacity(count);
+        for index in 0..count {
+            let kind = (index % 7) as u8;
+            let (bytecode, entry_fn, raw_input) = match kind {
+                0 => {
+                    let width = [1u32, 2, 4, 8][rng.pick(4)];
+                    let mask = if width == 8 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (width * 8)) - 1
+                    };
+                    let value = rng.next_u64() & mask;
+                    let spec = FnSpec {
+                        code_len: 8,
+                        param_count: 0,
+                        local_count: 0,
+                        local_bytes: 0,
+                        temp_bytes: 0,
+                        max_stack: 1,
+                        return_ty: 0,
+                        locals: vec![],
+                    };
+                    (
+                        build_rvm(
+                            &[int_type(width, false)],
+                            &[(0, value)],
+                            &[spec],
+                            code_return_const(),
+                        ),
+                        0,
+                        None,
+                    )
+                }
+                1 => {
+                    let max_stack = 2 + rng.pick(7) as u32;
+                    let spec = FnSpec {
+                        code_len: 18,
+                        param_count: 2,
+                        local_count: 2,
+                        local_bytes: 16,
+                        temp_bytes: 0,
+                        max_stack,
+                        return_ty: 0,
+                        locals: vec![(0, 8, 0), (8, 8, 0)],
+                    };
+                    (
+                        build_rvm(&[int_type(8, false)], &[], &[spec], code_add()),
+                        0,
+                        None,
+                    )
+                }
+                2 => (
+                    raw_entry_returns_len_bytecode(),
+                    0,
+                    Some(rng.random_bytes()),
+                ),
+                3 => (
+                    raw_entry_returns_pointer_bytecode(),
+                    0,
+                    Some(rng.random_bytes()),
+                ),
+                4 => (
+                    raw_entry_nonzero_selector_bytecode(),
+                    1,
+                    Some(rng.random_bytes()),
+                ),
+                5 => (abort_bytecode(), 0, None),
+                _ => (div_by_zero_bytecode(), 0, None),
+            };
+            cases.push(GeneratedCase {
+                kind,
+                bytecode,
+                entry_fn,
+                raw_input,
+                gas_limit: DEFAULT_GAS_LIMIT,
+            });
+        }
+        cases
+    }
+
+    fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    }
+
+    fn write_u16_le(bytes: &mut [u8], off: usize, value: u16) {
+        bytes[off..off + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_u32_le(bytes: &mut [u8], off: usize, value: u32) {
+        bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn section_range(bytes: &[u8], tag: u16) -> Option<(usize, usize)> {
+        if bytes.len() < HEADER_LEN + 4 {
+            return None;
+        }
+        let count = read_u32_le(bytes, HEADER_LEN) as usize;
+        for i in 0..count {
+            let base = DIRECTORY_ENTRIES_OFFSET + i * DIRECTORY_ENTRY_LEN;
+            if base + DIRECTORY_ENTRY_LEN > bytes.len() {
+                return None;
+            }
+            if u16::from_le_bytes([bytes[base], bytes[base + 1]]) == tag {
+                return Some((
+                    read_u32_le(bytes, base + 2) as usize,
+                    read_u32_le(bytes, base + 6) as usize,
+                ));
+            }
+        }
+        None
+    }
+
+    fn assert_structured_rejection(label: &str, bytes: &[u8]) {
+        let outcome = catch_unwind(AssertUnwindSafe(|| vm_interp::validate_bytecode(bytes)));
+        match outcome {
+            Ok(Ok(_)) => panic!("validator accepted mutation {label}"),
+            Ok(Err(code)) => assert_ne!(code.as_u32(), 0, "zero error code for {label}"),
+            Err(_) => panic!("validator panicked on mutation {label}"),
+        }
+    }
+
+    fn assert_out_of_profile_mutations_rejected(index: usize, bytes: &[u8]) {
+        let mut truncated = bytes.to_vec();
+        truncated.pop();
+        assert_structured_rejection(&format!("case {index}: truncate"), &truncated);
+
+        let mut bad_magic = bytes.to_vec();
+        bad_magic[0] ^= 0x01;
+        assert_structured_rejection(&format!("case {index}: bad magic"), &bad_magic);
+
+        let (subset_off, _) = section_range(bytes, SectionTag::Subset.as_u16())
+            .expect("generated container has SUBSET");
+        let mut subset_violation = bytes.to_vec();
+        write_u32_le(&mut subset_violation, subset_off, SUBSET_FLAG_THREADS);
+        assert_structured_rejection(
+            &format!("case {index}: out-of-profile subset flag"),
+            &subset_violation,
+        );
+
+        let (code_off, _) =
+            section_range(bytes, SectionTag::Code.as_u16()).expect("generated container has CODE");
+        let mut unassigned_opcode = bytes.to_vec();
+        write_u16_le(&mut unassigned_opcode, code_off, 0x0008);
+        assert_structured_rejection(
+            &format!("case {index}: unassigned opcode"),
+            &unassigned_opcode,
+        );
+
+        let (types_off, _) = section_range(bytes, SectionTag::Types.as_u16())
+            .expect("generated container has TYPES");
+        let mut unknown_kind = bytes.to_vec();
+        unknown_kind[types_off + 4] = 0xFF;
+        assert_structured_rejection(&format!("case {index}: unknown type kind"), &unknown_kind);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BoundedExit {
+        Returned,
+        Trapped,
+        StepCap,
+    }
+
+    fn execute_bounded(case: &GeneratedCase, max_steps: usize) -> (usize, BoundedExit) {
+        let mut interp = if let Some(input) = case.raw_input.as_deref() {
+            vm_interp::Interpreter::new_with_entry(
+                &case.bytecode,
+                DEFAULT_MEMORY_SIZE,
+                case.gas_limit,
+                case.entry_fn,
+                input,
+            )
+            .expect("generated valid container loads")
+        } else {
+            vm_interp::Interpreter::new(&case.bytecode, DEFAULT_MEMORY_SIZE, case.gas_limit)
+                .expect("generated valid container loads")
+        };
+        let mut host = vm_syscalls::TestSyscallHandler::new_with_mode(
+            vm_syscalls::TestSyscallMode::DeterministicTestHost,
+        );
+        let mut steps = 0usize;
+        while steps < max_steps && interp.state.halted.is_none() {
+            steps += 1;
+            if interp.step(&mut host).is_err() {
+                return (steps, BoundedExit::Trapped);
+            }
+        }
+        if interp.state.halted.is_some() {
+            (steps, BoundedExit::Returned)
+        } else {
+            (steps, BoundedExit::StepCap)
+        }
+    }
+
+    #[test]
+    fn deterministic_seeded_valid_v1_containers_validate_and_execute_bounded() {
+        let cases = generated_valid_v1_cases(SEEDED_PROPERTY_SEED, SEEDED_PROPERTY_CASES);
+        assert_eq!(cases.len(), SEEDED_PROPERTY_CASES);
+
+        for (index, case) in cases.iter().enumerate() {
+            let validation = catch_unwind(AssertUnwindSafe(|| {
+                vm_interp::validate_bytecode(&case.bytecode)
+            }));
+            match validation {
+                Ok(Ok(_)) => {}
+                Ok(Err(code)) => panic!(
+                    "generated case {index} (kind {}) rejected: {:?}",
+                    case.kind, code
+                ),
+                Err(_) => panic!("validator panicked on generated case {index}"),
+            }
+
+            let execution =
+                catch_unwind(AssertUnwindSafe(|| execute_bounded(case, SEEDED_MAX_STEPS)));
+            let (steps, outcome) = match execution {
+                Ok(result) => result,
+                Err(_) => panic!("execution panicked on generated case {index}"),
+            };
+            assert!(steps > 0, "generated case {index} executed zero steps");
+            assert!(
+                steps <= SEEDED_MAX_STEPS,
+                "generated case {index} exceeded cap"
+            );
+            assert_ne!(
+                outcome,
+                BoundedExit::StepCap,
+                "generated case {index} did not terminate within {SEEDED_MAX_STEPS} steps"
+            );
+            match case.kind {
+                5 | 6 => assert_eq!(
+                    outcome,
+                    BoundedExit::Trapped,
+                    "generated case {index} should trap"
+                ),
+                _ => assert_eq!(
+                    outcome,
+                    BoundedExit::Returned,
+                    "generated case {index} should return"
+                ),
+            }
+
+            assert_out_of_profile_mutations_rejected(index, &case.bytecode);
+        }
+    }
 
     #[test]
     fn vectors_are_well_formed_containers() {
