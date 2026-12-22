@@ -1,0 +1,337 @@
+//! Hand-decoded v1 host request envelopes (abi-and-lifecycle §2.3, §3.3, §4).
+//!
+//! These decoders are strict and allocation-free: exact length, little-endian
+//! fields, bounded lengths, and no trailing bytes. Structural validation of the
+//! manifest itself remains in `vm-spec`/`vm-validate`; decoding failures map to
+//! `HostCode::BadRequest` (700).
+
+use vm_interp::abi::HostCode;
+use vm_spec::limits::{MAX_BYTECODE_BYTES_V1, MAX_CALL_ARGS_BYTES_V1};
+use vm_spec::CONTRACT_ABI_VERSION_V1;
+
+/// Request-envelope manifest cap ("a few KiB"; abi-and-lifecycle §2.3).
+/// Canonical manifest validation still enforces its own field/length rules.
+pub const MAX_INSTALL_MANIFEST_BYTES_V1: u64 = 4096;
+
+const PROGRAM_ID_BYTES: usize = 32;
+const CALL_HEADER_BYTES: usize = 2 + PROGRAM_ID_BYTES + 4 + 4;
+
+/// Decoded `InstallRequestV1` (§2.3): `u16 abi_version`, bytecode, manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallRequestV1<'a> {
+    pub abi_version: u16,
+    pub bytecode: &'a [u8],
+    pub manifest: &'a [u8],
+}
+
+/// Decoded `CallRequestV1` (§4): fixed 42-byte header + opaque args bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallRequestV1<'a> {
+    pub abi_version: u16,
+    pub program_id: [u8; PROGRAM_ID_BYTES],
+    pub entry_selector: u32,
+    pub args: &'a [u8],
+}
+
+/// Decoded `ProgramInfoRequestV1` (§3.3): 34 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramInfoRequestV1 {
+    pub abi_version: u16,
+    pub program_id: [u8; PROGRAM_ID_BYTES],
+}
+
+fn take_u16(input: &[u8], offset: &mut usize) -> Result<u16, HostCode> {
+    let end = offset.checked_add(2).ok_or(HostCode::BadRequest)?;
+    let bytes = input.get(*offset..end).ok_or(HostCode::BadRequest)?;
+    *offset = end;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn take_u32(input: &[u8], offset: &mut usize) -> Result<u32, HostCode> {
+    let end = offset.checked_add(4).ok_or(HostCode::BadRequest)?;
+    let bytes = input.get(*offset..end).ok_or(HostCode::BadRequest)?;
+    *offset = end;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn take_bytes<'a>(input: &'a [u8], offset: &mut usize, len: usize) -> Result<&'a [u8], HostCode> {
+    let end = offset.checked_add(len).ok_or(HostCode::BadRequest)?;
+    let bytes = input.get(*offset..end).ok_or(HostCode::BadRequest)?;
+    *offset = end;
+    Ok(bytes)
+}
+
+impl<'a> InstallRequestV1<'a> {
+    /// Decode a canonical `InstallRequestV1`; any deviation is `700 BadRequest`.
+    pub fn decode(input: &'a [u8]) -> Result<Self, HostCode> {
+        let mut offset = 0usize;
+        let abi_version = take_u16(input, &mut offset)?;
+        if abi_version != CONTRACT_ABI_VERSION_V1 {
+            return Err(HostCode::BadRequest);
+        }
+        let bytecode_len = take_u32(input, &mut offset)? as usize;
+        if bytecode_len as u64 > MAX_BYTECODE_BYTES_V1 {
+            return Err(HostCode::BadRequest);
+        }
+        let bytecode = take_bytes(input, &mut offset, bytecode_len)?;
+        let manifest_len = take_u32(input, &mut offset)? as usize;
+        if manifest_len as u64 > MAX_INSTALL_MANIFEST_BYTES_V1 {
+            return Err(HostCode::BadRequest);
+        }
+        let manifest = take_bytes(input, &mut offset, manifest_len)?;
+        if offset != input.len() {
+            return Err(HostCode::BadRequest);
+        }
+        Ok(Self {
+            abi_version,
+            bytecode,
+            manifest,
+        })
+    }
+}
+
+impl<'a> CallRequestV1<'a> {
+    /// Decode a canonical `CallRequestV1`; header length is 42 bytes.
+    pub fn decode(input: &'a [u8]) -> Result<Self, HostCode> {
+        let mut offset = 0usize;
+        let abi_version = take_u16(input, &mut offset)?;
+        if abi_version != CONTRACT_ABI_VERSION_V1 {
+            return Err(HostCode::BadRequest);
+        }
+        let program_id_bytes = take_bytes(input, &mut offset, PROGRAM_ID_BYTES)?;
+        let mut program_id = [0u8; PROGRAM_ID_BYTES];
+        program_id.copy_from_slice(program_id_bytes);
+        let entry_selector = take_u32(input, &mut offset)?;
+        let args_len = take_u32(input, &mut offset)? as usize;
+        if args_len as u64 > MAX_CALL_ARGS_BYTES_V1 {
+            return Err(HostCode::BadRequest);
+        }
+        let args = take_bytes(input, &mut offset, args_len)?;
+        if offset != input.len() {
+            return Err(HostCode::BadRequest);
+        }
+        Ok(Self {
+            abi_version,
+            program_id,
+            entry_selector,
+            args,
+        })
+    }
+}
+
+impl ProgramInfoRequestV1 {
+    /// Decode the exact 34-byte `ProgramInfoRequestV1`.
+    pub fn decode(input: &[u8]) -> Result<Self, HostCode> {
+        let mut offset = 0usize;
+        let abi_version = take_u16(input, &mut offset)?;
+        if abi_version != CONTRACT_ABI_VERSION_V1 {
+            return Err(HostCode::BadRequest);
+        }
+        let pid_bytes = take_bytes(input, &mut offset, PROGRAM_ID_BYTES)?;
+        let mut program_id = [0u8; PROGRAM_ID_BYTES];
+        program_id.copy_from_slice(pid_bytes);
+        if offset != input.len() {
+            return Err(HostCode::BadRequest);
+        }
+        Ok(Self {
+            abi_version,
+            program_id,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_u16(out: &mut [u8], at: usize, value: u16) {
+        out[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_u32(out: &mut [u8], at: usize, value: u32) {
+        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn encode_install(abi: u16, bytecode: &[u8], manifest: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut v = alloc::vec::Vec::new();
+        v.extend_from_slice(&abi.to_le_bytes());
+        v.extend_from_slice(&(bytecode.len() as u32).to_le_bytes());
+        v.extend_from_slice(bytecode);
+        v.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+        v.extend_from_slice(manifest);
+        v
+    }
+
+    fn encode_call(
+        abi: u16,
+        program_id: [u8; 32],
+        selector: u32,
+        args: &[u8],
+    ) -> alloc::vec::Vec<u8> {
+        let mut v = alloc::vec::Vec::new();
+        v.extend_from_slice(&abi.to_le_bytes());
+        v.extend_from_slice(&program_id);
+        v.extend_from_slice(&selector.to_le_bytes());
+        v.extend_from_slice(&(args.len() as u32).to_le_bytes());
+        v.extend_from_slice(args);
+        v
+    }
+
+    #[test]
+    fn install_request_roundtrips_and_rejects_truncations_trailing_and_caps() {
+        let bytecode = [0x52u8, 0x56, 0x4d, 0x01];
+        let manifest = [1u8, 2, 3];
+        let valid = encode_install(1, &bytecode, &manifest);
+        let decoded = InstallRequestV1::decode(&valid).expect("valid install decodes");
+        assert_eq!(decoded.abi_version, 1);
+        assert_eq!(decoded.bytecode, bytecode.as_slice());
+        assert_eq!(decoded.manifest, manifest.as_slice());
+
+        for prefix in 0..valid.len() {
+            assert_eq!(
+                InstallRequestV1::decode(&valid[..prefix]),
+                Err(HostCode::BadRequest)
+            );
+        }
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert_eq!(
+            InstallRequestV1::decode(&trailing),
+            Err(HostCode::BadRequest)
+        );
+        assert_eq!(
+            InstallRequestV1::decode(&encode_install(2, &bytecode, &manifest)),
+            Err(HostCode::BadRequest)
+        );
+
+        let mut oversized_bytecode = alloc::vec::Vec::new();
+        oversized_bytecode.extend_from_slice(&1u16.to_le_bytes());
+        oversized_bytecode.extend_from_slice(&((MAX_BYTECODE_BYTES_V1 as u32) + 1).to_le_bytes());
+        assert_eq!(
+            InstallRequestV1::decode(&oversized_bytecode),
+            Err(HostCode::BadRequest)
+        );
+
+        let mut oversized_manifest = alloc::vec::Vec::new();
+        oversized_manifest.extend_from_slice(&1u16.to_le_bytes());
+        oversized_manifest.extend_from_slice(&0u32.to_le_bytes());
+        oversized_manifest
+            .extend_from_slice(&((MAX_INSTALL_MANIFEST_BYTES_V1 as u32) + 1).to_le_bytes());
+        assert_eq!(
+            InstallRequestV1::decode(&oversized_manifest),
+            Err(HostCode::BadRequest)
+        );
+    }
+
+    #[test]
+    fn call_request_roundtrips_and_rejects_truncations_trailing_and_caps() {
+        let mut program_id = [0u8; 32];
+        for (i, b) in program_id.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let args = [7u8, 8, 9, 10];
+        let valid = encode_call(1, program_id, 0x1234_5678, &args);
+        assert_eq!(valid.len(), CALL_HEADER_BYTES + args.len());
+        let decoded = CallRequestV1::decode(&valid).expect("valid call decodes");
+        assert_eq!(decoded.abi_version, 1);
+        assert_eq!(decoded.program_id, program_id);
+        assert_eq!(decoded.entry_selector, 0x1234_5678);
+        assert_eq!(decoded.args, args.as_slice());
+
+        for prefix in 0..valid.len() {
+            assert_eq!(
+                CallRequestV1::decode(&valid[..prefix]),
+                Err(HostCode::BadRequest)
+            );
+        }
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert_eq!(CallRequestV1::decode(&trailing), Err(HostCode::BadRequest));
+        assert_eq!(
+            CallRequestV1::decode(&encode_call(2, program_id, 0, &args)),
+            Err(HostCode::BadRequest)
+        );
+
+        let mut too_short_args = valid.clone();
+        push_u32(&mut too_short_args, 2 + 32 + 4, 0);
+        assert_eq!(
+            CallRequestV1::decode(&too_short_args),
+            Err(HostCode::BadRequest)
+        );
+        let mut too_long_args = valid.clone();
+        push_u32(&mut too_long_args, 2 + 32 + 4, 5);
+        assert_eq!(
+            CallRequestV1::decode(&too_long_args),
+            Err(HostCode::BadRequest)
+        );
+
+        let mut oversized = alloc::vec::Vec::new();
+        oversized.extend_from_slice(&1u16.to_le_bytes());
+        oversized.extend_from_slice(&program_id);
+        oversized.extend_from_slice(&0u32.to_le_bytes());
+        oversized.extend_from_slice(&((MAX_CALL_ARGS_BYTES_V1 as u32) + 1).to_le_bytes());
+        assert_eq!(CallRequestV1::decode(&oversized), Err(HostCode::BadRequest));
+    }
+
+    #[test]
+    fn program_info_request_is_exact_34_bytes() {
+        let program_id = [42u8; 32];
+        let mut valid = alloc::vec::Vec::new();
+        valid.extend_from_slice(&1u16.to_le_bytes());
+        valid.extend_from_slice(&program_id);
+        assert_eq!(valid.len(), 34);
+        let decoded = ProgramInfoRequestV1::decode(&valid).expect("valid info decodes");
+        assert_eq!(decoded.program_id, program_id);
+        for prefix in 0..valid.len() {
+            assert_eq!(
+                ProgramInfoRequestV1::decode(&valid[..prefix]),
+                Err(HostCode::BadRequest)
+            );
+        }
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert_eq!(
+            ProgramInfoRequestV1::decode(&trailing),
+            Err(HostCode::BadRequest)
+        );
+        push_u16(&mut valid, 0, 2);
+        assert_eq!(
+            ProgramInfoRequestV1::decode(&valid),
+            Err(HostCode::BadRequest)
+        );
+    }
+
+    #[test]
+    fn deterministic_malformed_byte_fuzz_never_panics_and_honors_invariants() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for len in 0..80usize {
+            for _ in 0..4 {
+                let mut bytes = alloc::vec![0u8; len];
+                for b in bytes.iter_mut() {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *b = (state >> 32) as u8;
+                }
+                if let Ok(req) = InstallRequestV1::decode(&bytes) {
+                    assert_eq!(req.abi_version, CONTRACT_ABI_VERSION_V1);
+                    assert!(req.bytecode.len() as u64 <= MAX_BYTECODE_BYTES_V1);
+                    assert!(req.manifest.len() as u64 <= MAX_INSTALL_MANIFEST_BYTES_V1);
+                    assert_eq!(
+                        4 + 4 + req.bytecode.len() + 4 + req.manifest.len(),
+                        bytes.len()
+                    );
+                }
+                if let Ok(req) = CallRequestV1::decode(&bytes) {
+                    assert_eq!(req.abi_version, CONTRACT_ABI_VERSION_V1);
+                    assert!(req.args.len() as u64 <= MAX_CALL_ARGS_BYTES_V1);
+                    assert_eq!(CALL_HEADER_BYTES + req.args.len(), bytes.len());
+                }
+                if let Ok(req) = ProgramInfoRequestV1::decode(&bytes) {
+                    assert_eq!(req.abi_version, CONTRACT_ABI_VERSION_V1);
+                    assert_eq!(bytes.len(), 34);
+                }
+            }
+        }
+    }
+}

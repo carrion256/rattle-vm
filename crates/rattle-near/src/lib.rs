@@ -13,6 +13,8 @@
 
 extern crate alloc;
 
+pub mod abi_wire;
+
 use vm_exec_core::ExitReason;
 use vm_gas::GasMeter;
 use vm_interp::Interpreter;
