@@ -61,15 +61,118 @@ per-cycle allowance; it is independent of the cycles executed before failure.
 - Interpreter benchmark layout uses 4 MiB logical guest memory; lazy backing
   chunks mean only touched pages allocate. Memory used by the benchmark wrapper
   and fixtures is well within NEAR contract/memory limits.
-- Release wasm uses opt-level = "z"; normalized WAT contains br_table dispatches
-  (no dispatch-chain rewrite was measured). An opt-level = "s" comparison was
-  not run in this measurement.
-- Step paths are documented allocation-free in docs/design/interpreter.md §12;
-  per-step allocation counts/bytes were not instrumented in this run.
+- Release wasm uses opt-level = "z"; match dispatch is lowered to `br_table`
+  jump tables (60 sites in both raw and normalized WAT; largest table 44
+  targets), not an if-else chain.
+- Step paths are allocation-free in the probe: 0 allocation calls / 0 bytes
+  across 7,005 VM steps, with 21-23 interpreter load allocations (124,888-125,028
+  bytes) and 0 host-setup allocations.
 - Warm-up/fixed call overhead is represented by the rattle_run baseline
-  (1.347227 Tgas); the sandbox gas profile also shows contract-loading costs
-  inside each call. This is larger than the per-cycle work on cheap loops and
-  must be amortized over real workloads.
+  (1.347227 Tgas); the interpreter load burns 221 cycles for return42 and 299
+  cycles for the 1000-iteration empty-loop fixture. The sandbox gas profile
+  also shows contract-loading costs inside each call; this fixed cost is larger
+  than per-cycle work on cheap loops and must be amortized over real workloads.
+
+### Reproducible artifact/dispatch/allocation evidence
+
+#### opt-level = "z" dispatch and artifact sizes
+
+Commands:
+
+```sh
+./scripts/near_sandbox_smoke.sh
+stat -c '%s %n' target/wasm32-unknown-unknown/release/rattle_near.wasm \
+  target/near-sandbox-tools/dist/rattle_near.wasm
+WABT=target/near-sandbox-tools/node_modules/wabt/bin
+"$WABT/wasm2wat" target/wasm32-unknown-unknown/release/rattle_near.wasm \
+  -o /tmp/rattle_z_raw.wat
+rg -c 'br_table' /tmp/rattle_z_raw.wat \
+  target/near-sandbox-tools/dist/rattle_near.wat
+python3 - <<'PY'
+for label, path in [
+    ("z_raw", "/tmp/rattle_z_raw.wat"),
+    ("z_norm", "target/near-sandbox-tools/dist/rattle_near.wat"),
+]:
+    lines = open(path).read().splitlines()
+    counts = []
+    for i, line in enumerate(lines, 1):
+        if "br_table " in line:
+            tail = line.split("br_table ", 1)[1]
+            counts.append((sum(1 for t in tail.split() if not t.startswith("(")), i))
+    print(f"{label}_sites={len(counts)} {label}_max_targets={max(c for c,_ in counts) if counts else 0} {label}_max_line={max(counts)[1] if counts else 0}")
+PY
+```
+
+Raw measured output:
+
+```text
+contract_id: dev-86314-34528.test.near
+view_output_le_hex: 2a00000000000000
+view_matches_expected: true
+call_output_le_hex: 2a00000000000000
+call_matches_expected: true
+call_gas_burnt: 1347227050646 gas
+call_gas_burnt_tgas: 1.347227
+102962 target/wasm32-unknown-unknown/release/rattle_near.wasm
+95848 target/near-sandbox-tools/dist/rattle_near.wasm
+60
+60
+z_raw_sites=60 z_raw_max_targets=44 z_raw_max_line=36226
+z_norm_sites=60 z_norm_max_targets=44 z_norm_max_line=36226
+```
+
+#### opt-level = "s" artifact-size-only comparison
+
+Commands:
+
+```sh
+RUSTFLAGS='-C link-arg=-zstack-size=131072 -C target-cpu=mvp' \
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
+  CARGO_TARGET_DIR="$PWD/target/near-sandbox-tools/opt-s-target" \
+  cargo build -p rattle-near --target wasm32-unknown-unknown --release
+WABT=target/near-sandbox-tools/node_modules/wabt/bin
+RAW_S=target/near-sandbox-tools/opt-s-target/wasm32-unknown-unknown/release/rattle_near.wasm
+mkdir -p target/near-sandbox-tools/opt-s-dist
+"$WABT/wasm2wat" "$RAW_S" -o target/near-sandbox-tools/opt-s-dist/rattle_near.wat
+"$WABT/wat2wasm" target/near-sandbox-tools/opt-s-dist/rattle_near.wat \
+  -o target/near-sandbox-tools/opt-s-dist/rattle_near.wasm
+stat -c '%s %n' "$RAW_S" target/near-sandbox-tools/opt-s-dist/rattle_near.wasm
+rg -c 'br_table' target/near-sandbox-tools/opt-s-dist/rattle_near.wat
+```
+
+Raw measured output:
+
+```text
+S_BUILD_EXIT=0
+107463 target/near-sandbox-tools/opt-s-target/wasm32-unknown-unknown/release/rattle_near.wasm
+101148 target/near-sandbox-tools/opt-s-dist/rattle_near.wasm
+64
+s_norm_sites=64 s_norm_max_targets=44 s_norm_max_line=38978
+```
+
+opt-level "z" is 4,501 bytes smaller raw (102,962 vs 107,463) and 5,300
+bytes smaller normalized (95,848 vs 101,148); "s" is measured only as an
+artifact-size/dispatch comparison, not as a gas optimization claim.
+
+#### Per-step allocation counts/bytes and warm-up
+
+Command:
+
+```sh
+cargo test -p rattle-near --test step_allocation_probe -- --nocapture
+cargo test -p rattle-near --no-fail-fast
+```
+
+Raw measured output from the probe:
+
+```text
+alloc-probe fixture=return42 memory_size=131072 budget=1000000 steps=2 trap=None load_gas=221 exec_gas=14 total_gas_consumed=235 load_alloc_calls=21 load_alloc_bytes=124888 load_realloc_calls=0 host_setup_alloc_calls=0 host_setup_alloc_bytes=0 step_alloc_calls=0 step_alloc_bytes=0 steps_with_alloc=0 max_step_alloc_calls=0
+alloc-probe fixture=empty_loop memory_size=131072 budget=2000000 steps=7003 trap=None load_gas=299 exec_gas=49020 total_gas_consumed=49319 load_alloc_calls=23 load_alloc_bytes=125028 load_realloc_calls=0 host_setup_alloc_calls=0 host_setup_alloc_bytes=0 step_alloc_calls=0 step_alloc_bytes=0 steps_with_alloc=0 max_step_alloc_calls=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+`cargo test -p rattle-near --no-fail-fast` also passes 7 unit tests plus
+the 1 allocation-probe integration test (8 passed, 0 failed).
 
 ## Go/no-go memo
 

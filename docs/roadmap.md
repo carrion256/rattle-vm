@@ -59,11 +59,15 @@ does one MIR op cost in Tgas?
   cost 16.806–52.563 Tgas (outer/step 2.285–3.026 Ggas), 30 mock storage reads
   cost 2.414 Tgas, and worst terminal attempt cost 1.436 Tgas; full tables and
   the go/no-go memo are in `OPTIMIZATION-NOTES.md`.
-- Inspect actual wrapper wasm dispatch lowering (`match` → `br_table` versus
-  a chain) under `opt-level="z"`; compare `"s"` only alongside artifact-size
-  measurements. Measure per-step decode allocation counts/bytes, warm-up and
-  actual wasm size, not the `.rlib` size. These are measurements owed, not wins
-  already demonstrated.
+- **Measured in `OPTIMIZATION-NOTES.md`**: under `opt-level="z"` match
+  dispatch lowers to `br_table` (60 sites, largest table 44 targets), and the
+  raw/normalized wasm is 102,962/95,848 bytes (not `.rlib` size). `"s"` is
+  tested alongside artifact-size measurements only and is larger (107,463/101,148
+  bytes), with no gas-optimization claim. The allocation probe records 0
+  per-step decode allocations/bytes across 7,005 VM steps; load/warm-up
+  allocations are 21 calls/124,888 bytes and 23 calls/125,028 bytes, load gas is
+  221/299 cycles, host setup allocations are 0, and the sandbox fixed call
+  baseline is 1.347227 Tgas. These are evidenced measurements, not inferred wins.
 - A short written decision memo: does the gas overhead leave a usable budget for
   real contracts? Is state-mode vs data-section placement feasible within NEAR
   limits? Any surprises in `rattle bodies` output?
