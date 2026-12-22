@@ -91,9 +91,18 @@ impl<'a> InstallRequestV1<'a> {
 
     /// Validate the install payload before persisting any program bytes.
     pub fn validate(&self) -> Result<(), HostCode> {
-        vm_spec::manifest::ContractDeployManifestV1::decode_valid(self.manifest)
+        let manifest = vm_spec::manifest::ContractDeployManifestV1::decode_valid(self.manifest)
             .map_err(|_| HostCode::InstallRejected)?;
-        vm_interp::validate_bytecode(self.bytecode).map_err(|_| HostCode::InstallRejected)?;
+        let program = vm_interp::validate_bytecode_manifest_free(self.bytecode)
+            .map_err(|_| HostCode::InstallRejected)?;
+        if program.exports.len() != manifest.entry_points.len() {
+            return Err(HostCode::InstallRejected);
+        }
+        for (entry, expected) in program.exports.iter().zip(manifest.entry_points.iter()) {
+            if entry.func_idx != *expected {
+                return Err(HostCode::InstallRejected);
+            }
+        }
         Ok(())
     }
 }
@@ -207,6 +216,9 @@ mod tests {
         let bytecode = include_bytes!("../tests/fixtures/return42.rvm");
         let mut manifest = vm_spec::manifest::ContractDeployManifestV1::default();
         manifest.rattle_commit = String::from("0123456789abcdef0123456789abcdef01234567");
+        let mut entry_points = Vec::new();
+        entry_points.push(0u32);
+        manifest.entry_points = entry_points;
         let manifest_bytes = manifest.encode().expect("valid manifest encodes");
 
         let mut bytes = Vec::new();
@@ -235,6 +247,18 @@ mod tests {
         bad_program.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
         bad_program.extend_from_slice(&manifest_bytes);
         let request = InstallRequestV1::decode(&bad_program).expect("bad bytecode decodes opaque");
+        assert_eq!(request.validate(), Err(HostCode::InstallRejected));
+
+        let mut mirror_manifest = vm_spec::manifest::ContractDeployManifestV1::default();
+        mirror_manifest.rattle_commit = String::from("0123456789abcdef0123456789abcdef01234567");
+        let mirror_bytes = mirror_manifest.encode().expect("mirror manifest encodes");
+        let mut bad_mirror = Vec::new();
+        bad_mirror.extend_from_slice(&CONTRACT_ABI_VERSION_V1.to_le_bytes());
+        bad_mirror.extend_from_slice(&(bytecode.len() as u32).to_le_bytes());
+        bad_mirror.extend_from_slice(bytecode);
+        bad_mirror.extend_from_slice(&(mirror_bytes.len() as u32).to_le_bytes());
+        bad_mirror.extend_from_slice(&mirror_bytes);
+        let request = InstallRequestV1::decode(&bad_mirror).expect("mirror request decodes");
         assert_eq!(request.validate(), Err(HostCode::InstallRejected));
     }
 
