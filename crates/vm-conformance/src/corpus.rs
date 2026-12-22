@@ -1100,4 +1100,120 @@ mod tests {
             assert_eq!(run.remaining, *budget - first.consumed);
         }
     }
+
+    fn reference_type_metadata() -> Vec<u8> {
+        let mut entry = vec![vm_spec::bytecode::TypeKind::Ref.as_u8(), 0];
+        // TypeKind::Ref: size 4, alignment 4 (bytecode-v1 §5.2).
+        push_u32(&mut entry, 4);
+        push_u32(&mut entry, 4);
+        entry
+    }
+
+    fn memory_load_fault_bytecode(pointer: u64, unaligned_projection: bool) -> Vec<u8> {
+        let mut code = Vec::new();
+        push_u16(&mut code, Opcode::Load.to_u16());
+        code.push(1); // OperandTag::Const
+        push_u32(&mut code, 0); // const pool entry 0
+        push_u32(&mut code, 0); // final type: U64 scalar
+        if unaligned_projection {
+            push_u16(&mut code, 1);
+            code.push(3); // ProjectionTag::Unaligned
+        } else {
+            push_u16(&mut code, 0);
+        }
+        push_u16(&mut code, Opcode::Return.to_u16());
+        let spec = FnSpec {
+            code_len: code.len() as u32,
+            param_count: 0,
+            local_count: 0,
+            local_bytes: 0,
+            temp_bytes: 0,
+            max_stack: 1,
+            return_ty: 0,
+            locals: vec![],
+        };
+        build_rvm(
+            &[int_type(8, false), reference_type_metadata()],
+            &[(1, pointer)],
+            &[spec],
+            code,
+        )
+    }
+
+    fn default_memory_heap_limit() -> u64 {
+        let limits = vm_spec::limits::ResourceLimits::default();
+        let page = limits.logical_page_bytes;
+        let round_down = |bytes: u64| bytes / page * page;
+        let usable = round_down(u64::from(DEFAULT_MEMORY_SIZE));
+        let null = vm_spec::limits::NULL_PAGE_BYTES_V1;
+        let mut remaining = usable.saturating_sub(null);
+        let stack = round_down(limits.max_stack_bytes.min(remaining));
+        remaining = remaining.saturating_sub(stack);
+        let storage = round_down(limits.max_storage_bytes.min(remaining));
+        remaining = remaining.saturating_sub(storage);
+        let heap = round_down(limits.max_heap_bytes.min(remaining));
+        null.saturating_add(heap)
+    }
+
+    fn memory_fault_code(bytecode: &[u8], memory_size: u32) -> vm_spec::ErrorCode {
+        let mut interp = Interpreter::new(bytecode, memory_size, DEFAULT_GAS_LIMIT)
+            .expect("memory fault fixture must load");
+        let mut host = TestSyscallHandler::new_with_mode(TestSyscallMode::DeterministicTestHost);
+        interp
+            .step(&mut host)
+            .expect_err("guest memory escape must fault on the first LOAD")
+            .code()
+    }
+
+    #[test]
+    fn bounded_memory_guest_escapes_return_deterministic_3xx_codes() {
+        let heap_limit = default_memory_heap_limit();
+        let cases = [
+            (
+                "null_region_out_of_region",
+                0u64,
+                false,
+                DEFAULT_MEMORY_SIZE,
+                vm_spec::ErrorCode::OutOfRegion,
+            ),
+            (
+                "unaligned_heap_access",
+                65_537u64,
+                false,
+                DEFAULT_MEMORY_SIZE,
+                vm_spec::ErrorCode::UnalignedAccess,
+            ),
+            (
+                "high_address_bad_address",
+                0x8000_0000u64,
+                false,
+                DEFAULT_MEMORY_SIZE,
+                vm_spec::ErrorCode::BadAddress,
+            ),
+            (
+                "heap_boundary_escape_out_of_bounds",
+                heap_limit - 4,
+                true,
+                DEFAULT_MEMORY_SIZE,
+                vm_spec::ErrorCode::OutOfBounds,
+            ),
+            (
+                "stack_region_access_violation",
+                65_536u64,
+                false,
+                131_072u32,
+                vm_spec::ErrorCode::AccessViolation,
+            ),
+        ];
+        for (name, pointer, unaligned, memory_size, expected) in cases {
+            let bytecode = memory_load_fault_bytecode(pointer, unaligned);
+            vm_interp::validate_bytecode(&bytecode)
+                .unwrap_or_else(|e| panic!("{name} fixture must validate: {e}"));
+            let first = memory_fault_code(&bytecode, memory_size);
+            let second = memory_fault_code(&bytecode, memory_size);
+            assert_eq!(first, expected, "{name}: first run fault code");
+            assert_eq!(second, expected, "{name}: second run fault code");
+            assert_eq!(first.as_u32() / 100, 3, "{name}: must be a 3xx fault");
+        }
+    }
 }
