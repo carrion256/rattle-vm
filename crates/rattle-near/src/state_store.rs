@@ -54,6 +54,27 @@ pub fn load_installed_program(
     Ok((bytecode, manifest))
 }
 
+/// Store both records for a program. The manifest is written first; callers
+/// must treat a host write failure as a failed install and may retry/remove.
+pub fn store_program_and_manifest(
+    store: &mut impl StateStore,
+    program_id: &[u8; 32],
+    bytecode: &[u8],
+    manifest: &[u8],
+) -> Result<(), HostCode> {
+    store_manifest(store, program_id, manifest)?;
+    store_program(store, program_id, bytecode)
+}
+
+/// Remove the program and manifest records for an installed program.
+pub fn remove_program_and_manifest(
+    store: &mut impl StateStore,
+    program_id: &[u8; 32],
+) -> Result<(), HostCode> {
+    store.remove(&manifest_record_key(program_id))?;
+    store.remove(&program_record_key(program_id))
+}
+
 pub fn guest_storage_read(
     store: &impl StateStore,
     program_id: &[u8; 32],
@@ -164,6 +185,24 @@ mod tests {
             load_installed_program(&store, &pid),
             Ok((b"program".to_vec(), b"manifest".to_vec()))
         );
+    }
+
+    #[test]
+    fn store_and_remove_install_records_roundtrip() {
+        let mut store = MemoryStore::new();
+        let pid = [0x44u8; 32];
+        store_program_and_manifest(&mut store, &pid, b"bytecode-v1", b"manifest-v1")
+            .expect("store install records");
+        assert_eq!(
+            load_installed_program(&store, &pid),
+            Ok((b"bytecode-v1".to_vec(), b"manifest-v1".to_vec()))
+        );
+        remove_program_and_manifest(&mut store, &pid).expect("remove install records");
+        assert_eq!(
+            load_installed_program(&store, &pid),
+            Err(HostCode::UnknownProgram)
+        );
+        remove_program_and_manifest(&mut store, &pid).expect("remove idempotent");
     }
 
     #[test]
