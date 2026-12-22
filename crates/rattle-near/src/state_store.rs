@@ -45,6 +45,15 @@ pub fn read_manifest(
     store.read(&manifest_record_key(program_id))
 }
 
+pub fn load_installed_program(
+    store: &impl StateStore,
+    program_id: &[u8; 32],
+) -> Result<(Vec<u8>, Vec<u8>), HostCode> {
+    let bytecode = read_program(store, program_id)?.ok_or(HostCode::UnknownProgram)?;
+    let manifest = read_manifest(store, program_id)?.ok_or(HostCode::UnknownProgram)?;
+    Ok((bytecode, manifest))
+}
+
 pub fn guest_storage_read(
     store: &impl StateStore,
     program_id: &[u8; 32],
@@ -134,6 +143,26 @@ mod tests {
         assert_eq!(
             read_program(&store, &pid_a).expect("read"),
             Some(b"program-a2".to_vec())
+        );
+    }
+
+    #[test]
+    fn load_installed_program_requires_program_and_manifest_records() {
+        let mut store = MemoryStore::new();
+        let pid = [0x33u8; 32];
+        assert_eq!(
+            load_installed_program(&store, &pid),
+            Err(HostCode::UnknownProgram)
+        );
+        store_program(&mut store, &pid, b"program").expect("store program");
+        assert_eq!(
+            load_installed_program(&store, &pid),
+            Err(HostCode::UnknownProgram)
+        );
+        store_manifest(&mut store, &pid, b"manifest").expect("store manifest");
+        assert_eq!(
+            load_installed_program(&store, &pid),
+            Ok((b"program".to_vec(), b"manifest".to_vec()))
         );
     }
 
