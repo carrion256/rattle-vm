@@ -1432,6 +1432,12 @@ impl ShadowStackArena {
         (self.cursor, self.frames.len())
     }
 
+    /// Free every active block and return to the arena base (trap unwind).
+    pub fn reset(&mut self) {
+        self.frames.clear();
+        self.cursor = self.base;
+    }
+
     /// Restore a previously saved mark, freeing every block allocated since it.
     pub fn restore(&mut self, mark: (GuestAddr, usize)) -> Result<(), ErrorCode> {
         if mark.1 > self.frames.len() || mark.0 < self.base || mark.0 > self.limit {
@@ -2045,6 +2051,18 @@ mod tests {
             memory.slice(0xFFFF_FFFF, 1).unwrap_err(),
             ErrorCode::BadAddress
         );
+    }
+
+    #[test]
+    fn shadow_stack_reset_frees_all_blocks() {
+        let mut arena = ShadowStackArena::new(0x1000, 0x1100);
+        arena.alloc(3, 8).unwrap();
+        arena.alloc(9, 4).unwrap();
+        assert_eq!(arena.depth(), 2);
+        arena.reset();
+        assert_eq!(arena.depth(), 0);
+        assert_eq!(arena.cursor(), 0x1000);
+        assert_eq!(arena.free(), Err(ErrorCode::InternalError));
     }
 
     #[test]

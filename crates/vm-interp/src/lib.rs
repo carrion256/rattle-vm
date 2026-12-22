@@ -414,9 +414,13 @@ impl Interpreter {
             syscalls,
             &mut self.gas,
             self.schedule,
-        )? {
-            StepOutcome::Continue => Ok(()),
-            StepOutcome::Halted(_) => Ok(()),
+        ) {
+            Ok(StepOutcome::Continue) => Ok(()),
+            Ok(StepOutcome::Halted(_)) => Ok(()),
+            Err(err) => {
+                self.state.unwind_trap();
+                Err(err)
+            }
         }
     }
 
@@ -450,7 +454,10 @@ impl Interpreter {
             ) {
                 Ok(StepOutcome::Continue) => {}
                 Ok(StepOutcome::Halted(reason)) => return Ok(reason),
-                Err(err) => return Err(RunError::Trap(err)),
+                Err(err) => {
+                    self.state.unwind_trap();
+                    return Err(RunError::Trap(err));
+                }
             }
         }
     }
@@ -775,6 +782,35 @@ mod tests {
         assert_eq!(exact.gas_remaining(), 0);
         let short = expect_new_err(Interpreter::new(&bytes, 131_072, expected_load - 1));
         assert_eq!(short.code(), ErrorCode::OutOfGas);
+    }
+
+    #[test]
+    fn trap_unwinds_storage_and_heap_arenas() {
+        let bytes = build_container(1);
+        let expected_load = expected_load_cost(&bytes);
+        let mut interp = Interpreter::new(&bytes, 4_194_304, expected_load).expect("load");
+        let mut syscalls = TestSyscallHandler::new();
+        let block = interp.state.storage_arena.alloc(8, 8).expect("storage");
+        interp.state.storage_marks.push(block);
+        let heap_block = interp.state.heap_arena.alloc(8, 8).expect("heap");
+        interp.state.heap_mark = heap_block + 8;
+        let err = interp.run(&mut syscalls, 100).expect_err("gas trap");
+        assert_eq!(expect_trap(err).code(), ErrorCode::OutOfGas);
+        assert_eq!(interp.state.storage_arena.depth(), 0);
+        assert_eq!(
+            interp.state.storage_arena.cursor(),
+            interp.state.storage_arena.base()
+        );
+        assert!(interp.state.storage_marks.is_empty());
+        assert_eq!(
+            interp.state.storage_mark,
+            (interp.state.storage_arena.base(), 0)
+        );
+        assert_eq!(
+            interp.state.heap_arena.cursor(),
+            interp.state.heap_arena.base()
+        );
+        assert_eq!(interp.state.heap_mark, interp.state.heap_arena.base());
     }
 
     #[test]

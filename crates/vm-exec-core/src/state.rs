@@ -311,6 +311,16 @@ impl VmState {
     pub fn current_function(&self) -> Option<&FunctionInfo> {
         self.program.function(self.fn_index)
     }
+
+    /// Restore both arenas and the current frame's `WithStorage` marks to the
+    /// entry base after a trap (memory-model.md §4.1: traps leave no blocks).
+    pub fn unwind_trap(&mut self) {
+        self.storage_arena.reset();
+        self.storage_marks.clear();
+        self.storage_mark = self.storage_arena.mark();
+        self.heap_arena.restore(self.heap_arena.base());
+        self.heap_mark = self.heap_arena.base();
+    }
 }
 
 /// Bytes a frame occupies in the `Stack` region (multiple of 8):

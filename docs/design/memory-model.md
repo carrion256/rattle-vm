@@ -305,8 +305,9 @@ allocation path in v1**; see §4.2.
   `HeapOverflow` 201 if the arena limit is exceeded.
 - `FREE_STORAGE`: pops the most recent shadow-stack block and restores the
   exact previous cursor. Every exit path (`FREE_STORAGE`, `Exit` crossing the
-  body, `RETURN`, trap) must leave the shadow-stack depth restored to the
-  frame's entry depth.
+  body, `RETURN`, trap) leaves the shadow-stack depth restored to the frame's
+  entry depth; `Interpreter::step`/`run` unwind both arenas with
+  `VmState::unwind_trap` on any trap.
 - Each call frame records its StorageStack mark `(cursor, depth)` at `CALL`
   entry; on `RETURN` or any trap the frame truncates the shadow stack to that
   depth and restores the cursor, freeing every `WithStorage` block the frame
@@ -376,9 +377,9 @@ frame_bytes = local_bytes + temp_bytes + max_stack * 8
   Entry-frame zeroing is priced at load as `mem_zero_per_32b *
   words32(entry_frame_bytes)`; `CALL` charges the same rate for callee
   `frame_bytes_for` zeroing plus the Stack page overlay (first-touch + dirty)
-  and marks those pages warm/dirty. This is the required call protocol, not a
-  completion claim: CALL, aggregate-return copying, arena restoration and
-  `stack_top` reclamation remain unfinished (interpreter §4).
+  and marks those pages warm/dirty. CALL, aggregate-return copying, arena
+  restoration and `stack_top` reclamation are implemented and tested
+  (interpreter §4).
 - Aggregate bytes are little-endian and laid out per `TYPES`; padding bytes
   are zero when constructed, and aggregate copies preserve all `size` bytes
   (bytecode-v1 §3.4/§6.6). Type alignment (`TYPES[ty].align` ≤ 8) is checked
@@ -424,7 +425,8 @@ frame_bytes = local_bytes + temp_bytes + max_stack * 8
   validate their ranges and combine source/destination overlays plus
   `mem_copy_per_32b` in one charge before marking/copying; `CONSTRUCT`/
   `EXTRACT`/`VARIANT_OF`/`VARIANT_AT`/`CALL`/`RETURN`/`ALLOC_STORAGE`/
-  `FREE_STORAGE` stubs still owe integration (`vm-exec-core/src/lib.rs`).
+  `FREE_STORAGE` are integrated through the same preview-then-charge path
+  (`vm-exec-core/src/lib.rs`).
   Warm/dirty bitvectors are all-zero at instruction 0; loader `copy_into` and
   entry-frame zeroing leave them zero (entry zeroing is priced through
   `mem_init`/`mem_zero_per_32b`, not the overlay).

@@ -270,8 +270,9 @@ heap/storage mark restoration are covered by unit tests.
 `storage_marks` entry and restore the arena cursor exactly (LIFO; the lowerer
 must preserve balance — bytecode-v1 §8.4; validator balance checking is
 enforced). An empty `storage_marks` traps `InternalError` (602). On
-`RETURN`/trap the frame's `storage_mark` restores the arena to its entry
-state, releasing all remaining blocks of the frame.
+`RETURN` the frame's `storage_mark` restores the arena to its entry state;
+on any trap `Interpreter::step`/`run` unwind both arenas to their base and
+clear the current frame's marks, releasing every remaining block.
 
 `WithStorage` blocks live in the dedicated `StorageStack` region
 `[storage_base, storage_limit)` (separate from dynamic `Heap`); there is no

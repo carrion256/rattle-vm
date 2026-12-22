@@ -30,8 +30,8 @@ the `no_std` library to `libvm_interp.rlib`, not a `.wasm` contract.
   the entry function returns (`ExitReason::Return(value)`); `gas_remaining()` returns VM gas.
 - What it minimally validates: header/directory (`vm_spec::bytecode::parse_container`),
   mandatory sections, `SUBSET` profile, section body structure and a few bounds checks
-  (`vm_exec_core::Program::parse`). Full validation is `vm-validate`'s deploy-time obligation (typed-stack,
-  WithStorage balance and unreachable-target checks remain pending);
+  (`vm_exec_core::Program::parse`). Full validation is `vm-validate`'s deploy-time obligation
+  (typed-stack, WithStorage balance and branch-target checks are enforced there);
   dynamic traps (gas, stack/heap, memory, arithmetic, syscall statuses) are enforced at run time.
 - What it does not do: verify proofs, check the manifest, convert NeAR wasm gas to `gas-v1`
   cycles, implement chain host functions (those live behind `vm_syscalls::SyscallHandler`).
