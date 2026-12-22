@@ -294,9 +294,9 @@ Phase 1 exit criteria):
    `just gate2 <contract.wasm>` (`scripts/wasm_gate.py`) enforces <300 KiB,
    `env` function imports only, exactly one memory and one table, and no
    float types/instructions.
-3. `vm-validate` unit tests (valid/malformed containers, manifests) and a
-   validator fuzz smoke run over mutated containers (never panics, never
-   accepts out-of-profile bytes).
+3. `vm-validate` unit tests (valid/malformed containers, manifests) and the
+   deterministic mutated-valid-bytecode regression suite below (never panics,
+   never accepts out-of-profile bytes).
 4. `vm-conformance` vector tests (expected exit and exact gas) and
    the gas snapshot test (`gas-v1.json` == compiled `vm-gas` tables).
 5. Differential seed sweep vs `RATTLE_BIN` (when the toolchain and lowerer
@@ -306,6 +306,57 @@ Phase 1 exit criteria):
    blocking regression checks (supplemental).
 7. Reproducible build + `bytecode_hash` manifest commitment checks
    (`vm-validate::validate_manifest_for_program` + `canonical_hash_parts`).
+
+### Deterministic mutated-valid-bytecode regression suite
+
+`crates/vm-conformance/tests/bytecode_mutations.rs` mutates two valid vector
+containers (`return_const_7`, `raw_entry_returns_input_len`) in **71
+deterministic cases** and wraps every `vm_interp::validate_bytecode` call in
+`catch_unwind`; every mutation must return a structured `ErrorCode` and must
+never be accepted.
+
+Command:
+
+```sh
+cargo test -p vm-conformance --no-fail-fast
+```
+
+Exact mutation classes (22 + 12 + 31 + 6 = 71 cases):
+
+- **Header/directory (22):** header.empty, header.truncated_3_bytes,
+  header.truncated_missing_last, header.bad_magic, header.bytecode_version_2,
+  header.abi_version_2, header.profile_id_corrupted,
+  header.flags_reserved_nonzero, directory.section_count_zero,
+  directory.section_count_nine, directory.truncated_entry,
+  directory.unknown_tag, directory.duplicate_tag, directory.unsorted_tags,
+  directory.offset_unaligned, directory.offset_past_end,
+  directory.len_overflow, container.trailing_byte, container.truncated_mid,
+  container.drop_last_byte, container.insert_code_byte,
+  container.remove_code_byte.
+- **Subset violations (12):** subset.flags_threads, subset.flags_atomics,
+  subset.flags_floats, subset.flags_vectors, subset.flags_int128,
+  subset.flags_bulk, subset.flags_unknown, subset.pointer_bits_64,
+  subset.page_size_4096, subset.reserved_nonzero, subset.len_short,
+  subset.len_long.
+- **Instruction/index and payload-shape violations (31):**
+  opcode.unassigned_0008, opcode.reserved_0900, opcode.unknown_ffff,
+  opcode.second_return_invalid, branch.jump_target_at_code_len,
+  branch.jump_if_zero_target_at_code_len, const.index_out_of_range,
+  const.type_index_out_of_range, consts.count_two_without_entry,
+  consts.count_zero_breaks_const_ref, types.unknown_kind,
+  types.align_not_power_of_two, types.size_wrong_for_scalar,
+  types.count_two_without_entry, functions.count_two_without_entry,
+  function.param_count_exceeds_locals, function.code_len_mismatch,
+  function.code_offset_nonzero, function.return_ty_out_of_range,
+  function.local_bytes_unaligned, statics.count_nonzero_without_entry,
+  exports.count_two_without_entry, exports.func_idx_out_of_range,
+  exports.flags_unknown_bit, payload.functions_len_short,
+  payload.types_len_short, payload.consts_len_short, payload.statics_len_short,
+  payload.code_len_short, payload.code_len_zero, payload.exports_len_short.
+- **Second-seed local metadata (6):** function.local_count_truncated,
+  function.param_count_exceeds_locals, function.local_type_out_of_range,
+  function.local_size_zero, function.local_offset_mismatch,
+  function.local_bytes_mismatch.
 
 **What green does NOT prove**:
 
