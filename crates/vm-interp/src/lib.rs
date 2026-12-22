@@ -32,7 +32,9 @@ pub mod abi;
 /// Deploy/install-time validation using the canonical `vm-validate` parser
 /// (re-exported so `__vm_install` can run it on-chain before storing bytes).
 pub use vm_validate::{
-    validate as validate_bytecode, validate_manifest_free as validate_bytecode_manifest_free,
+    canonical_hash_parts, validate as validate_bytecode, validate_manifest,
+    validate_manifest_fields, validate_manifest_for_program,
+    validate_manifest_free as validate_bytecode_manifest_free,
     validate_with_limits as validate_bytecode_with_limits,
 };
 

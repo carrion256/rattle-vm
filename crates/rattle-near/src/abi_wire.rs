@@ -67,6 +67,18 @@ fn take_bytes<'a>(input: &'a [u8], offset: &mut usize, len: usize) -> Result<&'a
     Ok(bytes)
 }
 
+/// Canonical `.rvm` digest committed to by `manifest.bytecode_hash` (`docs/design/validation-and-manifest.md` §7).
+///
+/// Feeds the reconstructed manifest-free header/directory prefix then payload
+/// to blake3, so an embedded `MANIFEST` cannot change the hashed form.
+pub fn canonical_bytecode_hash(bytecode: &[u8]) -> Result<[u8; 32], ErrorCode> {
+    let (prefix, payload) = vm_interp::canonical_hash_parts(bytecode)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&prefix);
+    hasher.update(payload);
+    Ok(*hasher.finalize().as_bytes())
+}
+
 impl<'a> InstallRequestV1<'a> {
     /// Decode a canonical `InstallRequestV1`; any deviation is `700 BadRequest`.
     pub fn decode(input: &'a [u8]) -> Result<Self, HostCode> {
@@ -95,12 +107,18 @@ impl<'a> InstallRequestV1<'a> {
         })
     }
 
-    /// Validate the install payload before persisting any program bytes.
+    /// Validate the install payload before persisting any program bytes:
+    /// manifest fields (`abi-and-lifecycle` §2.3 steps 3-4), manifest-free
+    /// canonical validation, canonical digest equality, and the EXPORTS mirror.
     pub fn validate(&self) -> Result<(), HostCode> {
         let manifest = vm_spec::manifest::ContractDeployManifestV1::decode_valid(self.manifest)
             .map_err(|_| HostCode::InstallRejected)?;
+        vm_interp::validate_manifest_fields(&manifest).map_err(|_| HostCode::InstallRejected)?;
         let program = vm_interp::validate_bytecode_manifest_free(self.bytecode)
             .map_err(|_| HostCode::InstallRejected)?;
+        let digest =
+            canonical_bytecode_hash(self.bytecode).map_err(|_| HostCode::InstallRejected)?;
+        vm_interp::validate_manifest(&manifest, &digest).map_err(|_| HostCode::InstallRejected)?;
         if program.exports.len() != manifest.entry_points.len() {
             return Err(HostCode::InstallRejected);
         }
@@ -454,22 +472,33 @@ mod tests {
     }
     use alloc::string::String;
 
+    fn valid_install_manifest(bytecode: &[u8]) -> vm_spec::manifest::ContractDeployManifestV1 {
+        let mut entry_points = Vec::new();
+        entry_points.push(0u32);
+        vm_spec::manifest::ContractDeployManifestV1 {
+            rattle_commit: String::from("0123456789abcdef0123456789abcdef01234567"),
+            mir_encoding: 1,
+            bytecode_hash: canonical_bytecode_hash(bytecode).expect("canonical digest"),
+            entry_points,
+            ..vm_spec::manifest::ContractDeployManifestV1::default()
+        }
+    }
+
+    fn encode_install_request(
+        bytecode: &[u8],
+        manifest: &vm_spec::manifest::ContractDeployManifestV1,
+    ) -> Vec<u8> {
+        let manifest_bytes = manifest.encode().expect("manifest encodes");
+        encode_install(CONTRACT_ABI_VERSION_V1, bytecode, &manifest_bytes)
+    }
+
     #[test]
     fn install_request_validate_rejects_invalid_manifest_or_bytecode() {
         let bytecode = include_bytes!("../tests/fixtures/return42.rvm");
-        let mut manifest = vm_spec::manifest::ContractDeployManifestV1::default();
-        manifest.rattle_commit = String::from("0123456789abcdef0123456789abcdef01234567");
-        let mut entry_points = Vec::new();
-        entry_points.push(0u32);
-        manifest.entry_points = entry_points;
+        let manifest = valid_install_manifest(bytecode);
         let manifest_bytes = manifest.encode().expect("valid manifest encodes");
 
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&CONTRACT_ABI_VERSION_V1.to_le_bytes());
-        bytes.extend_from_slice(&(bytecode.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(bytecode);
-        bytes.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&manifest_bytes);
+        let bytes = encode_install_request(bytecode, &manifest);
         let request = InstallRequestV1::decode(&bytes).expect("valid install request decodes");
         assert_eq!(request.validate(), Ok(()));
 
@@ -492,8 +521,8 @@ mod tests {
         let request = InstallRequestV1::decode(&bad_program).expect("bad bytecode decodes opaque");
         assert_eq!(request.validate(), Err(HostCode::InstallRejected));
 
-        let mut mirror_manifest = vm_spec::manifest::ContractDeployManifestV1::default();
-        mirror_manifest.rattle_commit = String::from("0123456789abcdef0123456789abcdef01234567");
+        let mut mirror_manifest = valid_install_manifest(bytecode);
+        mirror_manifest.entry_points = Vec::new();
         let mirror_bytes = mirror_manifest.encode().expect("mirror manifest encodes");
         let mut bad_mirror = Vec::new();
         bad_mirror.extend_from_slice(&CONTRACT_ABI_VERSION_V1.to_le_bytes());
@@ -502,6 +531,39 @@ mod tests {
         bad_mirror.extend_from_slice(&(mirror_bytes.len() as u32).to_le_bytes());
         bad_mirror.extend_from_slice(&mirror_bytes);
         let request = InstallRequestV1::decode(&bad_mirror).expect("mirror request decodes");
+        assert_eq!(request.validate(), Err(HostCode::InstallRejected));
+
+        // Canonical digest mismatch and the reserved zero digest are rejected.
+        let mut wrong_hash = valid_install_manifest(bytecode);
+        wrong_hash.bytecode_hash[0] ^= 0x01;
+        let wrong_hash_request = encode_install_request(bytecode, &wrong_hash);
+        let request =
+            InstallRequestV1::decode(&wrong_hash_request).expect("wrong hash request decodes");
+        assert_eq!(request.validate(), Err(HostCode::InstallRejected));
+
+        let mut zero_hash = valid_install_manifest(bytecode);
+        zero_hash.bytecode_hash = [0u8; 32];
+        let zero_hash_request = encode_install_request(bytecode, &zero_hash);
+        let request =
+            InstallRequestV1::decode(&zero_hash_request).expect("zero hash request decodes");
+        assert_eq!(request.validate(), Err(HostCode::InstallRejected));
+
+        // vm-validate manifest fields reject zero mir_encoding and VerifiedRuntime.
+        let mut zero_encoding = valid_install_manifest(bytecode);
+        zero_encoding.mir_encoding = 0;
+        let zero_encoding_request = encode_install_request(bytecode, &zero_encoding);
+        let request = InstallRequestV1::decode(&zero_encoding_request)
+            .expect("zero encoding request decodes");
+        assert_eq!(request.validate(), Err(HostCode::InstallRejected));
+
+        let mut runtime_claim = valid_install_manifest(bytecode);
+        runtime_claim.proof_status = vm_spec::manifest::ProofStatus::VerifiedRuntime;
+        runtime_claim.allowed_axiom_profile = vm_spec::manifest::AxiomProfile::Empty;
+        runtime_claim.axiom_manifest_hash = vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1;
+        runtime_claim.mir_hash = [1u8; 32];
+        let runtime_claim_request = encode_install_request(bytecode, &runtime_claim);
+        let request = InstallRequestV1::decode(&runtime_claim_request)
+            .expect("runtime claim request decodes");
         assert_eq!(request.validate(), Err(HostCode::InstallRejected));
     }
 

@@ -245,4 +245,49 @@ mod tests {
             Some(b"program".to_vec())
         );
     }
+
+    #[test]
+    fn installed_program_replays_calls_deterministically() {
+        use crate::abi_wire::canonical_bytecode_hash;
+        use crate::dispatch::resolve_call_entry;
+        use vm_spec::manifest::ContractDeployManifestV1;
+
+        let bytecode = include_bytes!("../tests/fixtures/return42.rvm");
+        let digest = canonical_bytecode_hash(bytecode).expect("canonical digest");
+        let mut entry_points = Vec::new();
+        entry_points.push(0u32);
+        let manifest = ContractDeployManifestV1 {
+            rattle_commit: String::from("0123456789abcdef0123456789abcdef01234567"),
+            mir_encoding: 1,
+            bytecode_hash: digest,
+            entry_points,
+            ..ContractDeployManifestV1::default()
+        };
+        let manifest_bytes = manifest.encode().expect("manifest encodes");
+        vm_interp::validate_manifest(&manifest, &digest).expect("manifest matches digest");
+
+        let mut store = MemoryStore::new();
+        store_program_and_manifest(&mut store, &digest, bytecode, &manifest_bytes)
+            .expect("install records stored");
+        let (stored_bytecode, stored_manifest) =
+            load_installed_program(&store, &digest).expect("installed program loads");
+        assert_eq!(stored_bytecode, bytecode);
+        assert_eq!(stored_manifest, manifest_bytes);
+        let loaded = ContractDeployManifestV1::decode_valid(&stored_manifest)
+            .expect("stored manifest decodes");
+        let entry_fn =
+            resolve_call_entry(&stored_bytecode, &loaded, 0).expect("call entry resolves");
+        assert_eq!(entry_fn, 0);
+
+        let mut replay = Vec::new();
+        for _ in 0..2 {
+            let mut interp = vm_interp::Interpreter::new(&stored_bytecode, 131_072, 1_000_000)
+                .expect("bytecode loads");
+            let mut host = vm_syscalls::TestSyscallHandler::new();
+            let reason = interp.run(&mut host, 100).expect("call runs");
+            replay.push((reason, interp.gas.consumed()));
+        }
+        assert_eq!(replay[0], replay[1]);
+        assert_eq!(replay[0].0, vm_exec_core::ExitReason::Return(42));
+    }
 }

@@ -247,12 +247,14 @@ chain it invalidates every claim. Checklist to match abi-and-lifecycle §12.
 
 ## 10. **I — On-chain vs off-chain validation gap, and the attestor**
 
-**Planned chain checks (host wrappers unimplemented).** With Q5's default,
-full validation lives in deploy tooling; `__vm_install` must reject a different
-manifest for an existing program ID (the bytecode hash does not bind metadata),
-and check: request envelope, install policy, manifest `decode_valid`, ids against the
-interpreter, `blake3(vm_validate::canonical_hash_parts(bytecode)) == manifest.bytecode_hash`, header/directory/
-`SUBSET` structure, `entry_points` bounds, caps (abi-and-lifecycle §2.3).
+**Host-side install checks partially implemented.** With Q5's default, full
+validation lives in deploy tooling; `rattle-near::abi_wire::InstallRequestV1::validate`
+now checks the request envelope, manifest fields (`validate_manifest_fields`),
+manifest-free canonical `vm-validate` validation, `blake3(canonical_hash_parts(bytecode))
+== manifest.bytecode_hash`, and the `EXPORTS`/`entry_points` mirror. The wasm
+`__vm_install`/`__vm_validate` exports, install policy/storage-rent admission, and
+rejecting a different manifest for an existing program ID remain to be wired
+(abi-and-lifecycle §2.3, §3).
 
 **What the tool checks.** The complete `vm-validate` checklist (bytecode-v1 §12
 items 1–11) is the target, not an achieved guarantee. Current code checks full
@@ -263,7 +265,7 @@ enforced; unreachable branch-target checks remain pending.
 
 | # | Gap | Consequence | Mitigation / decision | Status | Land |
 |---|---|---|---|---|---|
-| I.1 | A deployer can bypass the tool and install bytes that pass only the cheap checks | Decision: **(a)** full canonical validator compiled into the contract path — `vm-interp` depends on `vm-validate` and re-exports `validate_bytecode`; `__vm_install`/`__vm_validate` run `validate` once before storing; the interpreter is also hardened against arbitrary bytes as defense in depth. Unreachable-target checks remain the tracked pending validator item (§12 checklist); typed-stack consistency is enforced | decided + code/docs; typed-stack enforced, unreachable targets pending | P1 |
+| I.1 | A deployer can bypass the tool and install bytes that pass only the cheap checks | Decision: **(a)** full canonical validator compiled into the contract path — `vm-interp` depends on `vm-validate` and re-exports `validate_bytecode`; `__vm_install`/`__vm_validate` run `validate` once before storing; the interpreter is also hardened against arbitrary bytes as defense in depth. Unreachable-target checks remain the tracked pending validator item (§12 checklist); typed-stack consistency is enforced; `rattle-near::abi_wire::InstallRequestV1::validate` enforces manifest-free validation plus the canonical blake3 digest and mirror check (wasm export wiring pending) | decided + code/docs; typed-stack enforced, unreachable targets pending | P1 |
 | I.2 | Attestor trust: `proof_status = VerifiedSource` cannot be checked on-chain | A registry owner (or whoever writes the field) can claim it; consumers can be misled | v1: no attestor; `Unproven` by policy without attestation (helpers can encode `VerifiedSource`); a registry may store the manifest verbatim and treat the badge as metadata; the attestation content (commands, `rattle_commit`, source hash, verdict, sorted `NAME.verdict.axioms`) is the dossier of examples/reduced-audit-surface/README.md, checked off-chain; every non-`Unproven` manifest pins an axiom boundary (`allowed_axiom_profile` + `axiom_manifest_hash`), a single false `extern` axiom voiding all guarantees, and registries may restrict profiles (`empty`/`syscalls-v1-pure` for predicates); a challenge window is a later design | design (Q5; trust-model §6; validation-and-manifest §5) | P1 |
 | I.3 | Off-chain tooling compromises: a compromised deploy tool (or the owner key) installs anything | The chain cannot tell a valid tool from a malicious one; it only checks the hash of the bytes it is given | the tool is audit surface (pure Rust, deterministic); `vm-validate` is fuzz-tested (T7); on-chain install validation removes trust in the off-chain validator; mandatory `.rvm` EXPORTS section keeps `manifest.entry_points` a checked mirror; keys are the perimeter | design + test | P1 |
 | I.4 | Data-section mode: the contract's code hash commits to bytes, but nothing re-checks the validator's verdict on-chain | Same as I.1 but the commitment is stronger (code hash) and the attacker is the deployer themselves | build-time `vm-validate` + reproducible build + dossier; on-chain `__vm_install` should run the shared `#![no_std]` validator at install time (zero per-invocation cost) where size budget allows | design + note | P1 |
