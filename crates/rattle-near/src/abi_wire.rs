@@ -6,8 +6,11 @@
 //! `HostCode::BadRequest` (700).
 
 use vm_interp::abi::HostCode;
-use vm_spec::limits::{MAX_BYTECODE_BYTES_V1, MAX_CALL_ARGS_BYTES_V1};
-use vm_spec::CONTRACT_ABI_VERSION_V1;
+use vm_spec::limits::{
+    MAX_BYTECODE_BYTES_V1, MAX_CALL_ARGS_BYTES_V1, MAX_GUEST_ADDRESSABLE_BYTES_V1,
+    MAX_RETURN_BYTES_V1,
+};
+use vm_spec::{ErrorCode, CONTRACT_ABI_VERSION_V1};
 
 /// Request-envelope manifest cap ("a few KiB"; abi-and-lifecycle §2.3).
 /// Canonical manifest validation still enforces its own field/length rules.
@@ -160,6 +163,41 @@ impl ProgramInfoRequestV1 {
     }
 }
 
+/// Failure from descriptor-driven return copy-out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnCopyError {
+    /// Host ABI failure (e.g. `HostCode::ReturnTooLarge` 708).
+    Host(HostCode),
+    /// VM guest-memory fault (3xx).
+    Vm(ErrorCode),
+}
+
+/// Decode a depth-0 return descriptor and return the guest bytes it names.
+///
+/// Precedence follows abi-and-lifecycle §5.4/§5.5: `out_len` cap (708) is
+/// checked before address/range faults (3xx); an address-space overflow or
+/// address beyond `MAX_GUEST_ADDRESSABLE_BYTES_V1` is `BadAddress` (302), and a
+/// valid address whose end exceeds the mapped memory is `OutOfBounds` (303).
+pub fn copy_return_bytes<'a>(
+    descriptor: u64,
+    guest_memory: &'a [u8],
+) -> Result<&'a [u8], ReturnCopyError> {
+    let (out_ptr, out_len) = vm_interp::abi::decode_return_descriptor(descriptor);
+    if u64::from(out_len) > MAX_RETURN_BYTES_V1 {
+        return Err(ReturnCopyError::Host(HostCode::ReturnTooLarge));
+    }
+    let end = u64::from(out_ptr) + u64::from(out_len);
+    if end > MAX_GUEST_ADDRESSABLE_BYTES_V1 {
+        return Err(ReturnCopyError::Vm(ErrorCode::BadAddress));
+    }
+    let start = out_ptr as usize;
+    let end = end as usize;
+    if end > guest_memory.len() {
+        return Err(ReturnCopyError::Vm(ErrorCode::OutOfBounds));
+    }
+    Ok(&guest_memory[start..end])
+}
+
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 18;
 
 fn append_ascii(out: &mut [u8; MAX_ERROR_MESSAGE_BYTES], len: &mut usize, bytes: &[u8]) {
@@ -209,6 +247,47 @@ pub fn encode_host_error_message(code: HostCode) -> ([u8; MAX_ERROR_MESSAGE_BYTE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_return_bytes_handles_valid_and_memory_faults() {
+        let memory = b"0123456789";
+        let descriptor = vm_interp::abi::encode_return_descriptor(4, 3);
+        assert_eq!(copy_return_bytes(descriptor, memory), Ok(&memory[4..7]));
+        let empty = vm_interp::abi::encode_return_descriptor(10, 0);
+        assert_eq!(copy_return_bytes(empty, memory), Ok(&memory[10..10]));
+        let high = vm_interp::abi::encode_return_descriptor(0x8000_0000, 1);
+        assert_eq!(
+            copy_return_bytes(high, memory),
+            Err(ReturnCopyError::Vm(ErrorCode::BadAddress))
+        );
+        let overflow = vm_interp::abi::encode_return_descriptor(u32::MAX, 1);
+        assert_eq!(
+            copy_return_bytes(overflow, memory),
+            Err(ReturnCopyError::Vm(ErrorCode::BadAddress))
+        );
+        let past_end = vm_interp::abi::encode_return_descriptor(4, 8);
+        assert_eq!(
+            copy_return_bytes(past_end, memory),
+            Err(ReturnCopyError::Vm(ErrorCode::OutOfBounds))
+        );
+    }
+
+    #[test]
+    fn return_descriptor_size_cap_wins_before_address_faults() {
+        let memory = b"0123456789";
+        let too_big =
+            vm_interp::abi::encode_return_descriptor(u32::MAX, (MAX_RETURN_BYTES_V1 as u32) + 1);
+        assert_eq!(
+            copy_return_bytes(too_big, memory),
+            Err(ReturnCopyError::Host(HostCode::ReturnTooLarge))
+        );
+        let too_big_high =
+            vm_interp::abi::encode_return_descriptor(0x8000_0000, (MAX_RETURN_BYTES_V1 as u32) + 1);
+        assert_eq!(
+            copy_return_bytes(too_big_high, memory),
+            Err(ReturnCopyError::Host(HostCode::ReturnTooLarge))
+        );
+    }
     use alloc::string::String;
 
     #[test]
