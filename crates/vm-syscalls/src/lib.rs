@@ -30,6 +30,9 @@
 
 extern crate alloc;
 
+#[cfg(kani)]
+mod kani;
+
 use alloc::vec::Vec;
 use vm_gas::{words32, GasMeter, GasSchedule, SyscallCost};
 use vm_memory::{LinearMemory, PageRegion};

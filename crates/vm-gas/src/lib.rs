@@ -56,6 +56,9 @@ use vm_spec::syscalls::v1 as syscall_ids;
 use vm_spec::ErrorCode;
 use vm_types::{Gas, SyscallId};
 
+#[cfg(kani)]
+mod kani;
+
 /// Round `bytes` up to 32-byte words (`ceil(bytes / 32)`; 0 bytes -> 0 words).
 ///
 /// Matches `ashen: crates/vm-gas/src/lib.rs` `words32`.
@@ -114,7 +117,7 @@ impl GasMeter {
     ///
     /// API parity only: v1 execution/charging must never call this method or
     /// otherwise add refunds (CONVENTIONS §15).
-    #[cfg(test)]
+    #[cfg(any(test, kani))]
     pub fn refund(&mut self, amount: Gas) {
         let room = self.limit - self.remaining;
         if amount >= room {
@@ -1107,7 +1110,10 @@ mod tests {
 
         assert_eq!(schedule.syscall(ids::GAS_LEFT).expect("gas_left").base, 5);
         assert_eq!(schedule.syscall(ids::READ_CONTEXT).expect("ctx").base, 20);
-        assert_eq!(schedule.syscall(ids::STORAGE_READ).expect("read").base, 8_000);
+        assert_eq!(
+            schedule.syscall(ids::STORAGE_READ).expect("read").base,
+            8_000
+        );
         assert_eq!(
             schedule
                 .syscall(ids::STORAGE_READ)

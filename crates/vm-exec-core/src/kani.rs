@@ -99,3 +99,42 @@ fn address_arith_no_wrap() {
         kani::assert(end <= 2 * u64::from(u32::MAX), "bounded by two u32 maxima");
     }
 }
+
+/// Page-count overlay multiplication (`newly_touched_pages * page_fault`,
+/// `newly_dirty_pages * dirty_page`) never wraps for u32 page counts, and the
+/// overlay cost covers both checked products.
+#[kani::proof]
+fn page_count_overlay_multiplication_never_wraps() {
+    let touched: u32 = kani::any();
+    let dirty: u32 = kani::any();
+    let is_cold: bool = kani::any();
+    let crosses: bool = kani::any();
+    let heap: bool = kani::any();
+    let write: bool = kani::any();
+    let record = vm_memory::AccessRecord {
+        is_cold,
+        crosses_page_boundary: crosses,
+        newly_touched_pages: touched,
+        newly_dirty_pages: dirty,
+    };
+    let schedule = vm_gas::GasSchedule::v1();
+    let result = crate::overlay_cost_from_record_class(&schedule, heap, write, &record);
+    kani::assert(
+        result.is_ok(),
+        "page-count overlay never overflows for all u32 page counts",
+    );
+    if let Ok(cost) = result {
+        let touch =
+            u64::from(touched) * schedule.category(vm_gas::GasCategory::PageFaultFirstTouch);
+        let dirty_cost =
+            u64::from(dirty) * schedule.category(vm_gas::GasCategory::DirtyPageFirstWrite);
+        let page_cost = touch.checked_add(dirty_cost);
+        kani::assert(page_cost.is_some(), "page-count products sum fits u64");
+        if let Some(page_cost) = page_cost {
+            kani::assert(
+                cost >= page_cost,
+                "overlay includes both page-count products",
+            );
+        }
+    }
+}
