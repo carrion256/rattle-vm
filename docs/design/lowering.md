@@ -3,11 +3,12 @@
 **Status:** design for `rattle-mir-lower` v1, implementing the MIR subset of
 `docs/design/mir-subset-v1.md` into the container/ISA of
 `docs/design/bytecode-v1.md`. The real, tested pieces are the allowlists
-(`crates/rattle-mir-lower/src/gate.rs`), the gate walk and limit checks
-(`src/check.rs`), the layout/meta encoders (`src/layout.rs`), the little-endian
-writers (`src/encode.rs`), the manifest helpers (`src/deploy.rs`) and the
-`add` example (`src/example.rs`). This document is the spec for what
-`lower()` still stubs (`todo!("SPEC: lowering.md …")`).
+(`crates/rattle-mir-lower/src/gate.rs`), the target-profile check and gate walk
+with limit checks (`src/check.rs`, `MirProgram::target`), the layout/meta
+encoders (`src/layout.rs`), the little-endian writers (`src/encode.rs`), the
+manifest helpers (`src/deploy.rs`) and the `add` example (`src/example.rs`).
+This document is the spec for what `lower()` still stubs
+(`todo!("SPEC: lowering.md …")`).
 
 Evidence: `rattle` commit `3237c149` at
 `~/.hermes/profiles/mnemosyne/cache/scratch/rattle`, `ashen` reference checkout
@@ -204,7 +205,11 @@ hand-written mirror):
    produced under the 32-bit `rattle-vm-v1` target profile (`pointer_size =
    bits32`): reject x86-64/`BuildTarget::X64Linux` layouts and 64-bit
    `usize`/`isize`/`SizeFrom`/`AlignFrom` evidence before layout resolution
-   (never reinterpret x64 layouts). For the `bodies` fallback, `Bodies.foreign`
+   (never reinterpret x64 layouts). **Status:** the decoded profile is carried
+   on `MirProgram::target` and checked by `validate_target_profile` in
+   `src/check.rs` (wrong pointer width/alignment/page size/endianness/flags
+   reject `LowerError::Malformed`); `SizeFrom`/`AlignFrom` remain rejected by
+   the gate. For the `bodies` fallback, `Bodies.foreign`
    must be empty and every `Defined` must have `source: Some(_)`; a nonempty
    foreign list or missing source rejects at decode with an explicit named
    error (`LowerError::Malformed` context `foreign` / `missing source`), never

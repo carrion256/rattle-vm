@@ -58,7 +58,7 @@ pub mod gate;
 pub mod layout;
 pub mod mir;
 
-pub use crate::check::{gate_program, validate_limits};
+pub use crate::check::{gate_program, validate_limits, validate_target_profile};
 pub use crate::deploy::{build_manifest, proof_status_for_verdict, set_bytecode_hash};
 pub use crate::error::{GateFailure, LimitViolation, LowerError};
 pub use crate::gate::{
@@ -68,7 +68,7 @@ pub use crate::gate::{
 pub use crate::layout::{
     ConstEntry, FunctionMeta, LocalLayout, ProgramImage, StaticEntry, TypeDetail, TypeLayout,
 };
-pub use crate::mir::MirProgram;
+pub use crate::mir::{MirProgram, TargetProfile};
 pub use vm_spec::manifest::{AxiomProfile, ContractDeployManifestV1, ProofStatus};
 
 /// Rattle MIR encoding version this lowerer understands: the `mir_encoding`
@@ -110,6 +110,7 @@ impl LoweredProgram {
 /// The stages this function will run are listed in `docs/design/lowering.md`
 /// §4; the per-statement lowering patterns are §7; the encoding rules are §6.
 pub fn lower(program: &MirProgram) -> Result<LoweredProgram, LowerError> {
+    validate_target_profile(&program.target)?;
     validate_limits(program)?;
     gate_program(program)?;
     todo!("SPEC: lowering.md §4-§7: decode, resolve terms/layouts, emit sections, build manifest")
@@ -142,6 +143,14 @@ mod tests {
     #[should_panic(expected = "SPEC: lowering.md")]
     fn lower_is_stubbed_for_a_valid_program() {
         let _ = lower(&example::add_program());
+    }
+
+    #[test]
+    fn lower_rejects_non_v1_target_before_the_todo() {
+        let mut program = example::add_program();
+        program.target.pointer_bits = 64;
+        let err = lower(&program).expect_err("x86-64 target rejected");
+        assert!(matches!(err, LowerError::Malformed(_)));
     }
 
     #[test]

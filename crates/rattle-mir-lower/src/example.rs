@@ -51,6 +51,7 @@ pub fn add_program() -> MirProgram {
         functions: vec![add_function()],
         declarations: Vec::new(),
         roots: vec![1],
+        target: crate::mir::TargetProfile::RATTLE_VM_V1,
     }
 }
 

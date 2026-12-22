@@ -15,7 +15,7 @@ use crate::gate::{
 use crate::mir::{
     canonical_switch_key, canonical_switch_key_for, Body, Constant, DeclarationKind, Entry,
     Function, FunctionRef, GenericArg, Generics, IntTy, Intrinsic, ItemId, MirProgram, Mode,
-    Operand, Place, Projection, Rvalue, Statement, Term, Ty,
+    Operand, Place, Projection, Rvalue, Statement, TargetProfile, Term, Ty,
 };
 use vm_spec::limits::MAX_BYTECODE_BYTES_V1;
 
@@ -1365,7 +1365,22 @@ fn reachable_function_ids(program: &MirProgram) -> Vec<ItemId> {
     reachable
 }
 
+/// Reject MIR produced under any target other than `rattle-vm-v1`
+/// (`docs/design/lowering.md` §3 item 1). This runs before layout resolution so
+/// bits64/x86-64 layouts are never reinterpreted as 32-bit guest addresses.
+pub fn validate_target_profile(target: &TargetProfile) -> Result<(), LowerError> {
+    if *target != TargetProfile::RATTLE_VM_V1 {
+        return Err(LowerError::malformed(format!(
+            "MIR target profile does not match rattle-vm-v1: expected {:?}, found {:?}",
+            TargetProfile::RATTLE_VM_V1,
+            target
+        )));
+    }
+    Ok(())
+}
+
 pub fn gate_program(program: &MirProgram) -> Result<(), LowerError> {
+    validate_target_profile(&program.target)?;
     for declaration in &program.declarations {
         let context = format!("declaration {}", declaration.name);
         match &declaration.kind {
@@ -1523,6 +1538,7 @@ mod tests {
             functions: vec![function],
             declarations: vec![],
             roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
         }
     }
 
@@ -1530,6 +1546,52 @@ mod tests {
     fn add_example_passes_the_gate() {
         assert_eq!(gate_program(&add_program()), Ok(()));
         assert_eq!(validate_limits(&add_program()), Ok(()));
+    }
+
+    #[test]
+    fn non_v1_target_profiles_are_rejected() {
+        let mut bad = Vec::new();
+        let mut p = TargetProfile::RATTLE_VM_V1;
+        p.pointer_bits = 64;
+        bad.push(p);
+        let mut p = TargetProfile::RATTLE_VM_V1;
+        p.pointer_align = 8;
+        bad.push(p);
+        let mut p = TargetProfile::RATTLE_VM_V1;
+        p.int_max_align = 16;
+        bad.push(p);
+        let mut p = TargetProfile::RATTLE_VM_V1;
+        p.page_size = 4096;
+        bad.push(p);
+        let mut p = TargetProfile::RATTLE_VM_V1;
+        p.max_atomic_size = 8;
+        bad.push(p);
+        let mut p = TargetProfile::RATTLE_VM_V1;
+        p.little_endian = false;
+        bad.push(p);
+        let mut p = TargetProfile::RATTLE_VM_V1;
+        p.has_system_calls = false;
+        bad.push(p);
+        let mut p = TargetProfile::RATTLE_VM_V1;
+        p.has_mapping = true;
+        bad.push(p);
+        let mut p = TargetProfile::RATTLE_VM_V1;
+        p.has_threads = true;
+        bad.push(p);
+        let mut p = TargetProfile::RATTLE_VM_V1;
+        p.has_thread_locals = true;
+        bad.push(p);
+
+        for profile in bad {
+            let mut program = program_with(base_function());
+            program.target = profile;
+            let err = gate_program(&program).expect_err("non-v1 target rejected");
+            assert!(matches!(err, LowerError::Malformed(_)));
+        }
+        assert_eq!(
+            validate_target_profile(&TargetProfile::RATTLE_VM_V1),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1546,6 +1608,7 @@ mod tests {
             functions: vec![exported, helper],
             declarations: vec![],
             roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
         };
         assert_eq!(gate_program(&program), Ok(()));
         program.roots.push(2);
@@ -1566,6 +1629,7 @@ mod tests {
 
         let program = MirProgram {
             functions: vec![base_function()],
+            target: TargetProfile::RATTLE_VM_V1,
             declarations: vec![Declaration {
                 id: 9,
                 name: String::from("G"),
@@ -1740,6 +1804,7 @@ mod tests {
         // A scalar constant wider than 64 bits in a static initializer.
         let program = MirProgram {
             functions: Vec::new(),
+            target: TargetProfile::RATTLE_VM_V1,
             declarations: vec![Declaration {
                 id: 2,
                 name: String::from("BIG"),
@@ -1817,6 +1882,7 @@ mod tests {
     fn reject_thread_local_and_mutable_statics() {
         let program = MirProgram {
             functions: Vec::new(),
+            target: TargetProfile::RATTLE_VM_V1,
             declarations: vec![Declaration {
                 id: 3,
                 name: String::from("TLS"),
@@ -1831,6 +1897,7 @@ mod tests {
 
         let program = MirProgram {
             functions: Vec::new(),
+            target: TargetProfile::RATTLE_VM_V1,
             declarations: vec![Declaration {
                 id: 4,
                 name: String::from("COUNTER"),
@@ -1852,6 +1919,7 @@ mod tests {
 
         let program = MirProgram {
             functions: Vec::new(),
+            target: TargetProfile::RATTLE_VM_V1,
             declarations: vec![Declaration {
                 id: 5,
                 name: String::from("PTR"),
@@ -2144,6 +2212,7 @@ mod tests {
             functions: vec![root.clone(), helper.clone()],
             declarations: Vec::new(),
             roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
         };
         assert_unsupported(
             gate_program(&program).expect_err("non-entry aggregate Ref param rejected"),
@@ -2155,6 +2224,7 @@ mod tests {
             functions: vec![root.clone(), allowed],
             declarations: Vec::new(),
             roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
         };
         assert_eq!(gate_program(&program), Ok(()));
 
@@ -2183,6 +2253,7 @@ mod tests {
             functions: vec![root.clone(), named],
             declarations: vec![declaration],
             roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
         };
         assert_unsupported(
             gate_program(&program).expect_err("non-entry Named aggregate Ref param rejected"),
@@ -2201,6 +2272,7 @@ mod tests {
             functions: vec![root, scalar_helper],
             declarations: Vec::new(),
             roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
         };
         assert_eq!(gate_program(&program), Ok(()));
     }

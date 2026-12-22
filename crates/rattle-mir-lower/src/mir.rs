@@ -971,6 +971,42 @@ pub struct Declaration {
     pub kind: DeclarationKind,
 }
 
+/// The MIR `Target` profile a program was checked and specialized under
+/// (`rattle: logic/semantics/language/src/Target.antt`; `docs/design/lowering.md`
+/// §3 item 1). The lowerer rejects any profile other than
+/// [`TargetProfile::RATTLE_VM_V1`] before layout resolution so x86-64/bits64
+/// MIR is never reinterpreted on 32-bit guest addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetProfile {
+    pub pointer_bits: u32,
+    pub pointer_align: u32,
+    pub int_max_align: u32,
+    pub page_size: u32,
+    pub max_atomic_size: u32,
+    pub little_endian: bool,
+    pub has_system_calls: bool,
+    pub has_mapping: bool,
+    pub has_threads: bool,
+    pub has_thread_locals: bool,
+}
+
+impl TargetProfile {
+    /// The single v1 target profile (`docs/design/mir-subset-v1.md` §2,
+    /// `docs/design/architecture.md` §3 Step 1).
+    pub const RATTLE_VM_V1: Self = Self {
+        pointer_bits: 32,
+        pointer_align: 4,
+        int_max_align: 8,
+        page_size: vm_spec::WASM_PAGE_BYTES_V1 as u32,
+        max_atomic_size: 4,
+        little_endian: true,
+        has_system_calls: true,
+        has_mapping: false,
+        has_threads: false,
+        has_thread_locals: false,
+    };
+}
+
 /// The input to [`crate::lower`]: one linked program's MIR after the proved
 /// specializer ran (`docs/design/lowering.md` §2–§3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -979,6 +1015,8 @@ pub struct MirProgram {
     pub declarations: Vec<Declaration>,
     /// Item ids that the host/verifier roots the program at.
     pub roots: Vec<ItemId>,
+    /// Target profile declared by the MIR file/compilation config.
+    pub target: TargetProfile,
 }
 
 /// Canonical `SWITCH` key: MIR keys are `u128`; v1 keys must be representable
