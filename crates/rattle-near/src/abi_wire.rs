@@ -93,6 +93,9 @@ impl<'a> InstallRequestV1<'a> {
 impl<'a> CallRequestV1<'a> {
     /// Decode a canonical `CallRequestV1`; header length is 42 bytes.
     pub fn decode(input: &'a [u8]) -> Result<Self, HostCode> {
+        if input.len() < CALL_HEADER_BYTES {
+            return Err(HostCode::BadRequest);
+        }
         let mut offset = 0usize;
         let abi_version = take_u16(input, &mut offset)?;
         if abi_version != CONTRACT_ABI_VERSION_V1 {
@@ -140,9 +143,75 @@ impl ProgramInfoRequestV1 {
     }
 }
 
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 18;
+
+fn append_ascii(out: &mut [u8; MAX_ERROR_MESSAGE_BYTES], len: &mut usize, bytes: &[u8]) {
+    for byte in bytes {
+        if let Some(slot) = out.get_mut(*len) {
+            *slot = *byte;
+            *len += 1;
+        }
+    }
+}
+
+fn append_decimal(value: u32, out: &mut [u8; MAX_ERROR_MESSAGE_BYTES], len: &mut usize) {
+    let mut digits = [0u8; 10];
+    let mut count = 0usize;
+    let mut remaining = value;
+    loop {
+        digits[count] = b'0' + (remaining % 10) as u8;
+        count += 1;
+        remaining /= 10;
+        if remaining == 0 {
+            break;
+        }
+    }
+    for index in (0..count).rev() {
+        append_ascii(out, len, &digits[index..index + 1]);
+    }
+}
+
+/// Render the canonical host-facing VM failure message.
+pub fn encode_vm_error_message(code: vm_spec::ErrorCode) -> ([u8; MAX_ERROR_MESSAGE_BYTES], usize) {
+    let mut out = [0u8; MAX_ERROR_MESSAGE_BYTES];
+    let mut len = 0usize;
+    append_ascii(&mut out, &mut len, b"RVM-ERR ");
+    append_decimal(code.as_u32(), &mut out, &mut len);
+    (out, len)
+}
+
+/// Render the canonical host-facing host-ABI failure message.
+pub fn encode_host_error_message(code: HostCode) -> ([u8; MAX_ERROR_MESSAGE_BYTES], usize) {
+    let mut out = [0u8; MAX_ERROR_MESSAGE_BYTES];
+    let mut len = 0usize;
+    append_ascii(&mut out, &mut len, b"RVM-HOST-ERR ");
+    append_decimal(code.as_u32(), &mut out, &mut len);
+    (out, len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_error_messages_encode_without_panic() {
+        for raw in [
+            100u32, 104, 109, 110, 200, 204, 300, 304, 400, 402, 500, 503, 600, 603,
+        ] {
+            let code = vm_spec::ErrorCode::from_u32(raw).expect("assigned VM error code");
+            let (buffer, len) = encode_vm_error_message(code);
+            let expected = format!("RVM-ERR {raw}");
+            assert_eq!(&buffer[..len], expected.as_bytes());
+            assert!(len <= MAX_ERROR_MESSAGE_BYTES);
+        }
+        for raw in 700u32..=708 {
+            let code = HostCode::from_u32(raw).expect("assigned host error code");
+            let (buffer, len) = encode_host_error_message(code);
+            let expected = format!("RVM-HOST-ERR {raw}");
+            assert_eq!(&buffer[..len], expected.as_bytes());
+            assert!(len <= MAX_ERROR_MESSAGE_BYTES);
+        }
+    }
 
     fn push_u16(out: &mut [u8], at: usize, value: u16) {
         out[at..at + 2].copy_from_slice(&value.to_le_bytes());
