@@ -636,9 +636,11 @@ used by the proof (`docs/design/trust-model.md` §4.1 clause 2 and
   first. Overhead is deterministic/prepaid-based, never observed `used_gas`.
   `view` mode uses a pinned view ceiling instead of `prepaid_gas`; the Phase 0
   smoke wrapper exposes a dedicated `view` export using
-  `rattle_near::VIEW_VM_BUDGET_V1` and has no `prepaid_gas` import. Both
-  constants depend on (interpreter build, NEAR protocol release) and are
-  re-measured per release (Q4).
+  `rattle_near::VIEW_VM_BUDGET_V1` and has no `prepaid_gas` import. The host-side
+  formula is implemented as `rattle_near::gas_budget::AdapterGasContract`
+  (`pinned_overhead` and `derive_vm_budget`, checked arithmetic, `706` on bad
+  inputs). Both constants depend on (interpreter build, NEAR protocol release)
+  and are re-measured per release (Q4).
 - **The invariant to hold**: for successful charged steps/syscalls, the outer wasm
   + host gas that NEAR charges must be **no more than** `k` × the inner charge
   for the same work. Pinned overhead additionally bounds terminal decode,

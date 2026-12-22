@@ -453,9 +453,10 @@ Phase 0 must measure terminal cases and worst-case charged-step ratios, not just
 averages; re-pin per interpreter build/protocol. The inner schedule must never
 exhaust after the outer budget due to under-priced host work (estimated overhead
 50–200× per MIR op, §9 of `CONVENTIONS.md`). Mapping details are in `gas-v1.md`
-§4 and Q4; measurements remain Phase 0 work. The current `vm-interp` wasm32
-release build produces `libvm_interp.rlib`, not `.wasm`; the deployable NEAR
-wrapper/cdylib crate is not yet implemented.
+§4 and Q4; Phase 0 measurements and the go/no-go memo are recorded in
+`OPTIMIZATION-NOTES.md`. `rattle-near` builds the deployable `wasm32` cdylib
+wrapper and its sandbox smoke script executes the checked-in fixture; the
+host-side budget formula is `rattle_near::gas_budget::AdapterGasContract`.
 
 ---
 

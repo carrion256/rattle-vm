@@ -15,6 +15,7 @@ extern crate alloc;
 
 pub mod abi_wire;
 pub mod dispatch;
+pub mod gas_budget;
 pub mod state_store;
 pub mod storage_keys;
 pub mod view_policy;
