@@ -123,9 +123,10 @@ toolchain, nixpkgs/rust-overlay and vendored crates are all pinned. Because the
 compiler is self-hosting, the first build runs the full five-stage bootstrap
 (about 4-6 hours and 32 GiB RAM on x86-64 Linux) and is cached in the Nix store
 afterwards; the stage-5 binary is installed unmodified. `MIR_ENCODING_V1` stays
-1 and existing fixture provenance stays at the `3237c149` baseline until
-binary compatibility with OpenRattle is demonstrated (`docs/open-questions.md`
-Q6).
+1; the checked-in Phase 0 `tests/fixtures/return42.bodies` carries the
+OpenRattle development header `rattle a557fe8609490d52 bodies`, so baseline
+`3237c149` compatibility remains an open Q6 item (`docs/research/phase0-results.md`,
+`docs/open-questions.md` Q6).
 
 ## Multi-agent development (Jujutsu)
 
