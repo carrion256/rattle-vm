@@ -114,6 +114,17 @@ impl<'a> InstallRequestV1<'a> {
 }
 
 impl<'a> CallRequestV1<'a> {
+    /// Reject selectors outside the installed manifest's entry_points list (702).
+    pub fn validate_against_manifest(
+        &self,
+        manifest: &vm_spec::manifest::ContractDeployManifestV1,
+    ) -> Result<(), HostCode> {
+        if self.entry_selector as usize >= manifest.entry_points.len() {
+            return Err(HostCode::BadSelector);
+        }
+        Ok(())
+    }
+
     /// Decode a canonical `CallRequestV1`; header length is 42 bytes.
     pub fn decode(input: &'a [u8]) -> Result<Self, HostCode> {
         if input.len() < CALL_HEADER_BYTES {
@@ -285,6 +296,31 @@ pub fn encode_host_error_message(code: HostCode) -> ([u8; MAX_ERROR_MESSAGE_BYTE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_request_selector_is_bounded_by_manifest_entry_points() {
+        let mut manifest = vm_spec::manifest::ContractDeployManifestV1::default();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&CONTRACT_ABI_VERSION_V1.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 32]);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let selector_zero = CallRequestV1::decode(&bytes).expect("selector zero decodes");
+        assert_eq!(
+            selector_zero.validate_against_manifest(&manifest),
+            Err(HostCode::BadSelector)
+        );
+        manifest.entry_points.push(0);
+        assert_eq!(selector_zero.validate_against_manifest(&manifest), Ok(()));
+        let mut selector_one_bytes = bytes.clone();
+        selector_one_bytes[34..38].copy_from_slice(&1u32.to_le_bytes());
+        let selector_one =
+            CallRequestV1::decode(&selector_one_bytes).expect("selector one decodes");
+        assert_eq!(
+            selector_one.validate_against_manifest(&manifest),
+            Err(HostCode::BadSelector)
+        );
+    }
 
     #[test]
     fn guest_return_copy_handles_valid_slices_and_precedence() {
