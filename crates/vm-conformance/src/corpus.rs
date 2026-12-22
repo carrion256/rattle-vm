@@ -549,9 +549,15 @@ pub fn vectors_v1() -> Vec<ConformanceVector> {
 mod tests {
     use super::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+    use vm_exec_core::ExitReason;
+    use vm_gas::GasMeter;
+    use vm_interp::Interpreter;
     use vm_spec::bytecode::{
         SectionTag, DIRECTORY_ENTRIES_OFFSET, DIRECTORY_ENTRY_LEN, HEADER_LEN, SUBSET_FLAG_THREADS,
     };
+    use vm_spec::opcodes::Opcode;
+    use vm_spec::syscalls::v1;
+    use vm_syscalls::{TestSyscallHandler, TestSyscallMode};
 
     const SEEDED_PROPERTY_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
     const SEEDED_PROPERTY_CASES: usize = 64;
@@ -911,5 +917,187 @@ mod tests {
         }
         assert_eq!(vm_interp::abi::HostCode::from_u32(699), None);
         assert_eq!(vm_interp::abi::HostCode::from_u32(709), None);
+    }
+
+    fn emit_log_program_bytecode() -> Vec<u8> {
+        let mut code = Vec::new();
+        for _ in 0..4 {
+            push_u16(&mut code, Opcode::PushConst.to_u16());
+            push_u32(&mut code, 0);
+        }
+        push_u16(&mut code, Opcode::Syscall.to_u16());
+        push_u16(&mut code, v1::EMIT_LOG as u16);
+        push_u16(&mut code, Opcode::Pop.to_u16());
+        push_u16(&mut code, Opcode::PushConst.to_u16());
+        push_u32(&mut code, 0);
+        push_u16(&mut code, Opcode::Return.to_u16());
+        let spec = FnSpec {
+            code_len: code.len() as u32,
+            param_count: 0,
+            local_count: 0,
+            local_bytes: 0,
+            temp_bytes: 0,
+            max_stack: 4,
+            return_ty: 0,
+            locals: vec![],
+        };
+        build_rvm(&[int_type(8, false)], &[(0, 0)], &[spec], code)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ObservedRun {
+        steps: usize,
+        returned: u64,
+        consumed: Gas,
+        remaining: Gas,
+        trace: Vec<vm_syscalls::TestSyscallCall>,
+        logs: Vec<Vec<u8>>,
+    }
+
+    fn observe_completed_run(bytecode: &[u8], budget: Gas) -> ObservedRun {
+        let mut interp = Interpreter::new(bytecode, DEFAULT_MEMORY_SIZE, budget)
+            .expect("valid fixture must load");
+        let mut host = TestSyscallHandler::new_with_mode(TestSyscallMode::DeterministicTestHost);
+        let loaded_remaining = interp.gas.remaining();
+        let loaded_consumed = interp.gas.consumed();
+        assert_eq!(
+            loaded_remaining + loaded_consumed,
+            budget,
+            "gas conservation broken after load"
+        );
+        assert_eq!(interp.gas.limit(), budget);
+
+        let mut previous_consumed = loaded_consumed;
+        let mut previous_remaining = loaded_remaining;
+        let mut steps = 0usize;
+        while interp.state.halted.is_none() && steps < DEFAULT_MAX_STEPS as usize {
+            steps += 1;
+            let result = interp.step(&mut host);
+            let remaining = interp.gas.remaining();
+            let consumed = interp.gas.consumed();
+            assert_eq!(
+                remaining + consumed,
+                budget,
+                "gas conservation broken at step {steps}"
+            );
+            assert!(
+                consumed >= previous_consumed,
+                "total charged decreased at step {steps}"
+            );
+            assert!(
+                remaining <= previous_remaining,
+                "remaining increased at step {steps}"
+            );
+            assert_eq!(
+                consumed - previous_consumed,
+                previous_remaining - remaining,
+                "charge delta mismatch at step {steps}"
+            );
+            previous_consumed = consumed;
+            previous_remaining = remaining;
+            result.expect("completed fixture must not trap");
+        }
+        assert!(
+            steps > 0 && steps < DEFAULT_MAX_STEPS as usize,
+            "fixture did not complete inside the step cap"
+        );
+        let Some(ExitReason::Return(word)) = interp.state.halted.as_ref() else {
+            panic!("completed fixture must halt with Return");
+        };
+        let consumed = interp.gas.consumed();
+        let remaining = interp.gas.remaining();
+        assert_eq!(remaining + consumed, budget);
+        ObservedRun {
+            steps,
+            returned: *word,
+            consumed,
+            remaining,
+            trace: host.trace().to_vec(),
+            logs: host.logs().to_vec(),
+        }
+    }
+
+    #[test]
+    fn gas_conservation_and_charge_monotonicity_hold_during_completed_execution() {
+        let bytecode = emit_log_program_bytecode();
+        vm_interp::validate_bytecode(&bytecode).expect("fixture must validate");
+        let run = observe_completed_run(&bytecode, DEFAULT_GAS_LIMIT);
+        assert_eq!(run.returned, 0);
+        assert_eq!(run.consumed + run.remaining, DEFAULT_GAS_LIMIT);
+        assert_eq!(
+            run.trace.len(),
+            1,
+            "EMIT_LOG must be observed in host trace"
+        );
+        assert_eq!(run.trace[0].id, v1::EMIT_LOG);
+        assert_eq!(run.trace[0].args, vec![0, 0, 0, 0]);
+        assert_eq!(run.logs, vec![Vec::<u8>::new()]);
+    }
+
+    #[test]
+    fn failed_charge_leaves_meter_and_interpreter_gas_unchanged() {
+        let mut meter = GasMeter::new(100);
+        meter.charge(30).expect("initial charge fits");
+        let before = (meter.limit(), meter.remaining(), meter.consumed());
+        assert_eq!(before.1 + before.2, before.0);
+        let err = meter
+            .charge(71)
+            .expect_err("charge beyond remaining must fail");
+        assert_eq!(err, vm_spec::ErrorCode::OutOfGas);
+        assert_eq!(
+            (meter.limit(), meter.remaining(), meter.consumed()),
+            before,
+            "failed meter charge must be a no-op"
+        );
+
+        let bytecode = emit_log_program_bytecode();
+        let load = load_cost(&bytecode);
+        let mut interp = Interpreter::new(&bytecode, DEFAULT_MEMORY_SIZE, load)
+            .expect("exact load budget must succeed");
+        let mut host = TestSyscallHandler::new_with_mode(TestSyscallMode::DeterministicTestHost);
+        let before = (
+            interp.gas.limit(),
+            interp.gas.remaining(),
+            interp.gas.consumed(),
+        );
+        let err = interp
+            .step(&mut host)
+            .expect_err("first instruction dispatch charge must fail at zero remaining");
+        assert_eq!(err.code(), vm_spec::ErrorCode::OutOfGas);
+        let after = (
+            interp.gas.limit(),
+            interp.gas.remaining(),
+            interp.gas.consumed(),
+        );
+        assert_eq!(after, before, "failed interpreter charge must be a no-op");
+        assert_eq!(after.0, load);
+        assert_eq!(after.1 + after.2, load);
+    }
+
+    #[test]
+    fn completed_traces_and_consumption_are_identical_across_budgets() {
+        let bytecode = emit_log_program_bytecode();
+        let budgets = [
+            DEFAULT_GAS_LIMIT,
+            DEFAULT_GAS_LIMIT + 12_345,
+            DEFAULT_GAS_LIMIT + 777_777,
+        ];
+        let runs: Vec<ObservedRun> = budgets
+            .iter()
+            .map(|&budget| observe_completed_run(&bytecode, budget))
+            .collect();
+        for run in &runs {
+            assert!(!run.trace.is_empty());
+            assert!(!run.logs.is_empty());
+        }
+        let first = &runs[0];
+        for (budget, run) in budgets.iter().zip(runs.iter()).skip(1) {
+            assert_eq!(run.steps, first.steps);
+            assert_eq!(run.returned, first.returned);
+            assert_eq!(run.consumed, first.consumed);
+            assert_eq!(run.trace, first.trace);
+            assert_eq!(run.logs, first.logs);
+            assert_eq!(run.remaining, *budget - first.consumed);
+        }
     }
 }
