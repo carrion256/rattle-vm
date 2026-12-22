@@ -1,0 +1,180 @@
+//! Storage-backed state-mode lifecycle helpers (`abi-and-lifecycle` §6/§9).
+//!
+//! Production backends supply the NEAR storage host imports; tests use a
+//! deterministic in-memory store. All guest operations are prefixed with the
+//! 33-byte `0x01 || program_id` namespace from `storage_keys`.
+
+use crate::storage_keys::{guest_storage_key, manifest_record_key, program_record_key};
+use alloc::vec::Vec;
+use vm_interp::abi::HostCode;
+
+/// Minimal storage host contract needed by the state-mode lifecycle.
+pub trait StateStore {
+    fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HostCode>;
+    fn write(&mut self, key: &[u8], value: &[u8]) -> Result<(), HostCode>;
+    fn remove(&mut self, key: &[u8]) -> Result<(), HostCode>;
+}
+
+pub fn store_program(
+    store: &mut impl StateStore,
+    program_id: &[u8; 32],
+    bytecode: &[u8],
+) -> Result<(), HostCode> {
+    store.write(&program_record_key(program_id), bytecode)
+}
+
+pub fn store_manifest(
+    store: &mut impl StateStore,
+    program_id: &[u8; 32],
+    manifest: &[u8],
+) -> Result<(), HostCode> {
+    store.write(&manifest_record_key(program_id), manifest)
+}
+
+pub fn read_program(
+    store: &impl StateStore,
+    program_id: &[u8; 32],
+) -> Result<Option<Vec<u8>>, HostCode> {
+    store.read(&program_record_key(program_id))
+}
+
+pub fn read_manifest(
+    store: &impl StateStore,
+    program_id: &[u8; 32],
+) -> Result<Option<Vec<u8>>, HostCode> {
+    store.read(&manifest_record_key(program_id))
+}
+
+pub fn guest_storage_read(
+    store: &impl StateStore,
+    program_id: &[u8; 32],
+    guest_key: &[u8],
+) -> Result<Option<Vec<u8>>, HostCode> {
+    store.read(&guest_storage_key(program_id, guest_key))
+}
+
+pub fn guest_storage_write(
+    store: &mut impl StateStore,
+    program_id: &[u8; 32],
+    guest_key: &[u8],
+    value: &[u8],
+) -> Result<(), HostCode> {
+    store.write(&guest_storage_key(program_id, guest_key), value)
+}
+
+pub fn guest_storage_remove(
+    store: &mut impl StateStore,
+    program_id: &[u8; 32],
+    guest_key: &[u8],
+) -> Result<(), HostCode> {
+    store.remove(&guest_storage_key(program_id, guest_key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MemoryStore {
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    }
+
+    impl MemoryStore {
+        fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+            }
+        }
+    }
+
+    impl StateStore for MemoryStore {
+        fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HostCode> {
+            for (k, v) in &self.entries {
+                if k.as_slice() == key {
+                    return Ok(Some(v.clone()));
+                }
+            }
+            Ok(None)
+        }
+
+        fn write(&mut self, key: &[u8], value: &[u8]) -> Result<(), HostCode> {
+            for (k, v) in &mut self.entries {
+                if k.as_slice() == key {
+                    *v = value.to_vec();
+                    return Ok(());
+                }
+            }
+            self.entries.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        }
+
+        fn remove(&mut self, key: &[u8]) -> Result<(), HostCode> {
+            self.entries.retain(|(k, _)| k.as_slice() != key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn program_and_manifest_records_roundtrip_and_are_isolated() {
+        let mut store = MemoryStore::new();
+        let pid_a = [0x11u8; 32];
+        let pid_b = [0x22u8; 32];
+        store_program(&mut store, &pid_a, b"program-a").expect("store program");
+        store_manifest(&mut store, &pid_a, b"manifest-a").expect("store manifest");
+        assert_eq!(
+            read_program(&store, &pid_a).expect("read"),
+            Some(b"program-a".to_vec())
+        );
+        assert_eq!(
+            read_manifest(&store, &pid_a).expect("read"),
+            Some(b"manifest-a".to_vec())
+        );
+        assert_eq!(read_program(&store, &pid_b).expect("read"), None);
+        assert_eq!(read_manifest(&store, &pid_b).expect("read"), None);
+        store_program(&mut store, &pid_a, b"program-a2").expect("overwrite");
+        assert_eq!(
+            read_program(&store, &pid_a).expect("read"),
+            Some(b"program-a2".to_vec())
+        );
+    }
+
+    #[test]
+    fn guest_storage_is_program_scoped_and_cannot_touch_control_records() {
+        let mut store = MemoryStore::new();
+        let pid_a = [0x11u8; 32];
+        let pid_b = [0x22u8; 32];
+        store_program(&mut store, &pid_a, b"program").expect("store program");
+        store_manifest(&mut store, &pid_a, b"manifest").expect("store manifest");
+        guest_storage_write(&mut store, &pid_a, b"key", b"value").expect("write");
+        assert_eq!(
+            guest_storage_read(&store, &pid_a, b"key").expect("read"),
+            Some(b"value".to_vec())
+        );
+        assert_eq!(
+            guest_storage_read(&store, &pid_b, b"key").expect("read"),
+            None
+        );
+        let hostile = [0x00u8, 0x01, 0xFE, b'/', b'.', b'.', 0x00, 0xFF];
+        guest_storage_write(&mut store, &pid_a, &hostile, b"shadow").expect("write hostile");
+        assert_eq!(
+            guest_storage_read(&store, &pid_a, &hostile).expect("read"),
+            Some(b"shadow".to_vec())
+        );
+        assert_eq!(
+            read_program(&store, &pid_a).expect("read"),
+            Some(b"program".to_vec())
+        );
+        assert_eq!(
+            read_manifest(&store, &pid_a).expect("read"),
+            Some(b"manifest".to_vec())
+        );
+        guest_storage_remove(&mut store, &pid_a, b"key").expect("remove");
+        assert_eq!(
+            guest_storage_read(&store, &pid_a, b"key").expect("read"),
+            None
+        );
+        assert_eq!(
+            read_program(&store, &pid_a).expect("read"),
+            Some(b"program".to_vec())
+        );
+    }
+}
