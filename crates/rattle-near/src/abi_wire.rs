@@ -6,6 +6,7 @@
 //! `HostCode::BadRequest` (700).
 
 use vm_interp::abi::HostCode;
+use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
 use vm_spec::limits::{
     MAX_BYTECODE_BYTES_V1, MAX_CALL_ARGS_BYTES_V1, MAX_GUEST_ADDRESSABLE_BYTES_V1,
     MAX_RETURN_BYTES_V1,
@@ -198,6 +199,26 @@ pub fn copy_return_bytes<'a>(
     Ok(&guest_memory[start..end])
 }
 
+/// Resolve a host request selector against the validated `EXPORTS` table.
+///
+/// Missing selectors and an entry whose `is_view` flag does not match the
+/// invoked export kind both return `HostCode::BadSelector` (702).
+pub fn resolve_export_selector(
+    exports: &[ExportEntry],
+    selector: u32,
+    view_mode: bool,
+) -> Result<ExportEntry, HostCode> {
+    let entry = exports
+        .iter()
+        .find(|entry| entry.selector_id == selector)
+        .copied()
+        .ok_or(HostCode::BadSelector)?;
+    if (entry.flags & EXPORT_FLAG_VIEW_V1 != 0) != view_mode {
+        return Err(HostCode::BadSelector);
+    }
+    Ok(entry)
+}
+
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 18;
 
 fn append_ascii(out: &mut [u8; MAX_ERROR_MESSAGE_BYTES], len: &mut usize, bytes: &[u8]) {
@@ -247,6 +268,50 @@ pub fn encode_host_error_message(code: HostCode) -> ([u8; MAX_ERROR_MESSAGE_BYTE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_resolution_matches_export_view_flags_and_rejects_missing() {
+        let exports = [
+            ExportEntry {
+                selector_id: 0,
+                func_idx: 3,
+                flags: 0,
+            },
+            ExportEntry {
+                selector_id: 7,
+                func_idx: 5,
+                flags: EXPORT_FLAG_VIEW_V1,
+            },
+            ExportEntry {
+                selector_id: 9,
+                func_idx: 6,
+                flags: EXPORT_FLAG_VIEW_V1,
+            },
+        ];
+        assert_eq!(resolve_export_selector(&exports, 0, false), Ok(exports[0]));
+        assert_eq!(resolve_export_selector(&exports, 7, true), Ok(exports[1]));
+        assert_eq!(resolve_export_selector(&exports, 9, true), Ok(exports[2]));
+        assert_eq!(
+            resolve_export_selector(&exports, 0, true),
+            Err(HostCode::BadSelector)
+        );
+        assert_eq!(
+            resolve_export_selector(&exports, 7, false),
+            Err(HostCode::BadSelector)
+        );
+        assert_eq!(
+            resolve_export_selector(&exports, 9, false),
+            Err(HostCode::BadSelector)
+        );
+        assert_eq!(
+            resolve_export_selector(&exports, 8, false),
+            Err(HostCode::BadSelector)
+        );
+        assert_eq!(
+            resolve_export_selector(&[], 0, false),
+            Err(HostCode::BadSelector)
+        );
+    }
 
     #[test]
     fn copy_return_bytes_handles_valid_and_memory_faults() {
