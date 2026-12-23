@@ -1,12 +1,10 @@
-//! Minimal Phase 0 NEAR wrapper around `vm-interp`.
+//! NEAR wrapper around `vm-interp` (Phase 0 smoke exports plus state-mode
+//! `call`, `view`, `__vm_install`, `__vm_validate`, `__vm_program_info`).
 //!
-//! Trusted here: only the ABI boundary and one hand-lowered program. Guest
-//! memory, gas and syscall semantics remain `vm-interp`'s responsibility.
-//! Exports `rattle_run` and the dedicated `view` smoke method (both `() -> ()`),
-//! each returning the 8-byte little-endian scalar via `env.value_return`.
-//! `view` uses a pinned view budget and never calls `env::prepaid_gas()`.
-//! See `docs/roadmap.md` Phase 0 and `docs/design/abi-and-lifecycle.md` §3,
-//! §6.2, §7.4.
+//! Trusted here: host import boundary, request decoding and state-store keys.
+//! Guest memory, gas and syscall semantics remain `vm-interp`'s responsibility.
+//! See `docs/roadmap.md` Phase 0/1 and `docs/design/abi-and-lifecycle.md` §3,
+//! §4, §6.2, §7.4.
 
 #![cfg_attr(all(not(test), target_arch = "wasm32"), no_std)]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -16,13 +14,19 @@ extern crate alloc;
 pub mod abi_wire;
 pub mod dispatch;
 pub mod gas_budget;
+pub mod lifecycle;
 pub mod near_host;
 pub mod state_store;
 pub mod storage_keys;
 pub mod view_policy;
 
+use crate::gas_budget::AdapterGasContract;
+use crate::lifecycle::{handle_call, handle_install, handle_program_info, handle_validate};
+use crate::near_host::{NearHost, NearHostBackend, WasmNearBackend};
+use crate::state_store::NearStateStore;
 use vm_exec_core::ExitReason;
 use vm_gas::GasMeter;
+use vm_interp::abi::HostCode;
 use vm_interp::Interpreter;
 use vm_syscalls::{SyscallHandler, TestSyscallHandler, TestSyscallMode};
 use vm_types::{Gas, SyscallId};
@@ -40,6 +44,21 @@ extern "C" {
 /// `env::prepaid_gas()`, which panics `ProhibitedInView`; abi-and-lifecycle
 /// §3/§6.2/§7.4). Re-pinned per interpreter/protocol release by the full wrapper.
 pub const VIEW_VM_BUDGET_V1: Gas = 1_000_000;
+
+/// Conservative pinned outer-gas adapter (abi-and-lifecycle §7.4).
+/// `k = 1000` reserves 1000 outer gas per VM cycle; overhead is charged per
+/// input, max bytecode and guest memory byte. Re-pinned per release.
+pub const CALL_ADAPTER_GAS_CONTRACT_V1: AdapterGasContract = AdapterGasContract {
+    k_outer_gas_per_vm_cycle: 1_000,
+    base_overhead: 1_000_000_000_000,
+    code_byte_overhead: 100,
+    input_byte_overhead: 100,
+    memory_byte_overhead: 1,
+};
+
+const MAX_CALL_INPUT_BYTES: u64 = 128 * 1024;
+const MAX_INSTALL_INPUT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_INFO_INPUT_BYTES: u64 = 42;
 
 /// Checked-in hand-lowered `.rvm` for `PUSH_CONST 0; RETURN` with const 0 = 42.
 ///
@@ -223,6 +242,103 @@ fn finish_report(report: &[u8; BENCH_REPORT_LEN]) {
 }
 
 /// NEAR ABI entry: writes the 8 little-endian result bytes via `env.value_return`.
+#[no_mangle]
+pub extern "C" fn __vm_validate() {
+    let mut backend = WasmNearBackend;
+    let mut host = NearHost::new(backend, [0u8; 32], false);
+    match backend
+        .input(MAX_INSTALL_INPUT_BYTES)
+        .and_then(|input| handle_validate(&input))
+    {
+        Ok(()) => host.finish_success(&[]),
+        Err(code) => {
+            host.finish_host_failure(code);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __vm_install() {
+    let mut backend = WasmNearBackend;
+    let mut host = NearHost::new(backend, [0u8; 32], false);
+    let mut store = NearStateStore;
+    match backend
+        .input(MAX_INSTALL_INPUT_BYTES)
+        .and_then(|input| handle_install(&mut store, &input))
+    {
+        Ok(()) => host.finish_success(&[]),
+        Err(code) => {
+            host.finish_host_failure(code);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __vm_program_info() {
+    let mut backend = WasmNearBackend;
+    let mut host = NearHost::new(backend, [0u8; 32], false);
+    let store = NearStateStore;
+    match backend.input(MAX_INFO_INPUT_BYTES).and_then(|input| {
+        let manifest = handle_program_info(&store, &input)?;
+        manifest.encode().map_err(|_| HostCode::ProgramMismatch)
+    }) {
+        Ok(bytes) => host.finish_success(&bytes),
+        Err(code) => {
+            host.finish_host_failure(code);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn call() {
+    let mut backend = WasmNearBackend;
+    let mut host = NearHost::new(backend, [0u8; 32], false);
+    let input = match backend.input(MAX_CALL_INPUT_BYTES) {
+        Ok(input) => input,
+        Err(code) => {
+            host.finish_host_failure(code);
+            return;
+        }
+    };
+    let prepaid = match backend.prepaid_gas() {
+        Ok(gas) => gas,
+        Err(code) => {
+            host.finish_host_failure(code);
+            return;
+        }
+    };
+    let limits = vm_spec::limits::ResourceLimits::default_limits();
+    let budget = match CALL_ADAPTER_GAS_CONTRACT_V1.derive_vm_budget(
+        prepaid,
+        vm_spec::limits::MAX_BYTECODE_BYTES_V1,
+        input.len() as u64,
+        limits.max_memory_bytes,
+    ) {
+        Ok(budget) => budget,
+        Err(code) => {
+            host.finish_host_failure(code);
+            return;
+        }
+    };
+    let store = NearStateStore;
+    let _ = handle_call(&store, WasmNearBackend, &input, false, budget);
+}
+
+#[no_mangle]
+pub extern "C" fn __vm_view() {
+    let mut backend = WasmNearBackend;
+    let mut host = NearHost::new(backend, [0u8; 32], true);
+    let input = match backend.input(MAX_CALL_INPUT_BYTES) {
+        Ok(input) => input,
+        Err(code) => {
+            host.finish_host_failure(code);
+            return;
+        }
+    };
+    let store = NearStateStore;
+    let _ = handle_call(&store, WasmNearBackend, &input, true, VIEW_VM_BUDGET_V1);
+}
+
 #[no_mangle]
 pub extern "C" fn rattle_run() {
     finish_word(run_hand_lowered().unwrap_or(u64::MAX));

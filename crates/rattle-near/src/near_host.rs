@@ -83,9 +83,46 @@ const REGISTER_STORAGE: u64 = 2;
 const REGISTER_RANDOM_SEED: u64 = 3;
 
 /// Production `wasm32` backend over NEAR `env` host imports.
-#[cfg(target_arch = "wasm32")]
+///
+/// On non-wasm targets the same type exists as an inert stub so lifecycle and
+/// export code compile-check without linking the NEAR `env` module.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WasmNearBackend;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NearHostBackend for WasmNearBackend {
+    fn input(&mut self, _max_len: u64) -> Result<Vec<u8>, HostCode> {
+        Err(HostCode::UnsupportedOperation)
+    }
+
+    fn prepaid_gas(&mut self) -> Result<Gas, HostCode> {
+        Err(HostCode::UnsupportedOperation)
+    }
+
+    fn storage_read(&mut self, _key: &[u8], _max_len: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
+        Err(ErrorCode::StorageFault)
+    }
+
+    fn storage_write(&mut self, _key: &[u8], _value: &[u8]) -> Result<(), ErrorCode> {
+        Err(ErrorCode::StorageFault)
+    }
+
+    fn storage_remove(&mut self, _key: &[u8]) -> Result<(), ErrorCode> {
+        Err(ErrorCode::StorageFault)
+    }
+
+    fn context(&mut self, _mask: u64) -> Result<ReadContextV1, ErrorCode> {
+        Err(ErrorCode::ContextFault)
+    }
+
+    fn log_utf8(&mut self, _bytes: &[u8]) {}
+
+    fn value_return(&mut self, _bytes: &[u8]) {}
+
+    fn fail_utf8(&mut self, _bytes: &[u8]) -> ErrorCode {
+        ErrorCode::UnsupportedHostOperation
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "env")]
@@ -96,7 +133,6 @@ extern "C" {
     fn signer_account_id(register_id: u64);
     fn predecessor_account_id(register_id: u64);
     fn input(register_id: u64);
-    fn block_height() -> u64;
     fn block_index() -> u64;
     fn block_timestamp() -> u64;
     fn epoch_height() -> u64;
@@ -216,7 +252,8 @@ impl NearHostBackend for WasmNearBackend {
             ctx.attached_deposit = u128::from_le_bytes(buf);
         }
         if mask & READ_CONTEXT_FIELD_BLOCK_HEIGHT != 0 {
-            ctx.block_height = unsafe { block_height() };
+            // NEAR exposes block height only through `env::block_index`.
+            ctx.block_height = unsafe { block_index() };
         }
         if mask & READ_CONTEXT_FIELD_BLOCK_TIMESTAMP != 0 {
             ctx.block_timestamp = unsafe { block_timestamp() };

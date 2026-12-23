@@ -4,9 +4,40 @@
 //! deterministic in-memory store. All guest operations are prefixed with the
 //! 33-byte `0x01 || program_id` namespace from `storage_keys`.
 
+use crate::near_host::{NearHostBackend, WasmNearBackend};
 use crate::storage_keys::{guest_storage_key, manifest_record_key, program_record_key};
 use alloc::vec::Vec;
 use vm_interp::abi::HostCode;
+
+/// Cap on one storage record read from the NEAR host register.
+pub const MAX_STATE_VALUE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// StateStore backed by real NEAR `env` storage imports.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NearStateStore;
+
+impl StateStore for NearStateStore {
+    fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HostCode> {
+        let mut backend = WasmNearBackend;
+        backend
+            .storage_read(key, MAX_STATE_VALUE_BYTES)
+            .map_err(|_| HostCode::ProgramMismatch)
+    }
+
+    fn write(&mut self, key: &[u8], value: &[u8]) -> Result<(), HostCode> {
+        let mut backend = WasmNearBackend;
+        backend
+            .storage_write(key, value)
+            .map_err(|_| HostCode::InstallRejected)
+    }
+
+    fn remove(&mut self, key: &[u8]) -> Result<(), HostCode> {
+        let mut backend = WasmNearBackend;
+        backend
+            .storage_remove(key)
+            .map_err(|_| HostCode::ProgramMismatch)
+    }
+}
 
 /// Minimal storage host contract needed by the state-mode lifecycle.
 pub trait StateStore {

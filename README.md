@@ -6,9 +6,12 @@ contract (or any WASM chain, given a host adapter).
 
 > **Status: core VM implemented; lowering and end-to-end execution still stubbed.**
 > The interpreter/executor, typed validator, gas/memory/syscall boundaries and
-> conformance vectors are implemented and tested, and `rattle-near` is a Phase 0
-> smoke cdylib (`rattle_run` + fixed-budget `view`) and deploys/calls in a local
-> NEAR sandbox via `scripts/near_sandbox_smoke.sh`. `rattle-mir-lower`'s `lower`
+> conformance vectors are implemented and tested. `rattle-near` is a deployable
+> cdylib with state-mode `call`, `view`, `__vm_install`, `__vm_validate` and
+> `__vm_program_info` exports over the NEAR `env` host adapter (input, prepaid gas,
+> storage, context, logs, `value_return`/`panic_utf8` error paths); the sandbox
+> smoke script still exercises the scalar `rattle_run`/`view` fixtures.
+> `rattle-mir-lower`'s `lower`
 > and the differential oracle runner remain `todo!()` stubs, so nothing executes a
 > real Rattle program end-to-end yet; Phase 2 proofs and `VerifiedRuntime` are
 > also absent. Treat each manifest's `proof_status` as the honest label: the
