@@ -10,8 +10,11 @@ A contract VM for `rattle` MIR: a small trusted lowerer turns a single-threaded
 MIR subset into `.rvm` bytecode, and a `no_std` interpreter runs it in a
 `wasm32` smart contract (NEAR first). Proofs are about **MIR**, never source.
 
-**Current state (verify before claiming):** core VM implemented, lowering and
-end-to-end execution still stubbed. `cargo check --workspace` is clean,
+**Current state (verify before claiming):** core VM, packed MIR decoding and
+MIR lowering are implemented, and the differential runner (`rattle bodies` +
+`rattle-mir-lower` + `rattle interpret` vs `vm-interp`) exists but has only
+been tested against a mock `rattle` script; no built `rattle` binary executes a
+real program end-to-end here. `cargo check --workspace` is clean,
 `cargo test --workspace` passes across all crates, and `vm-interp` builds for
 `wasm32-unknown-unknown --release` as `libvm_interp.rlib` (a `no_std` library,
 not a `.wasm`/cdylib contract). The interpreter/executor (all opcodes including
@@ -20,9 +23,11 @@ checks), gas/memory/syscall boundaries, conformance vectors and deploy manifest
 helpers are implemented and tested; the minimal NEAR wrapper crate `rattle-near`
 builds a `wasm32` cdylib exporting `rattle_run` and a fixed-budget `view` smoke
 export (no `env::prepaid_gas()`; sandbox deployment/ABI decoding not yet done).
-`rattle-mir-lower::lower` and the differential oracle runner remain
-`todo!("SPEC: ...")` stubs, and Phase 2 proofs/`VerifiedRuntime` do not exist;
-nothing executes a real Rattle program end-to-end yet.
+`rattle-mir-lower` decodes packed Rattle `MirFile`/`bodies` bytes and lowers
+the resulting `MirProgram` through layout/emission (validated with
+`vm-validate`); `vm-conformance::differential` runs the bounded seed sweep.
+Phase 2 proofs/`VerifiedRuntime` do not exist; no built Rattle binary runs a
+real program end-to-end in this workspace yet.
 
 **Honest label rule:** never call anything `VerifiedRuntime`. Until the Phase 2
 `IsRunByVm` theorem and progress lemma exist, an attested `VerifiedSource`
@@ -324,7 +329,9 @@ cargo build -p vm-interp --target wasm32-unknown-unknown --release
   silently skip.
 - Differential tests need `RATTLE_BIN` pointing to a built `rattle` binary
   (x86-64 Linux). The oracle is proved safe but **not** proved faithful to MIR
-  semantics, and its runner is still `todo!("SPEC: ...")` until Phase 0/1.
+  semantics. The runner is implemented with a 30 s process bound (`CASE
+  TIMEOUT`), process-group kill, and end-to-end mock-`rattle` tests; real
+  sweeps still require the Phase 0/1 toolchain build.
 - Kani harnesses in `crates/vm-exec-core/src/kani.rs` are **supplemental**
   bounded-Rust evidence, not a substitute for the Phase 2 theorem or release
   wasm behavior.

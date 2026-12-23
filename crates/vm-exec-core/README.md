@@ -28,8 +28,9 @@ enum tags), all 0x04xx unary/binary integer ops, the four casts, `SIZE_OF`,
 `ALIGN_OF`, `ABORT`/`UNREACHABLE` traps, and `SYSCALL` wiring.
 `CALL`/aggregate `RETURN` (slab-backed frames, argument/return marshalling, mark
 restoration, depth/frame-byte traps), `ALLOC_STORAGE`/`FREE_STORAGE`, and
-`CONSTRUCT`/`EXTRACT`/`VARIANT_OF` are implemented and tested. No opcode
-`todo!` stubs remain in `vm-exec-core`; full deploy validation is `vm-validate`'s job.
+`CONSTRUCT`/`EXTRACT`/`VARIANT_OF` are implemented and tested. All opcodes are
+implemented with no stubs remaining in `vm-exec-core`; full deploy validation is
+`vm-validate`'s job.
 
 What is trusted here: the interpreter step is trusted to implement the VM semantics (the
 AnTT refinement theorem is Phase 2's guarantee, not this crate's). Kani harnesses are

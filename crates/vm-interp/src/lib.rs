@@ -23,9 +23,8 @@
 //! Entry model (`docs/design/CONVENTIONS.md` §14): there is no one wasm export
 //! per MIR function; the host adapter resolves a selector id in the container's
 //! mandatory `EXPORTS` table (never the manifest's off-chain mirror) and calls
-//! [`Interpreter::new_with_entry`] (or [`Interpreter::new`] for function 0) —
-//! [`Interpreter::enter`] restarts execution at an arbitrary entry with scalar
-//! argument slots placed in its parameter locals.
+//! [`Interpreter::new_with_entry`] (or [`Interpreter::new`] for function 0).
+//! There is no separate `enter` restart API (`docs/design/interpreter.md` §8).
 
 pub mod abi;
 

@@ -2289,7 +2289,7 @@ fn execute<H: SyscallHandler>(
             exec_syscall(state, memory, syscalls, gas, schedule, id_raw)?;
         }
 
-        // ---- not implemented in the skeleton (see docs/design/interpreter.md) ----
+        // ---- SWITCH (flat sorted key table; see docs/design/bytecode-v1.md §5) ----
         Opcode::Switch => {
             let table = match &op.operand {
                 Operand::Switch(table) => table,

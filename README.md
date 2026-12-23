@@ -4,18 +4,22 @@ A **contract VM for Rattle programs** — a subset of Rattle's MIR lowered to a 
 bytecode and executed by a `no_std` WASM interpreter that can run as a NEAR smart
 contract (or any WASM chain, given a host adapter).
 
-> **Status: core VM implemented; lowering and end-to-end execution still stubbed.**
+> **Status: core VM, packed MIR decoding, lowering and differential runner
+> implemented; no built Rattle binary is available here for a real sweep.**
 > The interpreter/executor, typed validator, gas/memory/syscall boundaries and
 > conformance vectors are implemented and tested. `rattle-near` is a deployable
 > cdylib with state-mode `call`, `view`, `__vm_install`, `__vm_validate` and
 > `__vm_program_info` exports over the NEAR `env` host adapter (input, prepaid gas,
 > storage, context, logs, `value_return`/`panic_utf8` error paths); the sandbox
 > smoke script still exercises the scalar `rattle_run`/`smoke_view` fixtures.
-> `rattle-mir-lower`'s `lower`
-> and the differential oracle runner remain `todo!()` stubs, so nothing executes a
-> real Rattle program end-to-end yet; Phase 2 proofs and `VerifiedRuntime` are
-> also absent. Treat each manifest's `proof_status` as the honest label: the
-> default `Unproven` is "unverified source, unverified runtime".
+> `rattle-mir-lower` decodes packed Rattle `MirFile`/`bodies` files and lowers
+> the resulting `MirProgram` through layout resolution and canonical section
+> emission (tested against `vm-validate`); `vm-conformance::differential`
+> implements the bounded `rattle interpret` vs `vm-interp` seed sweep (tested
+> with a mock `rattle`, not with a built binary in this workspace). Phase 2
+> proofs and `VerifiedRuntime` are also absent. Treat
+> each manifest's `proof_status` as the honest label: the default `Unproven` is
+> "unverified source, unverified runtime".
 
 ## The idea in one paragraph
 
@@ -156,16 +160,20 @@ just jj-swarm-cleanup RUN_ID
 On lilith (`/var/lib/hermes/projects/rattle-vm`, `rustc 1.99.0`):
 
 - `cargo check --workspace` — clean, 0 warnings
-- `cargo test --workspace --no-fail-fast` — **175 passed, 0 failed**
+- `cargo test --workspace --no-fail-fast` — all crates pass (see the test output for the exact count)
 - `cargo build -p vm-interp --target wasm32-unknown-unknown --release` — compiles
 
 Code status: `vm-spec`/`vm-types`/`vm-memory`/`vm-gas`/`vm-syscalls`/`vm-validate`
 /`rattle-mir-lower` have real logic + tests; `vm-exec-core`/`vm-interp` implement
-control flow, locals, integer ALU, `SYSCALL` wiring, memory projections,
-`ALLOC_STORAGE`/`FREE_STORAGE`, and `CALL`/aggregate `RETURN`, with `todo!()` on
-`SWITCH`, aggregate `CONSTRUCT`/`EXTRACT`/`VARIANT_OF`, and casts. Nothing here
-executes a real Rattle program yet;
-the only honest `proof_status` is `Unproven` (or `VerifiedSource` once Rattle has
+control flow (including `SWITCH`), locals, integer ALU, casts, `SYSCALL` wiring,
+memory projections, `ALLOC_STORAGE`/`FREE_STORAGE`, and
+`CALL`/aggregate `RETURN`/`CONSTRUCT`/`EXTRACT`/`VARIANT_OF`.
+`rattle-mir-lower` decodes packed Rattle MIR files and lowers `MirProgram` input
+to canonical `.rvm` bytecode (layout, constants, statics, code emission,
+exports), tested against `vm-validate`; `vm-conformance::differential`
+implements the bounded differential seed sweep. No built Rattle binary is
+available here for a real oracle run yet; the only honest `proof_status` is
+`Unproven` (or `VerifiedSource` once Rattle has
 checked the MIR contracts — which no pipeline has done here yet).
 
 ## License

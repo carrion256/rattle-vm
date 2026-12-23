@@ -1,8 +1,8 @@
 # vm-interp
 
 Reference interpreter for rattle-vm v1 and the basis of the NEAR WASM contract
-artifact (`docs/design/interpreter.md`). The deployable NEAR wrapper/cdylib
-crate is Phase 0 work, not yet implemented. Running
+artifact (`docs/design/interpreter.md`); the separate `rattle-near` crate builds
+the wasm32 cdylib wrapper. Running
 `cargo build -p vm-interp --target wasm32-unknown-unknown --release` compiles
 the `no_std` library to `libvm_interp.rlib`, not a `.wasm` contract.
 

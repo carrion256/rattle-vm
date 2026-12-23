@@ -473,7 +473,7 @@ Halt conditions (`Interpreter::run`):
   (`vm_syscalls::MAX_SYSCALL_ARGS_V1`). All encodings/semantics:
   `docs/design/syscalls-v1.md`.
 
-## 10. Implemented vs `todo!` in the skeleton
+## 10. Implemented opcode coverage
 
 | Opcode group | Status |
 |---|---|
