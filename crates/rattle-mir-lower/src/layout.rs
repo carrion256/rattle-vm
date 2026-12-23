@@ -1,9 +1,9 @@
 //! Layout and metadata structures emitted into the `.rvm` sections
 //! (`docs/design/bytecode-v1.md` §3.3–§3.6, `docs/design/lowering.md` §5–§6).
 //!
-//! The later stages of `lower` (layout resolution from Rattle's rules, section
-//! emission) are deferred to `docs/design/lowering.md`; these structs and their
-//! encoders are real, tested, and are what those stages must fill in.
+//! `crate::lowerer` fills these structures from Rattle's layout rules and
+//! `lower` emits them; the canonical container encoders here are tested
+//! against `vm-spec`'s parser.
 //!
 //! What is trusted here: the caller. `vm-validate` re-checks `TYPES`/`FUNCTIONS`/
 //! `CONSTS`/`STATICS` invariants at deploy.

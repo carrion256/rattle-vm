@@ -6,9 +6,11 @@
 (`crates/rattle-mir-lower/src/gate.rs`), the target-profile check and gate walk
 with limit checks (`src/check.rs`, `MirProgram::target`), the layout/meta
 encoders (`src/layout.rs`), the little-endian writers (`src/encode.rs`), the
-manifest helpers (`src/deploy.rs`) and the `add` example (`src/example.rs`).
-This document is the spec for what `lower()` still stubs
-(`todo!("SPEC: lowering.md …")`).
+manifest helpers (`src/deploy.rs`), the `add` example (`src/example.rs`) and
+the lowering pipeline (`src/lowerer.rs`: concrete type resolution, Rattle
+layout/representability, code/metadata emission, exports), and the packed
+Rattle MIR file decoders (`src/decode.rs`: `MirFile`/`bodies` outer container
+and inner `mir::Pack`, exposed as `lower_file`).
 
 Evidence: `rattle` commit `3237c149` at
 `~/.hermes/profiles/mnemosyne/cache/scratch/rattle`, `ashen` reference checkout
@@ -600,7 +602,7 @@ stack; `Assign` then `SET_LOCAL`s it.
 | `AlignOf(ty)` | `ALIGN_OF ty_index`. |
 | `ConstValue(term)` | Resolve `Generics::constant_of(term)` → `n: u64` (gate ensures it resolves). In v1 `ConstValue` is accepted only as the whole RHS of `Assign(local, ConstValue(t))`: the destination local's declared type gives the `TYPES` index and canonicalisation rule (a narrow signed const carrying sign-extension bits is narrowed to its width); intern `(ty_index, canonical n)` in `CONSTS` and emit `PUSH_CONST k`. Non-canonical/impossible values reject `InvalidConstant`. Any other use is rejected. |
 | `StaticPointer(id)` | `PUSH_STATIC static_index` (id → `STATICS` entry index). |
-| `Intrinsic(SystemCall(name), operands)` | Gate admits only the §6.9 host-ABI allowlist and checks operand arity. `report(text_ptr, size)` returns `Unit`; it pushes `PUSH_CONST 0` (`topics_ptr = 0`), `PUSH_CONST 0` (`topics_len = 0`, valid zero topics per syscalls-v1 §4.6), `text_ptr`, `size`, then `SYSCALL 6` — no synthetic `topic_count` static is needed. `SYSCALL 6` leaves its single status-0 result slot; the enclosing `Assign` emits the one `SET_LOCAL` (the intrinsic emits no duplicate `SET_LOCAL`). Each host-ABI name lowers directly: `rattle_gas_left()` → `SYSCALL 1`; `rattle_read_context(field_mask, out_ptr, out_len)` → `SYSCALL 2`; `rattle_storage_read(key_ptr, key_len, out_ptr, out_len)` → `SYSCALL 3`; `rattle_storage_write(key_ptr, key_len, val_ptr, val_len)` → `SYSCALL 4`; `rattle_storage_scan_range(prefix_ptr, prefix_len, out_ptr, out_len)` → `SYSCALL 5` (v1 NEAR returns 603); `rattle_emit_log(topics_ptr, topics_len, data_ptr, data_len)` → `SYSCALL 6`; `rattle_storage_remove(key_ptr, key_len)` → `SYSCALL 7`. Push operands in order, emit `SYSCALL id`, one result slot on status 0. Emission remains unimplemented. |
+| `Intrinsic(SystemCall(name), operands)` | Gate admits only the §6.9 host-ABI allowlist and checks operand arity. `report(text_ptr, size)` returns `Unit`; it pushes `PUSH_CONST 0` (`topics_ptr = 0`), `PUSH_CONST 0` (`topics_len = 0`, valid zero topics per syscalls-v1 §4.6), `text_ptr`, `size`, then `SYSCALL 6` — no synthetic `topic_count` static is needed. `SYSCALL 6` leaves its single status-0 result slot; the enclosing `Assign` emits the one `SET_LOCAL` (the intrinsic emits no duplicate `SET_LOCAL`). Each host-ABI name lowers directly: `rattle_gas_left()` → `SYSCALL 1`; `rattle_read_context(field_mask, out_ptr, out_len)` → `SYSCALL 2`; `rattle_storage_read(key_ptr, key_len, out_ptr, out_len)` → `SYSCALL 3`; `rattle_storage_write(key_ptr, key_len, val_ptr, val_len)` → `SYSCALL 4`; `rattle_storage_scan_range(prefix_ptr, prefix_len, out_ptr, out_len)` → `SYSCALL 5` (v1 NEAR returns 603); `rattle_emit_log(topics_ptr, topics_len, data_ptr, data_len)` → `SYSCALL 6`; `rattle_storage_remove(key_ptr, key_len)` → `SYSCALL 7`. Push operands in order, emit `SYSCALL id`, one result slot on status 0 (`src/lowerer.rs`). |
 | all rejected rvalues | rejected by the gate before emission. |
 
 ### 7.3 `PlaceEnc` from `Place` (`bytecode-v1.md` §2, §6.1)
@@ -843,15 +845,16 @@ crate emits.)
 - CLI exit behaviour: tools surface `Display` of `LowerError` and exit non-zero
   (no partial `.rvm` written; write to a temp then rename).
 - Open items:
-  1. Outer `encoding` decoder for `MirFile` (primary) / `Bodies` (fallback) and
-     inner `mir::Pack` `Function`/`Declaration` decoder (spec §2) — the main
-     unimplemented piece;
-  2. layout re-implementation (§5) and the representability gate;
-  3. host-ABI `SystemCall` emission (§7.2/§6.9): `report` uses `(0, 0)`
-     zero topics (no synthetic static); `rattle_*` names map 1:1 to `SYSCALL`
-     1..=7 (ID 5 returns 603 on NEAR v1); the `vm-syscalls` boundary is
-     specified, code emission is stub work;
-  4. `ConstValue` type inference restricted to `Assign` RHS (§7.2);
+  1. ~~Outer `encoding` decoder for `MirFile` (primary) / `Bodies` (fallback) and
+     inner `mir::Pack` `Function`/`Declaration` decoder (spec §2)~~ — done in
+     `src/decode.rs` (`decode_file_bytes`/`lower_file`);
+  2. ~~layout re-implementation (§5) and the representability gate~~ — done in
+     `src/lowerer.rs`;
+  3. ~~host-ABI `SystemCall` emission (§7.2/§6.9)~~ — done in `src/lowerer.rs`
+     (`report` uses (0, 0) zero topics; `rattle_*` names map 1:1 to `SYSCALL`
+     1..=7);
+  4. ~~`ConstValue` type inference restricted to `Assign` RHS (§7.2)~~ — done in
+     `src/lowerer.rs`;
   5. pipeline input is **decided**: `rattle verdict --mir` (`MirFile`) primary;
      `rattle bodies` fallback only for non-generic programs. Record the source
      commit and encoding in the manifest's `rattle_commit`/`mir_encoding`.

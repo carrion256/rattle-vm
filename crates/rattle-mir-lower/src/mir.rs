@@ -8,8 +8,8 @@
 //! where nothing reads them; the variant names are complete.
 //!
 //! What is trusted here: nothing. The mirror is input data; `crate::check`
-//! validates it and `crate::gate` classifies it. `rattle-mir-lower` does not
-//! decode Rattle's packed bytes yet (`lower` is `todo!("SPEC: ...")`).
+//! validates it, `crate::gate` classifies it, `crate::decode` fills it from
+//! packed Rattle `MirFile`/`bodies` bytes and `crate::lowerer` lowers it.
 
 use crate::gate::{
     accepts as gate_accepts, AbortKind as AbortKindTag, BinaryOpKind, BulkOpKind, FunctionRefKind,

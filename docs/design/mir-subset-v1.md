@@ -520,8 +520,8 @@ layout, so `SizeOf`/`AlignOf` remain faithful; all layout/static arithmetic is
 checked `u32`/`u64` bounded by `limits.max_heap_bytes`/
 `limits.max_bytecode_bytes` (overflow rejects `LimitExceeded`, never wraps).
 The `TYPES` encoder/validator implement `tag_size = 0/8` and `u64`
-discriminants; the Rattle plan resolver is stage S4 of `lowering.md` and still
-`todo!`.
+discriminants; the Rattle plan resolver is stage S4 of `lowering.md`, implemented
+in `rattle-mir-lower/src/lowerer.rs`.
 
 ---
 

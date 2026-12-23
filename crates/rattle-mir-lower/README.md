@@ -21,11 +21,14 @@ Authority: `docs/design/mir-subset-v1.md` (keep/reject table),
 | `encode` | LE writers for header (28 bytes), directory, `OperandRef` (5), `PlaceEnc` (11 + projections), instructions (all `0x00xx`–`0x08xx` encodings) | real, tested |
 | `deploy` | manifest helpers (`CONVENTIONS` §10): `build_manifest` (incl. axiom pin args), `proof_status_for_verdict`, `set_bytecode_hash` | real, tested |
 | `example` | `fn add(a: u32, b: u32) -> u32 { a + b }`: `MirProgram`, `ProgramImage`, canonical 268-byte container | real, tested |
+| `lowerer` | `lower(program)`: monomorphic type resolution, Rattle layout resolution + representability gate, `TYPES`/`CONSTS`/`STATICS`/`CODE`/`EXPORTS` emission, entry points | real, tested (validated with `vm-validate` in `rattle-deploy` tests) |
+| `decode` | Packed Rattle `MirFile`/`bodies` outer encoding + inner `mir::Pack` decoder (`decode_file_bytes`, `decode_mir_bytes`, `decode_bodies_bytes`) | real, tested on the Phase-0 `bodies` fixture and a synthetic `MirFile` |
 
-`lower(program)` runs `validate_limits` and `gate_program` (both real), then
-`todo!("SPEC: lowering.md §4-§7: …")`. Decoding Rattle's packed MIR, layout
-resolution from Rattle's rules, and section/manifest emission are specified in
-`docs/design/lowering.md`.
+`lower(program)` runs `validate_target_profile`, `validate_limits` and
+`gate_program`, then resolves layouts and emits the whole container plus manifest
+metadata. `lower_file(bytes)` decodes packed `MirFile`/`bodies` bytes and runs
+the same lowering pipeline; the real Oracle sweep still needs an x86-64-built
+`rattle` binary.
 
 ## Trust boundary
 
