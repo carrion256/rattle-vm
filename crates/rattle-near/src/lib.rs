@@ -40,7 +40,7 @@ extern "C" {
     fn value_return(value_len: u64, value_ptr: u64);
 }
 
-/// Pinned VM budget for the dedicated `view` smoke export (never derived from
+/// Pinned VM budget for the dedicated `smoke_view` export (never derived from
 /// `env::prepaid_gas()`, which panics `ProhibitedInView`; abi-and-lifecycle
 /// §3/§6.2/§7.4). Re-pinned per interpreter/protocol release by the full wrapper.
 pub const VIEW_VM_BUDGET_V1: Gas = 1_000_000;
@@ -325,7 +325,7 @@ pub extern "C" fn call() {
 }
 
 #[no_mangle]
-pub extern "C" fn __vm_view() {
+pub extern "C" fn view() {
     let mut backend = WasmNearBackend;
     let mut host = NearHost::new(backend, [0u8; 32], true);
     let input = match backend.input(MAX_CALL_INPUT_BYTES) {
@@ -346,7 +346,7 @@ pub extern "C" fn rattle_run() {
 
 /// Dedicated view export: fixed `VIEW_VM_BUDGET_V1`, no `prepaid_gas` import.
 #[no_mangle]
-pub extern "C" fn view() {
+pub extern "C" fn smoke_view() {
     finish_word(run_hand_lowered_view().unwrap_or(u64::MAX));
 }
 

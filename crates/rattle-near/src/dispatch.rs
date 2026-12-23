@@ -14,6 +14,7 @@ pub fn resolve_call_entry(
     bytecode: &[u8],
     manifest: &ContractDeployManifestV1,
     selector: u32,
+    view_mode: bool,
 ) -> Result<u32, HostCode> {
     let program = vm_interp::validate_bytecode_manifest_free(bytecode)
         .map_err(|_| HostCode::UnknownProgram)?;
@@ -22,7 +23,7 @@ pub fn resolve_call_entry(
         .entry_points
         .get(selector_index)
         .ok_or(HostCode::BadSelector)?;
-    let entry = resolve_export_selector(&program.exports, selector, false)?;
+    let entry = resolve_export_selector(&program.exports, selector, view_mode)?;
     if entry.func_idx != expected_func_idx {
         return Err(HostCode::BadSelector);
     }
@@ -39,19 +40,26 @@ mod tests {
     fn call_entry_resolves_exports_and_enforces_manifest_mirror() {
         let mut manifest = ContractDeployManifestV1::default();
         manifest.entry_points.push(0u32);
-        assert_eq!(resolve_call_entry(RETURN_42_RVM, &manifest, 0), Ok(0));
         assert_eq!(
-            resolve_call_entry(RETURN_42_RVM, &manifest, 1),
+            resolve_call_entry(RETURN_42_RVM, &manifest, 0, false),
+            Ok(0)
+        );
+        assert_eq!(
+            resolve_call_entry(RETURN_42_RVM, &manifest, 1, false),
+            Err(HostCode::BadSelector)
+        );
+        assert_eq!(
+            resolve_call_entry(RETURN_42_RVM, &manifest, 0, true),
             Err(HostCode::BadSelector)
         );
         let mut wrong_mirror = ContractDeployManifestV1::default();
         wrong_mirror.entry_points.push(1u32);
         assert_eq!(
-            resolve_call_entry(RETURN_42_RVM, &wrong_mirror, 0),
+            resolve_call_entry(RETURN_42_RVM, &wrong_mirror, 0, false),
             Err(HostCode::BadSelector)
         );
         assert_eq!(
-            resolve_call_entry(b"bad", &manifest, 0),
+            resolve_call_entry(b"bad", &manifest, 0, false),
             Err(HostCode::UnknownProgram)
         );
     }

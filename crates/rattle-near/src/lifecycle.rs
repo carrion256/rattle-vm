@@ -92,7 +92,7 @@ pub fn handle_call<S: StateStore, B: NearHostBackend>(
     };
     let entry_func = match req
         .validate_against_manifest(&manifest)
-        .and_then(|_| resolve_call_entry(&bytecode, &manifest, req.entry_selector))
+        .and_then(|_| resolve_call_entry(&bytecode, &manifest, req.entry_selector, view_mode))
     {
         Ok(func) => func,
         Err(code) => {

@@ -307,7 +307,7 @@ mod tests {
         let loaded = ContractDeployManifestV1::decode_valid(&stored_manifest)
             .expect("stored manifest decodes");
         let entry_fn =
-            resolve_call_entry(&stored_bytecode, &loaded, 0).expect("call entry resolves");
+            resolve_call_entry(&stored_bytecode, &loaded, 0, false).expect("call entry resolves");
         assert_eq!(entry_fn, 0);
 
         let mut replay = Vec::new();

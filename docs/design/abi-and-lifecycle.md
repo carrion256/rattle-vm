@@ -635,7 +635,7 @@ used by the proof (`docs/design/trust-model.md` §4.1 clause 2 and
   below `O(...)` before subtraction; cap `code_len`/`input_len`/`memory_size`
   first. Overhead is deterministic/prepaid-based, never observed `used_gas`.
   `view` mode uses a pinned view ceiling instead of `prepaid_gas`; the Phase 0
-  smoke wrapper exposes a dedicated `view` export using
+  smoke wrapper exposes a dedicated `smoke_view` export using
   `rattle_near::VIEW_VM_BUDGET_V1` and has no `prepaid_gas` import. The host-side
   formula is implemented as `rattle_near::gas_budget::AdapterGasContract`
   (`pinned_overhead` and `derive_vm_budget`, checked arithmetic, `706` on bad
