@@ -12,7 +12,7 @@ Design and full strategy: `docs/design/conformance.md`.
 | `lib.rs` | `ConformanceVector`, `ExpectedExit`, `SyscallStrategy`, `TestSyscallHost` (reference `SyscallHandler`), `run_vector` (the single call path into `vm-interp`) |
 | `corpus.rs` | Deterministic v1 vectors with bytecode assembled from `vm-spec` encodings (`RETURN const`, add, abort, out-of-gas, div-by-zero, GAS_LEFT success/boundary, raw-bytes `new_with_entry` parameter/return ABI and non-zero export selector) |
 | `gas_tests.rs` (`cfg(test)`) | Parses `docs/gas-schedules/gas-v1.json` via `serde_json` and asserts every category/cost matches `vm-gas` compiled tables |
-| `differential.rs` | Design + oracle contract for vs-`rattle interpret --seed N` sweeps: `SweepConfig`, `OracleRun`, `VmReport`, `Divergence`, `build_interpret_command`, `parse_oracle_output`, `map_rattle_fault`, seed-invariant fault helpers, `compare_oracle_and_vm` (report/logs, exit class, returned word); the actual runner and lowering are documented `todo!("SPEC: conformance.md ...")` until the Rattle toolchain (Phase 0) and `rattle-mir-lower` exist |
+| `differential.rs` | Differential runner vs `rattle interpret --seed N`: `SweepConfig`, `OracleRun`, `VmReport`, `Divergence`, `build_interpret_command`, `parse_oracle_output`, `map_rattle_fault`, seed-invariant fault helpers, `compare_oracle_and_vm` (report/logs, exit class, returned word), `lower_source_for_vm` (`rattle bodies` + `rattle-mir-lower`), `run_seed_sweep`. Subprocesses are bounded to 30 s, time out with `CASE TIMEOUT: <operation> after <n> ms`, and are killed by process group; oracle trace extraction/post-state remains pending evidence |
 
 ## How vectors are run
 
@@ -36,13 +36,15 @@ instructions after a trap). Boundary vectors set `gas_limit` to exact load cost
 
 Set `RATTLE_BIN` to a built `rattle` binary (x86-64 Linux, Phase 0); the
 reference interpreter is an oracle, **not** proved to agree with the MIR
-semantics (`rattle: compiler/interpreter/README.md`). The runner remains a
-stub; compare now checks oracle stdout byte-for-byte against flattened
-`VmReport.logs` (the mock host captures `EMIT_LOG` payloads) and `returned
-<value>` against `VmReport.returned`, while oracle trace and post-state
-comparison remain pending. Vectors pin exit/gas and expected
-return/host-event/log values where set.
-See the design doc.
+semantics (`rattle: compiler/interpreter/README.md`). The runner is implemented
+in `differential.rs` (`lower_source_for_vm` + `run_seed_sweep`): it obtains
+packed MIR via `rattle bodies` (or accepts packed bytes directly), lowers it,
+runs the bounded per-seed oracle, executes the VM side, and compares oracle
+stdout byte-for-byte against flattened `VmReport.logs` plus `returned <value>`
+against `VmReport.returned`. Oracle trace and post-state comparison remain
+pending evidence. Tests use a mock `rattle` script; a real binary is still
+needed for oracle sweeps. Vectors pin exit/gas and expected
+return/host-event/log values where set. See the design doc.
 
 ## Reconciliation notes (concurrent crates)
 

@@ -13,13 +13,14 @@
 //! substitutes for the `IsRunByVm` refinement theorem
 //! (`docs/design/trust-model.md` §4).
 //!
-//! Intended contract (runner pending; current comparison gaps below):
+//! Contract (runner implemented; oracle trace/post-state evidence pending):
 //! For each seed in the sweep:
-//! 1. run `$RATTLE_BIN interpret <source_crate> --seed <seed>` and parse
-//!    stdout, exit code, and the `faulted: <Fault>` line;
-//! 2. lower the same source crate with `rattle-mir-lower`, run the resulting
-//!    `.rvm` on `vm-interp` through [`super::run_vector`], collect return
-//!    bytes, exit class, host-call trace and logs;
+//! 1. run `$RATTLE_BIN interpret --crate-name NAME --output FILE --seed N ...`
+//!    on the packed MIR and parse stdout, exit code, and the output verdict;
+//! 2. lower the same packed MIR (via `rattle bodies` for a source crate) with
+//!    `rattle-mir-lower`, run the `.rvm` on `vm-interp` through
+//!    [`super::run_vector`], collect return bytes, exit class, host-call trace
+//!    and logs;
 //! 3. compare using [`compare_oracle_and_vm`]:
 //!    - **report output**: oracle stdout must equal flattened `VmReport.logs`
 //!      byte-for-byte (no untyped hex scrubbing or stdout-vs-return compare;
@@ -48,17 +49,21 @@
 //! Current comparison flattens `VmReport.logs` byte-for-byte against oracle
 //! stdout and compares `returned <value>` against `VmReport.returned`; oracle
 //! trace extraction and post-state comparison remain pending. These are
-//! pending evidence, not guarantees.
-//!
-//! The runner itself is a `todo!` until the `rattle` toolchain build (Phase 0,
-//! x86-64 Linux) and `rattle-mir-lower` exist in the workspace.
+//! pending evidence, not guarantees. Each subprocess is bounded to 30 s and
+//! timed out process groups are killed (`CASE TIMEOUT: ...`).
 
 use std::env;
 use std::fmt;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
 
-use super::ExpectedExit;
+use rattle_mir_lower::{lower_file, LoweredProgram};
+
+use super::corpus::{DEFAULT_MAX_STEPS, DEFAULT_MEMORY_SIZE};
+use super::{ConformanceVector, ExpectedExit, SyscallStrategy};
 use vm_spec::ErrorCode;
 use vm_types::Gas;
 
@@ -214,8 +219,10 @@ pub enum DifferentialError {
     MissingRattleBin,
     /// I/O or process-spawn failure.
     Io(String),
-    /// Lowering is not available yet (`rattle-mir-lower` / Phase 0).
-    LoweringUnavailable,
+    /// MIR generation or lowering failed.
+    LoweringFailed(String),
+    /// A bounded subprocess did not exit before its deadline.
+    Timeout { operation: String, timeout_ms: u64 },
     /// The oracle exited with a failure status for this seed.
     OracleFailed { seed: u64, exit_code: Option<i32> },
 }
@@ -228,8 +235,11 @@ impl fmt::Display for DifferentialError {
                 "RATTLE_BIN is not set to a runnable `rattle` binary (see docs/design/conformance.md)"
             ),
             DifferentialError::Io(msg) => write!(f, "io error: {msg}"),
-            DifferentialError::LoweringUnavailable => {
-                write!(f, "lowering unavailable: needs rattle-mir-lower / Phase 0")
+            DifferentialError::LoweringFailed(message) => {
+                write!(f, "MIR generation/lowering failed: {message}")
+            }
+            DifferentialError::Timeout { operation, timeout_ms } => {
+                write!(f, "CASE TIMEOUT: {operation} after {timeout_ms} ms")
             }
             DifferentialError::OracleFailed { seed, exit_code } => write!(
                 f,
@@ -454,9 +464,8 @@ pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergenc
         });
     }
 
-    // Host trace is placed in the oracle stdout under a canonical block when
-    // the source crate prints it; the runner's trace extraction is part of the
-    // `todo!` below. Here we compare any trace the caller attached.
+    // Oracle host-trace extraction remains pending; compare any trace the
+    // caller attached (the runner attaches the VM syscall trace).
     if oracle.host_trace.is_empty() && vm.host_trace.is_empty() {
         // no trace to compare
     } else {
@@ -485,21 +494,281 @@ pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergenc
     divergences
 }
 
+/// Hard wall-clock bound for each compiler/interpreter subprocess (30 s).
+const ORACLE_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+#[derive(Debug)]
+struct WorkDir {
+    path: PathBuf,
+}
+
+impl WorkDir {
+    fn new() -> Result<Self, DifferentialError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..128 {
+            let id = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
+            let path =
+                env::temp_dir().join(format!("rattle-vm-conformance-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(WorkDir { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(DifferentialError::Io(error.to_string())),
+            }
+        }
+        Err(DifferentialError::Io(
+            "could not allocate a unique differential work directory".to_string(),
+        ))
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug)]
+struct ProcessOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Run a command with a hard deadline. `setsid` gives the child its own
+/// process group; timeout kills `-<pid>` (the whole group), not just the shell.
+fn run_bounded(
+    command: Command,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    operation: String,
+    timeout: Duration,
+) -> Result<ProcessOutput, DifferentialError> {
+    let program = command.get_program().to_os_string();
+    let arguments: Vec<_> = command.get_args().map(|arg| arg.to_os_string()).collect();
+    let mut session = Command::new("setsid");
+    session.arg(program).args(arguments);
+    session
+        .stdout(Stdio::from(File::create(stdout_path).map_err(io_error)?))
+        .stderr(Stdio::from(File::create(stderr_path).map_err(io_error)?));
+    let mut child = session.spawn().map_err(io_error)?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(ProcessOutput {
+                    status,
+                    stdout: fs::read(stdout_path).map_err(io_error)?,
+                    stderr: fs::read(stderr_path).map_err(io_error)?,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                terminate_process_group(&mut child);
+                return Err(DifferentialError::Io(error.to_string()));
+            }
+        }
+        if start.elapsed() >= timeout {
+            terminate_process_group(&mut child);
+            return Err(DifferentialError::Timeout {
+                operation,
+                timeout_ms: timeout.as_millis() as u64,
+            });
+        }
+        std::thread::sleep(PROCESS_POLL_INTERVAL);
+    }
+}
+
+fn terminate_process_group(child: &mut std::process::Child) {
+    let group = format!("-{}", child.id());
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg("--")
+        .arg(group)
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn io_error(error: std::io::Error) -> DifferentialError {
+    DifferentialError::Io(error.to_string())
+}
+
+#[derive(Debug)]
+struct PreparedSource {
+    mir_input: PathBuf,
+    lowered: LoweredProgram,
+    entry_fn: u32,
+    entry_param_count: u32,
+}
+
+fn source_crate_name(source_crate: &Path) -> String {
+    source_crate
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "main".to_string())
+}
+
+fn prepare_source(
+    source_crate: &Path,
+    rattle_bin: &Path,
+    workdir: &WorkDir,
+) -> Result<PreparedSource, DifferentialError> {
+    let crate_name = source_crate_name(source_crate);
+    let packed = fs::read(source_crate)
+        .ok()
+        .filter(|bytes| bytes.starts_with(b"rattle "));
+    let (mir_input, mir_bytes) = if let Some(bytes) = packed {
+        (source_crate.to_path_buf(), bytes)
+    } else {
+        let mir_input = workdir.path.join("source.bodies");
+        let mut command = Command::new(rattle_bin);
+        command
+            .arg("bodies")
+            .arg(source_crate)
+            .arg("--crate-name")
+            .arg(&crate_name)
+            .arg("--output")
+            .arg(&mir_input);
+        let output = run_bounded(
+            command,
+            &workdir.path.join("bodies.stdout"),
+            &workdir.path.join("bodies.stderr"),
+            "rattle bodies".to_string(),
+            ORACLE_PROCESS_TIMEOUT,
+        )?;
+        if !output.status.success() {
+            return Err(DifferentialError::LoweringFailed(format!(
+                "rattle bodies exited {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let bytes = fs::read(&mir_input).map_err(io_error)?;
+        (mir_input, bytes)
+    };
+    let lowered = lower_file(&mir_bytes)
+        .map_err(|error| DifferentialError::LoweringFailed(error.to_string()))?;
+    let entry_fn = lowered.entry_points.first().copied().ok_or_else(|| {
+        DifferentialError::LoweringFailed("lowered program has no entry point".to_string())
+    })?;
+    let entry_param_count = lowered
+        .image
+        .functions
+        .get(entry_fn as usize)
+        .map(|function| function.param_count)
+        .ok_or_else(|| {
+            DifferentialError::LoweringFailed("entry function index is out of range".to_string())
+        })?;
+    Ok(PreparedSource {
+        mir_input,
+        lowered,
+        entry_fn,
+        entry_param_count,
+    })
+}
+
 /// Lower the Rattle source crate to `.rvm` bytecode for the VM side.
 ///
-/// Depends on `rattle-mir-lower` and the Phase 0 `rattle bodies` pipeline
-/// (`docs/roadmap.md` Phase 0/1), neither of which exists yet.
-pub fn lower_source_for_vm(_source_crate: &Path) -> Result<Vec<u8>, DifferentialError> {
-    todo!("SPEC: conformance.md (b) — lower source crate via rattle bodies + rattle-mir-lower (Phase 0/1)")
+/// Source directories are exported with `rattle bodies ROOT --crate-name NAME
+/// --output FILE`; an existing packed `mir`/`bodies` file is accepted directly.
+pub fn lower_source_for_vm(source_crate: &Path) -> Result<Vec<u8>, DifferentialError> {
+    let rattle_bin = rattle_bin_from_env()?;
+    let workdir = WorkDir::new()?;
+    let prepared = prepare_source(source_crate, &rattle_bin, &workdir)?;
+    Ok(prepared.lowered.encode())
 }
 
 /// Run the full seed sweep and compare oracle vs VM for every seed.
-///
-/// Needs the `rattle` toolchain (x86-64 Linux, Phase 0 build) and
-/// `rattle-mir-lower`; see `docs/design/conformance.md` §(b).
 pub fn run_seed_sweep(config: &SweepConfig) -> Result<SweepReport, DifferentialError> {
-    let _ = config;
-    todo!("SPEC: conformance.md (b) — run rattle interpret per seed via RATTLE_BIN, lower, run vm-interp, compare_oracle_and_vm")
+    if !config.rattle_bin.is_file() {
+        return Err(DifferentialError::MissingRattleBin);
+    }
+    let workdir = WorkDir::new()?;
+    let prepared = prepare_source(&config.source_crate, &config.rattle_bin, &workdir)?;
+    if prepared.entry_fn != 0 && prepared.entry_param_count != 2 {
+        return Err(DifferentialError::LoweringFailed(format!(
+            "entry function {} does not have the raw-bytes (ptr, len) signature",
+            prepared.entry_fn
+        )));
+    }
+    let bytecode = prepared.lowered.encode();
+    let crate_name = source_crate_name(&config.source_crate);
+    let raw_input = if prepared.entry_fn == 0 {
+        None
+    } else {
+        Some(Vec::new())
+    };
+    let mut seeds = Vec::new();
+    for offset in 0..config.seed_count {
+        let seed = config
+            .seed_start
+            .checked_add(offset)
+            .ok_or_else(|| DifferentialError::Io("seed range overflows u64".to_string()))?;
+        let result_path = workdir.path.join(format!("oracle-{seed}.result"));
+        let command = build_interpret_command(
+            &config.rattle_bin,
+            &crate_name,
+            &result_path,
+            std::slice::from_ref(&prepared.mir_input),
+            seed,
+            config.max_interpreted_steps,
+        );
+        let output = run_bounded(
+            command,
+            &workdir.path.join(format!("oracle-{seed}.stdout")),
+            &workdir.path.join(format!("oracle-{seed}.stderr")),
+            format!("rattle interpret seed {seed}"),
+            ORACLE_PROCESS_TIMEOUT,
+        )?;
+        let result_file = fs::read(&result_path).map_err(io_error)?;
+        let oracle = parse_oracle_output(seed, output.status.code(), &output.stdout, &result_file);
+        let vector = ConformanceVector {
+            name: "differential",
+            bytecode: bytecode.clone(),
+            initial_memory_size: DEFAULT_MEMORY_SIZE,
+            gas_limit: config.vm_gas_limit,
+            max_steps: config.max_interpreted_steps.unwrap_or(DEFAULT_MAX_STEPS),
+            syscall_strategy: SyscallStrategy::DeterministicTestHost,
+            expected_exit: ExpectedExit::Ok,
+            expected_gas_remaining: None,
+            expected_return: None,
+            expected_logs: Vec::new(),
+            expected_host_events: Vec::new(),
+            entry_fn: prepared.entry_fn,
+            raw_input: raw_input.clone(),
+        };
+        let run = super::run_vector(&vector).map_err(|error| {
+            DifferentialError::LoweringFailed(format!("vm seed {seed}: {error}"))
+        })?;
+        let host_trace = run
+            .syscalls
+            .iter()
+            .map(|call| {
+                let arguments = call
+                    .args
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("syscall {}({arguments})", call.id)
+            })
+            .collect();
+        let vm = VmReport {
+            exit: run.exit,
+            returned: run.returned,
+            host_trace,
+            logs: run.logs,
+        };
+        seeds.push(SeedResult {
+            seed,
+            divergences: compare_oracle_and_vm(&oracle, &vm),
+            oracle,
+            vm: Some(vm),
+        });
+    }
+    Ok(SweepReport { seeds })
 }
 
 #[cfg(test)]
@@ -713,5 +982,133 @@ mod tests {
                 exit_code: Some(0),
             }]
         );
+    }
+
+    fn test_checksum(bytes: &[u8]) -> [u8; 8] {
+        const FOR_WORD: u64 = 0xd6b1_4c93_7e25_a8f7;
+        const FOR_STATE: u64 = 0x8f3a_d52c_69e4_1b7d;
+        fn mix_lane(state: u64, word: u64) -> u64 {
+            (state ^ word.wrapping_mul(FOR_WORD))
+                .rotate_left(29)
+                .wrapping_mul(FOR_STATE)
+        }
+        let mut lanes = [FOR_STATE; 4];
+        let (chunks, remainder) = bytes.as_chunks::<32>();
+        for block in chunks {
+            for (index, lane) in lanes.iter_mut().enumerate() {
+                let start = index * 8;
+                let mut word = [0u8; 8];
+                word.copy_from_slice(&block[start..start + 8]);
+                *lane = mix_lane(*lane, u64::from_le_bytes(word));
+            }
+        }
+        let mut padded = [0u8; 32];
+        padded[..remainder.len()].copy_from_slice(remainder);
+        for (index, lane) in lanes.iter_mut().enumerate() {
+            let start = index * 8;
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&padded[start..start + 8]);
+            *lane = mix_lane(*lane, u64::from_le_bytes(word));
+        }
+        let mut hash = bytes.len() as u64;
+        for lane in lanes {
+            hash = mix_lane(hash, lane);
+        }
+        hash.to_le_bytes()
+    }
+
+    fn push_with_checksum(out: &mut Vec<u8>, payload: &[u8]) {
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&test_checksum(payload));
+    }
+
+    fn synthetic_return42_mir_file() -> Vec<u8> {
+        // Generics [], parameters [], result Int(U8), variables [], Entry::Start,
+        // body [Return(Constant(Int(U8), 42))].
+        let function_bytes = vec![
+            0, 0, 0, 6, 0, 0, 0, 2, 12, 0, 0, 0, 13, 1, 6, 0, 42, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&128u32.to_le_bytes());
+        payload.extend_from_slice(&7u64.to_le_bytes());
+        payload.push(1); // one Unit
+        payload.push(1); // one Named<PackedFunction>
+        payload.extend_from_slice(&7u64.to_le_bytes());
+        payload.push(9);
+        payload.extend_from_slice(b"app::main");
+        payload.extend_from_slice(&(function_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&function_bytes);
+        payload.push(0); // no declarations
+        payload.push(0); // no hints/runs
+        let mut file = b"rattle a557fe8609490d52 mir\n".to_vec();
+        file.extend_from_slice(&0u64.to_le_bytes());
+        push_with_checksum(&mut file, &128u32.to_le_bytes());
+        push_with_checksum(&mut file, &payload);
+        file
+    }
+
+    fn write_mock_rattle(path: &Path, fixture: &Path) {
+        let script = format!(
+            "#!/bin/sh\nmode=$1\nshift\nout=\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--output\" ]; then out=$arg; fi\n  prev=$arg\ndone\ncase \"$mode\" in\n  bodies) cp '{}' \"$out\" ;;\n  interpret) printf 'returned 42\\n' > \"$out\" ;;\n  *) exit 2 ;;\nesac\nexit 0\n",
+            fixture.display()
+        );
+        fs::write(path, script).expect("write mock rattle");
+        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("chmod mock rattle");
+    }
+
+    #[test]
+    fn seed_sweep_runs_bodies_interpret_and_vm_end_to_end() {
+        let workdir = WorkDir::new().expect("workdir");
+        let fixture = workdir.path.join("return42.mir");
+        fs::write(&fixture, synthetic_return42_mir_file()).expect("fixture");
+        let rattle_bin = workdir.path.join("mock-rattle");
+        write_mock_rattle(&rattle_bin, &fixture);
+        let source_crate = workdir.path.join("source_crate");
+        fs::create_dir(&source_crate).expect("source crate dir");
+        let config = SweepConfig {
+            rattle_bin,
+            source_crate,
+            seed_start: 4,
+            seed_count: 2,
+            max_interpreted_steps: Some(1_000),
+            vm_gas_limit: 1_000_000,
+        };
+        let report = run_seed_sweep(&config).expect("sweep");
+        assert_eq!(report.seeds.len(), 2);
+        assert_eq!(report.seeds[0].seed, 4);
+        assert_eq!(report.seeds[1].seed, 5);
+        assert!(report.is_clean(), "{report:?}");
+        for seed in &report.seeds {
+            assert_eq!(seed.oracle.returned, Some(42));
+            assert_eq!(seed.vm.as_ref().and_then(|vm| vm.returned), Some(42));
+        }
+    }
+
+    #[test]
+    fn bounded_wait_times_out_with_named_error_and_kills_the_group() {
+        let workdir = WorkDir::new().expect("workdir");
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("sleep 30");
+        let error = run_bounded(
+            command,
+            &workdir.path.join("timeout.stdout"),
+            &workdir.path.join("timeout.stderr"),
+            "timeout proof".to_string(),
+            Duration::from_millis(25),
+        )
+        .expect_err("non-returning case must timeout");
+        assert_eq!(
+            error,
+            DifferentialError::Timeout {
+                operation: "timeout proof".to_string(),
+                timeout_ms: 25,
+            }
+        );
+        assert!(error
+            .to_string()
+            .starts_with("CASE TIMEOUT: timeout proof after 25 ms"));
     }
 }

@@ -164,22 +164,27 @@ produce small random programs; the generated corpus is frozen to disk
 (binaries + expected snapshots) so later changes are detectable. The
 generator's test-side code is ours; the oracle is Rattle's interpreter.
 
-**Status / TODO.** The actual runner is a documented
-`todo!("SPEC: conformance.md (b) ...")` in `differential.rs`
-(`run_seed_sweep`, `lower_source_for_vm`) until Phase 0's Rattle toolchain
-(x86-64 Linux build at the pinned commit `3237c149`) and `rattle-mir-lower`
-exist. `RATTLE_BIN` names the `rattle` binary; `build_interpret_command`
-constructs `rattle interpret <crate> --seed <N> [--max-interpreted-steps <n>]`,
-`parse_oracle_output` extracts stdout/exit/`faulted:` class, and
-`parse_oracle_output` extracts stdout/exit/`faulted:` verdict and the
-structured `returned <value>` line; `compare_oracle_and_vm` additionally enforces
-that the structured verdict agrees with the oracle process exit status (
-`oracle_exit_status_matches`: `Completed` needs exit 0, `faulted:` needs a
-non-zero exit), and compares exact flattened `VmReport.logs` against oracle
-stdout, exit class, `returned <value>` against `VmReport.returned`, and
-caller-supplied host-event strings. Oracle trace extraction and post-state
-comparison remain pending; the table above is the intended contract, not
-implemented evidence.
+**Status.** The runner is implemented in `differential.rs`:
+`lower_source_for_vm`/`prepare_source` obtain packed MIR (`rattle bodies ROOT
+--crate-name NAME --output FILE`, or an existing packed `mir`/`bodies` file),
+run `rattle-mir-lower::lower_file`, then `run_seed_sweep` runs
+`build_interpret_command` per seed and executes the lowered bytecode through
+`run_vector`. `RATTLE_BIN` names the `rattle` binary. Each subprocess runs in
+its own session (`setsid`) with a hard 30 s bound; expiry returns the named
+`DifferentialError::Timeout` (`CASE TIMEOUT: <operation> after <n> ms`) and
+kills the whole process group, never a skip or pass. `parse_oracle_output`
+extracts stdout/exit/`faulted:` or `returned <value>` from `--output`, and
+`compare_oracle_and_vm` enforces exit-status agreement, exact flattened
+`VmReport.logs` vs oracle stdout, exit class, and returned value. VM host-call
+trace is collected canonically; oracle trace extraction and post-state
+comparison remain pending evidence. End-to-end tests use a mock `rattle` script
+that exports a synthetic `MirFile` and returns `returned 42`; no built Rattle
+binary is available in this workspace, so real-oracle sweeps are not claimed.
+
+**Caveat:** the `vm-interp` entry path uses function 0 when it is the lowered
+entry; a non-zero entry currently requires the raw-bytes `(ptr, len)` signature
+(`new_with_entry`), otherwise the runner returns `LoweringFailed` rather than
+executing the wrong function.
 
 **Caveats to write in test READMEs** (roadmap Phase 1): the oracle is proved
 safe, not proved faithful; x86-64 target only; no foreign code; limited system
