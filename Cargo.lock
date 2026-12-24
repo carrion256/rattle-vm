@@ -103,7 +103,10 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "rattle-mir-lower",
+ "vm-exec-core",
+ "vm-interp",
  "vm-spec",
+ "vm-syscalls",
  "vm-validate",
 ]
 

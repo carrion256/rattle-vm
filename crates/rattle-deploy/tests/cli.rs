@@ -83,3 +83,74 @@ fn cli_hash_manifest_verify_and_dossier_roundtrip() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_disasm_and_run_work_on_add_image() {
+    let dir = std::env::temp_dir().join(format!(
+        "rattle-deploy-cli-disasm-run-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("temp dir");
+    let bytecode_path = dir.join("add.rvm");
+    let bytecode = rattle_mir_lower::example::add_image().encode();
+    fs::write(&bytecode_path, &bytecode).expect("write bytecode");
+    let bin = env!("CARGO_BIN_EXE_rattle-deploy");
+
+    let disasm_out = Command::new(bin)
+        .arg("disasm")
+        .arg(&bytecode_path)
+        .output()
+        .expect("disasm run");
+    assert!(
+        disasm_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disasm_out.stderr)
+    );
+    let disasm = String::from_utf8_lossy(&disasm_out.stdout);
+    assert!(disasm.contains("header:"));
+    assert!(disasm.contains("profile: rattle-vm-v1"));
+    assert!(disasm.contains("sections ("));
+    assert!(disasm.contains("types ("));
+    assert!(disasm.contains("constants ("));
+    assert!(disasm.contains("exports ("));
+    assert!(disasm.contains("functions (1):"));
+    assert!(disasm.contains("fn 0 "));
+    assert!(disasm.contains("Return"));
+
+    let run_out = Command::new(bin)
+        .arg("run")
+        .arg(&bytecode_path)
+        .arg("--entry")
+        .arg("0")
+        .arg("--gas")
+        .arg("1000000")
+        .output()
+        .expect("run");
+    assert!(
+        run_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_text = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        run_text.contains("return: "),
+        "unexpected output: {run_text}"
+    );
+    assert!(run_text.contains("gas_consumed: "));
+    assert!(run_text.contains("steps: "));
+
+    let oom_gas_out = Command::new(bin)
+        .arg("run")
+        .arg(&bytecode_path)
+        .arg("--gas")
+        .arg("1")
+        .output()
+        .expect("run low gas");
+    assert!(oom_gas_out.status.success());
+    let oom_text = String::from_utf8_lossy(&oom_gas_out.stdout);
+    assert!(oom_text.contains("trap: "), "unexpected output: {oom_text}");
+    assert!(oom_text.contains("OutOfGas"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

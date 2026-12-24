@@ -1,15 +1,17 @@
 //! Minimal off-chain deploy CLI (`crates/rattle-deploy`).
 //!
-//! Commands: hash, manifest, verify, dossier. No JSON/serde dependency; flags
-//! are explicit and checked, and failures exit nonzero without panics.
+//! Commands: hash, manifest, verify, dossier, disasm, run. No JSON/serde
+//! dependency; flags are explicit and checked, and failures exit nonzero
+//! without panics.
 
 use std::env;
 use std::fs;
 use std::process::ExitCode;
 
 use rattle_deploy::{
-    canonical_bytecode_hash, generate_manifest, render_attestation_dossier, verify_artifact,
-    DeployError, DossierContext, ManifestRequest,
+    canonical_bytecode_hash, disasm_bytecode, generate_manifest, render_attestation_dossier,
+    run_bytecode, verify_artifact, DeployError, DossierContext, ManifestRequest, RunOutcome,
+    DEFAULT_RUN_GAS_BUDGET,
 };
 use vm_spec::manifest::{AxiomProfile, ProofStatus};
 
@@ -61,7 +63,9 @@ fn usage() -> &'static str {
   rattle-deploy hash <bytecode.rvm>
   rattle-deploy verify <bytecode.rvm> <manifest.bin>
   rattle-deploy manifest <bytecode.rvm> <out.manifest> --commit <40hex> [--entry-point <u32>]... [--mir-encoding <u16>] [--verified-source --axiom-profile <name> --axiom-hash <64hex> --mir-hash <64hex>]
-  rattle-deploy dossier <bytecode.rvm> <manifest.bin> --program <name> --source-hash <64hex> [--theorem <text>]... [--assumption <text>]... [--reproduce <text>] [--tc <text>] [--residual <text>]"
+  rattle-deploy dossier <bytecode.rvm> <manifest.bin> --program <name> --source-hash <64hex> [--theorem <text>]... [--assumption <text>]... [--reproduce <text>] [--tc <text>] [--residual <text>]
+  rattle-deploy disasm <bytecode.rvm>
+  rattle-deploy run <bytecode.rvm> [--entry <func_idx>] [--gas <budget>]"
 }
 
 fn read_bytecode(path: &str) -> Result<Vec<u8>, String> {
@@ -231,6 +235,50 @@ fn run_dossier(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_disasm(args: &[String]) -> Result<(), String> {
+    let path = args
+        .first()
+        .ok_or_else(|| String::from("disasm needs <bytecode.rvm>"))?;
+    let bytes = read_bytecode(path)?;
+    let listing = disasm_bytecode(&bytes).map_err(|err| err.to_string())?;
+    print!("{listing}");
+    Ok(())
+}
+
+fn run_exec(args: &[String]) -> Result<(), String> {
+    let path = args
+        .first()
+        .ok_or_else(|| String::from("run needs <bytecode.rvm>"))?;
+    let bytes = read_bytecode(path)?;
+    let mut entry: u32 = 0;
+    let mut gas_budget: u64 = DEFAULT_RUN_GAS_BUDGET;
+    let mut i = 1usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let value = args
+            .get(i + 1)
+            .ok_or_else(|| format!("{flag} needs value"))?;
+        match flag {
+            "--entry" => {
+                entry = value.parse().map_err(|_| String::from("bad --entry"))?;
+            }
+            "--gas" => {
+                gas_budget = value.parse().map_err(|_| String::from("bad --gas"))?;
+            }
+            other => return Err(format!("unknown run flag {other:?}")),
+        }
+        i += 2;
+    }
+    let summary = run_bytecode(&bytes, entry, gas_budget).map_err(|err| err.to_string())?;
+    match summary.outcome {
+        RunOutcome::Returned(value) => println!("return: {value}"),
+        RunOutcome::Trapped(err) => println!("trap: {err}"),
+    }
+    println!("gas_consumed: {}", summary.gas_consumed);
+    println!("steps: {}", summary.steps);
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(command) = args.first() else {
@@ -242,6 +290,8 @@ fn main() -> ExitCode {
         "verify" => run_verify(&args[1..]),
         "manifest" => run_manifest(&args[1..]),
         "dossier" => run_dossier(&args[1..]),
+        "disasm" => run_disasm(&args[1..]),
+        "run" => run_exec(&args[1..]),
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             return ExitCode::SUCCESS;

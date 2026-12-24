@@ -22,6 +22,29 @@ const FIXTURE_DIR = path.join(ROOT, 'crates', 'rattle-near', 'tests', 'fixtures'
 
 const STORAGE_BYTE_COST = 10_000_000_000_000_000_000n; // 10^19 yoctoNEAR / byte
 const ENTRY_OVERHEAD = 40n;
+const MAX_WASM_BYTES = 256 * 1024; // 256 KiB binary size cap
+const ALLOWED_ENV_IMPORTS = new Set([
+  'account_balance',
+  'attached_deposit',
+  'block_index',
+  'block_timestamp',
+  'current_account_id',
+  'epoch_height',
+  'input',
+  'log_utf8',
+  'panic_utf8',
+  'predecessor_account_id',
+  'prepaid_gas',
+  'random_seed',
+  'read_register',
+  'register_len',
+  'signer_account_id',
+  'storage_read',
+  'storage_remove',
+  'storage_usage',
+  'storage_write',
+  'value_return',
+]);
 
 function u16le(n) {
   const b = Buffer.alloc(2);
@@ -245,15 +268,21 @@ class NearWasmSim {
 
 function main() {
   const wasmBytes = fs.readFileSync(WASM_PATH);
-  assert(wasmBytes.length < 300 * 1024, `wasm size ${wasmBytes.length} >= 300 KiB`);
+  assert(
+    wasmBytes.length <= MAX_WASM_BYTES,
+    `wasm binary size ${wasmBytes.length} bytes exceeds 256 KiB cap (${MAX_WASM_BYTES} bytes)`,
+  );
   const wasmModule = new WebAssembly.Module(wasmBytes);
 
-  // Verify env-only imports and no used_gas import.
+  // Verify env-only function imports against the exact NEAR env.* allowlist (no used_gas or unexpected imports).
   const imports = WebAssembly.Module.imports(wasmModule);
   for (const imp of imports) {
     assert.strictEqual(imp.module, 'env', `non-env import ${imp.module}.${imp.name}`);
-    assert.strictEqual(imp.kind, 'function', `non-function import ${imp.name}`);
-    assert.notStrictEqual(imp.name, 'used_gas', 'env.used_gas must never be imported');
+    assert.strictEqual(imp.kind, 'function', `non-function import ${imp.module}.${imp.name} (${imp.kind})`);
+    assert.ok(
+      ALLOWED_ENV_IMPORTS.has(imp.name),
+      `unexpected wasm import ${imp.module}.${imp.name} (not in NEAR env.* allowlist)`,
+    );
   }
 
   const lifecycleRvm = fs.readFileSync(path.join(FIXTURE_DIR, 'lifecycle_lowered.rvm'));

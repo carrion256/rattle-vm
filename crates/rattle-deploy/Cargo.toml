@@ -8,5 +8,8 @@ description = "Off-chain deploy tooling: canonical .rvm digest, manifest generat
 [dependencies]
 vm-spec = { workspace = true }
 vm-validate = { workspace = true }
+vm-exec-core = { workspace = true }
+vm-interp = { workspace = true }
+vm-syscalls = { workspace = true }
 rattle-mir-lower = { path = "../rattle-mir-lower" }
 blake3 = "1.8"
