@@ -62,6 +62,8 @@ mod types;
 pub mod view;
 
 #[cfg(test)]
+mod mutation_corpus;
+#[cfg(test)]
 mod tests;
 
 pub use crate::manifest_check::{

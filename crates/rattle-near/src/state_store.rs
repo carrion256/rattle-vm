@@ -5,7 +5,11 @@
 //! 33-byte `0x01 || program_id` namespace from `storage_keys`.
 
 use crate::near_host::{NearHostBackend, WasmNearBackend};
-use crate::storage_keys::{guest_storage_key, manifest_record_key, program_record_key};
+use crate::policy::{InstallPolicyV1, ProgramStakeRecordV1};
+use crate::storage_keys::{
+    config_key, guest_storage_key, manifest_record_key, program_record_key, stake_record_key,
+    INSTALL_POLICY_CONFIG_NAME,
+};
 use alloc::vec::Vec;
 use vm_interp::abi::HostCode;
 
@@ -103,7 +107,44 @@ pub fn remove_program_and_manifest(
     program_id: &[u8; 32],
 ) -> Result<(), HostCode> {
     store.remove(&manifest_record_key(program_id))?;
-    store.remove(&program_record_key(program_id))
+    store.remove(&program_record_key(program_id))?;
+    store.remove(&stake_record_key(program_id))
+}
+
+/// Read the configured install policy, defaulting to owner-only (contract self).
+pub fn read_install_policy(store: &impl StateStore) -> Result<InstallPolicyV1, HostCode> {
+    match store.read(&config_key(INSTALL_POLICY_CONFIG_NAME))? {
+        None => Ok(InstallPolicyV1::default()),
+        Some(bytes) => InstallPolicyV1::decode(&bytes).map_err(|_| HostCode::ProgramMismatch),
+    }
+}
+
+/// Persist the contract's install policy under `0x00 || 0xFE || "install_policy"`.
+pub fn store_install_policy(
+    store: &mut impl StateStore,
+    policy: &InstallPolicyV1,
+) -> Result<(), HostCode> {
+    store.write(&config_key(INSTALL_POLICY_CONFIG_NAME), &policy.encode())
+}
+
+/// Read a program's runtime storage-stake ledger (`0x00 || program_id || 0x03`).
+pub fn read_program_stake(
+    store: &impl StateStore,
+    program_id: &[u8; 32],
+) -> Result<Option<ProgramStakeRecordV1>, HostCode> {
+    match store.read(&stake_record_key(program_id))? {
+        None => Ok(None),
+        Some(bytes) => ProgramStakeRecordV1::decode(&bytes).map(Some),
+    }
+}
+
+/// Persist a program's runtime storage-stake ledger (`0x00 || program_id || 0x03`).
+pub fn store_program_stake(
+    store: &mut impl StateStore,
+    program_id: &[u8; 32],
+    stake: &ProgramStakeRecordV1,
+) -> Result<(), HostCode> {
+    store.write(&stake_record_key(program_id), &stake.encode())
 }
 
 pub fn guest_storage_read(

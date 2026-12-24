@@ -42,6 +42,7 @@ use vm_types::{
 };
 
 use crate::abi_wire::{encode_host_error_message, encode_vm_error_message};
+use crate::policy::ProgramStakeRecordV1;
 use crate::storage_keys::guest_storage_key;
 use crate::view_policy::validate_view_syscall;
 use vm_interp::abi::HostCode;
@@ -55,6 +56,18 @@ pub trait NearHostBackend {
     /// Current NEAR `prepaid_gas` (call mode only; the adapter guards view mode
     /// before reaching the backend).
     fn prepaid_gas(&mut self) -> Result<Gas, HostCode>;
+    /// Current call's attached deposit in yoctoNEAR (call mode only; never
+    /// invoked in view mode). Default returns `Ok(0)` for test backends that do
+    /// not model deposits; `WasmNearBackend` reads `env::attached_deposit`.
+    fn attached_deposit(&mut self) -> Result<u128, HostCode> {
+        Ok(0)
+    }
+    /// Current contract storage usage in bytes, when available from the host
+    /// (`env::storage_usage`). Used for runtime per-program storage-stake delta
+    /// accounting on `STORAGE_WRITE`/`STORAGE_REMOVE`.
+    fn storage_usage_bytes(&mut self) -> Option<u64> {
+        None
+    }
     /// NEAR `storage_read` a raw key; `None` means absent. `max_len` bounds the
     /// readable value (oversize/register failures map to `StorageFault` 601).
     fn storage_read(&mut self, key: &[u8], max_len: u64) -> Result<Option<Vec<u8>>, ErrorCode>;
@@ -194,6 +207,16 @@ impl NearHostBackend for WasmNearBackend {
         Ok(unsafe { prepaid_gas() })
     }
 
+    fn attached_deposit(&mut self) -> Result<u128, HostCode> {
+        let mut buf = [0u8; 16];
+        unsafe { attached_deposit(buf.as_mut_ptr() as u64) };
+        Ok(u128::from_le_bytes(buf))
+    }
+
+    fn storage_usage_bytes(&mut self) -> Option<u64> {
+        Some(unsafe { storage_usage() })
+    }
+
     fn storage_read(&mut self, key: &[u8], max_len: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
         let found =
             unsafe { storage_read(key.len() as u64, key.as_ptr() as u64, REGISTER_STORAGE) };
@@ -307,6 +330,31 @@ pub fn near_value_return(bytes: &[u8]) {
     backend.value_return(bytes);
 }
 
+/// One guest-visible storage mutation buffered until the call succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageChangeV1 {
+    Write { key: Vec<u8>, value: Vec<u8> },
+    Remove { key: Vec<u8> },
+}
+
+/// One buffered guest log event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostLogEventV1 {
+    pub topics: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+/// Host-boundary result of a successful guest call. The host applies the
+/// storage changes atomically with the surrounding NEAR transaction; VM
+/// faults and host failures never return this value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostChangeSetV1 {
+    pub storage_changes: Vec<StorageChangeV1>,
+    pub logs: Vec<HostLogEventV1>,
+    pub returned: Vec<u8>,
+    pub storage_stake: Option<ProgramStakeRecordV1>,
+}
+
 /// `value_return` / log / error-path adapter policy for a v1 NEAR call.
 pub struct NearHost<B: NearHostBackend> {
     backend: B,
@@ -315,6 +363,10 @@ pub struct NearHost<B: NearHostBackend> {
     warm_keys: Vec<Vec<u8>>,
     log_budget: CumulativeLogBudget,
     storage_io_budget: CumulativeStorageIoBudget,
+    storage_stake: Option<ProgramStakeRecordV1>,
+    storage_stake_dirty: bool,
+    pending_changes: Vec<StorageChangeV1>,
+    pending_stake: Option<ProgramStakeRecordV1>,
     logs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -329,8 +381,36 @@ impl<B: NearHostBackend> NearHost<B> {
             warm_keys: Vec::new(),
             log_budget: CumulativeLogBudget::new(),
             storage_io_budget: CumulativeStorageIoBudget::new(),
+            storage_stake: None,
+            storage_stake_dirty: false,
+            pending_changes: Vec::new(),
+            pending_stake: None,
             logs: Vec::new(),
         }
+    }
+
+    /// Attach a per-program runtime storage-stake ledger (multi-tenant open
+    /// registries); `STORAGE_WRITE` growth beyond `covered_bytes` traps
+    /// `StorageFault` (601) before the host write, and `STORAGE_REMOVE`
+    /// releases freed bytes.
+    pub fn set_storage_stake(&mut self, stake: ProgramStakeRecordV1) {
+        self.storage_stake = Some(stake);
+        self.storage_stake_dirty = false;
+        self.pending_stake = None;
+    }
+
+    /// Return the updated storage-stake ledger if a write or remove mutated it.
+    pub fn updated_storage_stake(&self) -> Option<ProgramStakeRecordV1> {
+        if self.storage_stake_dirty {
+            self.storage_stake
+        } else {
+            None
+        }
+    }
+
+    /// Inspect the current storage-stake ledger, if attached.
+    pub fn storage_stake(&self) -> Option<ProgramStakeRecordV1> {
+        self.storage_stake
     }
 
     /// Backend accessor for host-side callers/tests.
@@ -357,35 +437,229 @@ impl<B: NearHostBackend> NearHost<B> {
         self.backend.prepaid_gas()
     }
 
-    /// Flush buffered `EMIT_LOG` events as UTF-8-safe ASCII frames, then
-    /// `value_return` the successful bytes.
-    pub fn finish_success(&mut self, value: &[u8]) {
-        let events = core::mem::take(&mut self.logs);
-        for (topics, data) in events {
-            let frame = encode_log_frame(&topics, &data);
-            self.backend.log_utf8(&frame);
+    fn overlay_lookup(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        for change in self.pending_changes.iter().rev() {
+            match change {
+                StorageChangeV1::Write { key: k, value } if k.as_slice() == key => {
+                    return Some(Some(value.clone()));
+                }
+                StorageChangeV1::Remove { key: k } if k.as_slice() == key => return Some(None),
+                _ => {}
+            }
         }
-        self.backend.value_return(value);
+        None
     }
 
-    /// Discard buffered logs and fail the NEAR call with `RVM-ERR <code>`.
+    fn reset_uncommitted(&mut self) {
+        self.logs.clear();
+        self.pending_changes.clear();
+        self.pending_stake = None;
+    }
+
+    fn upsert_pending_write(&mut self, prefixed: Vec<u8>, value: Vec<u8>) -> Result<(), ErrorCode> {
+        let existing_idx = self.pending_changes.iter().position(|change| match change {
+            StorageChangeV1::Write { key, .. } | StorageChangeV1::Remove { key } => {
+                key.as_slice() == prefixed.as_slice()
+            }
+        });
+        let mut provisional = self.pending_stake.or(self.storage_stake);
+        match existing_idx {
+            Some(idx) => match &mut self.pending_changes[idx] {
+                StorageChangeV1::Write { value: old, .. } => {
+                    if let Some(stake) = provisional.as_mut() {
+                        if value.len() > old.len() {
+                            let delta = u64::try_from(value.len() - old.len())
+                                .map_err(|_| ErrorCode::StorageFault)?;
+                            stake.check_write_growth(delta)?;
+                            stake.record_write_delta(delta)?;
+                        } else if old.len() > value.len() {
+                            let freed = u64::try_from(old.len() - value.len()).unwrap_or(u64::MAX);
+                            stake.release_removed_bytes(freed);
+                        }
+                        self.pending_stake = Some(*stake);
+                    }
+                    *old = value;
+                }
+                slot @ StorageChangeV1::Remove { .. } => {
+                    if let Some(stake) = provisional.as_mut() {
+                        let added = ProgramStakeRecordV1::worst_case_write_bytes(
+                            prefixed.len(),
+                            value.len(),
+                        )?;
+                        stake.check_write_growth(added)?;
+                        stake.record_write_delta(added)?;
+                        self.pending_stake = Some(*stake);
+                    }
+                    *slot = StorageChangeV1::Write {
+                        key: prefixed,
+                        value,
+                    };
+                }
+            },
+            None => {
+                if let Some(stake) = provisional.as_mut() {
+                    let added =
+                        ProgramStakeRecordV1::worst_case_write_bytes(prefixed.len(), value.len())?;
+                    stake.check_write_growth(added)?;
+                    stake.record_write_delta(added)?;
+                    self.pending_stake = Some(*stake);
+                }
+                self.pending_changes.push(StorageChangeV1::Write {
+                    key: prefixed,
+                    value,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn upsert_pending_remove(&mut self, prefixed: Vec<u8>) {
+        let existing_idx = self.pending_changes.iter().position(|change| match change {
+            StorageChangeV1::Write { key, .. } | StorageChangeV1::Remove { key } => {
+                key.as_slice() == prefixed.as_slice()
+            }
+        });
+        match existing_idx {
+            Some(idx) => {
+                if let StorageChangeV1::Write { key, value } = &self.pending_changes[idx] {
+                    let mut provisional = self.pending_stake.or(self.storage_stake);
+                    if let Some(stake) = provisional.as_mut() {
+                        if let Ok(freed) =
+                            ProgramStakeRecordV1::worst_case_write_bytes(key.len(), value.len())
+                        {
+                            stake.release_removed_bytes(freed);
+                            self.pending_stake = Some(*stake);
+                        }
+                    }
+                    self.pending_changes[idx] = StorageChangeV1::Remove { key: prefixed };
+                }
+            }
+            None => {
+                self.pending_changes
+                    .push(StorageChangeV1::Remove { key: prefixed });
+            }
+        }
+    }
+
+    /// Drain buffered guest effects into a change set. No host mutation is
+    /// applied until [`Self::commit_storage_changes`] succeeds.
+    pub fn take_change_set(&mut self, value: &[u8]) -> HostChangeSetV1 {
+        let storage_changes = core::mem::take(&mut self.pending_changes);
+        let logs = core::mem::take(&mut self.logs)
+            .into_iter()
+            .map(|(topics, data)| HostLogEventV1 { topics, data })
+            .collect();
+        self.pending_stake = None;
+        HostChangeSetV1 {
+            storage_changes,
+            logs,
+            returned: value.to_vec(),
+            storage_stake: None,
+        }
+    }
+
+    /// Apply buffered storage writes/removes to the host backend and recompute
+    /// the runtime storage-stake ledger. Logs and return bytes stay buffered
+    /// until [`Self::finish_change_set`].
+    pub fn commit_storage_changes(
+        &mut self,
+        change_set: &mut HostChangeSetV1,
+    ) -> Result<(), ErrorCode> {
+        if let Some(mut check_stake) = self.storage_stake {
+            for change in &change_set.storage_changes {
+                if let StorageChangeV1::Write { key, value } = change {
+                    let added =
+                        ProgramStakeRecordV1::worst_case_write_bytes(key.len(), value.len())?;
+                    check_stake.check_write_growth(added)?;
+                    check_stake.record_write_delta(added)?;
+                }
+            }
+        }
+        for change in &change_set.storage_changes {
+            match change {
+                StorageChangeV1::Write { key, value } => {
+                    let worst_case_growth = if let Some(stake) = self.storage_stake {
+                        let added =
+                            ProgramStakeRecordV1::worst_case_write_bytes(key.len(), value.len())?;
+                        stake.check_write_growth(added)?;
+                        Some(added)
+                    } else {
+                        None
+                    };
+                    let usage_before = self.backend.storage_usage_bytes();
+                    self.backend.storage_write(key, value)?;
+                    if let (Some(stake), Some(worst_case)) =
+                        (self.storage_stake.as_mut(), worst_case_growth)
+                    {
+                        let usage_after = self.backend.storage_usage_bytes();
+                        match (usage_before, usage_after) {
+                            (Some(before), Some(after)) if after >= before => {
+                                stake.record_write_delta(after - before)?;
+                            }
+                            (Some(before), Some(after)) => {
+                                stake.release_removed_bytes(before - after);
+                            }
+                            _ => stake.record_write_delta(worst_case)?,
+                        }
+                        self.storage_stake_dirty = true;
+                    }
+                }
+                StorageChangeV1::Remove { key } => {
+                    let usage_before = self.backend.storage_usage_bytes();
+                    self.backend.storage_remove(key)?;
+                    if let Some(stake) = self.storage_stake.as_mut() {
+                        let usage_after = self.backend.storage_usage_bytes();
+                        if let (Some(before), Some(after)) = (usage_before, usage_after) {
+                            if before > after {
+                                stake.release_removed_bytes(before - after);
+                                self.storage_stake_dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        change_set.storage_stake = self.updated_storage_stake();
+        Ok(())
+    }
+
+    /// Emit committed log frames and the successful return value.
+    pub fn finish_change_set(&mut self, change_set: &HostChangeSetV1) {
+        for event in &change_set.logs {
+            let frame = encode_log_frame(&event.topics, &event.data);
+            self.backend.log_utf8(&frame);
+        }
+        self.backend.value_return(&change_set.returned);
+    }
+
+    /// Buffered-write finishing path for construction/install handlers.
+    pub fn finish_success(&mut self, value: &[u8]) {
+        let mut change_set = self.take_change_set(value);
+        if let Err(code) = self.commit_storage_changes(&mut change_set) {
+            let _ = self.finish_vm_failure(code);
+            return;
+        }
+        self.finish_change_set(&change_set);
+    }
+
+    /// Discard buffered effects and fail the NEAR call with `RVM-ERR <code>`.
     /// Never calls `value_return` (that would commit a failed call).
     pub fn finish_vm_failure(&mut self, code: ErrorCode) -> ErrorCode {
-        self.logs.clear();
+        self.reset_uncommitted();
         let (buf, len) = encode_vm_error_message(code);
         self.backend.fail_utf8(&buf[..len])
     }
 
-    /// Discard buffered logs and fail the NEAR call with `RVM-HOST-ERR <code>`.
+    /// Discard buffered effects and fail the NEAR call with `RVM-HOST-ERR <code>`.
     pub fn finish_host_failure(&mut self, code: HostCode) -> ErrorCode {
-        self.logs.clear();
+        self.reset_uncommitted();
         let (buf, len) = encode_host_error_message(code);
         self.backend.fail_utf8(&buf[..len])
     }
 
-    /// Discard buffered logs and fail the NEAR call with `RVM-FAIL`.
+    /// Discard buffered effects and fail the NEAR call with `RVM-FAIL`.
     pub fn finish_plain_failure(&mut self) -> ErrorCode {
-        self.logs.clear();
+        self.reset_uncommitted();
         self.backend.fail_utf8(b"RVM-FAIL")
     }
 }
@@ -485,9 +759,12 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 self.storage_io_budget.commit_io(io)?;
                 mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
                 let prefixed = guest_storage_key(&self.program_id, &key);
-                let value = self
-                    .backend
-                    .storage_read(&prefixed, limits.max_storage_value_bytes)?;
+                let value = match self.overlay_lookup(&prefixed) {
+                    Some(value) => value,
+                    None => self
+                        .backend
+                        .storage_read(&prefixed, limits.max_storage_value_bytes)?,
+                };
                 match value {
                     None => Ok(0),
                     Some(bytes) => {
@@ -521,7 +798,7 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
                 mark_guest_read_pages(memory, val_ptr as u32, val_len as usize)?;
                 let prefixed = guest_storage_key(&self.program_id, &key);
-                self.backend.storage_write(&prefixed, &value)?;
+                self.upsert_pending_write(prefixed, value)?;
                 if !self
                     .warm_keys
                     .iter()
@@ -544,7 +821,7 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 self.storage_io_budget.commit_io(io)?;
                 mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
                 let prefixed = guest_storage_key(&self.program_id, &key);
-                self.backend.storage_remove(&prefixed)?;
+                self.upsert_pending_remove(prefixed);
                 self.warm_keys
                     .retain(|seen| seen.as_slice() != key.as_slice());
                 Ok(0)
@@ -727,11 +1004,7 @@ mod tests {
             ),
             Ok(0)
         );
-        assert_eq!(h.backend().storage.len(), 1);
-        assert_eq!(h.backend().storage[0].0.len(), 33 + 3);
-        assert_eq!(h.backend().storage[0].0[0], 0x01);
-        assert_eq!(&h.backend().storage[0].0[1..33], &[0x11; 32]);
-        assert_eq!(&h.backend().storage[0].0[33..], b"key");
+        assert!(h.backend().storage.is_empty());
         assert!(h.warm_keys.iter().any(|k| k.as_slice() == b"key"));
 
         let read_result = h
@@ -765,6 +1038,155 @@ mod tests {
         );
         assert!(h.backend().storage.is_empty());
         assert!(!h.warm_keys.iter().any(|k| k.as_slice() == b"key"));
+    }
+
+    #[test]
+    fn change_set_is_applied_once_on_success_and_discarded_on_failure() {
+        let mut h = make_host(false);
+        let mut memory = mem();
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        memory.copy_into(0, b"key").expect("key");
+        memory.copy_into(8, b"value").expect("value");
+        memory.copy_into(128, b"hello").expect("payload");
+
+        h.ecall(
+            v1::STORAGE_WRITE,
+            &[0, 3, 8, 5],
+            &mut memory,
+            &mut gas,
+            schedule,
+        )
+        .expect("buffer storage write");
+        h.ecall(
+            v1::EMIT_LOG,
+            &[0, 0, 128, 5],
+            &mut memory,
+            &mut gas,
+            schedule,
+        )
+        .expect("buffer log");
+        assert!(h.backend().storage.is_empty());
+        assert!(h.backend().logs.is_empty());
+
+        h.ecall(
+            v1::STORAGE_READ,
+            &[0, 3, 16, 5],
+            &mut memory,
+            &mut gas,
+            schedule,
+        )
+        .expect("read the pending overlay");
+        assert_eq!(memory.slice(16, 5).expect("out"), b"value");
+
+        let mut change_set = h.take_change_set(b"done");
+        assert_eq!(change_set.storage_changes.len(), 1);
+        assert_eq!(change_set.logs.len(), 1);
+        assert_eq!(change_set.returned, b"done");
+        h.commit_storage_changes(&mut change_set)
+            .expect("apply buffered storage");
+        h.finish_change_set(&change_set);
+        assert_eq!(h.backend().storage.len(), 1);
+        assert!(h.backend().storage[0].0.ends_with(b"key"));
+        assert_eq!(h.backend().storage[0].1, b"value");
+        assert_eq!(h.backend().logs.len(), 1);
+        assert_eq!(h.backend().returned.as_deref(), Some(b"done".as_slice()));
+
+        let mut aborted = make_host(false);
+        aborted
+            .ecall(
+                v1::STORAGE_WRITE,
+                &[0, 3, 8, 5],
+                &mut memory,
+                &mut gas,
+                schedule,
+            )
+            .expect("buffer another write");
+        aborted
+            .ecall(
+                v1::EMIT_LOG,
+                &[0, 0, 128, 5],
+                &mut memory,
+                &mut gas,
+                schedule,
+            )
+            .expect("buffer another log");
+        aborted.finish_vm_failure(ErrorCode::UserAbort);
+        assert!(aborted.backend().storage.is_empty());
+        assert!(aborted.backend().logs.is_empty());
+        let discarded = aborted.take_change_set(b"ignored");
+        assert!(discarded.storage_changes.is_empty());
+        assert!(discarded.logs.is_empty());
+    }
+
+    #[test]
+    fn change_set_coalesces_writes_and_releases_provisional_stake_on_remove() {
+        let mut h = make_host(false);
+        let mut memory = mem();
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        memory.copy_into(0, b"key").expect("key");
+        memory.copy_into(8, b"val01").expect("val1");
+        memory.copy_into(16, b"val02").expect("val2");
+
+        // Exact stake for one write of key(36 bytes prefixed) + value(5 bytes).
+        let one_write =
+            ProgramStakeRecordV1::worst_case_write_bytes(33 + 3, 5).expect("worst case");
+        h.set_storage_stake(ProgramStakeRecordV1 {
+            covered_bytes: one_write,
+            used_bytes: 0,
+        });
+
+        // Two same-size writes to the same key must coalesce and not double-charge stake.
+        h.ecall(
+            v1::STORAGE_WRITE,
+            &[0, 3, 8, 5],
+            &mut memory,
+            &mut gas,
+            schedule,
+        )
+        .expect("first write");
+        h.ecall(
+            v1::STORAGE_WRITE,
+            &[0, 3, 16, 5],
+            &mut memory,
+            &mut gas,
+            schedule,
+        )
+        .expect("overwrite same key within stake");
+
+        // Remove releases provisional stake so a subsequent write fits again.
+        h.ecall(v1::STORAGE_REMOVE, &[0, 3], &mut memory, &mut gas, schedule)
+            .expect("remove pending key");
+        let after_remove = h
+            .ecall(
+                v1::STORAGE_READ,
+                &[0, 3, 32, 5],
+                &mut memory,
+                &mut gas,
+                schedule,
+            )
+            .expect("read after remove");
+        assert_eq!(after_remove, 0);
+
+        h.ecall(
+            v1::STORAGE_WRITE,
+            &[0, 3, 16, 5],
+            &mut memory,
+            &mut gas,
+            schedule,
+        )
+        .expect("re-write after remove fits in stake");
+
+        let mut cs = h.take_change_set(b"ok");
+        assert_eq!(cs.storage_changes.len(), 1);
+        match &cs.storage_changes[0] {
+            StorageChangeV1::Write { value, .. } => assert_eq!(value, b"val02"),
+            other => panic!("expected coalesced write, got {other:?}"),
+        }
+        h.commit_storage_changes(&mut cs).expect("commit coalesced");
+        assert_eq!(h.backend().storage.len(), 1);
+        assert_eq!(h.backend().storage[0].1, b"val02");
     }
 
     #[test]

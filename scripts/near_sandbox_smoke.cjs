@@ -58,7 +58,17 @@ const expectedOutput = Buffer.from([42, 0, 0, 0, 0, 0, 0, 0]); // return42 word,
 
     const residual = await worker.rootAccount.callRaw(contract.accountId, '__vm_validate', install);
     successValue(residual, '__vm_validate');
-    successValue(await worker.rootAccount.callRaw(contract.accountId, '__vm_install', install), '__vm_install');
+    let unauthRejected = false;
+    try {
+      const bad = await worker.rootAccount.callRaw(contract.accountId, '__vm_install', install);
+      unauthRejected = JSON.stringify(bad && bad.result && bad.result.status || '').includes('RVM-HOST-ERR 705');
+    } catch (err) {
+      unauthRejected = String(err && err.message ? err.message : err).includes('RVM-HOST-ERR 705');
+    }
+    if (!unauthRejected) {
+      throw new Error('non-owner __vm_install was not rejected with RVM-HOST-ERR 705');
+    }
+    successValue(await contract.callRaw(contract.accountId, '__vm_install', install), '__vm_install');
     const infoOut = successValue(await worker.rootAccount.callRaw(contract.accountId, '__vm_program_info', info), '__vm_program_info');
     if (!infoOut.equals(manifest)) {
       throw new Error('__vm_program_info manifest mismatch');

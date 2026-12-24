@@ -12,10 +12,12 @@ use crate::abi_wire::{
     copy_return_bytes_from_guest, CallRequestV1, InstallRequestV1, ProgramInfoRequestV1,
     ReturnCopyError,
 };
-use crate::dispatch::resolve_call_entry;
-use crate::near_host::{NearHost, NearHostBackend};
+use crate::dispatch::resolve_call_target;
+use crate::near_host::{HostChangeSetV1, NearHost, NearHostBackend};
+use crate::policy::{InstallCallerContext, InstallPolicyV1};
 use crate::state_store::{
-    load_installed_program, read_manifest, store_program_and_manifest, StateStore,
+    load_installed_program, read_install_policy, read_manifest, read_program, read_program_stake,
+    store_install_policy, store_program_and_manifest, store_program_stake, StateStore,
 };
 
 /// Result of a finished call/view: the VM error code when the guest failed.
@@ -32,20 +34,65 @@ pub fn handle_validate(input: &[u8]) -> Result<(), HostCode> {
     InstallRequestV1::decode(input)?.validate()
 }
 
-/// Install a program after request/manifest/hash validation.
-pub fn handle_install<S: StateStore>(store: &mut S, input: &[u8]) -> Result<(), HostCode> {
+/// Update the contract's install policy (`0x00 || 0xFE || "install_policy"`).
+/// Strictly owner-only under the currently active policy.
+pub fn handle_set_install_policy<S: StateStore>(
+    store: &mut S,
+    caller: &InstallCallerContext,
+    input: &[u8],
+) -> Result<(), HostCode> {
+    let current = read_install_policy(store)?;
+    if !current.is_owner(caller) {
+        return Err(HostCode::InstallRejected);
+    }
+    let next = InstallPolicyV1::decode(input)?;
+    store_install_policy(store, &next)
+}
+
+/// Install a program after policy, deposit/rent, request/manifest/hash,
+/// canonical `vm-validate`, and duplicate/squatting/manifest-mismatch checks.
+pub fn handle_install_with_context<S: StateStore>(
+    store: &mut S,
+    caller: &InstallCallerContext,
+    input: &[u8],
+) -> Result<(), HostCode> {
     let req = InstallRequestV1::decode(input)?;
+    let policy = read_install_policy(store)?;
+    let admission = policy.check_install(caller, req.bytecode.len(), req.manifest.len())?;
     req.validate()?;
     let manifest = ContractDeployManifestV1::decode_valid(req.manifest)
         .map_err(|_| HostCode::InstallRejected)?;
     let program_id = manifest.bytecode_hash;
-    if let Some(existing) = crate::state_store::read_manifest(store, &program_id)? {
-        if existing.as_slice() != req.manifest {
+    match (
+        read_manifest(store, &program_id)?,
+        read_program(store, &program_id)?,
+    ) {
+        (Some(existing_manifest), Some(existing_bytecode)) => {
+            if existing_manifest.as_slice() != req.manifest
+                || existing_bytecode.as_slice() != req.bytecode
+            {
+                return Err(HostCode::InstallRejected);
+            }
+            if matches!(policy, InstallPolicyV1::OpenDeposit { .. }) {
+                return Err(HostCode::InstallRejected);
+            }
+            return Ok(());
+        }
+        (Some(_), None) | (None, Some(_)) => {
             return Err(HostCode::InstallRejected);
         }
-        return Ok(());
+        (None, None) => {}
     }
-    store_program_and_manifest(store, &program_id, req.bytecode, req.manifest)
+    store_program_and_manifest(store, &program_id, req.bytecode, req.manifest)?;
+    if let Some(stake) = admission.runtime_stake {
+        store_program_stake(store, &program_id, &stake)?;
+    }
+    Ok(())
+}
+
+/// Install a program as the default self-owner caller (for host unit callers).
+pub fn handle_install<S: StateStore>(store: &mut S, input: &[u8]) -> Result<(), HostCode> {
+    handle_install_with_context(store, &InstallCallerContext::self_owner(), input)
 }
 
 /// Program info metadata for a stored program.
@@ -58,7 +105,23 @@ pub fn handle_program_info<S: StateStore>(
     ContractDeployManifestV1::decode_valid(&manifest_bytes).map_err(|_| HostCode::ProgramMismatch)
 }
 
-/// Execute a call/view request; always finishes through the NEAR backend.
+/// A successful call at the host boundary: the return bytes plus the
+/// transaction-scoped storage/log/stake change set applied by the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallResultV1 {
+    pub returned: Vec<u8>,
+    pub change_set: HostChangeSetV1,
+}
+
+struct CompletedCall<B: NearHostBackend> {
+    host: NearHost<B>,
+    program_id: [u8; 32],
+    bytes: Vec<u8>,
+    change_set: HostChangeSetV1,
+}
+
+/// Execute a call/view request against a read-only store handle; always
+/// finishes through the NEAR backend.
 pub fn handle_call<S: StateStore, B: NearHostBackend>(
     store: &S,
     backend: B,
@@ -66,6 +129,89 @@ pub fn handle_call<S: StateStore, B: NearHostBackend>(
     view_mode: bool,
     budget: Gas,
 ) -> Result<Vec<u8>, CallFailure> {
+    Ok(handle_call_result(store, backend, input, view_mode, budget)?.returned)
+}
+
+/// Execute a call/view request and return its typed change set alongside the
+/// return bytes. The host applies storage changes atomically here.
+pub fn handle_call_result<S: StateStore, B: NearHostBackend>(
+    store: &S,
+    backend: B,
+    input: &[u8],
+    view_mode: bool,
+    budget: Gas,
+) -> Result<CallResultV1, CallFailure> {
+    let loaded = load_call_context(store, backend, input, view_mode, budget)?;
+    let mut done = run_loaded_call(loaded)?;
+    let mut change_set = done.change_set;
+    if let Err(code) = done.host.commit_storage_changes(&mut change_set) {
+        done.host.finish_vm_failure(code);
+        return Err(CallFailure::Vm(code));
+    }
+    let returned = done.bytes;
+    done.host.finish_change_set(&change_set);
+    Ok(CallResultV1 {
+        returned,
+        change_set,
+    })
+}
+
+/// Execute a mutable call request and persist any updated per-program
+/// storage-stake ledger before emitting logs/value_return. Storage writes and
+/// the stake record belong to the same transaction; host failure rolls the
+/// whole transaction back at the NEAR boundary.
+pub fn handle_call_with_store<S: StateStore, B: NearHostBackend>(
+    store: &mut S,
+    backend: B,
+    input: &[u8],
+    view_mode: bool,
+    budget: Gas,
+) -> Result<Vec<u8>, CallFailure> {
+    Ok(handle_call_result_with_store(store, backend, input, view_mode, budget)?.returned)
+}
+
+/// Mutable-store variant that returns the applied `CallResultV1` change set.
+pub fn handle_call_result_with_store<S: StateStore, B: NearHostBackend>(
+    store: &mut S,
+    backend: B,
+    input: &[u8],
+    view_mode: bool,
+    budget: Gas,
+) -> Result<CallResultV1, CallFailure> {
+    let loaded = load_call_context(&*store, backend, input, view_mode, budget)?;
+    let mut done = run_loaded_call(loaded)?;
+    let mut change_set = done.change_set;
+    if let Err(code) = done.host.commit_storage_changes(&mut change_set) {
+        done.host.finish_vm_failure(code);
+        return Err(CallFailure::Vm(code));
+    }
+    if let Some(updated) = change_set.storage_stake {
+        if let Err(code) = store_program_stake(store, &done.program_id, &updated) {
+            done.host.finish_host_failure(code);
+            return Err(CallFailure::Host(code));
+        }
+    }
+    let returned = done.bytes;
+    done.host.finish_change_set(&change_set);
+    Ok(CallResultV1 {
+        returned,
+        change_set,
+    })
+}
+
+struct LoadedCall<B: NearHostBackend> {
+    host: NearHost<B>,
+    program_id: [u8; 32],
+    interp: Interpreter,
+}
+
+fn load_call_context<S: StateStore, B: NearHostBackend>(
+    store: &S,
+    backend: B,
+    input: &[u8],
+    view_mode: bool,
+    budget: Gas,
+) -> Result<LoadedCall<B>, CallFailure> {
     let req = match CallRequestV1::decode(input) {
         Ok(req) => req,
         Err(code) => {
@@ -75,6 +221,11 @@ pub fn handle_call<S: StateStore, B: NearHostBackend>(
         }
     };
     let mut host = NearHost::new(backend, req.program_id, view_mode);
+    if req.program_id == [0u8; 32] {
+        let code = HostCode::UnknownProgram;
+        host.finish_host_failure(code);
+        return Err(CallFailure::Host(code));
+    }
     let (bytecode, manifest_bytes) = match load_installed_program(store, &req.program_id) {
         Ok(pair) => pair,
         Err(code) => {
@@ -90,16 +241,44 @@ pub fn handle_call<S: StateStore, B: NearHostBackend>(
             return Err(CallFailure::Host(code));
         }
     };
-    let entry_func = match req
-        .validate_against_manifest(&manifest)
-        .and_then(|_| resolve_call_entry(&bytecode, &manifest, req.entry_selector, view_mode))
+    if manifest.bytecode_hash != req.program_id
+        || vm_interp::validate_manifest_fields(&manifest).is_err()
     {
-        Ok(func) => func,
+        let code = HostCode::ProgramMismatch;
+        host.finish_host_failure(code);
+        return Err(CallFailure::Host(code));
+    }
+    let target = match resolve_call_target(&bytecode, &manifest, req.entry_selector, view_mode) {
+        Ok(target) => target,
         Err(code) => {
             host.finish_host_failure(code);
             return Err(CallFailure::Host(code));
         }
     };
+    if !view_mode && !target.entry.allow_deposit() {
+        let deposit = match host.backend_mut().attached_deposit() {
+            Ok(d) => d,
+            Err(code) => {
+                host.finish_host_failure(code);
+                return Err(CallFailure::Host(code));
+            }
+        };
+        if deposit > 0 {
+            let code = HostCode::InstallRejected;
+            host.finish_host_failure(code);
+            return Err(CallFailure::Host(code));
+        }
+    }
+    if !view_mode {
+        match read_program_stake(store, &req.program_id) {
+            Ok(Some(stake)) => host.set_storage_stake(stake),
+            Ok(None) => {}
+            Err(code) => {
+                host.finish_host_failure(code);
+                return Err(CallFailure::Host(code));
+            }
+        }
+    }
     let limits = ResourceLimits::default_limits();
     let memory_size = match u32::try_from(limits.max_memory_bytes) {
         Ok(size) => size,
@@ -109,12 +288,36 @@ pub fn handle_call<S: StateStore, B: NearHostBackend>(
             return Err(CallFailure::Host(code));
         }
     };
-    let loaded = if req.args.is_empty() && entry_func == 0 {
+    let loaded = if target.param_count == 2 {
+        match Interpreter::new_with_entry(
+            &bytecode,
+            memory_size,
+            budget,
+            target.entry.func_idx,
+            req.args,
+        ) {
+            Ok(interp) => Ok(interp),
+            Err(err)
+                if matches!(
+                    err.code(),
+                    vm_spec::ErrorCode::InvalidOperand | vm_spec::ErrorCode::HeapOverflow
+                ) =>
+            {
+                let code = HostCode::BadEntryArgs;
+                host.finish_host_failure(code);
+                return Err(CallFailure::Host(code));
+            }
+            Err(err) => Err(err),
+        }
+    } else if target.param_count == 0 && req.args.is_empty() && target.entry.func_idx == 0 {
+        // Phase 0 zero-arg smoke fixture (`return42.rvm`) compatibility.
         Interpreter::new(&bytecode, memory_size, budget)
     } else {
-        Interpreter::new_with_entry(&bytecode, memory_size, budget, entry_func, req.args)
+        let code = HostCode::BadEntryArgs;
+        host.finish_host_failure(code);
+        return Err(CallFailure::Host(code));
     };
-    let mut interp = match loaded {
+    let interp = match loaded {
         Ok(interp) => interp,
         Err(err) => {
             let code = err.code();
@@ -122,12 +325,32 @@ pub fn handle_call<S: StateStore, B: NearHostBackend>(
             return Err(CallFailure::Vm(code));
         }
     };
+    Ok(LoadedCall {
+        host,
+        program_id: req.program_id,
+        interp,
+    })
+}
+
+fn run_loaded_call<B: NearHostBackend>(
+    loaded: LoadedCall<B>,
+) -> Result<CompletedCall<B>, CallFailure> {
+    let LoadedCall {
+        mut host,
+        program_id,
+        mut interp,
+    } = loaded;
     match interp.run(&mut host, u64::MAX) {
         Ok(ExitReason::Return(descriptor)) => {
             match copy_return_bytes_from_guest(descriptor, &interp.memory) {
                 Ok(bytes) => {
-                    host.finish_success(&bytes);
-                    Ok(bytes)
+                    let change_set = host.take_change_set(&bytes);
+                    Ok(CompletedCall {
+                        host,
+                        program_id,
+                        bytes,
+                        change_set,
+                    })
                 }
                 Err(ReturnCopyError::Host(h)) => {
                     host.finish_host_failure(h);

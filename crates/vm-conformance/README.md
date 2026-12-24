@@ -10,9 +10,13 @@ Design and full strategy: `docs/design/conformance.md`.
 | Module | Contents |
 |---|---|
 | `lib.rs` | `ConformanceVector`, `ExpectedExit`, `SyscallStrategy`, `TestSyscallHost` (reference `SyscallHandler`), `run_vector` (the single call path into `vm-interp`) |
-| `corpus.rs` | Deterministic v1 vectors with bytecode assembled from `vm-spec` encodings (`RETURN const`, add, abort, out-of-gas, div-by-zero, GAS_LEFT success/boundary, raw-bytes `new_with_entry` parameter/return ABI and non-zero export selector) |
+| `corpus.rs` | Deterministic v1 vectors covering every assigned opcode and syscall-v1 ID/boundary, with bytecode assembled from `vm-spec` encodings |
+| `generator.rs` | Seeded valid-bytecode generator across control, arithmetic, casts, aggregates, memory, calls, syscalls, and raw-entry families; bounded invariant sweep and store-OOG rollback check |
+| `coverage.rs` | Executable opcode/syscall coverage audit over the vector corpus |
 | `gas_tests.rs` (`cfg(test)`) | Parses `docs/gas-schedules/gas-v1.json` via `serde_json` and asserts every category/cost matches `vm-gas` compiled tables |
-| `differential.rs` | Differential runner vs `rattle interpret --seed N`: `SweepConfig`, `OracleRun`, `VmReport`, `Divergence`, `build_interpret_command`, `parse_oracle_output`, `map_rattle_fault`, seed-invariant fault helpers, `compare_oracle_and_vm` (report/logs, exit class, returned word), `lower_source_for_vm` (`rattle bodies` + `rattle-mir-lower`), `run_seed_sweep`. Subprocesses are bounded to 30 s, time out with `CASE TIMEOUT: <operation> after <n> ms`, and are killed by process group; oracle trace extraction/post-state remains pending evidence |
+| `differential.rs` | Differential runner vs `rattle interpret --seed N`: source sweep via `rattle mir` + `rattle bodies`, bounded processes, normalized output-channel host trace, malformed-verdict rejection, and structured result comparison. Storage post-state snapshots remain unavailable from the pinned CLI |
+| `tests/coverage_gate.rs`, `tests/generator_sweep.rs` | Executable 100% opcode/syscall coverage gate and deterministic generated-program invariant sweep |
+| `tests/golden_lowering_matrix.rs` | Integration tests lowering every kept `rattle-mir-lower` construct category, verifying repeated-lowering determinism, canonical 7-section container layout, `vm-validate` acceptance (`validate_bytecode` and `validate_bytecode_manifest_free`), and `vm-interp` execution (return values, strict arithmetic/abort/unreachable traps, and all 8 host-ABI syscalls via `TestSyscallHost`) |
 
 ## How vectors are run
 
@@ -38,12 +42,14 @@ Set `RATTLE_BIN` to a built `rattle` binary (x86-64 Linux, Phase 0); the
 reference interpreter is an oracle, **not** proved to agree with the MIR
 semantics (`rattle: compiler/interpreter/README.md`). The runner is implemented
 in `differential.rs` (`lower_source_for_vm` + `run_seed_sweep`): it obtains
-packed MIR via `rattle bodies` (or accepts packed bytes directly), lowers it,
-runs the bounded per-seed oracle, executes the VM side, and compares oracle
-stdout byte-for-byte against flattened `VmReport.logs` plus `returned <value>`
-against `VmReport.returned`. Oracle trace and post-state comparison remain
-pending evidence. Tests use a mock `rattle` script; a real binary is still
-needed for oracle sweeps. Vectors pin exit/gas and expected
+packed `bodies` via `rattle bodies`, exports the oracle input with `rattle mir`,
+lowers it, runs the bounded per-seed oracle, executes the VM side, and compares
+oracle report stderr byte-for-byte against flattened `VmReport.logs`, normalized
+output-channel host events, and `returned <value>` against
+`VmReport.returned`. Direct packed inputs are rejected for oracle sweeps;
+storage/context post-state comparison remains pending evidence because the
+pinned interpreter exposes no snapshot. Tests use a mock `rattle` script; a
+real binary is still needed for real-oracle sweeps. Vectors pin exit/gas and expected
 return/host-event/log values where set. See the design doc.
 
 ## Reconciliation notes (concurrent crates)

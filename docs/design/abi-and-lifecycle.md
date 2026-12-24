@@ -209,6 +209,7 @@ byte string is `u32` length + bytes (Borsh-compatible).
 | `__vm_install` | state/global mode | `InstallRequestV1` (§2.3) | empty | state, global |
 | `__vm_validate` | optional | `InstallRequestV1` | empty | either |
 | `__vm_program_info` | optional | `ProgramInfoRequestV1` (§3.3) | manifest bytes | state |
+| `__vm_set_install_policy` | optional (owner-only) | `InstallPolicyV1` (`0x00` owner / `0x01` open-deposit) | empty | state |
 
 There is **no wasm export per MIR function**; the entry point is data in the
 mandatory `.rvm` `EXPORTS` table `(selector_id, func_idx, is_view,
@@ -738,9 +739,10 @@ interpreter owns a small set of **system keys** and maps all guest storage
 accesses into a per-program **guest namespace**:
 
 ```text
-  0x00 || program_id || subkey              (control/bytecode/manifest records)
+  0x00 || program_id || subkey              (control/bytecode/manifest/stake records)
     subkey 0x01 || ..                      = canonical .rvm bytes (program record)
     subkey 0x02 || ..                      = manifest bytes (content-addressed)
+    subkey 0x03 || ..                      = ProgramStakeRecordV1 (16-byte covered/used runtime stake)
   0x01 || program_id || guest_key           (guest-visible storage namespace)
   0x00 || 0xFE || name                      (contract config: install policy, hash-check, mode)
   0x00 || 0xFF || name                      (build info: interpreter version strings)

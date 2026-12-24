@@ -33,9 +33,11 @@ use vm_syscalls::SyscallHandler;
 use vm_types::{Gas, GuestAddr, SyscallId, Word};
 
 pub mod corpus;
+pub mod coverage;
 pub mod differential;
 #[cfg(test)]
 pub mod gas_tests;
+pub mod generator;
 
 /// Expected terminal outcome of a vector run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

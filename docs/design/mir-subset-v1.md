@@ -26,6 +26,11 @@ public commit `3237c149`; unmaintained, unaudited research preview):
 
 Counts were read directly from the enum bodies above and are re-asserted in
 `crates/rattle-mir-lower/src/gate.rs` tests (`source_counts_match_rattle`).
+Every kept construct in the tables below is also exercised end-to-end by the
+golden lowering matrix in
+`crates/rattle-mir-lower/tests/golden_lowering_matrix.rs` (with a programmatic
+`SUBSET_V1` + `HOST_SYSCALL_ALLOWLIST` coverage assertion) and validated/executed
+in `crates/vm-conformance/tests/golden_lowering_matrix.rs`.
 
 ---
 
@@ -734,7 +739,12 @@ The validator **cannot** re-check that the lowering preserved MIR semantics
 
 `Constant` is checked by `check.rs::gate_constant`; its 6-variant count (and
 `Declaration`/`Entry` counts) are asserted by
-`gate.rs::source_counts_match_rattle`.
+`gate.rs::source_counts_match_rattle`. Exhaustive lowering coverage across every
+kept row in this table is enforced by
+`crates/rattle-mir-lower/tests/golden_lowering_matrix.rs`
+(`golden_matrix_exhaustively_covers_every_kept_subset_v1_construct`) and
+validated/executed against `vm-validate`/`vm-interp` in
+`crates/vm-conformance/tests/golden_lowering_matrix.rs`.
 
 | Enum | Variants | Kept in v1 |
 |---|---|---|

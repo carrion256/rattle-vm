@@ -13,16 +13,18 @@
 //! substitutes for the `IsRunByVm` refinement theorem
 //! (`docs/design/trust-model.md` §4).
 //!
-//! Contract (runner implemented; oracle trace/post-state evidence pending):
+//! Contract (runner and channel trace comparison implemented):
 //! For each seed in the sweep:
 //! 1. run `$RATTLE_BIN interpret --crate-name NAME --output FILE --seed N ...`
-//!    on the packed MIR and parse stdout, exit code, and the output verdict;
+//!    on `rattle mir` output and parse stdout, stderr, exit code, and the
+//!    output verdict;
 //! 2. lower the same packed MIR (via `rattle bodies` for a source crate) with
 //!    `rattle-mir-lower`, run the `.rvm` on `vm-interp` through
 //!    [`super::run_vector`], collect return bytes, exit class, host-call trace
 //!    and logs;
 //! 3. compare using [`compare_oracle_and_vm`]:
-//!    - **report output**: oracle stdout must equal flattened `VmReport.logs`
+//!    - **report output**: the oracle's populated program-output stream must equal
+//!      flattened `VmReport.logs`
 //!      byte-for-byte (no untyped hex scrubbing or stdout-vs-return compare;
 //!      pointer-address normalization must be explicitly typed/tagged before
 //!      it can be used as semantic evidence);
@@ -46,11 +48,12 @@
 //! arena picks one permitted placement, which is sound by the semantics
 //! universal quantification.
 //!
-//! Current comparison flattens `VmReport.logs` byte-for-byte against oracle
-//! stdout and compares `returned <value>` against `VmReport.returned`; oracle
-//! trace extraction and post-state comparison remain pending. These are
-//! pending evidence, not guarantees. Each subprocess is bounded to 30 s and
-//! timed out process groups are killed (`CASE TIMEOUT: ...`).
+//! Rattle `report` writes stderr. The comparison also emits typed `stdout:` /
+//! `stderr:` hex channel events for the host trace, while retaining non-report
+//! VM syscall events. Rattle's CLI exposes no storage/context fixture or
+//! post-state snapshot, so storage post-state cannot be inferred from this
+//! stream comparison. Each subprocess is bounded to 30 s and timed out process
+//! groups are killed (`CASE TIMEOUT: ...`).
 
 use std::env;
 use std::fmt;
@@ -60,7 +63,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
-use rattle_mir_lower::{lower_file, LoweredProgram};
+use rattle_mir_lower::{decode_file_bytes, lower, LoweredProgram};
 
 use super::corpus::{DEFAULT_MAX_STEPS, DEFAULT_MEMORY_SIZE};
 use super::{ConformanceVector, ExpectedExit, SyscallStrategy};
@@ -106,8 +109,10 @@ pub enum FaultClass {
 pub struct OracleRun {
     /// Seed passed to the oracle.
     pub seed: u64,
-    /// Raw stdout bytes.
+    /// Raw `write(1)` stdout bytes.
     pub stdout: Vec<u8>,
+    /// Raw `report` stderr bytes (the Rattle `report` channel).
+    pub stderr: Vec<u8>,
     /// Process exit code (`None` if terminated by signal).
     pub exit_code: Option<i32>,
     /// Parsed fault class.
@@ -141,6 +146,8 @@ pub enum Divergence {
         oracle: Vec<u8>,
         vm_logs: Vec<Vec<u8>>,
     },
+    /// The oracle wrote bytes on unsupported stdout instead of the report channel.
+    UnexpectedOracleStdout { stdout: Vec<u8> },
     /// Normal-completion return word differs from `returned <value>`.
     ReturnValueMismatch {
         oracle: Option<u64>,
@@ -181,6 +188,11 @@ impl fmt::Display for Divergence {
                     .iter()
                     .map(|log| String::from_utf8_lossy(log).into_owned())
                     .collect::<Vec<_>>()
+            ),
+            Divergence::UnexpectedOracleStdout { stdout } => write!(
+                f,
+                "oracle wrote unsupported stdout bytes: {:?}",
+                String::from_utf8_lossy(stdout)
             ),
             Divergence::ReturnValueMismatch { oracle, vm } => {
                 write!(f, "return value mismatch: oracle={oracle:?} vm={vm:?}")
@@ -321,10 +333,33 @@ pub fn build_interpret_command(
 /// The pinned CLI writes `returned <value>` or `faulted: <Fault>` plus an
 /// indented location line to `--output`; stdout carries only the program's own
 /// output. `exit_code` remains the process status.
+fn hex_bytes(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub fn parse_oracle_output(
     seed: u64,
     exit_code: Option<i32>,
     stdout: &[u8],
+    result_file: &[u8],
+) -> OracleRun {
+    parse_oracle_process(seed, exit_code, stdout, &[], result_file)
+}
+
+/// Parse one real Rattle interpreter invocation, including its `report` stderr
+/// channel. The result-file verdict, not the process's text output, is the
+/// authority for completion/fault and the returned word.
+pub fn parse_oracle_process(
+    seed: u64,
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
     result_file: &[u8],
 ) -> OracleRun {
     let text = String::from_utf8_lossy(result_file);
@@ -340,12 +375,16 @@ pub fn parse_oracle_output(
             returned = rest.trim().parse::<u64>().ok();
         }
     }
+    if matches!(fault_class, FaultClass::Completed) && returned.is_none() {
+        fault_class = FaultClass::Fault("malformed result file".to_string());
+    }
     if !matches!(fault_class, FaultClass::Completed) {
         returned = None;
     }
     OracleRun {
         seed,
         stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
         exit_code,
         fault_class,
         returned,
@@ -402,8 +441,9 @@ pub fn map_rattle_fault(name: &str) -> Option<ErrorCode> {
 /// requires a non-zero exit status (a signal termination is also a mismatch).
 pub fn oracle_exit_status_matches(fault_class: &FaultClass, exit_code: Option<i32>) -> bool {
     match fault_class {
-        FaultClass::Completed => exit_code == Some(0),
-        FaultClass::Fault(_) => matches!(exit_code, Some(code) if code != 0),
+        // A real Rattle fault also yields exit 0: `interpret` writes the
+        // `faulted:` verdict successfully; only a CLI/process error is nonzero.
+        FaultClass::Completed | FaultClass::Fault(_) => exit_code == Some(0),
     }
 }
 
@@ -431,13 +471,25 @@ pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergenc
     for log in vm.logs.iter() {
         vm_logs.extend_from_slice(log);
     }
-    if oracle.stdout != vm_logs {
+    if !oracle.stdout.is_empty() {
+        divergences.push(Divergence::UnexpectedOracleStdout {
+            stdout: oracle.stdout.clone(),
+        });
+    }
+    if oracle.stderr != vm_logs {
         divergences.push(Divergence::LogsMismatch {
-            oracle: oracle.stdout.clone(),
+            oracle: oracle.stderr.clone(),
             vm_logs: vm.logs.clone(),
         });
     }
 
+    let mut unmapped_fault = false;
+    if let FaultClass::Fault(name) = &oracle.fault_class {
+        if map_rattle_fault(name).is_none() {
+            unmapped_fault = true;
+            divergences.push(Divergence::UnmappedFaultClass { name: name.clone() });
+        }
+    }
     match (&oracle.fault_class, vm.exit) {
         (FaultClass::Completed, ExpectedExit::Ok) => {}
         (FaultClass::Fault(name), ExpectedExit::Trap(code)) => match map_rattle_fault(name) {
@@ -446,12 +498,13 @@ pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergenc
                 oracle: oracle.fault_class.clone(),
                 vm: vm.exit,
             }),
-            None => divergences.push(Divergence::UnmappedFaultClass { name: name.clone() }),
+            None => {}
         },
-        _ => divergences.push(Divergence::ExitClassMismatch {
+        _ if !unmapped_fault => divergences.push(Divergence::ExitClassMismatch {
             oracle: oracle.fault_class.clone(),
             vm: vm.exit,
         }),
+        _ => {}
     }
     if matches!(
         (&oracle.fault_class, vm.exit),
@@ -464,30 +517,24 @@ pub fn compare_oracle_and_vm(oracle: &OracleRun, vm: &VmReport) -> Vec<Divergenc
         });
     }
 
-    // Oracle host-trace extraction remains pending; compare any trace the
-    // caller attached (the runner attaches the VM syscall trace).
-    if oracle.host_trace.is_empty() && vm.host_trace.is_empty() {
-        // no trace to compare
-    } else {
-        if oracle.host_trace.len() != vm.host_trace.len() {
-            divergences.push(Divergence::HostTraceLength {
-                oracle_len: oracle.host_trace.len(),
-                vm_len: vm.host_trace.len(),
+    if oracle.host_trace.len() != vm.host_trace.len() {
+        divergences.push(Divergence::HostTraceLength {
+            oracle_len: oracle.host_trace.len(),
+            vm_len: vm.host_trace.len(),
+        });
+    }
+    for (index, (oracle_event, vm_event)) in oracle
+        .host_trace
+        .iter()
+        .zip(vm.host_trace.iter())
+        .enumerate()
+    {
+        if oracle_event != vm_event {
+            divergences.push(Divergence::HostTraceMismatch {
+                index,
+                oracle: oracle_event.clone(),
+                vm: vm_event.clone(),
             });
-        }
-        for (index, (oracle_event, vm_event)) in oracle
-            .host_trace
-            .iter()
-            .zip(vm.host_trace.iter())
-            .enumerate()
-        {
-            if oracle_event != vm_event {
-                divergences.push(Divergence::HostTraceMismatch {
-                    index,
-                    oracle: oracle_event.clone(),
-                    vm: vm_event.clone(),
-                });
-            }
         }
     }
 
@@ -619,20 +666,22 @@ fn prepare_source(
     let packed = fs::read(source_crate)
         .ok()
         .filter(|bytes| bytes.starts_with(b"rattle "));
-    let (mir_input, mir_bytes) = if let Some(bytes) = packed {
+    let (mir_input, lower_bytes) = if let Some(bytes) = packed {
         (source_crate.to_path_buf(), bytes)
     } else {
-        let mir_input = workdir.path.join("source.bodies");
-        let mut command = Command::new(rattle_bin);
-        command
+        // The two CLIs consume different formats: `bodies` is the v1 lowerer
+        // fallback, while `interpret` requires Kind::Mir's `(Unit, Foreign)`.
+        let lower_input = workdir.path.join("source.bodies");
+        let mut bodies = Command::new(rattle_bin);
+        bodies
             .arg("bodies")
             .arg(source_crate)
             .arg("--crate-name")
             .arg(&crate_name)
             .arg("--output")
-            .arg(&mir_input);
+            .arg(&lower_input);
         let output = run_bounded(
-            command,
+            bodies,
             &workdir.path.join("bodies.stdout"),
             &workdir.path.join("bodies.stderr"),
             "rattle bodies".to_string(),
@@ -645,11 +694,59 @@ fn prepare_source(
                 String::from_utf8_lossy(&output.stderr)
             )));
         }
-        let bytes = fs::read(&mir_input).map_err(io_error)?;
-        (mir_input, bytes)
+        let lower_bytes = fs::read(&lower_input).map_err(io_error)?;
+        let mir_input = workdir.path.join("oracle.mir");
+        let mut mir = Command::new(rattle_bin);
+        mir.arg("mir")
+            .arg(source_crate)
+            .arg("--crate-name")
+            .arg(&crate_name)
+            .arg("--output")
+            .arg(&mir_input);
+        let output = run_bounded(
+            mir,
+            &workdir.path.join("mir.stdout"),
+            &workdir.path.join("mir.stderr"),
+            "rattle mir".to_string(),
+            ORACLE_PROCESS_TIMEOUT,
+        )?;
+        if !output.status.success() {
+            return Err(DifferentialError::LoweringFailed(format!(
+                "rattle mir exited {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        if fs::metadata(&mir_input).is_err() {
+            return Err(DifferentialError::LoweringFailed(
+                "rattle mir did not write its oracle input".to_string(),
+            ));
+        }
+        (mir_input, lower_bytes)
     };
-    let lowered = lower_file(&mir_bytes)
+    let mut program = decode_file_bytes(&lower_bytes)
         .map_err(|error| DifferentialError::LoweringFailed(error.to_string()))?;
+    if program.roots.is_empty() {
+        // `rattle bodies` carries no roots; the differential sweep explicitly
+        // requests the same source-crate `main` that `rattle interpret` runs.
+        let mut roots: Vec<_> = program
+            .functions
+            .iter()
+            .filter(|function| function.name.rsplit("::").next() == Some("main"))
+            .map(|function| function.id)
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        if roots.len() != 1 {
+            return Err(DifferentialError::LoweringFailed(format!(
+                "expected exactly one source `main` entry, found {}",
+                roots.len()
+            )));
+        }
+        program.roots = roots;
+    }
+    let lowered =
+        lower(&program).map_err(|error| DifferentialError::LoweringFailed(error.to_string()))?;
     let entry_fn = lowered.entry_points.first().copied().ok_or_else(|| {
         DifferentialError::LoweringFailed("lowered program has no entry point".to_string())
     })?;
@@ -684,6 +781,11 @@ pub fn lower_source_for_vm(source_crate: &Path) -> Result<Vec<u8>, DifferentialE
 pub fn run_seed_sweep(config: &SweepConfig) -> Result<SweepReport, DifferentialError> {
     if !config.rattle_bin.is_file() {
         return Err(DifferentialError::MissingRattleBin);
+    }
+    if config.source_crate.is_file() {
+        return Err(DifferentialError::LoweringFailed(
+            "real interpret requires a source crate, not a packed MIR/bodies file".to_string(),
+        ));
     }
     let workdir = WorkDir::new()?;
     let prepared = prepare_source(&config.source_crate, &config.rattle_bin, &workdir)?;
@@ -723,7 +825,23 @@ pub fn run_seed_sweep(config: &SweepConfig) -> Result<SweepReport, DifferentialE
             ORACLE_PROCESS_TIMEOUT,
         )?;
         let result_file = fs::read(&result_path).map_err(io_error)?;
-        let oracle = parse_oracle_output(seed, output.status.code(), &output.stdout, &result_file);
+        let mut oracle = parse_oracle_process(
+            seed,
+            output.status.code(),
+            &output.stdout,
+            &output.stderr,
+            &result_file,
+        );
+        if !output.stdout.is_empty() {
+            oracle
+                .host_trace
+                .push(format!("stdout:{}", hex_bytes(&output.stdout)));
+        }
+        if !output.stderr.is_empty() {
+            oracle
+                .host_trace
+                .push(format!("stderr:{}", hex_bytes(&output.stderr)));
+        }
         let vector = ConformanceVector {
             name: "differential",
             bytecode: bytecode.clone(),
@@ -742,19 +860,23 @@ pub fn run_seed_sweep(config: &SweepConfig) -> Result<SweepReport, DifferentialE
         let run = super::run_vector(&vector).map_err(|error| {
             DifferentialError::LoweringFailed(format!("vm seed {seed}: {error}"))
         })?;
-        let host_trace = run
-            .syscalls
-            .iter()
-            .map(|call| {
-                let arguments = call
-                    .args
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("syscall {}({arguments})", call.id)
-            })
-            .collect();
+        let mut flattened_logs = Vec::new();
+        for log in run.logs.iter() {
+            flattened_logs.extend_from_slice(log);
+        }
+        let mut host_trace = Vec::new();
+        if !flattened_logs.is_empty() {
+            host_trace.push(format!("stderr:{}", hex_bytes(&flattened_logs)));
+        }
+        for call in run.syscalls.iter().filter(|call| call.id != 6) {
+            let arguments = call
+                .args
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            host_trace.push(format!("syscall {}({arguments})", call.id));
+        }
         let vm = VmReport {
             exit: run.exit,
             returned: run.returned,
@@ -889,10 +1011,11 @@ mod tests {
     }
 
     #[test]
-    fn compare_checks_oracle_stdout_against_flattened_vm_logs() {
+    fn compare_checks_oracle_report_stderr_against_flattened_vm_logs() {
         let oracle = OracleRun {
             seed: 0,
-            stdout: b"hello".to_vec(),
+            stdout: Vec::new(),
+            stderr: b"hello".to_vec(),
             exit_code: Some(0),
             fault_class: FaultClass::Completed,
             returned: Some(7),
@@ -936,13 +1059,49 @@ mod tests {
                 vm: Some(0),
             }]
         );
+
+        let unsupported_stdout = OracleRun {
+            seed: 0,
+            stdout: b"hello".to_vec(),
+            stderr: b"hello".to_vec(),
+            exit_code: Some(0),
+            fault_class: FaultClass::Completed,
+            returned: Some(7),
+            host_trace: Vec::new(),
+        };
+        assert_eq!(
+            compare_oracle_and_vm(&unsupported_stdout, &vm),
+            vec![Divergence::UnexpectedOracleStdout {
+                stdout: b"hello".to_vec(),
+            }]
+        );
+    }
+
+    #[test]
+    fn compare_matches_normalized_report_host_trace() {
+        let oracle = OracleRun {
+            seed: 1,
+            stdout: Vec::new(),
+            stderr: b"hello".to_vec(),
+            exit_code: Some(0),
+            fault_class: FaultClass::Completed,
+            returned: Some(7),
+            host_trace: vec!["stderr:68656c6c6f".to_string()],
+        };
+        let vm = VmReport {
+            exit: ExpectedExit::Ok,
+            returned: Some(7),
+            host_trace: vec!["stderr:68656c6c6f".to_string()],
+            logs: vec![b"hel".to_vec(), b"lo".to_vec()],
+        };
+        assert!(compare_oracle_and_vm(&oracle, &vm).is_empty());
     }
 
     #[test]
     fn parse_oracle_output_reads_fault_from_result_file() {
         let run = parse_oracle_output(
             3,
-            Some(1),
+            Some(0),
             b"",
             b"faulted: DivisionByZero\n  thread 0, in app::main at [1]: an assignment\n",
         );
@@ -950,19 +1109,21 @@ mod tests {
             run.fault_class,
             FaultClass::Fault("DivisionByZero".to_string())
         );
-        assert_eq!(run.exit_code, Some(1));
+        assert_eq!(run.exit_code, Some(0));
         assert_eq!(run.returned, None);
         assert!(oracle_exit_status_matches(&run.fault_class, run.exit_code));
-        assert!(!oracle_exit_status_matches(&run.fault_class, Some(0)));
+        assert!(!oracle_exit_status_matches(&run.fault_class, Some(1)));
         assert!(!oracle_exit_status_matches(&FaultClass::Completed, Some(1)));
         assert!(oracle_exit_status_matches(&FaultClass::Completed, Some(0)));
+        assert!(!oracle_exit_status_matches(&FaultClass::Completed, None));
     }
 
     #[test]
-    fn compare_requires_structured_verdict_to_match_exit_status() {
+    fn compare_accepts_fault_exit_zero_and_rejects_completed_nonzero() {
         let oracle = OracleRun {
             seed: 4,
             stdout: Vec::new(),
+            stderr: Vec::new(),
             exit_code: Some(0),
             fault_class: FaultClass::Fault("DivisionByZero".to_string()),
             returned: None,
@@ -974,14 +1135,53 @@ mod tests {
             host_trace: Vec::new(),
             logs: Vec::new(),
         };
-        let divergences = compare_oracle_and_vm(&oracle, &vm);
+        assert!(compare_oracle_and_vm(&oracle, &vm).is_empty());
+
+        let completed = OracleRun {
+            seed: 4,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            exit_code: Some(1),
+            fault_class: FaultClass::Completed,
+            returned: Some(42),
+            host_trace: Vec::new(),
+        };
+        let vm = VmReport {
+            exit: ExpectedExit::Ok,
+            returned: Some(42),
+            host_trace: Vec::new(),
+            logs: Vec::new(),
+        };
         assert_eq!(
-            divergences,
+            compare_oracle_and_vm(&completed, &vm),
             vec![Divergence::OracleExitStatus {
-                fault_class: FaultClass::Fault("DivisionByZero".to_string()),
-                exit_code: Some(0),
+                fault_class: FaultClass::Completed,
+                exit_code: Some(1),
             }]
         );
+    }
+
+    #[test]
+    fn parse_oracle_process_captures_report_stderr_and_channel_trace() {
+        let run = parse_oracle_process(2, Some(0), b"", b"hello", b"returned 7\n");
+        assert_eq!(run.stdout, Vec::<u8>::new());
+        assert_eq!(run.stderr, b"hello");
+        assert_eq!(hex_bytes(&run.stderr), "68656c6c6f");
+
+        let malformed = parse_oracle_process(2, Some(0), b"", b"", b"");
+        assert_eq!(
+            malformed.fault_class,
+            FaultClass::Fault("malformed result file".to_string())
+        );
+        let vm = VmReport {
+            exit: ExpectedExit::Ok,
+            returned: None,
+            host_trace: Vec::new(),
+            logs: Vec::new(),
+        };
+        assert!(compare_oracle_and_vm(&malformed, &vm)
+            .iter()
+            .any(|divergence| matches!(divergence, Divergence::UnmappedFaultClass { .. })));
     }
 
     fn test_checksum(bytes: &[u8]) -> [u8; 8] {
@@ -1049,7 +1249,7 @@ mod tests {
 
     fn write_mock_rattle(path: &Path, fixture: &Path) {
         let script = format!(
-            "#!/bin/sh\nmode=$1\nshift\nout=\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--output\" ]; then out=$arg; fi\n  prev=$arg\ndone\ncase \"$mode\" in\n  bodies) cp '{}' \"$out\" ;;\n  interpret) printf 'returned 42\\n' > \"$out\" ;;\n  *) exit 2 ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nmode=$1\nshift\nout=\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--output\" ]; then out=$arg; fi\n  prev=$arg\ndone\ncase \"$mode\" in\n  bodies|mir) cp '{}' \"$out\" ;;\n  interpret) printf 'returned 42\\n' > \"$out\" ;;\n  *) exit 2 ;;\nesac\nexit 0\n",
             fixture.display()
         );
         fs::write(path, script).expect("write mock rattle");
@@ -1085,6 +1285,37 @@ mod tests {
             assert_eq!(seed.oracle.returned, Some(42));
             assert_eq!(seed.vm.as_ref().and_then(|vm| vm.returned), Some(42));
         }
+    }
+
+    #[test]
+    fn packed_input_is_rejected_before_a_real_oracle_sweep() {
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/return42.bodies");
+        let config = SweepConfig {
+            rattle_bin: env::current_exe().expect("current test binary"),
+            source_crate: fixture,
+            seed_start: 0,
+            seed_count: 1,
+            max_interpreted_steps: None,
+            vm_gas_limit: 1_000_000,
+        };
+        let error = run_seed_sweep(&config).expect_err("packed input must be rejected");
+        assert!(
+            error.to_string().contains("requires a source crate"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn real_bodies_fixture_lowers_with_explicit_main_root() {
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/return42.bodies");
+        let workdir = WorkDir::new().expect("workdir");
+        let prepared = prepare_source(&fixture, Path::new("/nonexistent/rattle"), &workdir)
+            .expect("lower checked-in bodies fixture");
+        assert_eq!(prepared.entry_fn, 0);
+        assert_eq!(prepared.entry_param_count, 0);
+        assert!(!prepared.lowered.encode().is_empty());
     }
 
     #[test]

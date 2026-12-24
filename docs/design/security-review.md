@@ -247,14 +247,22 @@ chain it invalidates every claim. Checklist to match abi-and-lifecycle §12.
 
 ## 10. **I — On-chain vs off-chain validation gap, and the attestor**
 
-**Host-side install checks partially implemented.** With Q5's default, full
-validation lives in deploy tooling; `rattle-near::abi_wire::InstallRequestV1::validate`
-now checks the request envelope, manifest fields (`validate_manifest_fields`),
-manifest-free canonical `vm-validate` validation, `blake3(canonical_hash_parts(bytecode))
-== manifest.bytecode_hash`, and the `EXPORTS`/`entry_points` mirror. The wasm
-`__vm_install`/`__vm_validate` exports, install policy/storage-rent admission, and
-rejecting a different manifest for an existing program ID remain to be wired
-(abi-and-lifecycle §2.3, §3).
+**Host-side and `wasm32` cdylib install checks implemented.** `rattle-near`
+exports `__vm_validate`, `__vm_install`, `__vm_program_info`,
+`__vm_set_install_policy`, `call`, and `view`. `InstallRequestV1::validate`
+runs manifest field checks (`validate_manifest_fields`), full manifest-free
+canonical `vm-validate` (`validate_bytecode_manifest_free`, rejecting embedded
+`MANIFEST` before hashing/storage), canonical `blake3(canonical_hash_parts(bytecode))
+== manifest.bytecode_hash`, zero-hash rejection, and the `EXPORTS`/`entry_points`
+mirror check before any durable write. `handle_install_with_context` enforces
+the stored `InstallPolicyV1` (`OwnerOnly` by default, or `OpenDeposit` covering
+storage rent + balance headroom), rejects non-identical manifests/partial slots
+and open-registry duplicates (`705`), and initializes per-program runtime
+storage-stake ledgers (`0x00 || program_id || 0x03`). Live `near-sandbox`
+execution remains a separate external-tooling gate when `near-sandbox` is not
+installed; host replay (`tests/lifecycle_replay.rs`, `tests/security_policy_replay.rs`)
+and real `wasm32` cdylib `env`-host replay (`scripts/wasm_near_replay.cjs`)
+exercise the compiled contract end-to-end.
 
 **What the tool checks.** The complete `vm-validate` checklist (bytecode-v1 §12
 items 1–11) is the target, not an achieved guarantee. Current code checks full
@@ -280,7 +288,7 @@ enforced; unreachable branch-target checks remain pending.
 |---|---|---|---|---|
 | J.1 | **On-chain validation gap**: the chain enforces only structural checks; full `vm-validate` is off-chain and optional for a deployer | §I.1, abi-and-lifecycle §2.3 | decide validator-on-chain vs runtime-hardened-against-any-bytes; if (a), share one `#![no_std]` container/opcode parser (`vm-format`, deps `vm-types`, `vm-spec`) and validate branch targets/operand-stack heights on-chain at install; if (b), the T3 premise must be stated as "validated bytecode" and the on-chain claim as T1 over arbitrary bytes | P1 |
 | J.2 | Resolved: `manifest::validate` accepts `1..=current`, preserving older manifests on translator bumps | `crates/vm-spec/src/manifest.rs`; H.4 | retain `1..=current` at call time; equality only for future `VerifiedRuntime` | P1 |
-| J.3 | **Storage-rent / install-policy DoS**: in an open state-mode registry, anyone can install programs; the contract account pays storage rent for every byte, and guest writes can grow `storage_usage` past the funded stake | abi-and-lifecycle §9.6, §2.3 | install policy: owner-only, or require attached deposit ≥ measured storage cost (NEAR storage cost per byte) for bytecode+manifest; runtime per-program/per-call stake accounting checks the `storage_usage` delta before `STORAGE_WRITE` effects (reject `601`/`705` when uncovered); `STORAGE_REMOVE` releases stake; refuse installs when storage balance would go negative at a pinned threshold; test deposit/stake arithmetic | design + test | P1 |
+| J.3 | Implemented in `rattle-near` (host + `wasm32` cdylib replay; external `near-sandbox` live receipt run pending binary): install policy defaults to `OwnerOnly`, supports `OpenDeposit` requiring attached deposit ≥ storage rent (`NEAR_STORAGE_BYTE_COST_V1` + 40 B record overhead) and balance headroom, rejects squatting/duplicate/manifest-mismatch (`705`), and tracks per-program `ProgramStakeRecordV1` (`0x00 \|\| program_id \|\| 0x03`) so uncovered `STORAGE_WRITE` fails `601` before host effect while `STORAGE_REMOVE` releases stake | `crates/rattle-near/src/{policy,lifecycle,near_host,state_store,storage_keys}.rs`; `crates/rattle-near/tests/security_policy_replay.rs`; `scripts/wasm_near_replay.cjs` | run live `near-sandbox` receipts when external `near-sandbox` tooling is installed | P1 |
 | J.4 | Resolved: complete checked four-region capacity, including ReadOnly and wasm-page alignment | `crates/vm-spec/src/limits.rs::{layout_fits,layout_fits_for}`; `crates/vm-validate/src/lib.rs::validate_with_limits`; `crates/vm-interp/src/lib.rs::compute_layout` before guest allocation | `limits::tests::layout_*` cover three-region sum, ReadOnly, alignment/add overflow and zero page size; validator `layout_rejects_aligned_*` tests include positive controls; interpreter `layout_rejects_full_capacity_and_alignment_overflow` covers capacity, overflow and caller memory too small | P0/P1 |
 | J.5 | Resolved: checked shape caps bound `SWITCH` arms/keys (1024 each), `PlaceEnc` projections (16), record/enum-variant fields (1024), function parameters (1024) before allocation/iteration | `vm-spec/src/limits.rs`; `vm-validate/src/{types,tables,code}.rs`; `vm-exec-core/src/{decode,program}.rs` | `shape_caps_*` tests cover cap+1 rejection and exact-cap acceptance; validation-and-manifest §9 lists error codes. Outer-cost measurement remains J.10 | P1 |
 | J.6 | Resolved: checked load-time `mem_init` pricing charges program initialization before execution and is in the MIR lift | §B.13, F.4; `gas-v1` §3.4 | `docs/gas-schedules/gas-v1.json` `memory_costs.mem_init` 1/byte; `crates/vm-gas/src/lib.rs` `GasCategory::MemInit` + `GasSchedule::mem_init_cost`; `crates/vm-interp/src/lib.rs::load_mem_init_cost` / `Interpreter::new_with_entry`; MIR lift term in `docs/design/verification-plan.md` G4/G7 and `docs/design/trust-model.md` §4.2 | `vm-gas` table/lookup tests; `vm-interp` load-charge, statics/frame, overflow and exact/short-boundary tests; conformance vectors now pay load `mem_init` (`mem_init` load 176–248 cycles) | P1 |
@@ -291,9 +299,13 @@ enforced; unreachable branch-target checks remain pending.
 
 - [ ] **On-chain validation:** `__vm_install`/`__vm_validate` runs the full
       `vm_validate::validate` (container, TYPES, CODE, EXPORTS, SUBSET) once
-      before writing `p/<hash>`; no hash-only acceptance. Six-section
+      before writing `p/<hash>`; no hash-only acceptance. Seven-section
       manifest-free containers are required where content-addressed install is
       used; embedded MANIFEST is rejected before hashing/storage.
+      *Evidence:* `crates/rattle-near/tests/lifecycle_replay.rs` and
+      `scripts/wasm_near_replay.cjs` against compiled `rattle_near.wasm`
+      (196,700 B standard / 199,196 B MVP, 20 `env.*` imports); live
+      `near-sandbox` receipt run blocked when `near-sandbox` binary is absent.
 - [ ] **Zero-alloc step and bulk gas:** `step()` performs no heap
       `Vec` allocation per instruction (zero-copy decode views, slab frames,
       aggregate temp via `LinearMemory::copy_within`/`zero_range`);
@@ -308,10 +320,19 @@ enforced; unreachable branch-target checks remain pending.
       mismatch are rejected; per-call storage I/O stays ≤ 2 MiB below NEAR's
       receipt proof cap, key/value caps hold, `STORAGE_REMOVE` is available,
       and view calls forbid mutation.
+      *Evidence:* `crates/rattle-near/src/{policy,lifecycle,near_host,state_store}.rs`,
+      `crates/rattle-near/tests/security_policy_replay.rs`, and
+      `scripts/wasm_near_replay.cjs` (all passing); live `near-sandbox`
+      receipt/revert run remains pending external `near-sandbox` installation.
 - [ ] **Entry / proof hygiene:** raw-bytes entry signatures, TYPES
       acyclicity/depth caps, buffered `EMIT_LOG` flushed only before a
       successful `value_return`, dedicated view entry never calling
       `env::prepaid_gas()`, view-only `READ_CONTEXT` masks, and mandatory
       hashed `EXPORTS` selector semantics.
+      *Evidence:* `crates/rattle-near/tests/lifecycle_replay.rs` and
+      `scripts/wasm_near_replay.cjs` (lowered MIR fixtures via
+      `rattle-mir-lower`, zero `prepaid_gas`/`attached_deposit` calls in view,
+      hashed selector IDs `0x11223344..0x99AABBCC`); live `near-sandbox` run
+      pending external binary.
 
 [Showing lines 1-279 of 282 (50.0KB limit). Use offset=280 to continue.]

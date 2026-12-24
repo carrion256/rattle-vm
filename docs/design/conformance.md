@@ -129,12 +129,12 @@ sensitive `Unreachable`/`MissingReturn` outcomes are not cross-seed assertions.
 
 | Observable | Oracle | VM | Rule |
 |---|---|---|---|
-| report output | `rattle interpret` stdout bytes | `VmReport.logs` flattened in order | byte-exact (no untyped hex scrubbing, no stdout-vs-return comparison) |
-| oracle process status | process exit code | structured `--output` verdict (`returned <value>` or `faulted: <Fault>`) | `Completed` requires exit 0; `faulted:` requires non-zero exit (signal/`None` is a divergence); checked by `oracle_exit_status_matches` before exit-class comparison |
+| report output | `rattle interpret` report stderr bytes | `VmReport.logs` flattened in order | byte-exact; nonempty oracle stdout is a divergence (no VM stdout channel), and no untyped hex scrubbing or stdout-vs-return comparison is allowed |
+| oracle process status | process exit code | structured `--output` verdict (`returned <value>` or `faulted: <Fault>`) | both `Completed` and a written `faulted:` verdict require exit 0 (Rattle writes the fault verdict successfully); signal/`None` is a divergence; checked by `oracle_exit_status_matches` before exit-class comparison |
 | exit / fault class | `faulted: <Fault>` line or completion | `ExpectedExit::{Ok, Trap(ErrorCode)}` | `Completed` ↔ `Ok`; `Fault(name)` ↔ mapped `ErrorCode` via `map_rattle_fault` (`Overflow`→207, `DivisionByZero`→206, `ShiftOutOfRange`→208, `MissingReturn`→210, `Unreachable`→205, aborts→200..204); unknown fault name is a divergence, not a pass |
 | returned value | `returned <value>` result-file line | `VmReport.returned` (from `ExitReason::Return(Word)`) | exact `u64` equality on normal completion; a discarded/different VM return word is a divergence |
-| host trace | program's printed host-call block / oracle fixture | `vm-interp` syscall trace | element-wise byte-exact |
-| post-state (stateful programs) | ordered storage reads/writes/scans, logs, context reads under the same fixture | same trace from `vm-interp` | values compared; keys/values/logs byte-equal; *not* memory dumps |
+| host trace | normalized output-channel events (stdout/stderr hex) | normalized `vm-interp` report logs and non-log syscall events | element-wise byte-exact; a VM report matches one normalized stderr event and stdout events are rejected; storage/context trace extraction remains pending |
+| post-state (stateful programs) | pinned `rattle interpret` exposes no storage/context post-state snapshot | `vm-interp` return/fault outcome and emitted logs | return/log outcome is compared; storage/context post-state remains unproven |
 
 **Normalization policy.** The old untyped `normalize_stdout` hex-scrubbing
 heuristic has been removed: integer output, storage keys/values, logs and host
@@ -195,9 +195,9 @@ preview, not security audited (`rattle: README.md`).
 
 ## (c) Property and fuzz testing
 
-Planned for Phase 1 (alongside `rattle-mir-lower`):
+Implemented Rattle-free in `vm-conformance` where noted; the remaining Phase-1 oracle comparison is covered in §(b):
 
-- **Random valid bytecode**: a generator that builds structurally valid
+- **Random valid bytecode** (`src/generator.rs`, `tests/generator_sweep.rs`): a deterministic seeded generator that builds structurally valid
   containers (header/directory/sections, valid opcodes, in-range indices, real
   branch targets) from a grammar matching `docs/design/bytecode-v1.md`;
   run `vm-validate::validate` (must accept), then `vm-interp` for bounded

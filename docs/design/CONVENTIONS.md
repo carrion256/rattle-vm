@@ -356,7 +356,7 @@ vm-interp      (deps: vm-types, vm-spec, vm-memory, vm-gas, vm-syscalls, vm-exec
 vm-validate    (deps: vm-spec, vm-types; #![no_std], shared with vm-interp for __vm_install)
 vm-conformance (deps: vm-interp, vm-exec-core, vm-spec, vm-types, vm-memory, vm-gas, vm-syscalls, rattle-mir-lower; dev: serde_json)
 rattle-mir-lower (deps: vm-spec, vm-types; std)
-rattle-near (deps: vm-interp, vm-exec-core, vm-syscalls, vm-memory, vm-gas, vm-spec, vm-types; no_std on wasm32, std tests; blake3 no_std-only for canonical bytecode_hash)
+rattle-near (deps: vm-interp, vm-exec-core, vm-syscalls, vm-memory, vm-gas, vm-spec, vm-types; no_std on wasm32, std tests; blake3 no_std-only for canonical bytecode_hash; dev: rattle-mir-lower)
 rattle-deploy (deps: vm-spec, vm-validate, rattle-mir-lower, blake3; std off-chain tooling)
 ```
 
@@ -490,7 +490,12 @@ file and can shell out only in tools/tests).
   traps.
 - **Logical frame size:** `align_up(local_bytes + temp_bytes + max_stack * 8, 8)`
   is reserved in guest Stack even when operand slots physically live in Vecs.
-- **Registry metadata policy (pending host wrappers):** for an existing program
-  ID, reject any non-identical manifest. The canonical bytecode hash excludes
-  MANIFEST and does not authenticate its entry mapping or proof metadata.
+- **Registry metadata policy (`rattle-near`):** for an existing program ID,
+  reject any non-identical manifest or partial/corrupted slot (`705
+  InstallRejected`), and under `OpenDeposit` reject duplicate installs as well.
+  The canonical bytecode hash excludes MANIFEST and does not authenticate its
+  entry mapping or proof metadata. Install policy defaults to `OwnerOnly`
+  (contract self) and supports `OpenDeposit` requiring attached deposit >=
+  NEAR storage rent plus per-program runtime storage-stake tracking under
+  `0x00 || program_id || 0x03`.
 - **Doc location:** the open-questions doc is `docs/open-questions.md`.

@@ -8,9 +8,14 @@ with limit checks (`src/check.rs`, `MirProgram::target`), the layout/meta
 encoders (`src/layout.rs`), the little-endian writers (`src/encode.rs`), the
 manifest helpers (`src/deploy.rs`), the `add` example (`src/example.rs`) and
 the lowering pipeline (`src/lowerer.rs`: concrete type resolution, Rattle
-layout/representability, code/metadata emission, exports), and the packed
+layout/representability, code/metadata emission, exports), the packed
 Rattle MIR file decoders (`src/decode.rs`: `MirFile`/`bodies` outer container
-and inner `mir::Pack`, exposed as `lower_file`).
+and inner `mir::Pack`, exposed as `lower_file`), and the exhaustive
+kept-construct golden lowering matrix
+(`crates/rattle-mir-lower/tests/golden_lowering_matrix.rs` for canonical
+section bytes, determinism, input-order invariance and `SUBSET_V1` coverage;
+`crates/vm-conformance/tests/golden_lowering_matrix.rs` for `vm-validate`
+acceptance and `vm-interp` execution).
 
 Evidence: `rattle` commit `3237c149` at
 `~/.hermes/profiles/mnemosyne/cache/scratch/rattle`, `ashen` reference checkout
@@ -725,7 +730,11 @@ Byte-for-byte reproducible builds: the same input bytes, options and
   lowerer accepts changes.
 
 `vm-spec`'s `parse_directory` enforces the canonical packing, so a
-non-canonical lowerer output fails validation immediately.
+non-canonical lowerer output fails validation immediately. Repeated-lowering
+byte equality and input-order invariance (permuting functions, declarations,
+and roots) across every kept construct are pinned in
+`crates/rattle-mir-lower/tests/golden_lowering_matrix.rs` and validated/executed
+in `crates/vm-conformance/tests/golden_lowering_matrix.rs`.
 
 ---
 
@@ -829,6 +838,18 @@ container with `vm_spec::bytecode::parse_container` and assert
 `SubsetInfoV1::parse_valid`. (`docs/design/bytecode-v1.md` §9 has a related
 `u64` example without the `tmp` local; this example is the `u32` one this
 crate emits.)
+
+The full kept-construct golden lowering matrix extending this worked example
+lives in `crates/rattle-mir-lower/tests/golden_lowering_matrix.rs` (pinning
+exact `ProgramImage`, canonical 7-section container bytes, repeated-lowering
+determinism, input-order invariance, and exhaustive coverage of all 13 kept
+statements, 18 kept rvalues, 8 unary ops, 25 binary ops, 3 modes, 8 allowlisted
+host syscalls, 5 abort kinds, scalar/reference/resolved-term types, all 4
+projections, all 7 `TypeKind`s including enum tag widths 0/1/2/4/8, and all 3
+kept static constant forms) and
+`crates/vm-conformance/tests/golden_lowering_matrix.rs` (running
+`vm_interp::validate_bytecode`, `vm_interp::validate_bytecode_manifest_free`,
+and `vm-interp` execution including traps and `TestSyscallHost` traces/logs).
 
 ---
 
