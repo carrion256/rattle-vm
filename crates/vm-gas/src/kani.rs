@@ -116,3 +116,69 @@ fn per_word_checked_multiplication_reports_overflow() {
         "max per-word product must report overflow",
     );
 }
+
+/// `words32` never overflows for any `u64` byte count and computes the exact
+/// 32-byte ceiling (`ceil(bytes / 32)`).
+#[kani::proof]
+fn words32_never_overflows_and_is_exact_ceiling() {
+    let bytes: u64 = kani::any();
+    let w = words32(bytes);
+    if bytes == 0 {
+        kani::assert(w == 0, "0 bytes maps to 0 words");
+    } else {
+        kani::assert(w >= 1, "non-zero bytes maps to at least 1 word");
+        let lower = (w - 1) * 32;
+        kani::assert(lower < bytes, "ceiling lower bound holds");
+        if let Some(upper) = w.checked_mul(32) {
+            kani::assert(bytes <= upper, "ceiling upper bound holds");
+        }
+    }
+}
+
+/// Two sequential charges are additive when both fit, and an `OutOfGas` on
+/// the second charge preserves the balance after the first charge.
+#[kani::proof]
+fn gas_meter_sequential_charges_are_additive_and_atomic() {
+    let limit: Gas = kani::any();
+    let first: Gas = kani::any();
+    let second: Gas = kani::any();
+    let mut meter = GasMeter::new(limit);
+    if meter.charge(first).is_ok() {
+        let after_first = meter.remaining();
+        match meter.charge(second) {
+            Ok(()) => {
+                let total = first.checked_add(second);
+                kani::assert(
+                    total.is_some(),
+                    "two succeeding charges cannot overflow u64",
+                );
+                if let Some(sum) = total {
+                    kani::assert(
+                        meter.consumed() == sum,
+                        "consumed equals sum of both charges",
+                    );
+                    kani::assert(
+                        meter.remaining() == limit - sum,
+                        "remaining equals limit minus sum",
+                    );
+                }
+            }
+            Err(code) => {
+                kani::assert(code == ErrorCode::OutOfGas, "second failure is OutOfGas");
+                kani::assert(
+                    meter.remaining() == after_first,
+                    "failed second charge preserves post-first remaining",
+                );
+                kani::assert(
+                    meter.consumed() == first,
+                    "failed second charge preserves post-first consumed",
+                );
+            }
+        }
+    } else {
+        kani::assert(
+            meter.remaining() == limit,
+            "failed first charge preserves full limit",
+        );
+    }
+}

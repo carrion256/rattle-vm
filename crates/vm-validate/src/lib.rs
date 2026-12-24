@@ -61,6 +61,8 @@ mod tables;
 mod types;
 pub mod view;
 
+#[cfg(kani)]
+mod kani;
 #[cfg(test)]
 mod mutation_corpus;
 #[cfg(test)]

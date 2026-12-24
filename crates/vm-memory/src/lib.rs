@@ -67,6 +67,9 @@
 
 extern crate alloc;
 
+#[cfg(kani)]
+mod kani;
+
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
