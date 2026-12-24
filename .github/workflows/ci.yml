@@ -28,3 +28,11 @@ jobs:
 
       - name: Build wasm32-unknown-unknown release artifacts
         run: cargo build -p vm-interp -p rattle-near --target wasm32-unknown-unknown --release
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run NEAR wasm replay test
+        run: node scripts/wasm_near_replay.cjs

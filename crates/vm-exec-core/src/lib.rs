@@ -1206,7 +1206,7 @@ fn decode_scalar_slot(meta: &TypeInfo, bytes: &[u8]) -> Result<Word, ErrorCode> 
     Ok(value)
 }
 
-fn variant_fields<'a>(meta: &'a TypeInfo, variant: u32) -> Result<&'a [FieldInfo], ErrorCode> {
+fn variant_fields(meta: &TypeInfo, variant: u32) -> Result<&[FieldInfo], ErrorCode> {
     match meta.kind {
         TypeKind::Record => {
             if variant != 0 {
@@ -1448,8 +1448,7 @@ fn exec_construct(
             field_ranges[j] = key;
         }
         let mut cursor = 0u32;
-        for i in 0..range_count {
-            let (start, end) = field_ranges[i];
+        for &(start, end) in field_ranges.iter().take(range_count) {
             if start > cursor {
                 let dst = temp.checked_add(cursor).ok_or(ErrorCode::BadAddress)?;
                 memory.internal_zero_range(dst, (start - cursor) as usize)?;
@@ -3293,7 +3292,7 @@ mod tests {
         let mut memory = LinearMemory::new(16384);
         let mut gas = GasMeter::new(1_000_000);
         let schedule = GasSchedule::v1();
-        exec_return(&mut state, &mut memory, &mut gas, &schedule).expect("return");
+        exec_return(&mut state, &mut memory, &mut gas, schedule).expect("return");
 
         assert_eq!(state.stack, alloc::vec![7]);
         assert_eq!(state.heap_arena.cursor(), callee_heap_entry_mark);
@@ -3377,7 +3376,7 @@ mod tests {
 
         let mut gas = GasMeter::new(1_000_000);
         let schedule = GasSchedule::v1();
-        exec_return(&mut state, &mut memory, &mut gas, &schedule).expect("return");
+        exec_return(&mut state, &mut memory, &mut gas, schedule).expect("return");
 
         let caller_temp = layout.stack_base;
         assert_eq!(state.stack, alloc::vec![u64::from(caller_temp)]);
@@ -3474,7 +3473,7 @@ mod tests {
         let schedule = GasSchedule::v1();
         let mut gas = GasMeter::new(1_000_000);
         let mut syscalls = TestSyscallHandler::new();
-        let callee_size = frame_bytes_for(&state.program.function(1).unwrap());
+        let callee_size = frame_bytes_for(state.program.function(1).unwrap());
         let mut probe = LinearMemory::new(16384);
         probe.set_region(4096, 4096, PageRegion::Heap).unwrap();
         probe
@@ -3485,16 +3484,16 @@ mod tests {
             .internal_preview_write(caller_stack_top, callee_size as usize)
             .unwrap();
         let expected_zero =
-            overlay_cost_from_record(&probe, &schedule, caller_stack_top, true, &zero_record)
+            overlay_cost_from_record(&probe, schedule, caller_stack_top, true, &zero_record)
                 .unwrap()
-                + bulk_zero_cost(&schedule, callee_size).unwrap();
+                + bulk_zero_cost(schedule, callee_size).unwrap();
         let dispatch_cost =
             6 * schedule.category(GasCategory::PredecodePerByte) + schedule.opcode(Opcode::Call);
         let item_cost = 2 * schedule.category(GasCategory::MemCopyPer32b);
         let expected_call_cost = dispatch_cost + expected_zero + item_cost;
 
         let outcome =
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("call step");
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("call step");
         assert_eq!(outcome, StepOutcome::Continue);
         assert_eq!(gas.consumed(), expected_call_cost);
         assert_eq!(state.frames.len(), 1);
@@ -3526,12 +3525,12 @@ mod tests {
         );
 
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("get_local"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("get_local"),
             StepOutcome::Continue
         );
         assert_eq!(state.stack, vec![11]);
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
                 .expect("callee return"),
             StepOutcome::Continue
         );
@@ -3549,8 +3548,7 @@ mod tests {
         assert_eq!(state.storage_marks, vec![caller_storage]);
 
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
-                .expect("entry return"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("entry return"),
             StepOutcome::Halted(ExitReason::Return(11))
         );
     }
@@ -3654,7 +3652,7 @@ mod tests {
         let mut syscalls = TestSyscallHandler::new();
 
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f0 CALL"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("f0 CALL"),
             StepOutcome::Continue
         );
         assert_eq!(state.fn_index, 1);
@@ -3666,12 +3664,12 @@ mod tests {
         assert_eq!(state.marks_slab, vec![caller_storage]);
 
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f1 const"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("f1 const"),
             StepOutcome::Continue
         );
         assert_eq!(state.stack, vec![5]);
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f1 CALL"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("f1 CALL"),
             StepOutcome::Continue
         );
         assert_eq!(state.fn_index, 2);
@@ -3681,12 +3679,12 @@ mod tests {
         assert_eq!(state.frames[1].marks_base_idx, 1);
 
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f2 const"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("f2 const"),
             StepOutcome::Continue
         );
         assert_eq!(state.stack, vec![7]);
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f2 RETURN"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("f2 RETURN"),
             StepOutcome::Continue
         );
         assert_eq!(state.fn_index, 1);
@@ -3698,7 +3696,7 @@ mod tests {
         assert_eq!(state.marks_slab, vec![caller_storage]);
 
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f1 RETURN"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("f1 RETURN"),
             StepOutcome::Continue
         );
         assert_eq!(state.fn_index, 0);
@@ -3711,7 +3709,7 @@ mod tests {
         assert_eq!(state.storage_arena.mark(), (8200, 1));
 
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("f0 RETURN"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("f0 RETURN"),
             StepOutcome::Halted(ExitReason::Return(7))
         );
         assert_eq!(state.slab.capacity(), slab_cap);
@@ -3790,7 +3788,7 @@ mod tests {
             .internal_copy_into(4096, &[1, 2, 3, 4, 5, 6, 7, 8])
             .unwrap();
         let callee_frame_base = state.stack_top;
-        let callee_frame_bytes = frame_bytes_for(&state.program.function(1).unwrap());
+        let callee_frame_bytes = frame_bytes_for(state.program.function(1).unwrap());
         memory
             .internal_copy_into(callee_frame_base, &vec![0xAA; callee_frame_bytes as usize])
             .unwrap();
@@ -3815,9 +3813,8 @@ mod tests {
             .internal_preview_write(callee_frame_base, callee_frame_bytes as usize)
             .unwrap();
         let expected_zero =
-            overlay_cost_from_record(&probe, &schedule, callee_frame_base, true, &zero_rec)
-                .unwrap()
-                + bulk_zero_cost(&schedule, callee_frame_bytes).unwrap();
+            overlay_cost_from_record(&probe, schedule, callee_frame_base, true, &zero_rec).unwrap()
+                + bulk_zero_cost(schedule, callee_frame_bytes).unwrap();
         probe
             .internal_record_write(callee_frame_base, callee_frame_bytes as usize)
             .unwrap();
@@ -3827,18 +3824,18 @@ mod tests {
         let (read_rec, write_rec) = probe
             .preview_copy_records_with(4096, 8, true, callee_frame_base, 8, true)
             .unwrap();
-        let expected_arg_copy = overlay_cost_from_record(&probe, &schedule, 4096, false, &read_rec)
+        let expected_arg_copy = overlay_cost_from_record(&probe, schedule, 4096, false, &read_rec)
             .unwrap()
-            + overlay_cost_from_record(&probe, &schedule, callee_frame_base, true, &write_rec)
+            + overlay_cost_from_record(&probe, schedule, callee_frame_base, true, &write_rec)
                 .unwrap()
-            + bulk_copy_cost(&schedule, 8).unwrap();
+            + bulk_copy_cost(schedule, 8).unwrap();
         let dispatch_call =
             6 * schedule.category(GasCategory::PredecodePerByte) + schedule.opcode(Opcode::Call);
         let item_cost = schedule.category(GasCategory::MemCopyPer32b);
         let expected_call = dispatch_call + expected_zero + expected_arg_copy + item_cost;
 
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("call step"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("call step"),
             StepOutcome::Continue
         );
         assert_eq!(gas.consumed(), expected_call);
@@ -3856,7 +3853,7 @@ mod tests {
             .all(|b| *b == 0));
 
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("get_local"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("get_local"),
             StepOutcome::Continue
         );
         assert_eq!(state.stack, vec![u64::from(callee_local)]);
@@ -3864,15 +3861,15 @@ mod tests {
             .preview_copy_records_with(callee_local, 8, true, caller_temp, 8, true)
             .unwrap();
         let expected_return_copy =
-            overlay_cost_from_record(&probe, &schedule, callee_local, false, &read_rec).unwrap()
-                + overlay_cost_from_record(&probe, &schedule, caller_temp, true, &write_rec)
+            overlay_cost_from_record(&probe, schedule, callee_local, false, &read_rec).unwrap()
+                + overlay_cost_from_record(&probe, schedule, caller_temp, true, &write_rec)
                     .unwrap()
-                + bulk_copy_cost(&schedule, 8).unwrap();
+                + bulk_copy_cost(schedule, 8).unwrap();
         let dispatch_return =
             2 * schedule.category(GasCategory::PredecodePerByte) + schedule.opcode(Opcode::Return);
         let before_return = gas.consumed();
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
                 .expect("aggregate return"),
             StepOutcome::Continue
         );
@@ -3933,8 +3930,8 @@ mod tests {
 
         let read_rec = memory.internal_preview_read(PTR, 8).unwrap();
         let expected_overlay =
-            overlay_cost_from_record(&memory, &schedule, PTR, false, &read_rec).unwrap();
-        let expected_copy = bulk_copy_cost(&schedule, 8).unwrap();
+            overlay_cost_from_record(&memory, schedule, PTR, false, &read_rec).unwrap();
+        let expected_copy = bulk_copy_cost(schedule, 8).unwrap();
         let dispatch_return =
             2 * schedule.category(GasCategory::PredecodePerByte) + schedule.opcode(Opcode::Return);
 
@@ -3942,13 +3939,13 @@ mod tests {
         let mut gas = GasMeter::new(1_000_000);
         let mut syscalls = TestSyscallHandler::new();
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("push const"),
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("push const"),
             StepOutcome::Continue
         );
         assert_eq!(state.stack, vec![u64::from(PTR)]);
         let before_return = gas.consumed();
         assert_eq!(
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
                 .expect("entry aggregate return"),
             StepOutcome::Halted(ExitReason::Return(u64::from(PTR)))
         );
@@ -3962,7 +3959,7 @@ mod tests {
         state.pc = 6;
         state.stack.push(u64::from(PTR));
         let mut gas = GasMeter::new(dispatch_return);
-        let err = step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+        let err = step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
             .expect_err("copy-out gas");
         assert_eq!(err.code(), ErrorCode::OutOfGas);
         assert_eq!(state.halted, None);
@@ -4928,7 +4925,7 @@ mod tests {
         let schedule = GasSchedule::v1();
         let mut syscalls = vm_syscalls::NullSyscallHandler;
         let outcome =
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("construct");
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("construct");
         assert_eq!(outcome, StepOutcome::Continue);
         assert_eq!(state.pc, code_len);
         assert_eq!(state.stack, vec![4096]);
@@ -4993,7 +4990,7 @@ mod tests {
         let schedule = GasSchedule::v1();
         let mut syscalls = vm_syscalls::NullSyscallHandler;
         let outcome =
-            step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("construct");
+            step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("construct");
         assert_eq!(outcome, StepOutcome::Continue);
         assert_eq!(state.stack, vec![4096]);
         assert_eq!(
@@ -5106,7 +5103,7 @@ mod tests {
         ];
         let mut code = Vec::new();
         op_construct(&mut code, 0, 0);
-        let dispatch = u64::from(code.len() as u32) * 1 + 4;
+        let dispatch = u64::from(code.len() as u32) + 4;
         let (res, state, gas, memory) =
             run_agg_step(types, code.clone(), vec![1], 16, dispatch + 1);
         assert_eq!(res.unwrap_err().code(), ErrorCode::OutOfGas);
@@ -5186,7 +5183,7 @@ mod tests {
             &mut preloaded,
             &mut syscalls,
             &mut gas,
-            &schedule,
+            schedule,
         )
         .expect("extract scalar");
         assert_eq!(state.stack, vec![0x0807_0605_0403_0201]);
@@ -5206,7 +5203,7 @@ mod tests {
         let mut state = VmState::new(program, 0, layout).expect("state");
         state.stack.push(32);
         let mut gas = GasMeter::new(1_000_000);
-        step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule)
+        step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
             .expect("extract aggregate");
         assert_eq!(state.stack, vec![4096]);
         assert_eq!(
@@ -5380,7 +5377,7 @@ mod tests {
         let mut gas = GasMeter::new(1_000_000);
         let schedule = GasSchedule::v1();
         let mut syscalls = vm_syscalls::NullSyscallHandler;
-        step(&mut state, &mut memory, &mut syscalls, &mut gas, &schedule).expect("variant_of");
+        step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule).expect("variant_of");
         assert_eq!(state.pc, code_len);
         assert_eq!(state.stack, vec![2]);
         assert!(memory.is_warm(0) && !memory.is_dirty(0));

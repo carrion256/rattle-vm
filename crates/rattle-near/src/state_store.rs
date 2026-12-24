@@ -326,8 +326,7 @@ mod tests {
 
         let bytecode = include_bytes!("../tests/fixtures/return42.rvm");
         let digest = canonical_bytecode_hash(bytecode).expect("canonical digest");
-        let mut entry_points = Vec::new();
-        entry_points.push(0u32);
+        let entry_points = alloc::vec![0u32];
         let manifest = ContractDeployManifestV1 {
             rattle_commit: String::from("0123456789abcdef0123456789abcdef01234567"),
             mir_encoding: 1,

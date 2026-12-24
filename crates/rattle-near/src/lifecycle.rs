@@ -487,8 +487,7 @@ mod tests {
     }
 
     fn manifest(bytecode: &[u8]) -> ContractDeployManifestV1 {
-        let mut entry_points = Vec::new();
-        entry_points.push(0u32);
+        let entry_points = alloc::vec![0u32];
         ContractDeployManifestV1 {
             rattle_commit: String::from("0123456789abcdef0123456789abcdef01234567"),
             mir_encoding: 1,

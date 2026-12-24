@@ -210,10 +210,7 @@ pub enum ReturnCopyError {
 /// checked before address/range faults (3xx); an address-space overflow or
 /// address beyond `MAX_GUEST_ADDRESSABLE_BYTES_V1` is `BadAddress` (302), and a
 /// valid address whose end exceeds the mapped memory is `OutOfBounds` (303).
-pub fn copy_return_bytes<'a>(
-    descriptor: u64,
-    guest_memory: &'a [u8],
-) -> Result<&'a [u8], ReturnCopyError> {
+pub fn copy_return_bytes(descriptor: u64, guest_memory: &[u8]) -> Result<&[u8], ReturnCopyError> {
     let (out_ptr, out_len) = vm_interp::abi::decode_return_descriptor(descriptor);
     if u64::from(out_len) > MAX_RETURN_BYTES_V1 {
         return Err(ReturnCopyError::Host(HostCode::ReturnTooLarge));
@@ -473,8 +470,7 @@ mod tests {
     use alloc::string::String;
 
     fn valid_install_manifest(bytecode: &[u8]) -> vm_spec::manifest::ContractDeployManifestV1 {
-        let mut entry_points = Vec::new();
-        entry_points.push(0u32);
+        let entry_points = alloc::vec![0u32];
         vm_spec::manifest::ContractDeployManifestV1 {
             rattle_commit: String::from("0123456789abcdef0123456789abcdef01234567"),
             mir_encoding: 1,

@@ -1,16 +1,29 @@
+const assert = require('assert');
 const fs = require('fs');
+const path = require('path');
 const { Worker } = require('near-workspaces');
 
 const wasmPath = process.env.RATTLE_NEAR_WASM;
 if (!wasmPath) {
   throw new Error('RATTLE_NEAR_WASM is required');
 }
-const fixtureDir = require('path').join(__dirname, '..', 'crates', 'rattle-near', 'tests', 'fixtures');
-const bytecode = fs.readFileSync(require('path').join(fixtureDir, 'return42.rvm'));
-const manifest = fs.readFileSync(require('path').join(fixtureDir, 'return42.manifest'));
+const fixtureDir = path.join(__dirname, '..', 'crates', 'rattle-near', 'tests', 'fixtures');
+const bytecode = fs.readFileSync(path.join(fixtureDir, 'lifecycle_lowered.rvm'));
+const manifest = fs.readFileSync(path.join(fixtureDir, 'lifecycle_lowered.manifest'));
 
-function u16(n) { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b; }
-function u32(n) { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; }
+const STORAGE_BYTE_COST = 10_000_000_000_000_000_000n; // 10^19 yoctoNEAR / byte
+
+function u16(n) { const b = Buffer.alloc(2); b.writeUInt16LE(n, 0); return b; }
+function u32(n) { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0, 0); return b; }
+function u128(n) {
+  const b = Buffer.alloc(16);
+  let v = BigInt(n);
+  for (let i = 0; i < 16; i++) {
+    b[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return b;
+}
 function manifestHash(m) {
   let o = 12;
   for (let i = 0; i < 3; i++) {
@@ -20,11 +33,16 @@ function manifestHash(m) {
   if (o + 32 > m.length) throw new Error('bad manifest');
   return m.subarray(o, o + 32);
 }
+
 const programId = manifestHash(manifest);
 const abi = u16(1);
 const install = Buffer.concat([abi, u32(bytecode.length), bytecode, u32(manifest.length), manifest]);
 const info = Buffer.concat([abi, programId]);
-const callRequest = Buffer.concat([abi, programId, u32(0), u32(0)]);
+const openPolicy = Buffer.concat([Buffer.from([1]), u128(STORAGE_BYTE_COST), u128(0n)]);
+
+function encodeCall(selector, args = Buffer.alloc(0)) {
+  return Buffer.concat([abi, programId, u32(selector), u32(args.length), args]);
+}
 
 function successValue(res, label) {
   const status = res && res.result && res.result.status;
@@ -33,6 +51,23 @@ function successValue(res, label) {
   }
   return Buffer.from(status.SuccessValue, 'base64');
 }
+
+async function expectError(fn, expectedSubstring, label) {
+  let matched = false;
+  let detail = '';
+  try {
+    const res = await fn();
+    detail = JSON.stringify(res && res.result && res.result.status || res);
+    matched = detail.includes(expectedSubstring);
+  } catch (err) {
+    detail = String(err && err.message ? err.message : err);
+    matched = detail.includes(expectedSubstring);
+  }
+  if (!matched) {
+    throw new Error(`${label}: expected "${expectedSubstring}", got: ${detail}`);
+  }
+}
+
 const expectedOutput = Buffer.from([42, 0, 0, 0, 0, 0, 0, 0]); // return42 word, little-endian
 
 (async () => {
@@ -40,6 +75,7 @@ const expectedOutput = Buffer.from([42, 0, 0, 0, 0, 0, 0, 0]); // return42 word,
   try {
     const contract = await worker.rootAccount.devDeploy(wasmPath);
 
+    // 1. Smoke exports: smoke_view and rattle_run.
     const view = await contract.viewRaw('smoke_view', {});
     const viewOutput = Buffer.from(view.result);
     if (!viewOutput.equals(expectedOutput)) {
@@ -47,46 +83,103 @@ const expectedOutput = Buffer.from([42, 0, 0, 0, 0, 0, 0, 0]); // return42 word,
     }
 
     const call = await worker.rootAccount.callRaw(contract.accountId, 'rattle_run', {});
-    const status = call.result && call.result.status;
-    if (!status || !Object.prototype.hasOwnProperty.call(status, 'SuccessValue')) {
-      throw new Error(`call failed: ${JSON.stringify(status)}`);
-    }
-    const callOutput = Buffer.from(status.SuccessValue, 'base64');
+    const callOutput = successValue(call, 'rattle_run');
     if (!callOutput.equals(expectedOutput)) {
       throw new Error(`call output mismatch: got ${callOutput.toString('hex')}`);
     }
 
-    const residual = await worker.rootAccount.callRaw(contract.accountId, '__vm_validate', install);
-    successValue(residual, '__vm_validate');
-    let unauthRejected = false;
-    try {
-      const bad = await worker.rootAccount.callRaw(contract.accountId, '__vm_install', install);
-      unauthRejected = JSON.stringify(bad && bad.result && bad.result.status || '').includes('RVM-HOST-ERR 705');
-    } catch (err) {
-      unauthRejected = String(err && err.message ? err.message : err).includes('RVM-HOST-ERR 705');
-    }
-    if (!unauthRejected) {
-      throw new Error('non-owner __vm_install was not rejected with RVM-HOST-ERR 705');
-    }
-    successValue(await contract.callRaw(contract.accountId, '__vm_install', install), '__vm_install');
-    const infoOut = successValue(await worker.rootAccount.callRaw(contract.accountId, '__vm_program_info', info), '__vm_program_info');
+    // 2. __vm_validate succeeds without mutating durable storage.
+    const usageBeforeValidate = (await contract.accountView()).storage_usage;
+    successValue(await worker.rootAccount.callRaw(contract.accountId, '__vm_validate', install), '__vm_validate');
+    assert.strictEqual((await contract.accountView()).storage_usage, usageBeforeValidate, '__vm_validate must not write storage');
+
+    // 3. Owner-only default: non-owner __vm_install rejected with RVM-HOST-ERR 705.
+    await expectError(
+      () => worker.rootAccount.callRaw(contract.accountId, '__vm_install', install),
+      'RVM-HOST-ERR 705',
+      'non-owner __vm_install',
+    );
+    assert.strictEqual((await contract.accountView()).storage_usage, usageBeforeValidate, 'rejected __vm_install must not write storage');
+
+    // 4. Switch to OpenDeposit policy and install lifecycle_lowered with +120 B surplus stake.
+    successValue(
+      await contract.callRaw(contract.accountId, '__vm_set_install_policy', openPolicy),
+      '__vm_set_install_policy',
+    );
+    const installBytes = BigInt(34 + bytecode.length + 40 + 34 + manifest.length + 40 + 34 + 16 + 40);
+    const minRent = installBytes * STORAGE_BYTE_COST;
+    const fundedDeposit = (minRent + 120n * STORAGE_BYTE_COST).toString();
+    successValue(
+      await worker.rootAccount.callRaw(contract.accountId, '__vm_install', install, {
+        attachedDeposit: fundedDeposit,
+      }),
+      '__vm_install',
+    );
+
+    // 5. __vm_program_info returns the exact installed manifest (via view).
+    const infoView = await contract.viewRaw('__vm_program_info', info);
+    const infoOut = Buffer.from(infoView.result);
     if (!infoOut.equals(manifest)) {
       throw new Error('__vm_program_info manifest mismatch');
     }
-    const lifecycleCall = await worker.rootAccount.callRaw(contract.accountId, 'call', callRequest);
-    const lifecycleOut = successValue(lifecycleCall, 'call');
-    if (lifecycleOut.length !== 0) {
-      throw new Error('call lifecycle output mismatch: ' + lifecycleOut.toString('hex'));
+
+    // 6. State-mode call: raw-bytes echo + EMIT_LOG (selector 0x11223344).
+    const echoPayload = Buffer.from('near-sandbox-smoke-ok');
+    const echoCall = await worker.rootAccount.callRaw(
+      contract.accountId,
+      'call',
+      encodeCall(0x1122_3344, echoPayload),
+    );
+    const echoOut = successValue(echoCall, 'call echo');
+    if (!echoOut.equals(echoPayload)) {
+      throw new Error(`call echo mismatch: got ${echoOut.toString('hex')}`);
     }
-    let viewRejected = false;
-    try {
-      await contract.viewRaw('view', callRequest);
-    } catch (err) {
-      viewRejected = String(err && err.message ? err.message : err).includes('RVM-HOST-ERR 702');
-    }
-    if (!viewRejected) {
-      throw new Error('non-view export was not rejected by view lifecycle');
-    }
+
+    // 7. State-mode view: READ_CONTEXT succeeds; view mutation and call-only export rejected.
+    const viewCtx = await contract.viewRaw('view', encodeCall(0x4455_6677, Buffer.alloc(128)));
+    const viewCtxOut = Buffer.from(viewCtx.result);
+    assert.strictEqual(viewCtxOut[0], 1, 'view READ_CONTEXT version byte must be 1');
+
+    await expectError(
+      () => contract.viewRaw('view', encodeCall(0x5566_7788, Buffer.from('k123'))),
+      'RVM-ERR 503',
+      'view mutation',
+    );
+    await expectError(
+      () => contract.viewRaw('view', encodeCall(0x1122_3344)),
+      'RVM-HOST-ERR 702',
+      'non-view export in view',
+    );
+
+    // 8. Revert-on-trap storage rollback: first write persists, over-stake write traps (601)
+    //    and leaves storage_usage unchanged, remove frees stake, second write then succeeds.
+    const usageBeforeWrite = (await contract.accountView()).storage_usage;
+    successValue(
+      await worker.rootAccount.callRaw(contract.accountId, 'call', encodeCall(0x6677_8899, Buffer.from('k001abcdefgh'))),
+      'storage write k001',
+    );
+    const usageAfterW1 = (await contract.accountView()).storage_usage;
+    assert(usageAfterW1 > usageBeforeWrite, 'storage write k001 must increase storage_usage');
+
+    await expectError(
+      () => worker.rootAccount.callRaw(contract.accountId, 'call', encodeCall(0x6677_8899, Buffer.from('k00212345678'))),
+      'RVM-ERR 601',
+      'over-stake storage write k002',
+    );
+    assert.strictEqual(
+      (await contract.accountView()).storage_usage,
+      usageAfterW1,
+      'trapped storage write must roll back storage_usage',
+    );
+
+    successValue(
+      await worker.rootAccount.callRaw(contract.accountId, 'call', encodeCall(0x7788_99AA, Buffer.from('k001'))),
+      'storage remove k001',
+    );
+    successValue(
+      await worker.rootAccount.callRaw(contract.accountId, 'call', encodeCall(0x6677_8899, Buffer.from('k00212345678'))),
+      'storage write k002 after remove',
+    );
 
     const gasBurnt = BigInt(call.gas_burnt || 0);
     const tgas = (Number(gasBurnt) / 1e12).toFixed(6);
@@ -96,6 +189,7 @@ const expectedOutput = Buffer.from([42, 0, 0, 0, 0, 0, 0, 0]); // return42 word,
     console.log(`call_output_le_hex: ${callOutput.toString('hex')}`);
     console.log(`call_gas_burnt: ${gasBurnt.toString()}`);
     console.log(`call_gas_burnt_tgas: ${tgas}`);
+    console.log('lifecycle_smoke: PASS');
   } finally {
     await worker.tearDown();
   }

@@ -1500,7 +1500,14 @@ fn typed_stack_rejects_scalar_ref_as_aggregate_pointer() {
         return_ty: 0,
         locals: vec![(0, 8, 1), (8, 8, 2)],
     };
-    let bytes = build(&types, &[], &[], &[spec.clone()], code.clone(), None);
+    let bytes = build(
+        &types,
+        &[],
+        &[],
+        core::slice::from_ref(&spec),
+        code.clone(),
+        None,
+    );
     assert_eq!(validate(&bytes), Err(ErrorCode::BadCode));
 
     // BIT_CAST Ref->Ref cannot launder a scalar pointer into an AggPtr.
@@ -1554,7 +1561,7 @@ fn typed_stack_checks_locals_returns_casts_and_switches() {
     let mut spec = return_const_spec();
     spec.code_len = code.len() as u32;
     let ok = build(
-        &[bool_ty.clone()],
+        core::slice::from_ref(&bool_ty),
         &[(0, 1)],
         &[],
         &[spec.clone()],
@@ -1574,7 +1581,7 @@ fn typed_stack_checks_locals_returns_casts_and_switches() {
 
     // Bool constants must be canonical (2 is rejected at CONSTS parse).
     let bad_const = build(
-        &[bool_ty.clone()],
+        core::slice::from_ref(&bool_ty),
         &[(0, 2)],
         &[],
         &[spec.clone()],

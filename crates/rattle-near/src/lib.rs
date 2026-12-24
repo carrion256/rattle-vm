@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn view_export_uses_pinned_budget_without_prepaid_gas() {
-        assert!(VIEW_VM_BUDGET_V1 > 0);
+        const { assert!(VIEW_VM_BUDGET_V1 > 0) };
         assert_eq!(run_hand_lowered_view(), Ok(42));
         assert_eq!(return_word_bytes(42), [42, 0, 0, 0, 0, 0, 0, 0]);
         view();
