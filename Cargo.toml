@@ -30,6 +30,9 @@ vm-exec-core = { path = "crates/vm-exec-core" }
 vm-interp = { path = "crates/vm-interp" }
 vm-validate = { path = "crates/vm-validate" }
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [profile.release]
 opt-level = "z"
 lto = true

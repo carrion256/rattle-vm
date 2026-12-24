@@ -15,14 +15,14 @@ MIR lowering are implemented, and the differential runner (`rattle bodies` +
 `rattle-mir-lower` + `rattle interpret` vs `vm-interp`) exists but has only
 been tested against a mock `rattle` script; no built `rattle` binary executes a
 real program end-to-end here. `cargo check --workspace` is clean,
-`cargo test --workspace` passes across all crates, and `vm-interp` builds for
-`wasm32-unknown-unknown --release` as `libvm_interp.rlib` (a `no_std` library,
-not a `.wasm`/cdylib contract). The interpreter/executor (all opcodes including
-aggregate `CALL`/`RETURN`, `WithStorage`, typed-stack validation and discriminant
-checks), gas/memory/syscall boundaries, conformance vectors and deploy manifest
-helpers are implemented and tested; the minimal NEAR wrapper crate `rattle-near`
-builds a `wasm32` cdylib exporting `rattle_run` and a fixed-budget `view` smoke
-export (no `env::prepaid_gas()`; sandbox deployment/ABI decoding not yet done).
+`cargo test --workspace` passes across all crates, and `vm-interp` and
+`rattle-near` build for `wasm32-unknown-unknown --release`. The interpreter/
+executor (all opcodes including aggregate `CALL`/`RETURN`, `WithStorage`,
+typed-stack validation and discriminant checks), gas/memory/syscall boundaries,
+conformance vectors, mutation corpus, and deploy manifest helpers are
+implemented and tested. `rattle-near` builds a `wasm32` cdylib with state-mode
+lifecycle (`install`/`call`/`view`/`info`), install policy & storage-stake
+enforcement, buffered transaction-scoped `HostChangeSetV1`, and replay tests.
 `rattle-mir-lower` decodes packed Rattle `MirFile`/`bodies` bytes and lowers
 the resulting `MirProgram` through layout/emission (validated with
 `vm-validate`); `vm-conformance::differential` runs the bounded seed sweep.

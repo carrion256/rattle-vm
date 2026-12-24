@@ -10,3 +10,6 @@ vm-types = { path = "../vm-types" }
 vm-spec = { path = "../vm-spec" }
 vm-memory = { path = "../vm-memory" }
 vm-gas = { path = "../vm-gas" }
+
+[lints]
+workspace = true

@@ -8,3 +8,6 @@ description = "Deploy-time structural validator for .rvm bytecode containers and
 [dependencies]
 vm-types = { path = "../vm-types" }
 vm-spec = { path = "../vm-spec" }
+
+[lints]
+workspace = true

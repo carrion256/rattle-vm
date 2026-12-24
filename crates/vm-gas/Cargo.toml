@@ -8,3 +8,6 @@ description = "Compiled-in gas-v1 schedule and GasMeter for rattle-vm v1: abstra
 [dependencies]
 vm-types = { path = "../vm-types" }
 vm-spec = { path = "../vm-spec" }
+
+[lints]
+workspace = true

@@ -12,5 +12,5 @@ vm-memory = { path = "../vm-memory" }
 vm-gas = { path = "../vm-gas" }
 vm-syscalls = { path = "../vm-syscalls" }
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+[lints]
+workspace = true
