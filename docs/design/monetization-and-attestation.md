@@ -1,0 +1,104 @@
+# Monetization, Signed Attestation Registry, and IP Boundary
+
+Status: **Design specification (v1 addendum)**. The license split (§1) is active
+in the repository; the on-chain protocol fee (§2) and ed25519 attestation
+registry (§3) are specified here for implementation.
+
+## 1. Source-Available / Copyleft License Split
+
+Public NEAR `.wasm` contracts can always be downloaded and inspected, so IP
+protection relies on **licensing, cryptographic attestation authority, and
+off-chain prover infrastructure**, not security-by-obscurity.
+
+| Layer | Crates | License | Rationale |
+|---|---|---|---|
+| **Auditable VM Core** | `vm-types`, `vm-spec`, `vm-memory`, `vm-gas`, `vm-syscalls`, `vm-exec-core`, `vm-interp`, `vm-validate`, `vm-conformance` | `LICENSE` (`MITNC-1.0`) | Users and auditors must be able to inspect, verify, and reproduce the VM specification, gas tables, and interpreter semantics freely. |
+| **Commercial Host, Lowering & Deploy Tooling** | `rattle-near`, `rattle-mir-lower`, `rattle-deploy` | `LICENSE-BSL` (BSL 1.1, 4-year Change Date) | Source-available for security auditing, testing, and evaluation; commercial/hosted production deployments require a commercial license from the Licensor. |
+| **Off-Chain Prover & Optimizer Service** | Hosted `openrattle` proving, proof caching, MIR optimization, differential fuzzing, attestation signing | Proprietary / Commercial API | Heavy compute and verification orchestration stays off-chain; the chain only verifies compact manifests and ed25519 signatures. |
+
+## 2. On-Chain Protocol Fee & Treasury Routing (`InstallPolicyV2`)
+
+`rattle-near` already enforces `InstallPolicyV1` (`OwnerOnly` | `OpenDeposit`)
+at control key `0x00 || 0xFE || "install_policy"`. To monetize public program
+installs without breaking existing storage-stake accounting:
+
+### 2.1 Policy Extension
+Add a versioned `InstallPolicyV2` variant (tag `0x02` for `OpenDepositWithFee`):
+- `min_storage_bytes_per_yocto` / `storage_rent_per_byte_yocto: u128`
+- `min_runtime_stake_bytes: u64`
+- `protocol_fee_yocto: u128` (flat fee charged per accepted `__vm_install`)
+- `treasury_account_id: AccountIdV1` (non-empty NEAR account receiving the fee)
+
+### 2.2 Deposit Accounting Order
+On `__vm_install` under `OpenDepositWithFee`:
+1. Decode and validate `InstallRequestV1`, `ContractDeployManifestV1`, and
+   `vm-validate` **before** any state mutation or transfer.
+2. Compute `required_rent = rent_for(bytecode.len(), manifest.len(), metadata_overhead)`.
+3. Compute `total_required = required_rent.checked_add(protocol_fee_yocto)` (overflow traps `HostCode::InstallRejected` 705).
+4. Require `attached_deposit >= total_required`; otherwise reject with `HostCode::InstallRejected` (705) and zero durable writes.
+5. `surplus_deposit = attached_deposit - total_required` funds the program's
+   `ProgramStakeRecordV1` (`covered_bytes`), identical to `InstallPolicyV1::OpenDeposit`.
+6. Persist program bytecode, manifest, and stake record, then enqueue a single
+   NEAR native transfer promise (`promise_batch_action_transfer`) of
+   `protocol_fee_yocto` to `treasury_account_id` (skipped if `protocol_fee_yocto == 0`).
+   If any step fails, `panic_utf8` rolls back the entire transaction atomically.
+
+## 3. Signed Attestation Registry (`AttesterRegistryV1`)
+
+`ContractDeployManifestV1` already carries `proof_status` (`Unproven`,
+`VerifiedSource`, `VerifiedRuntime`). Today, `rattle-near` rejects
+`VerifiedRuntime` and cannot distinguish a self-claimed `VerifiedSource`
+manifest from an attested one.
+
+### 3.1 On-Chain Control State
+- **Control key**: `0x00 || 0xFB || "attesters"` (strictly separated from guest
+  `0x01 || program_id || ...` keys).
+- **Value encoding**: canonical little-endian:
+  - `version: u8` (`1`)
+  - `count: u16` (capped at `MAX_ATTESTERS_V1 = 32`)
+  - `pubkeys: [[u8; 32]; count]` (sorted strictly ascending, unique ed25519 public keys)
+- **Mutation**: Owner-only entrypoint `__vm_set_attesters` (same owner check as
+  `__vm_set_install_policy`). Empty set means no `VerifiedSource` installs are
+  accepted on-chain.
+
+### 3.2 Canonical Attestation Envelope & Preimage
+An attested install supplies a 96-byte trailer or envelope field:
+- `attester_pubkey: [u8; 32]`
+- `signature: [u8; 64]`
+
+Signed message preimage (domain-separated, canonical):
+```text
+"rattle-vm-attest-v1\0" || bytecode_hash (32 bytes) || manifest_bytes (canonical LE)
+```
+
+### 3.3 Verification Rules on `__vm_install`
+1. `proof_status == Unproven`: no attestation required; allowed under
+   `OwnerOnly` or `OpenDeposit*`.
+2. `proof_status == VerifiedSource`:
+   - `attester_pubkey` **must** be present in `AttesterRegistryV1`.
+   - Signature **must** pass `env::ed25519_verify(sig, preimage, pubkey)` (in
+     `WasmNearBackend`, backed by NEAR's native host precompile; in host tests,
+     via a pluggable `NearHostBackend::ed25519_verify` method).
+   - Missing attestation, unknown pubkey, or invalid signature rejects with
+     `HostCode::InstallRejected` (705) before any durable write.
+3. `proof_status == VerifiedRuntime`: continues to be rejected unconditionally
+   in v1 until Phase 2 `IsRunByVm` + progress proofs exist (`trust-model.md` §6).
+
+## 4. Off-Chain Prover & Optimizer Boundary
+
+- **On-chain (`rattle-near`)**: thin, deterministic `.rvm` executor, structural
+  validator, storage/stake/fee enforcer, and ed25519 signature verifier.
+- **Off-chain (commercial service / `rattle-deploy` + prover backend)**:
+  `openrattle` formal proof execution, proof artifact caching, MIR-to-`.rvm`
+  optimization, differential verification, and HSM/KMS-backed ed25519
+  attestation signing.
+
+## 5. Negative-Control Requirements for Implementation
+
+When implementing §2 and §3, every positive test must pair with negative
+controls:
+- Underfunded `attached_deposit` (`required_rent + protocol_fee - 1`) -> `705`, zero writes, zero transfer.
+- Non-owner `__vm_set_attesters` -> `705`, registry unchanged.
+- `VerifiedSource` install with missing signature, unknown pubkey, 1-bit flipped
+  signature, or 1-bit flipped manifest -> `705`, zero durable writes.
+- `VerifiedRuntime` install even with a valid attester signature -> `705`.
