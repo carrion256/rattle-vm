@@ -15,7 +15,9 @@ pub const BUILD_PREFIX: u8 = 0xFF;
 pub const PROGRAM_RECORD_SUBKEY: u8 = 0x01;
 pub const MANIFEST_RECORD_SUBKEY: u8 = 0x02;
 pub const STAKE_RECORD_SUBKEY: u8 = 0x03;
+pub const QUOTA_RECORD_SUBKEY: u8 = 0x04;
 pub const INSTALL_POLICY_CONFIG_NAME: &[u8] = b"install_policy";
+pub const ATTESTERS_CONFIG_NAME: &[u8] = b"attesters";
 pub const PROGRAM_ID_BYTES: usize = 32;
 pub const GUEST_PREFIX_BYTES: usize = 1 + PROGRAM_ID_BYTES;
 
@@ -43,6 +45,15 @@ pub fn stake_record_key(program_id: &[u8; PROGRAM_ID_BYTES]) -> [u8; 34] {
     key[0] = CONTROL_PREFIX;
     key[1..33].copy_from_slice(program_id);
     key[33] = STAKE_RECORD_SUBKEY;
+    key
+}
+
+/// Control record key for per-program subscription/call quota: `0x00 || program_id || 0x04`.
+pub fn quota_record_key(program_id: &[u8; PROGRAM_ID_BYTES]) -> [u8; 34] {
+    let mut key = [0u8; 34];
+    key[0] = CONTROL_PREFIX;
+    key[1..33].copy_from_slice(program_id);
+    key[33] = QUOTA_RECORD_SUBKEY;
     key
 }
 

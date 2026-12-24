@@ -1,8 +1,8 @@
 # Monetization, Signed Attestation Registry, and IP Boundary
 
-Status: **Design specification (v1 addendum)**. The license split (§1) is active
-in the repository; the on-chain protocol fee (§2) and ed25519 attestation
-registry (§3) are specified here for implementation.
+Status: **Design specification (v1 addendum)**. The license split (§1) and
+on-chain policy/registry/quota data structures (`OpenDepositWithFee`,
+`AttesterRegistryV1`, `ProgramQuotaV1`) are implemented in `crates/rattle-near/`.
 
 ## 1. Source-Available / Copyleft License Split
 
@@ -51,7 +51,7 @@ On `__vm_install` under `OpenDepositWithFee`:
 manifest from an attested one.
 
 ### 3.1 On-Chain Control State
-- **Control key**: `0x00 || 0xFB || "attesters"` (strictly separated from guest
+- **Control key**: `0x00 || 0xFE || "attesters"` (strictly separated from guest
   `0x01 || program_id || ...` keys).
 - **Value encoding**: canonical little-endian:
   - `version: u8` (`1`)
@@ -84,7 +84,18 @@ Signed message preimage (domain-separated, canonical):
 3. `proof_status == VerifiedRuntime`: continues to be rejected unconditionally
    in v1 until Phase 2 `IsRunByVm` + progress proofs exist (`trust-model.md` §6).
 
-## 4. Off-Chain Prover & Optimizer Boundary
+## 4. Per-Program Subscription / Call-Quota (`ProgramQuotaV1`)
+
+- **Control key**: `0x00 || program_id || 0x04` (`quota_record_key`).
+- **Value encoding**: canonical 16-byte little-endian:
+  - `remaining_calls: u64`
+  - `expires_at_ns: u64` (`0` = no expiry; otherwise block timestamp in ns)
+- **Enforcement**: When a `ProgramQuotaV1` record is present for `program_id`:
+  - If `expires_at_ns != 0 && now_ns >= expires_at_ns` or `remaining_calls == 0`,
+    reject with `HostCode::InstallRejected` (705) before guest execution.
+  - Otherwise decrement `remaining_calls` by 1 atomically with the call.
+
+## 5. Off-Chain Prover & Optimizer Boundary
 
 - **On-chain (`rattle-near`)**: thin, deterministic `.rvm` executor, structural
   validator, storage/stake/fee enforcer, and ed25519 signature verifier.

@@ -5,10 +5,10 @@
 //! 33-byte `0x01 || program_id` namespace from `storage_keys`.
 
 use crate::near_host::{NearHostBackend, WasmNearBackend};
-use crate::policy::{InstallPolicyV1, ProgramStakeRecordV1};
+use crate::policy::{AttesterRegistryV1, InstallPolicyV1, ProgramQuotaV1, ProgramStakeRecordV1};
 use crate::storage_keys::{
-    config_key, guest_storage_key, manifest_record_key, program_record_key, stake_record_key,
-    INSTALL_POLICY_CONFIG_NAME,
+    config_key, guest_storage_key, manifest_record_key, program_record_key, quota_record_key,
+    stake_record_key, ATTESTERS_CONFIG_NAME, INSTALL_POLICY_CONFIG_NAME,
 };
 use alloc::vec::Vec;
 use vm_interp::abi::HostCode;
@@ -108,7 +108,8 @@ pub fn remove_program_and_manifest(
 ) -> Result<(), HostCode> {
     store.remove(&manifest_record_key(program_id))?;
     store.remove(&program_record_key(program_id))?;
-    store.remove(&stake_record_key(program_id))
+    store.remove(&stake_record_key(program_id))?;
+    store.remove(&quota_record_key(program_id))
 }
 
 /// Read the configured install policy, defaulting to owner-only (contract self).
@@ -145,6 +146,42 @@ pub fn store_program_stake(
     stake: &ProgramStakeRecordV1,
 ) -> Result<(), HostCode> {
     store.write(&stake_record_key(program_id), &stake.encode())
+}
+
+/// Read the on-chain ed25519 attester registry (`0x00 || 0xFE || "attesters"`).
+pub fn read_attesters(store: &impl StateStore) -> Result<AttesterRegistryV1, HostCode> {
+    match store.read(&config_key(ATTESTERS_CONFIG_NAME))? {
+        None => Ok(AttesterRegistryV1::default()),
+        Some(bytes) => AttesterRegistryV1::decode(&bytes).map_err(|_| HostCode::ProgramMismatch),
+    }
+}
+
+/// Persist the on-chain ed25519 attester registry (`0x00 || 0xFE || "attesters"`).
+pub fn store_attesters(
+    store: &mut impl StateStore,
+    registry: &AttesterRegistryV1,
+) -> Result<(), HostCode> {
+    store.write(&config_key(ATTESTERS_CONFIG_NAME), &registry.encode())
+}
+
+/// Read a program's subscription/call-quota record (`0x00 || program_id || 0x04`).
+pub fn read_program_quota(
+    store: &impl StateStore,
+    program_id: &[u8; 32],
+) -> Result<Option<ProgramQuotaV1>, HostCode> {
+    match store.read(&quota_record_key(program_id))? {
+        None => Ok(None),
+        Some(bytes) => ProgramQuotaV1::decode(&bytes).map(Some),
+    }
+}
+
+/// Persist a program's subscription/call-quota record (`0x00 || program_id || 0x04`).
+pub fn store_program_quota(
+    store: &mut impl StateStore,
+    program_id: &[u8; 32],
+    quota: &ProgramQuotaV1,
+) -> Result<(), HostCode> {
+    store.write(&quota_record_key(program_id), &quota.encode())
 }
 
 pub fn guest_storage_read(
