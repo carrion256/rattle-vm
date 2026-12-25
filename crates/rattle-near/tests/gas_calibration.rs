@@ -121,8 +121,12 @@ fn benchmark_fixtures_complete_deterministically_with_positive_inner_gas() {
 #[test]
 fn call_adapter_gas_contract_stays_within_near_1000_tgas_ceiling() {
     assert_eq!(
-        CALL_ADAPTER_GAS_CONTRACT_V1.k_outer_gas_per_vm_cycle, 1_000,
-        "CALL_ADAPTER_GAS_CONTRACT_V1 must use k = 1000"
+        CALL_ADAPTER_GAS_CONTRACT_V1.k_outer_gas_per_vm_cycle, 400_000_000,
+        "CALL_ADAPTER_GAS_CONTRACT_V1 must use calibrated k = 400M"
+    );
+    assert_eq!(
+        CALL_ADAPTER_GAS_CONTRACT_V1.base_overhead, 2_000_000_000_000,
+        "CALL_ADAPTER_GAS_CONTRACT_V1 must use calibrated 2 Tgas base overhead"
     );
 
     let default_limits = ResourceLimits::default_limits();

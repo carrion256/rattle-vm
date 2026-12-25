@@ -104,6 +104,47 @@ The expected little-endian output is `2a00000000000000` (word 42). The
 earlier pre-digest-build table (`1.347227 Tgas`) and the full per-op benchmark
 are in `OPTIMIZATION-NOTES.md`; re-pin per build/protocol under Q4.
 
+## Gas-adapter calibration (measured 2026-12-22 UTC)
+
+`./scripts/near_sandbox_smoke.sh benchmark` ran the real local NEAR sandbox
+against the MVP-normalized `rattle_near.wasm` (`near-workspaces@5.0.0`,
+`near-sandbox@0.3.6`, `wabt@1.0.36`). Each fixture ran 5 times with identical
+medians. `gross ratio` is the script's `outerGasMedian / innerExecGas` (it
+includes the fixed baseline, so it is conservative):
+
+| Fixture | Inner exec gas | Outer median | Gross ratio (outer/inner) |
+|---|---:|---:|---:|
+| baseline `rattle_run` | — | 1.457317 Tgas | — |
+| empty loop | 49,020 | 16.893511 Tgas | 344,624,857.9 |
+| arithmetic loop | 157,034 | 52.597866 Tgas | 334,945,719.5 |
+| call loop | 85,080 | 28.954126 Tgas | 340,316,474.3 |
+| memory loop | 99,086 | 33.365716 Tgas | 336,734,921.6 |
+| storage read loop | 1,215,804 | 2.522685 Tgas | 2,074,911.3 |
+| terminal bad container | 0 | 1.416943 Tgas | — |
+| terminal bad opcode | 0 | 1.425798 Tgas | — |
+| terminal first-opcode OOG | 0 | 1.500860 Tgas | — |
+| terminal memory-charge OOG | 22 | 1.527310 Tgas | — |
+| terminal syscall-charge OOG | 33 | 1.546503 Tgas | — |
+
+Worst measured fixed terminal overhead is **1.546503 Tgas** (syscall-charge
+OOG); worst gross charged ratio is **344,624,857.9 outer gas per inner VM
+gas** (empty loop). The local pinned sandbox (protocol 88) still caps one
+transaction at **300 Tgas**, so the benchmark invokes at 300 Tgas (env
+`RATTLE_BENCH_MAX_CALL_GAS`); newer networks expose a 1000-Tgas budget, which
+is the ceiling used by `gas_calibration.rs` for adapter budget derivation.
+
+Pinned in `CALL_ADAPTER_GAS_CONTRACT_V1`:
+
+- `k_outer_gas_per_vm_cycle = 400_000_000` (~16% over worst gross ratio);
+- `base_overhead = 2_000_000_000_000` (~29% over worst terminal overhead);
+- affine code/input/memory byte overheads stay at 100/100/1.
+
+At a 1000 Tgas caller prepaid, `derive_vm_budget` yields ~2.495M VM gas after
+base/affine overhead. The recorded 38-vector vault math fixture consumes
+**2,003,962 VM gas** (ceiling 2,100,000), fitting that derived budget with
+~491k VM gas headroom. Re-measure per interpreter/wrapper/protocol release
+under Q4.
+
 ## Phase 0 exit-evidence mapping
 
 | Roadmap Phase 0 item | Evidence here / in repo |

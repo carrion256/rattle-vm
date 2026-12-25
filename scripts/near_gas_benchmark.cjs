@@ -69,7 +69,9 @@ function gasStats(values) {
   return { min, med, max, minTgas: tgas(min), medTgas: tgas(med), maxTgas: tgas(max) };
 }
 
-const MAX_CALL_GAS = 300_000_000_000_000n;
+// Pinned near-sandbox@0.3.6 (protocol 88) still enforces the 300 Tgas CSV
+// TotalPrepaidGas ceiling. Newer networks allow 1000 Tgas; override with env.
+const MAX_CALL_GAS = BigInt(process.env.RATTLE_BENCH_MAX_CALL_GAS || "300000000000000");
 
 async function callRaw(worker, contractId, method) {
   const tx = await worker.rootAccount.callRaw(contractId, method, {}, { gas: MAX_CALL_GAS });

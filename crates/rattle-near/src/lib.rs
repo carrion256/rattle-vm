@@ -53,11 +53,13 @@ extern "C" {
 pub const VIEW_VM_BUDGET_V1: Gas = 1_000_000;
 
 /// Conservative pinned outer-gas adapter (abi-and-lifecycle §7.4).
-/// `k = 1000` reserves 1000 outer gas per VM cycle; overhead is charged per
-/// input, max bytecode and guest memory byte. Re-pinned per release.
+/// Calibrated against the local NEAR sandbox benchmark: worst measured
+/// execution ratio is ~326M outer gas per inner VM gas and terminal overhead
+/// is ~1.55 Tgas at 1000 Tgas/chunk. `k = 400M` adds ~23% execution margin
+/// and `2 Tgas` base covers terminal paths; re-pinned per release.
 pub const CALL_ADAPTER_GAS_CONTRACT_V1: AdapterGasContract = AdapterGasContract {
-    k_outer_gas_per_vm_cycle: 1_000,
-    base_overhead: 1_000_000_000_000,
+    k_outer_gas_per_vm_cycle: 400_000_000,
+    base_overhead: 2_000_000_000_000,
     code_byte_overhead: 100,
     input_byte_overhead: 100,
     memory_byte_overhead: 1,

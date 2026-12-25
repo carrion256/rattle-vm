@@ -123,7 +123,7 @@ class NearWasmSim {
     const predecessor = opts.predecessor || this.contractId;
     const signer = opts.signer || predecessor;
     const attachedDeposit = BigInt(opts.attachedDeposit || 0n);
-    const prepaidGas = BigInt(opts.prepaidGas || 300_000_000_000_000n);
+    const prepaidGas = BigInt(opts.prepaidGas || 1_000_000_000_000_000n);
     const accountBalance = opts.accountBalance !== undefined ? BigInt(opts.accountBalance) : this.accountBalance;
 
     const snapshot = this._cloneState();
