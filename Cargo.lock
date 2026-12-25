@@ -305,6 +305,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "rattle-mir-lower",
+ "rattle-morpho-v2",
  "vm-exec-core",
  "vm-gas",
  "vm-interp",

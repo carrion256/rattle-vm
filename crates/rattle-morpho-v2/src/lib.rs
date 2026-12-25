@@ -30,6 +30,8 @@ pub mod permit;
 pub mod erc4626;
 pub mod router;
 pub mod mock_adapter;
+pub mod namespaced_storage;
+pub mod transactional_ports;
 
 #[cfg(test)]
 extern crate std;

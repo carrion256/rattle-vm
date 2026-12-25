@@ -20,3 +20,4 @@ blake3 = { version = "1.8", default-features = false }
 
 [dev-dependencies]
 rattle-mir-lower = { path = "../rattle-mir-lower" }
+rattle-morpho-v2 = { path = "../rattle-morpho-v2" }
