@@ -1,4 +1,4 @@
-# ERC-4626-like vault arithmetic core (v1)
+# ERC-4626-like vault arithmetic core and storage replay (v1)
 
 Standalone Rattle source grading the v1 integer math needed by a
 protocol-favored vault. It is **not literal ERC-4626** (no EVM ABI, u256, or
@@ -36,7 +36,27 @@ operands U64 for the v1 integer stack rules. The sweep lowered the program,
 passed `vm-validate`, and matched oracle and VM return value `0` for every
 check vector (including 128-bit-product and protocol-favored rounding cases).
 
-## Remaining vault work
+## Storage-backed vault replay
 
-Storage-backed deposit/withdraw/redeem entrypoints, asset/share ledgers, event
-logging, deployment manifest, and host replay tests build on this core.
+`crates/rattle-near/tests/lifecycle_replay.rs` builds on the compiled
+arithmetic functions in `tests/fixtures/erc4626_math.bodies` and lowers a
+six-entry vault fixture: `deposit`, `withdraw`, `redeem`, plus view entrypoints
+for `total_assets`, `total_supply`, and `user_shares`.
+
+The replay test in that module proves:
+- storage-backed ledger updates and proportional share math,
+- structured logs emitted only on successful returns,
+- manifest validation and install/validate ordering,
+- view-mode storage reads with packed return descriptors,
+- `UserAbort` rollback leaving all ledger keys unchanged.
+
+v1 root entry parameters are `(ptr, len)` U32 scalars, while `Place` loads
+require a Ref slot and cross-type Ref casts are rejected by the subset gate.
+For this demo vault, mutation entrypoints therefore carry the numeric amount in
+the raw input length (bounded by the call-args cap) and view entrypoints write
+their 8-byte result into the rattle input buffer. Full typed argument decoding
+needs a future ABI/profile change.
+
+The standalone `.rt` crate remains the verified integer-math core; persistent
+multi-user vault entrypoints and real token custody still require a wider
+typed-argument ABI and cross-contract call support.

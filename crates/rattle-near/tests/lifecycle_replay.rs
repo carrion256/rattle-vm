@@ -14,11 +14,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rattle_mir_lower::mir::{
-    AbortKind, Arm, BinaryOp, Declaration, DeclarationKind, Entry, Function, FunctionRef, Generics,
-    IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr, Rvalue, Statement,
-    TargetProfile, Term, Ty, TypeDefinition,
+    AbortKind, Arm, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function,
+    FunctionRef, Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr,
+    Rvalue, Statement, Static, TargetProfile, Term, Ty, TypeDefinition,
 };
-use rattle_mir_lower::{lower, LoweredProgram};
+use rattle_mir_lower::{decode_file_bytes, lower, LoweredProgram};
 use rattle_near::abi_wire::{
     canonical_bytecode_hash, encode_host_error_message, encode_vm_error_message,
 };
@@ -959,4 +959,495 @@ fn non_raw_entry_signature_rejects_with_bad_entry_args_703() {
         state.borrow().failure.as_deref(),
         Some(&expected.0[..expected.1])
     );
+}
+
+const VAULT_KEYS: [u8; 4] = [0x41, 0x42, 0x43, 0x44];
+
+fn vault_static_ptr(dst: u32, key_id: u64) -> Statement {
+    Statement::Assign(dst, Rvalue::StaticPointer(key_id))
+}
+
+fn vault_syscall(dst: u32, name: &[u8], args: Vec<Operand>) -> Statement {
+    Statement::Assign(
+        dst,
+        Rvalue::Intrinsic(Intrinsic::SystemCall(name.to_vec()), args),
+    )
+}
+
+fn vault_read_u64(
+    key_id: u64,
+    dst: u32,
+    keyptr: u32,
+    scratch: u32,
+    desc: u32,
+    cond: u32,
+) -> Vec<Statement> {
+    vec![
+        vault_static_ptr(keyptr, key_id),
+        vault_syscall(
+            desc,
+            b"rattle_storage_read",
+            vec![
+                Operand::Copy(keyptr),
+                Operand::Constant(Ty::Int(IntTy::U64), 1),
+                Operand::Copy(scratch),
+                Operand::Constant(Ty::Int(IntTy::U64), 8),
+            ],
+        ),
+        Statement::Assign(
+            cond,
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Ty::Int(IntTy::U64),
+                Operand::Copy(desc),
+                Operand::Constant(Ty::Int(IntTy::U64), 0),
+            ),
+        ),
+        Statement::Cond(
+            Operand::Copy(cond),
+            vec![Statement::Assign(
+                dst,
+                Rvalue::Operand(Operand::Constant(Ty::Int(IntTy::U64), 0)),
+            )],
+            vec![Statement::Assign(
+                dst,
+                Rvalue::Load(Place {
+                    pointer: Operand::Copy(scratch),
+                    ty: Ty::Int(IntTy::U64),
+                    projections: Vec::new(),
+                }),
+            )],
+        ),
+    ]
+}
+
+fn vault_write_u64(
+    key_id: u64,
+    src: u32,
+    keyptr: u32,
+    scratch: u32,
+    desc: u32,
+) -> Vec<Statement> {
+    vec![
+        Statement::Store(
+            Place {
+                pointer: Operand::Copy(scratch),
+                ty: Ty::Int(IntTy::U64),
+                projections: Vec::new(),
+            },
+            Operand::Copy(src),
+        ),
+        vault_static_ptr(keyptr, key_id),
+        vault_syscall(
+            desc,
+            b"rattle_storage_write",
+            vec![
+                Operand::Copy(keyptr),
+                Operand::Constant(Ty::Int(IntTy::U64), 1),
+                Operand::Copy(scratch),
+                Operand::Constant(Ty::Int(IntTy::U64), 8),
+            ],
+        ),
+    ]
+}
+
+fn vault_log_u64(src: u32, scratch: u32, desc: u32) -> Vec<Statement> {
+    vec![
+        Statement::Store(
+            Place {
+                pointer: Operand::Copy(scratch),
+                ty: Ty::Int(IntTy::U64),
+                projections: Vec::new(),
+            },
+            Operand::Copy(src),
+        ),
+        vault_syscall(
+            desc,
+            b"report",
+            vec![
+                Operand::Copy(scratch),
+                Operand::Constant(Ty::Int(IntTy::U64), 8),
+            ],
+        ),
+    ]
+}
+
+fn vault_mutation_fn(
+    id: u64,
+    name: &str,
+    action: u8,
+    callee_id: u64,
+    key_ids: &[u64; 4],
+) -> Function {
+    // Locals: 0 ptr (u32), 1 len (u32), 2 scratch, 3 keyptr, 4 desc,
+    // 5 arg, 6 total_assets, 7 total_supply, 8 user_shares, 9 result,
+    // 10 new_assets, 11 new_supply, 12 new_shares, 13 cond.
+    let mut inner = Vec::new();
+    inner.extend(vault_read_u64(key_ids[0], 6, 3, 2, 4, 13));
+    inner.extend(vault_read_u64(key_ids[1], 7, 3, 2, 4, 13));
+    inner.extend(vault_read_u64(key_ids[2], 8, 3, 2, 4, 13));
+    inner.push(Statement::Assign(
+        5,
+        Rvalue::Cast(
+            Ty::Int(IntTy::U32),
+            Ty::Int(IntTy::U64),
+            Operand::Copy(1),
+        ),
+    ));
+    inner.push(Statement::Call(
+        9,
+        FunctionRef::Function(callee_id, Vec::new()),
+        vec![
+            Operand::Copy(5),
+            Operand::Copy(6),
+            Operand::Copy(7),
+        ],
+    ));
+    let sub = |dst: u32, lhs: u32, rhs: u32| Statement::Assign(
+        dst,
+        Rvalue::Binary(
+            BinaryOp::Sub(Mode::Strict),
+            Ty::Int(IntTy::U64),
+            Operand::Copy(lhs),
+            Operand::Copy(rhs),
+        ),
+    );
+    let add = |dst: u32, lhs: u32, rhs: u32| Statement::Assign(
+        dst,
+        Rvalue::Binary(
+            BinaryOp::Add(Mode::Strict),
+            Ty::Int(IntTy::U64),
+            Operand::Copy(lhs),
+            Operand::Copy(rhs),
+        ),
+    );
+    match action {
+        0 => {
+            inner.push(add(10, 6, 5));
+            inner.push(add(11, 7, 9));
+            inner.push(add(12, 8, 9));
+        }
+        1 => {
+            inner.push(Statement::Assign(
+                13,
+                Rvalue::Binary(
+                    BinaryOp::Gt,
+                    Ty::Int(IntTy::U64),
+                    Operand::Copy(9),
+                    Operand::Copy(8),
+                ),
+            ));
+            inner.push(Statement::Cond(
+                Operand::Copy(13),
+                vec![Statement::Abort(AbortKind::UserAbort)],
+                Vec::new(),
+            ));
+            inner.push(sub(10, 6, 5));
+            inner.push(sub(11, 7, 9));
+            inner.push(sub(12, 8, 9));
+        }
+        _ => {
+            inner.push(Statement::Assign(
+                13,
+                Rvalue::Binary(
+                    BinaryOp::Gt,
+                    Ty::Int(IntTy::U64),
+                    Operand::Copy(5),
+                    Operand::Copy(8),
+                ),
+            ));
+            inner.push(Statement::Cond(
+                Operand::Copy(13),
+                vec![Statement::Abort(AbortKind::UserAbort)],
+                Vec::new(),
+            ));
+            inner.push(sub(10, 6, 9));
+            inner.push(sub(11, 7, 5));
+            inner.push(sub(12, 8, 5));
+        }
+    }
+    inner.extend(vault_write_u64(key_ids[0], 10, 3, 2, 4));
+    inner.extend(vault_write_u64(key_ids[1], 11, 3, 2, 4));
+    inner.extend(vault_write_u64(key_ids[2], 12, 3, 2, 4));
+    inner.extend(vault_write_u64(key_ids[3], 9, 3, 2, 4));
+    inner.extend(vault_log_u64(9, 2, 4));
+    Function {
+        id,
+        name: name.to_string(),
+        generics: Generics {
+            parameter_count: 0,
+            terms: vec![Term::FixedArray(Ty::Int(IntTy::U64), 1)],
+        },
+        parameters: vec![Ty::Int(IntTy::U32), Ty::Int(IntTy::U32)],
+        result: Ty::Int(IntTy::U64),
+        variables: vec![
+            Ty::RawPointer,
+            Ty::RawPointer,
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Bool,
+        ],
+        entry: Entry::Start,
+        body: vec![
+            Statement::WithStorage(2, Ty::Term(0), inner),
+            Statement::Return(Operand::Constant(Ty::Int(IntTy::U64), 0)),
+        ],
+    }
+}
+
+fn vault_view_fn(id: u64, name: &str, key_id: u64) -> Function {
+    let mut body = vec![
+        vault_static_ptr(2, key_id),
+        vault_syscall(
+            3,
+            b"rattle_storage_read",
+            vec![
+                Operand::Copy(2),
+                Operand::Constant(Ty::Int(IntTy::U64), 1),
+                Operand::Copy(0),
+                Operand::Constant(Ty::Int(IntTy::U64), 8),
+            ],
+        ),
+        Statement::Assign(
+            4,
+            Rvalue::Operand(Operand::Constant(Ty::Int(IntTy::U64), 8)),
+        ),
+    ];
+    body.extend(pack_descriptor_stmts(0, 4, 5, 6, 7));
+    raw_entry_fn(
+        id,
+        name,
+        vec![
+            Ty::RawPointer,
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+            Ty::Int(IntTy::U64),
+        ],
+        body,
+    )
+}
+
+fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
+    let mut program = decode_file_bytes(include_bytes!("fixtures/erc4626_math.bodies"))
+        .expect("decode checked-in arithmetic bodies");
+    let find = |suffix: &str| -> u64 {
+        program
+            .functions
+            .iter()
+            .find(|f| f.name.ends_with(suffix))
+            .map(|f| f.id)
+            .expect("arithmetic helper present")
+    };
+    let deposit_id = find("::main_deposit_shares");
+    let withdraw_id = find("::main_withdraw_shares");
+    let redeem_id = find("::main_redeem_assets");
+    let max_id = program
+        .functions
+        .iter()
+        .map(|f| f.id)
+        .chain(program.declarations.iter().map(|d| d.id))
+        .max()
+        .unwrap_or(0);
+    let entry_base = max_id.saturating_add(0x1000);
+    let key_base = max_id.saturating_add(0x2000);
+    let key_ids = [
+        key_base,
+        key_base + 1,
+        key_base + 2,
+        key_base + 3,
+    ];
+    let key_names = ["K_TA", "K_TS", "K_US", "K_LR"];
+    for i in 0..4 {
+        let name = key_names[i];
+        program.declarations.push(Declaration {
+            id: key_ids[i],
+            name: name.to_string(),
+            kind: DeclarationKind::Static(Static {
+                id: key_ids[i],
+                name: name.to_string(),
+                terms: Vec::new(),
+                ty: Ty::Int(IntTy::U8),
+                initial: Constant::Scalar(Ty::Int(IntTy::U8), VAULT_KEYS[i] as u128),
+                writable: false,
+            }),
+        });
+    }
+    let deposit = vault_mutation_fn(
+        entry_base,
+        "erc4626_like_vault::a_deposit",
+        0,
+        deposit_id,
+        &key_ids,
+    );
+    let withdraw = vault_mutation_fn(
+        entry_base + 1,
+        "erc4626_like_vault::b_withdraw",
+        1,
+        withdraw_id,
+        &key_ids,
+    );
+    let redeem = vault_mutation_fn(
+        entry_base + 2,
+        "erc4626_like_vault::c_redeem",
+        2,
+        redeem_id,
+        &key_ids,
+    );
+    let view_assets = vault_view_fn(
+        entry_base + 3,
+        "erc4626_like_vault::d_view_assets",
+        key_ids[0],
+    );
+    let view_supply = vault_view_fn(
+        entry_base + 4,
+        "erc4626_like_vault::e_view_supply",
+        key_ids[1],
+    );
+    let view_shares = vault_view_fn(
+        entry_base + 5,
+        "erc4626_like_vault::f_view_shares",
+        key_ids[2],
+    );
+    let roots = vec![
+        entry_base,
+        entry_base + 1,
+        entry_base + 2,
+        entry_base + 3,
+        entry_base + 4,
+        entry_base + 5,
+    ];
+    program.functions.extend([
+        deposit,
+        withdraw,
+        redeem,
+        view_assets,
+        view_supply,
+        view_shares,
+    ]);
+    program.roots = roots;
+    let mut lowered = lower(&program).expect("vault lowers");
+    assert_eq!(lowered.entry_points, (0u32..6).collect::<Vec<_>>());
+    let selectors = [0x4626_0001u32, 0x4626_0002, 0x4626_0003, 0x4626_0004, 0x4626_0005, 0x4626_0006];
+    lowered.image.exports = selectors
+        .iter()
+        .enumerate()
+        .map(|(i, selector_id)| ExportEntry {
+            selector_id: *selector_id,
+            func_idx: i as u32,
+            flags: if i >= 3 { EXPORT_FLAG_VIEW_V1 } else { 0 },
+        })
+        .collect();
+    let bytecode = lowered.encode();
+    let digest = canonical_bytecode_hash(&bytecode).expect("vault digest");
+    let manifest = ContractDeployManifestV1 {
+        rattle_commit: TEST_COMMIT.to_string(),
+        mir_encoding: 1,
+        bytecode_hash: digest,
+        entry_points: (0u32..6).collect(),
+        ..ContractDeployManifestV1::default()
+    };
+    assert_eq!(
+        vm_interp::validate_bytecode_manifest_free(&bytecode).map(|_| ()),
+        Ok(())
+    );
+    assert_eq!(manifest.validate(), Ok(()));
+    assert_eq!(vm_interp::validate_manifest(&manifest, &digest), Ok(()));
+    (bytecode, manifest)
+}
+
+#[test]
+fn erc4626_vault_replays_storage_ledgers_logs_views_and_rollback() {
+    let (bytecode, manifest) = build_erc4626_vault_program();
+    let manifest_bytes = manifest.encode().expect("manifest encode");
+    let mut store = RecordingStore::default();
+    handle_install(
+        &mut store,
+        &encode_install_req(&bytecode, &manifest_bytes),
+    )
+    .expect("install vault");
+    let digest = manifest.bytecode_hash;
+    let state = Rc::new(RefCell::new(ReplayHostState {
+        context: Some(sample_context()),
+        ..Default::default()
+    }));
+    let call_mut = |selector: u32, arg: u64, state: &Rc<RefCell<ReplayHostState>>| {
+        let backend = ReplayBackend {
+            state: Rc::clone(state),
+            view_mode_guard: false,
+        };
+        // Root input bytes cannot be dereferenced under the v1 subset; the
+        // standard raw-entry length field carries the numeric amount.
+        let payload = vec![0u8; arg as usize];
+        handle_call(
+            &store,
+            backend,
+            &encode_call_req(digest, selector, &payload),
+            false,
+            100_000_000,
+        )
+    };
+    let view = |selector: u32, state: &Rc<RefCell<ReplayHostState>>| {
+        let backend = ReplayBackend {
+            state: Rc::clone(state),
+            view_mode_guard: true,
+        };
+        let out = handle_call(
+            &store,
+            backend,
+            &encode_call_req(digest, selector, &[0u8; 8]),
+            true,
+            10_000_000,
+        )
+        .expect("view succeeds");
+        u64::from_le_bytes(out.as_slice().try_into().expect("8-byte view"))
+    };
+    let assert_totals = |state: &Rc<RefCell<ReplayHostState>>, assets: u64, supply: u64, shares: u64| {
+        assert_eq!(view(0x4626_0004, state), assets);
+        assert_eq!(view(0x4626_0005, state), supply);
+        assert_eq!(view(0x4626_0006, state), shares);
+    };
+
+    assert_totals(&state, 0, 0, 0);
+    assert_eq!(call_mut(0x4626_0001, 1_000, &state), Ok(Vec::new()));
+    assert_eq!(state.borrow().logs.last().expect("deposit log"),
+        &encode_log_frame(&[], &1_000u64.to_le_bytes()));
+    assert_totals(&state, 1_000, 1_000, 1_000);
+
+    assert_eq!(call_mut(0x4626_0001, 250, &state), Ok(Vec::new()));
+    assert_eq!(state.borrow().logs.last().expect("deposit log"),
+        &encode_log_frame(&[], &250u64.to_le_bytes()));
+    assert_totals(&state, 1_250, 1_250, 1_250);
+
+    assert_eq!(call_mut(0x4626_0002, 400, &state), Ok(Vec::new()));
+    assert_eq!(state.borrow().logs.last().expect("withdraw log"),
+        &encode_log_frame(&[], &400u64.to_le_bytes()));
+    assert_totals(&state, 850, 850, 850);
+
+    assert_eq!(call_mut(0x4626_0003, 100, &state), Ok(Vec::new()));
+    assert_eq!(state.borrow().logs.last().expect("redeem log"),
+        &encode_log_frame(&[], &100u64.to_le_bytes()));
+    assert_totals(&state, 750, 750, 750);
+
+    let logs_before = state.borrow().logs.len();
+    assert_eq!(
+        call_mut(0x4626_0002, 10_000, &state),
+        Err(CallFailure::Vm(ErrorCode::UserAbort))
+    );
+    assert_eq!(state.borrow().logs.len(), logs_before);
+    assert_totals(&state, 750, 750, 750);
+
+    assert_eq!(
+        call_mut(0x4626_0003, 751, &state),
+        Err(CallFailure::Vm(ErrorCode::UserAbort))
+    );
+    assert_totals(&state, 750, 750, 750);
 }
