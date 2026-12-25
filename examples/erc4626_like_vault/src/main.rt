@@ -1,0 +1,116 @@
+fn main_shr64(a: u64, n: u64) -> u64 {
+    a >> n
+}
+
+fn main_shl64(a: u64, n: u64) -> u64 {
+    a << n
+}
+
+// Compute floor(a * b / d) with a 128-bit limb product.
+// Precondition: d != 0 and the exact quotient fits in u64. A zero divisor
+// traps DivisionByZero.
+fn main_mul_div_floor(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0 {
+        return 1 / d;
+    }
+    let a0: u64 = a & 0xFFFF_FFFF;
+    let a1: u64 = main_shr64(a, 32);
+    let b0: u64 = b & 0xFFFF_FFFF;
+    let b1: u64 = main_shr64(b, 32);
+    let p00: u64 = a0 * b0;
+    let p01: u64 = a0 * b1;
+    let p10: u64 = a1 * b0;
+    let p11: u64 = a1 * b1;
+    let mid: u64 = main_shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
+    let hi: u64 = p11 + main_shr64(p01, 32) + main_shr64(p10, 32) + main_shr64(mid, 32);
+    let lo: u64 = (p00 & 0xFFFF_FFFF) | main_shl64(mid, 32);
+    let mut q: u64 = 0;
+    let mut r: u64 = 0;
+    let mut pos: u64 = 128;
+    while pos > 0 {
+        pos = pos - 1;
+        let bit: u64 = if pos < 64 {
+            main_shr64(lo, pos) & 1
+        } else {
+            main_shr64(hi, pos - 64) & 1
+        };
+        r = main_shl64(r, 1) | bit;
+        if r >= d {
+            r = r - d;
+            if pos < 64 {
+                q = q | main_shl64(1, pos);
+            }
+        }
+    }
+    q
+}
+
+// Compute ceil(a * b / d) with protocol-favored rounding for withdrawals.
+fn main_mul_div_ceil(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0 {
+        return 1 / d;
+    }
+    let a0: u64 = a & 0xFFFF_FFFF;
+    let a1: u64 = main_shr64(a, 32);
+    let b0: u64 = b & 0xFFFF_FFFF;
+    let b1: u64 = main_shr64(b, 32);
+    let p00: u64 = a0 * b0;
+    let p01: u64 = a0 * b1;
+    let p10: u64 = a1 * b0;
+    let p11: u64 = a1 * b1;
+    let mid: u64 = main_shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
+    let hi: u64 = p11 + main_shr64(p01, 32) + main_shr64(p10, 32) + main_shr64(mid, 32);
+    let lo: u64 = (p00 & 0xFFFF_FFFF) | main_shl64(mid, 32);
+    let mut q: u64 = 0;
+    let mut r: u64 = 0;
+    let mut pos: u64 = 128;
+    while pos > 0 {
+        pos = pos - 1;
+        let bit: u64 = if pos < 64 {
+            main_shr64(lo, pos) & 1
+        } else {
+            main_shr64(hi, pos - 64) & 1
+        };
+        r = main_shl64(r, 1) | bit;
+        if r >= d {
+            r = r - d;
+            if pos < 64 {
+                q = q | main_shl64(1, pos);
+            }
+        }
+    }
+    if r == 0 {
+        q
+    } else {
+        q + 1
+    }
+}
+
+// ERC-4626-style share accounting with virtual offsets against first-depositor
+// inflation. Deposits and redemptions round down; withdrawals round up.
+fn main_deposit_shares(assets: u64, total_assets: u64, total_supply: u64) -> u64 {
+    main_mul_div_floor(assets, total_supply + 1, total_assets + 1)
+}
+
+fn main_withdraw_shares(assets: u64, total_assets: u64, total_supply: u64) -> u64 {
+    main_mul_div_ceil(assets, total_supply + 1, total_assets + 1)
+}
+
+fn main_redeem_assets(shares: u64, total_assets: u64, total_supply: u64) -> u64 {
+    main_mul_div_floor(shares, total_assets + 1, total_supply + 1)
+}
+
+fn main() -> u8 {
+    if main_mul_div_floor(6, 7, 3) != 14 { return 1; }
+    if main_mul_div_floor(0, 99, 7) != 0 { return 2; }
+    if main_mul_div_floor(1000000007, 1000000009, 1000) != 1000000016000000 { return 3; }
+    if main_mul_div_floor(0xFFFF_FFFF_FFFF_FFFF, 1, 2) != 0x7FFF_FFFF_FFFF_FFFF { return 4; }
+    if main_mul_div_floor(0x8000_0000_0000_0000, 2, 0x8000_0000_0000_0000) != 2 { return 5; }
+    if main_mul_div_ceil(1, 1, 2) != 1 { return 6; }
+    if main_mul_div_ceil(3, 1, 2) != 2 { return 7; }
+    if main_mul_div_ceil(6, 7, 3) != 14 { return 8; }
+    if main_deposit_shares(100, 0, 0) != 100 { return 9; }
+    if main_withdraw_shares(1, 3, 4) != 2 { return 10; }
+    if main_redeem_assets(1, 4, 2) != 1 { return 11; }
+    0
+}
