@@ -244,6 +244,13 @@
         "per_32b_input": 800,
         "per_32b_output": 160,
         "notes": "topics (topic_count * 32 input bytes; per 32B word) + declared data_len (output); no refunds"
+      },
+      {
+        "name": "kernel_call",
+        "base": 500,
+        "per_32b_input": 4,
+        "per_32b_output": 4,
+        "notes": "synchronous VM-internal kernel call: request_len (per 32B input word) + declared out_len (per 32B output word); child VM gas charged separately; no receipts"
       }
     ],
     "opcode_category_map": [

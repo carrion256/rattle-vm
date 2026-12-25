@@ -143,7 +143,7 @@ pub enum AxiomProfile {
     /// Axioms limited to the v1 read-only syscalls (`gas_left`, `read_context`,
     /// `storage_read`, `emit_log`; `storage_scan_range` is unsupported in v1).
     SyscallsV1Pure = 2,
-    /// Axioms limited to the seven v1 syscalls (IDs 1..=7).
+    /// Axioms limited to the eight v1 syscalls (IDs 1..=8).
     SyscallsV1 = 3,
 }
 

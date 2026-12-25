@@ -251,7 +251,7 @@ Notes on the shape:
   `rattle_read_context`, `rattle_storage_read`, `rattle_storage_write`,
   `rattle_storage_scan_range`, `rattle_emit_log`, `rattle_storage_remove` — the
   v1 closed list; no foreign `extern` axiom shims), lowering each name to its
-  `SYSCALL` ID (1..=7). T5 models all seven VM syscalls as host `Platform`
+  `SYSCALL` ID (1..=8). T5 models all eight VM syscalls as host `Platform`
   rows, so the MIR refinement relation covers every allowlisted call; `report`
   lowers to `EMIT_LOG` with empty topics `(0, 0)`. Host-limit statuses
   (`501`/`503`/`600`/`601`/`603`) are **not** in `AllowedVmEscape`: they

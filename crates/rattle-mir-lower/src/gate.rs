@@ -1304,7 +1304,7 @@ pub struct HostSyscallBinding {
 /// `report` is the legacy two-operand Rattle log call; the `rattle_*` names
 /// cover every host syscall in `vm_spec::syscalls::v1` and make the priced
 /// `EMIT_LOG` topics channel reachable from MIR.
-pub const HOST_SYSCALL_ALLOWLIST: [HostSyscallBinding; 8] = [
+pub const HOST_SYSCALL_ALLOWLIST: [HostSyscallBinding; 9] = [
     HostSyscallBinding {
         name: "report",
         mir_arity: 2,
@@ -1344,6 +1344,11 @@ pub const HOST_SYSCALL_ALLOWLIST: [HostSyscallBinding; 8] = [
         name: "rattle_storage_remove",
         mir_arity: 2,
         syscall: Syscall::StorageRemove,
+    },
+    HostSyscallBinding {
+        name: "rattle_kernel_call",
+        mir_arity: 4,
+        syscall: Syscall::KernelCall,
     },
 ];
 
@@ -1657,7 +1662,7 @@ mod tests {
             MirKind::Intrinsic(IntrinsicKind::SystemCall).accepts_v1(),
             Ok(())
         );
-        assert_eq!(HOST_SYSCALL_ALLOWLIST.len(), 8);
+        assert_eq!(HOST_SYSCALL_ALLOWLIST.len(), 9);
         for binding in HOST_SYSCALL_ALLOWLIST {
             assert_eq!(
                 accepts_system_call_name(binding.name.as_bytes()),

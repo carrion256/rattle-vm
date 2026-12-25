@@ -10,19 +10,18 @@
 //! - manifest hash/dependency validation and deterministic per-use royalty
 //!   settlement.
 //!
-//! Guest-to-guest kernel calls still need the versioned v2 syscall surface
-//! (`docs/design/syscalls-v1.md` freezes IDs 1..=7); this module supplies the
-//! host execution boundary that v2 will dispatch into.
+//! Guest kernels invoke each other through `SYSCALL KERNEL_CALL` (ID 8). The
+//! executor drives an explicit stack of suspended `Interpreter` frames and
+//! never recurses in Rust/wasm or creates NEAR receipts.
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use vm_exec_core::ExitReason;
-use vm_interp::{
-    validate_bytecode_manifest_free, Interpreter, RunError, DEFAULT_MEMORY_SIZE_BYTES_V1,
-};
+use vm_interp::{validate_bytecode_manifest_free, Interpreter, DEFAULT_MEMORY_SIZE_BYTES_V1};
 use vm_spec::limits::MAX_CALL_ARGS_BYTES_V1;
 use vm_spec::syscalls::v1;
 use vm_spec::ErrorCode;
+use vm_syscalls::write_guest_bytes;
 use vm_types::{AccountIdV1, Gas, SyscallId};
 
 use crate::abi_wire::{canonical_bytecode_hash, copy_return_bytes_from_guest, ReturnCopyError};
@@ -30,6 +29,8 @@ use crate::near_host::{HostChangeSetV1, NearHost, NearHostBackend};
 
 /// Maximum dependency entries one manifest may declare.
 pub const MAX_KERNEL_DEPENDENCIES_V1: usize = 64;
+/// Maximum nested kernel-call frame depth for one synchronous transaction.
+pub const MAX_KERNEL_CALL_DEPTH_V1: usize = 16;
 /// Basis-point denominator for dependency royalty shares.
 pub const ROYALTY_BPS_DENOMINATOR_V1: u16 = 10_000;
 
@@ -43,8 +44,9 @@ impl KernelCapabilitiesV1 {
     pub const STORAGE_REMOVE: Self = Self(1 << 2);
     pub const READ_CONTEXT: Self = Self(1 << 3);
     pub const EMIT_LOG: Self = Self(1 << 4);
-    pub const ALL: Self = Self(0x1F);
-    pub const READ_ONLY: Self = Self(1 << 0 | 1 << 3);
+    pub const KERNEL_CALL: Self = Self(1 << 5);
+    pub const ALL: Self = Self(0x3F);
+    pub const READ_ONLY: Self = Self((1 << 0) | (1 << 3));
 
     pub const fn bits(self) -> u32 {
         self.0
@@ -79,6 +81,7 @@ pub const fn required_capability_v1(id: SyscallId) -> Option<KernelCapabilitiesV
         v1::STORAGE_REMOVE => Some(KernelCapabilitiesV1::STORAGE_REMOVE),
         v1::READ_CONTEXT => Some(KernelCapabilitiesV1::READ_CONTEXT),
         v1::EMIT_LOG => Some(KernelCapabilitiesV1::EMIT_LOG),
+        v1::KERNEL_CALL => Some(KernelCapabilitiesV1::KERNEL_CALL),
         _ => None,
     }
 }
@@ -88,6 +91,17 @@ pub const fn required_capability_v1(id: SyscallId) -> Option<KernelCapabilitiesV
 pub struct KernelDependencyV1 {
     pub code_hash: [u8; 32],
     pub royalty_bps: u16,
+}
+
+/// One queued guest-to-guest kernel call parsed by `NearHost`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingKernelCallV1 {
+    pub kernel_hash: [u8; 32],
+    pub selector: u32,
+    pub static_call: bool,
+    pub input: Vec<u8>,
+    pub out_ptr: u64,
+    pub out_len: u64,
 }
 
 /// Kernel package manifest (host-side registry form; not a v1 manifest section).
@@ -145,6 +159,7 @@ pub enum KernelCallModeV1 {
 /// Kernel execution failure; trapped executions carry gas already spent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelCallErrorV1 {
+    Internal,
     UnknownKernel,
     BadSelector,
     BadEntryAbi,
@@ -178,6 +193,12 @@ pub struct RoyaltyLedgerV1 {
 }
 
 impl RoyaltyLedgerV1 {
+    fn merge(&mut self, other: &Self) {
+        for share in &other.shares {
+            self.add(share.designer, share.amount);
+        }
+    }
+
     fn add(&mut self, designer: AccountIdV1, amount: u64) {
         if amount == 0 {
             return;
@@ -357,12 +378,47 @@ pub struct KernelCallOutcomeV1 {
     pub royalties: RoyaltyLedgerV1,
 }
 
+struct ActiveKernelFrameV1 {
+    interp: Interpreter,
+    code_hash: [u8; 32],
+    call_fee: u64,
+    caller_output: Option<(u64, u64)>,
+}
+
+fn frames_gas_used(frames: &[ActiveKernelFrameV1]) -> Gas {
+    frames
+        .iter()
+        .map(|frame| frame.interp.gas.consumed())
+        .fold(0u64, |acc, used| acc.saturating_add(used))
+}
+
+fn resolve_entry(
+    record: &KernelRecordV1,
+    selector: u32,
+    static_call: bool,
+) -> Result<&KernelEntryV1, KernelCallErrorV1> {
+    let entry = record
+        .entries
+        .iter()
+        .find(|entry| entry.selector_id == selector)
+        .ok_or(KernelCallErrorV1::BadSelector)?;
+    if entry.param_count != 2 {
+        return Err(KernelCallErrorV1::BadEntryAbi);
+    }
+    if !static_call && entry.is_view {
+        return Err(KernelCallErrorV1::BadSelector);
+    }
+    Ok(entry)
+}
+
 /// Execute one installed kernel synchronously in the caller's receipt.
 ///
-/// The executor owns a fresh `NearHost` for the kernel namespace and returns
-/// the buffered change set; no backend storage/log effect applies on failure.
-/// Static mode denies every mutating/logging syscall (503) and the manifest
-/// capability mask denies un-granted syscalls (603) before charging.
+/// The executor keeps one shared `NearHost` (shared buffered change set and
+/// storage overlay) and drives an explicit stack of suspended interpreters.
+/// `KERNEL_CALL` syscalls suspend the parent and push a child frame; child gas
+/// charges back to the parent, and a child trap fails the whole transaction
+/// with no backend effects applied. No Rust/wasm recursion and no NEAR receipt
+/// creation occur.
 pub fn execute_kernel_v1<B: NearHostBackend>(
     registry: &KernelRegistryV1,
     code_hash: &[u8; 32],
@@ -378,21 +434,11 @@ pub fn execute_kernel_v1<B: NearHostBackend>(
     if input.len() as u64 > MAX_CALL_ARGS_BYTES_V1 {
         return Err(KernelCallErrorV1::BadInput);
     }
-    let entry = record
-        .entries
-        .iter()
-        .find(|entry| entry.selector_id == selector)
-        .ok_or(KernelCallErrorV1::BadSelector)?;
-    if entry.param_count != 2 {
-        return Err(KernelCallErrorV1::BadEntryAbi);
-    }
-    if mode == KernelCallModeV1::Call && entry.is_view {
-        return Err(KernelCallErrorV1::BadSelector);
-    }
+    let static_root = mode == KernelCallModeV1::Static;
+    let entry = resolve_entry(record, selector, static_root)?;
     let mut host = NearHost::new(backend, *code_hash, false);
-    host.set_capabilities(record.manifest.capabilities);
-    host.set_static_mode(mode == KernelCallModeV1::Static);
-    let mut interp = Interpreter::new_with_entry(
+    host.push_kernel_scope(*code_hash, record.manifest.capabilities, static_root);
+    let root_interp = Interpreter::new_with_entry(
         &record.bytecode,
         DEFAULT_MEMORY_SIZE_BYTES_V1,
         gas_limit,
@@ -400,37 +446,157 @@ pub fn execute_kernel_v1<B: NearHostBackend>(
         input,
     )
     .map_err(|err| KernelCallErrorV1::Load(err.code()))?;
-    let outcome = interp.run(&mut host, u64::MAX);
-    let gas_used = interp.gas.consumed();
-    match outcome {
-        Ok(ExitReason::Return(descriptor)) => {
-            let returned = copy_return_bytes_from_guest(descriptor, &interp.memory)
-                .map_err(|error| KernelCallErrorV1::ReturnCopy { error, gas_used })?;
-            let royalties = registry
-                .settle_royalties(code_hash, record.manifest.call_fee)
-                .map_err(KernelCallErrorV1::Registry)?;
-            let change_set = host.take_change_set(&returned);
-            Ok(KernelCallOutcomeV1 {
-                code_hash: *code_hash,
-                returned,
-                change_set,
-                gas_used,
-                royalties,
-            })
+    let mut frames = vec![ActiveKernelFrameV1 {
+        interp: root_interp,
+        code_hash: *code_hash,
+        call_fee: record.manifest.call_fee,
+        caller_output: None,
+    }];
+    let mut royalties = RoyaltyLedgerV1::default();
+
+    loop {
+        let step_result = {
+            let frame = frames.last_mut().ok_or(KernelCallErrorV1::Internal)?;
+            frame.interp.step(&mut host)
+        };
+        if let Err(err) = step_result {
+            return Err(KernelCallErrorV1::Trap {
+                code: err.code(),
+                gas_used: frames_gas_used(&frames),
+            });
         }
-        Err(RunError::Trap(err)) => Err(KernelCallErrorV1::Trap {
-            code: err.code(),
+        if let Some(request) = host.take_pending_kernel_call() {
+            if frames.len() >= MAX_KERNEL_CALL_DEPTH_V1 {
+                return Err(KernelCallErrorV1::Trap {
+                    code: ErrorCode::StackOverflow,
+                    gas_used: frames_gas_used(&frames),
+                });
+            }
+            let child_record = match registry.get(&request.kernel_hash) {
+                Some(record) => record,
+                None => {
+                    return Err(KernelCallErrorV1::Trap {
+                        code: ErrorCode::BadSyscallArgument,
+                        gas_used: frames_gas_used(&frames),
+                    })
+                }
+            };
+            let child_entry =
+                match resolve_entry(child_record, request.selector, request.static_call) {
+                    Ok(entry) => entry,
+                    Err(KernelCallErrorV1::BadSelector | KernelCallErrorV1::BadEntryAbi) => {
+                        return Err(KernelCallErrorV1::Trap {
+                            code: ErrorCode::BadSyscallArgument,
+                            gas_used: frames_gas_used(&frames),
+                        })
+                    }
+                    Err(error) => return Err(error),
+                };
+            let child_budget = frames
+                .last()
+                .map(|frame| frame.interp.gas.remaining())
+                .unwrap_or(0);
+            let child_interp = match Interpreter::new_with_entry(
+                &child_record.bytecode,
+                DEFAULT_MEMORY_SIZE_BYTES_V1,
+                child_budget,
+                child_entry.func_idx,
+                &request.input,
+            ) {
+                Ok(interp) => interp,
+                Err(err) => {
+                    return Err(KernelCallErrorV1::Load(err.code()));
+                }
+            };
+            host.push_kernel_scope(
+                request.kernel_hash,
+                child_record.manifest.capabilities,
+                request.static_call,
+            );
+            frames.push(ActiveKernelFrameV1 {
+                interp: child_interp,
+                code_hash: request.kernel_hash,
+                call_fee: child_record.manifest.call_fee,
+                caller_output: Some((request.out_ptr, request.out_len)),
+            });
+            continue;
+        }
+
+        let halted = frames.last().and_then(|frame| frame.interp.state.halted);
+        let Some(ExitReason::Return(descriptor)) = halted else {
+            continue;
+        };
+        let returned = {
+            let frame = frames.last().ok_or(KernelCallErrorV1::Internal)?;
+            match copy_return_bytes_from_guest(descriptor, &frame.interp.memory) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return Err(KernelCallErrorV1::ReturnCopy {
+                        error,
+                        gas_used: frames_gas_used(&frames),
+                    })
+                }
+            }
+        };
+        let frame = frames.pop().ok_or(KernelCallErrorV1::Internal)?;
+        let child_gas = frame.interp.gas.consumed();
+        let child_royalties = registry
+            .settle_royalties(&frame.code_hash, frame.call_fee)
+            .map_err(KernelCallErrorV1::Registry)?;
+        royalties.merge(&child_royalties);
+        if let Some((out_ptr, out_len)) = frame.caller_output {
+            host.pop_kernel_scope();
+            let parent = frames.last_mut().ok_or(KernelCallErrorV1::Internal)?;
+            if let Err(code) = parent.interp.gas.charge(child_gas) {
+                return Err(KernelCallErrorV1::Trap {
+                    code,
+                    gas_used: parent.interp.gas.consumed().saturating_add(child_gas),
+                });
+            }
+            if (returned.len() as u64) <= out_len {
+                if let Err(code) =
+                    write_guest_bytes(&mut parent.interp.memory, out_ptr, out_len, &returned)
+                {
+                    return Err(KernelCallErrorV1::Trap {
+                        code,
+                        gas_used: parent.interp.gas.consumed(),
+                    });
+                }
+            }
+            let result = returned.len() as u64;
+            let slot = parent
+                .interp
+                .state
+                .stack
+                .last_mut()
+                .ok_or(KernelCallErrorV1::Internal)?;
+            *slot = result;
+            continue;
+        }
+        host.pop_kernel_scope();
+        let change_set = host.take_change_set(&returned);
+        let gas_used = frame.interp.gas.consumed();
+        return Ok(KernelCallOutcomeV1 {
+            code_hash: *code_hash,
+            returned,
+            change_set,
             gas_used,
-        }),
-        Err(RunError::StepLimit) => Err(KernelCallErrorV1::StepLimit { gas_used }),
+            royalties,
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rattle_mir_lower::lower;
+    use rattle_mir_lower::mir::{
+        Entry, Function, Generics, IntTy, Intrinsic, MirProgram, Operand, Rvalue, Statement,
+        TargetProfile, Term, Ty,
+    };
     use vm_interp::abi::HostCode;
     use vm_memory::{LinearMemory, PageRegion};
+    use vm_spec::bytecode::ExportEntry;
     use vm_syscalls::SyscallHandler;
     use vm_types::ReadContextV1;
 
@@ -743,6 +909,165 @@ mod tests {
         assert_eq!(odd.total(), 1);
         assert_eq!(odd.for_designer(designer(b"top.near")), 1);
         assert_eq!(odd.for_designer(designer(b"base.near")), 0);
+    }
+
+    fn caller_kernel_bytecode() -> Vec<u8> {
+        let function = Function {
+            id: 1,
+            name: "kernel_caller".to_string(),
+            generics: Generics {
+                parameter_count: 0,
+                terms: vec![Term::FixedArray(Ty::Int(IntTy::U8), 64)],
+            },
+            parameters: vec![Ty::Int(IntTy::U32), Ty::Int(IntTy::U32)],
+            result: Ty::Int(IntTy::U64),
+            variables: vec![Ty::RawPointer, Ty::Int(IntTy::U64), Ty::Int(IntTy::U64)],
+            entry: Entry::Start,
+            body: vec![
+                Statement::WithStorage(2, Ty::Term(0), Vec::new()),
+                Statement::Assign(
+                    3,
+                    Rvalue::Intrinsic(
+                        Intrinsic::SystemCall(b"rattle_kernel_call".to_vec()),
+                        vec![
+                            Operand::Copy(0),
+                            Operand::Copy(1),
+                            Operand::Copy(2),
+                            Operand::Constant(Ty::Int(IntTy::U64), 64),
+                        ],
+                    ),
+                ),
+                Statement::Assign(
+                    4,
+                    Rvalue::Intrinsic(
+                        Intrinsic::SystemCall(b"report".to_vec()),
+                        vec![Operand::Copy(2), Operand::Copy(3)],
+                    ),
+                ),
+                Statement::Return(Operand::Constant(Ty::Int(IntTy::U64), 0)),
+            ],
+        };
+        let program = MirProgram {
+            functions: vec![function],
+            declarations: Vec::new(),
+            roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
+        };
+        let mut lowered = lower(&program).expect("caller lowers");
+        lowered.image.exports = vec![ExportEntry {
+            selector_id: 0,
+            func_idx: 0,
+            flags: 0,
+        }];
+        lowered.encode()
+    }
+
+    fn kernel_call_request(
+        kernel_hash: [u8; 32],
+        selector: u32,
+        static_call: bool,
+        input: &[u8],
+    ) -> Vec<u8> {
+        let mut request = Vec::with_capacity(44 + input.len());
+        request.extend_from_slice(&kernel_hash);
+        request.extend_from_slice(&selector.to_le_bytes());
+        request.extend_from_slice(&(if static_call { 1u32 } else { 0u32 }).to_le_bytes());
+        request.extend_from_slice(&(input.len() as u32).to_le_bytes());
+        request.extend_from_slice(input);
+        request
+    }
+
+    #[test]
+    fn guest_kernel_call_dispatches_synchronously_without_recursion_or_receipts() {
+        let child_hash = canonical_bytecode_hash(LIFECYCLE_RVM).expect("child hash");
+        let caller_bytecode = caller_kernel_bytecode();
+        let caller_hash = canonical_bytecode_hash(&caller_bytecode).expect("caller hash");
+        let mut registry = KernelRegistryV1::new();
+        registry
+            .install(
+                manifest(
+                    LIFECYCLE_RVM,
+                    KernelCapabilitiesV1::ALL,
+                    Vec::new(),
+                    designer(b"child.near"),
+                    100,
+                ),
+                LIFECYCLE_RVM.to_vec(),
+            )
+            .expect("install child");
+        registry
+            .install(
+                manifest(
+                    &caller_bytecode,
+                    KernelCapabilitiesV1::ALL,
+                    vec![KernelDependencyV1 {
+                        code_hash: child_hash,
+                        royalty_bps: 2_500,
+                    }],
+                    designer(b"caller.near"),
+                    1_000,
+                ),
+                caller_bytecode,
+            )
+            .expect("install caller");
+        let request = kernel_call_request(child_hash, SEL_ECHO_LOG, false, b"hello");
+        let outcome = execute_kernel_v1(
+            &registry,
+            &caller_hash,
+            0,
+            &request,
+            50_000_000,
+            KernelCallModeV1::Call,
+            TestBackend::default(),
+        )
+        .expect("nested kernel call succeeds");
+        assert!(outcome.returned.is_empty());
+        assert_eq!(outcome.change_set.logs.len(), 2);
+        assert_eq!(outcome.change_set.logs[1].data, b"hello");
+        assert_eq!(outcome.royalties.total(), 1_100);
+        assert_eq!(
+            outcome.royalties.for_designer(designer(b"caller.near")),
+            750
+        );
+        assert_eq!(outcome.royalties.for_designer(designer(b"child.near")), 350);
+        assert!(outcome.gas_used > 0);
+
+        let static_request = kernel_call_request(child_hash, SEL_ECHO_LOG, true, b"hello");
+        let static_result = execute_kernel_v1(
+            &registry,
+            &caller_hash,
+            0,
+            &static_request,
+            50_000_000,
+            KernelCallModeV1::Call,
+            TestBackend::default(),
+        );
+        match static_result {
+            Err(KernelCallErrorV1::Trap { code, gas_used }) => {
+                assert_eq!(code, ErrorCode::ReadOnlyMode);
+                assert!(gas_used > 0);
+            }
+            Ok(_) => panic!("static child log must fail"),
+            Err(other) => panic!("unexpected nested static error {other:?}"),
+        }
+
+        let truncated = [0u8; 43];
+        match execute_kernel_v1(
+            &registry,
+            &caller_hash,
+            0,
+            &truncated,
+            50_000_000,
+            KernelCallModeV1::Call,
+            TestBackend::default(),
+        ) {
+            Err(KernelCallErrorV1::Trap { code, gas_used }) => {
+                assert_eq!(code, ErrorCode::BadSyscallArgument);
+                assert!(gas_used > 0);
+            }
+            Ok(_) => panic!("truncated request must trap"),
+            Err(other) => panic!("unexpected malformed request error {other:?}"),
+        }
     }
 
     #[test]

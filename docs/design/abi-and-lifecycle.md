@@ -717,10 +717,10 @@ Target.antt field types still require verification against the pinned checkout.
 | atomics, fences, `compare_exchange`/`fetch`/`swap`, `atomic_load`/`store` | gate + `SUBSET` flag bit1 | `Target.antt` `max_atomic_size`, `has_fetch`; CONVENTIONS §3 |
 | coroutines / async / `await` | gate + `SUBSET` flag bit8; MIR `denotation/Coroutine` library deferred | CONVENTIONS §3, Q8 |
 | promises, receipts, async callbacks | no syscall, no instruction, no state | CONVENTIONS §7, §13; NEAR calls are asynchronous promises (`docs/research/near-constraints.md`) |
-| cross-contract calls and reentrancy | syscall IDs 1..=7 only (no `CALL`/`STATIC_CALL`); no receipt creation | CONVENTIONS §7, §13; NEAR's call syscalls deliberately absent |
+| cross-contract calls and reentrancy | syscall IDs 1..=8 only (`KERNEL_CALL` ID 8 stays VM-internal with no receipt; no NEAR `CALL`/`STATIC_CALL`) | CONVENTIONS §7, §13; NEAR cross-contract call syscalls deliberately absent |
 | cross-shard receipts | same: the VM never creates a receipt, so a VM run is confined to the single contract invocation that started it | `docs/research/near-constraints.md`; Q8 |
 | mapping (`map_pages`/`unmap_pages`) | `SUBSET` flag bit6, gate; guest allocator is bump/arena | CONVENTIONS §4; `rattle: library/heap/src/alloc.rt` uses `map_pages` so it must be replaced |
-| target system-call intrinsics outside the closed §6.9 host-ABI allowlist | `SUBSET` flag bit7; gate name allowlist | `rattle: logic/semantics/README.md`: "a panic's `report`, a system call that every target has". The target has `has_system_calls = true`, and the gate lowers only the allowlisted host-ABI `SystemCall` names to `SYSCALL` IDs 1..=7; those calls are axiomatized foreign-call trace transitions in Phase 2 (`architecture.md` §4) |
+| target system-call intrinsics outside the closed §6.9 host-ABI allowlist | `SUBSET` flag bit7; gate name allowlist | `rattle: logic/semantics/README.md`: "a panic's `report`, a system call that every target has". The target has `has_system_calls = true`, and the gate lowers only the allowlisted host-ABI `SystemCall` names to `SYSCALL` IDs 1..=8; those calls are axiomatized foreign-call trace transitions in Phase 2 (`architecture.md` §4) |
 
 **What the invariant does *not* exclude** — so no reader over-claims:
 

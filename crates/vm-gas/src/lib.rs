@@ -418,6 +418,9 @@ const SC_STORAGE_REMOVE_OUT: Gas = 0;
 const SC_EMIT_LOG_BASE: Gas = 6_000;
 const SC_EMIT_LOG_IN: Gas = 800;
 const SC_EMIT_LOG_OUT: Gas = 160;
+const SC_KERNEL_CALL_BASE: Gas = 500;
+const SC_KERNEL_CALL_IN: Gas = 4;
+const SC_KERNEL_CALL_OUT: Gas = 4;
 
 /// Syscall-specific cost entry: base charge plus per-32-byte-word input and
 /// output charges (`SyscallCost` shape fixed by the v1 API).
@@ -474,6 +477,11 @@ const SC_EMIT_LOG: SyscallCost = SyscallCost {
     per_32b_input: SC_EMIT_LOG_IN,
     per_32b_output: SC_EMIT_LOG_OUT,
 };
+const SC_KERNEL_CALL: SyscallCost = SyscallCost {
+    base: SC_KERNEL_CALL_BASE,
+    per_32b_input: SC_KERNEL_CALL_IN,
+    per_32b_output: SC_KERNEL_CALL_OUT,
+};
 
 // Addressable static cells so `syscall()` can return true `&'static` refs.
 static SC_DISPATCH_BASE_CELL: SyscallCost = SC_DISPATCH_BASE;
@@ -484,6 +492,7 @@ static SC_STORAGE_READ_COLD_CELL: SyscallCost = SC_STORAGE_READ_COLD;
 static SC_STORAGE_WRITE_CELL: SyscallCost = SC_STORAGE_WRITE;
 static SC_STORAGE_REMOVE_CELL: SyscallCost = SC_STORAGE_REMOVE;
 static SC_EMIT_LOG_CELL: SyscallCost = SC_EMIT_LOG;
+static SC_KERNEL_CALL_CELL: SyscallCost = SC_KERNEL_CALL;
 
 /// One row of the compiled `opcode_costs` table (mirrors the JSON entry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,10 +721,10 @@ pub const MEMORY_COST_TABLE_V1: [MemoryCostEntry; 14] = [
     },
 ];
 
-/// Compiled `gas-v1` `tables.syscall_costs` (dispatch base + six priced v1
+/// Compiled `gas-v1` `tables.syscall_costs` (dispatch base + priced v1
 /// syscalls; `storage_read` has warm and cold entries; `storage_scan_range`
 /// is unsupported in v1 and returns 603 without a schedule entry).
-pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 8] = [
+pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 9] = [
     SyscallCostEntry {
         name: "dispatch_base",
         base: SC_DISPATCH_BASE.base,
@@ -771,6 +780,13 @@ pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 8] = [
         per_32b_input: SC_EMIT_LOG.per_32b_input,
         per_32b_output: SC_EMIT_LOG.per_32b_output,
         notes: "topics (topic_count * 32 input bytes; per 32B word) + declared data_len (output); no refunds",
+    },
+    SyscallCostEntry {
+        name: "kernel_call",
+        base: SC_KERNEL_CALL.base,
+        per_32b_input: SC_KERNEL_CALL.per_32b_input,
+        per_32b_output: SC_KERNEL_CALL.per_32b_output,
+        notes: "synchronous VM-internal kernel call: request_len (per 32B input word) + declared out_len (per 32B output word); child VM gas charged separately; no receipts",
     },
 ];
 
@@ -881,7 +897,7 @@ impl GasSchedule {
             .ok_or(ErrorCode::GasOverflow)
     }
 
-    /// Syscall-specific cost entry for a v1 syscall ID (1..=7), else `None`.
+    /// Syscall-specific cost entry for a v1 syscall ID (1..=8), else `None`.
     ///
     /// For `STORAGE_READ` (ID 3) this returns the **warm** entry
     /// (`storage_read_warm`); the host warm set selects warm vs cold, and the
@@ -896,6 +912,7 @@ impl GasSchedule {
             syscall_ids::STORAGE_WRITE => Some(&SC_STORAGE_WRITE_CELL),
             syscall_ids::STORAGE_REMOVE => Some(&SC_STORAGE_REMOVE_CELL),
             syscall_ids::EMIT_LOG => Some(&SC_EMIT_LOG_CELL),
+            syscall_ids::KERNEL_CALL => Some(&SC_KERNEL_CALL_CELL),
             _ => None,
         }
     }
@@ -917,6 +934,7 @@ impl GasSchedule {
             "storage_write" => Some(&SC_STORAGE_WRITE_CELL),
             "storage_remove" => Some(&SC_STORAGE_REMOVE_CELL),
             "emit_log" => Some(&SC_EMIT_LOG_CELL),
+            "kernel_call" => Some(&SC_KERNEL_CALL_CELL),
             _ => None,
         }
     }
@@ -1091,7 +1109,7 @@ mod tests {
             assert_eq!(schedule.memory(entry.name), Some(entry.cost));
         }
 
-        assert_eq!(schedule.syscall_costs().len(), 8);
+        assert_eq!(schedule.syscall_costs().len(), 9);
         let mut i = 0usize;
         while i < schedule.syscall_costs().len() {
             let entry = &schedule.syscall_costs()[i];
@@ -1141,6 +1159,10 @@ mod tests {
         );
         // v1 does not schedule prefix scan: the adapter returns 603.
         assert_eq!(schedule.syscall(ids::STORAGE_SCAN_RANGE), None);
+        let kernel_call = schedule.syscall(ids::KERNEL_CALL).expect("kernel_call");
+        assert_eq!(kernel_call.base, 500);
+        assert_eq!(kernel_call.per_32b_input, 4);
+        assert_eq!(kernel_call.per_32b_output, 4);
         assert_eq!(schedule.syscall(ids::EMIT_LOG).expect("log").base, 6_000);
         assert_eq!(
             schedule.syscall(ids::EMIT_LOG).expect("log").per_32b_input,
@@ -1164,7 +1186,7 @@ mod tests {
         assert_eq!(remove.per_32b_input, 4);
         assert_eq!(remove.per_32b_output, 0);
         // Unassigned/reserved IDs have no cost entry.
-        for id in [0u32, 8, 9, 63, 64, 65, u32::MAX] {
+        for id in [0u32, 9, 10, 63, 64, 65, u32::MAX] {
             assert_eq!(schedule.syscall(id), None);
         }
         // Dispatch base matches the table entry.

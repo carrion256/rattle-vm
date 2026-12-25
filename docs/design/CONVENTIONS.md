@@ -64,8 +64,9 @@ Consequences that every crate must enforce:
   never be lowered to 32-bit `GuestAddr` (`architecture.md` §3 Step 1).
 - `has_system_calls = true` lets Rattle MIR express `Intrinsic::SystemCall(name)`,
   but the v1 gate admits only the closed host-ABI allowlist in
-  `mir-subset-v1.md` §6.9 and lowers those names to `SYSCALL` IDs 1..=7
-  (`report` maps to `EMIT_LOG` with `(0, 0)` empty topics). Host syscalls remain
+  `mir-subset-v1.md` §6.9 and lowers those names to `SYSCALL` IDs 1..=8
+  (`report` maps to `EMIT_LOG` with `(0, 0)` empty topics; `rattle_kernel_call`
+  maps to VM-internal `KERNEL_CALL`, never a NEAR receipt). Host syscalls remain
   modelled on the MIR side of Phase 2's `IsRunByVm` relation as axiomatized
   foreign-call trace transitions: events `(id, args, host_reply)` are observable
   on both sides, guest-slice writes
@@ -219,12 +220,14 @@ Stable numeric IDs in
 | 5 | `STORAGE_SCAN_RANGE` | — (unsupported; 603) | deferred in v1: no prefix-scan host/index, no gas-v1 entry, returns `UnsupportedHostOperation` before charge/effect |
 | 6 | `EMIT_LOG` | `emit_log` | topics (validated `topic_count * 32` input bytes) + declared data bytes; `topics_len == 0` = zero topics; buffered, flushed via `log_utf8` on success |
 | 7 | `STORAGE_REMOVE` | `storage_remove` | delete key (arity 2 -> 0); prevents storage-stake key bloat |
+| 8 | `KERNEL_CALL` | `kernel_call` | VM-internal synchronous cross-kernel call (arity 4): request buffer names pinned kernel hash + selector + static flag + input; output buffer receives child bytes; explicit host frame stack, no recursion, no NEAR receipt |
 
 IDs 0 and `>= 64` reserved. The MIR-side bridge is the closed
 `Intrinsic::SystemCall` allowlist in `mir-subset-v1.md` §6.9 (host-ABI names
-lower 1:1 to IDs 1..=7; `report` maps to `EMIT_LOG` with empty topics
+lower 1:1 to IDs 1..=8; `report` maps to `EMIT_LOG` with empty topics
 `(0, 0)`). Host-imposed 5xx/6xx limits are explicit `AllowedVmEscape` entries.
-No `call`/`static_call`/`return`/`promise` syscalls in v1. Precompiles are
+No NEAR `call`/`static_call`/`return`/`promise` syscalls in v1; `KERNEL_CALL`
+stays inside the VM/interpreter and creates no receipt. Precompiles are
 **not** syscalls in v1 (post-v1; ashen has `keccak256`, `sha2_256`, `blake3`,
 `verify_sig`, …). The concrete host (NEAR) adapter maps `STORAGE_*` onto
 protocol-88 `storage_read`/`storage_write`/`storage_remove` under the mandatory
@@ -407,8 +410,10 @@ file and can shell out only in tools/tests).
 - **Guest call stack (Q9):** iterative interpreter with an explicit VM call-frame
   stack in linear memory; deterministic `StackOverflow` abort at a
   `ResourceLimits` depth — guest calls never use wasm call recursion.
-- **Syscall IDs:** IDs 1–7 are fresh assignments for rattle-vm (not ashen's
+- **Syscall IDs:** IDs 1–8 are fresh assignments for rattle-vm (not ashen's
   numeric values); `STORAGE_REMOVE` (7) was added for key/storage-stake hygiene;
+  `KERNEL_CALL` (8) adds synchronous VM-internal kernel dispatch with no NEAR
+  receipt;
   ashen's table is reference only.
 - **Manifest encoding:** little-endian bytes (ashen's `NSDM` encoder is big-endian;
   intentionally not mirrored).
@@ -498,5 +503,5 @@ file and can shell out only in tools/tests).
   (contract self) and supports `OpenDeposit` requiring attached deposit >=
   NEAR storage rent plus per-program runtime storage-stake tracking under
   `0x00 || program_id || 0x03`.
-- **Synchronous kernel composition:** in-receipt kernel calls stay synchronous inside one NEAR receipt and buffered `HostChangeSetV1`; guest-to-guest dispatch needs a versioned v2 syscall ABI because v1 freezes IDs 1..=7. Shared design: `docs/design/kernel-composition.md`; current host foundation lives in `crates/rattle-near/src/kernels.rs`.
+- **Synchronous kernel composition:** in-receipt kernel calls stay synchronous inside one NEAR receipt and buffered `HostChangeSetV1`; guest-to-guest dispatch uses `SYSCALL KERNEL_CALL` (ID 8) with an explicit host frame stack (no recursion, no NEAR receipt). Shared design: `docs/design/kernel-composition.md`; implementation lives in `crates/rattle-near/src/kernels.rs` and `crates/rattle-near/src/near_host.rs`.
 - **Doc location:** the open-questions doc is `docs/open-questions.md`.

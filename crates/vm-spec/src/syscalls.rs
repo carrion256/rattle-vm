@@ -14,10 +14,12 @@
 //! | 5 | `STORAGE_SCAN_RANGE` | — (unsupported in v1; 603) | 4 | `(prefix_ptr, prefix_len, out_ptr, out_len)` -> always `UnsupportedHostOperation` (603) |
 //! | 6 | `EMIT_LOG` | `emit_log` | 4 | `(topics_ptr, topics_len, data_ptr, data_len)` -> 0 |
 //! | 7 | `STORAGE_REMOVE` | `storage_remove` | 2 | `(key_ptr, key_len)` -> 0 (absent key is a no-op) |
+//! | 8 | `KERNEL_CALL` | `kernel_call` | 4 | `(req_ptr, req_len, out_ptr, out_len)` -> actual output length; VM-internal synchronous kernel dispatch, no NEAR receipt |
 //!
-//! IDs `0` and `>= 64` are reserved (CONVENTIONS §7). IDs 8..=63 are
+//! IDs `0` and `>= 64` are reserved (CONVENTIONS §7). IDs 9..=63 are
 //! unassigned in v1 and rejected by the validator/interpreter. There are no
-//! `call`/`static_call`/`return`/`promise` syscalls and no precompiles in v1.
+//! NEAR `call`/`static_call`/`return`/`promise` syscalls and no precompiles in
+//! v1; `KERNEL_CALL` stays inside the VM/interpreter and creates no receipt.
 //!
 //! ## Bytecode stack convention (`SYSCALL` opcode 0x0800)
 //!
@@ -51,11 +53,19 @@ pub mod v1 {
     pub const EMIT_LOG: SyscallId = 6;
     /// Removes a storage key. Arity 2.
     pub const STORAGE_REMOVE: SyscallId = 7;
+    /// Synchronously calls another pinned `.rvm` kernel inside the same VM call. Arity 4.
+    pub const KERNEL_CALL: SyscallId = 8;
+
+    /// Request header bytes for `KERNEL_CALL`:
+    /// `kernel_hash[32] || selector u32 LE || flags u32 LE || input_len u32 LE`.
+    pub const KERNEL_CALL_REQUEST_HEADER_BYTES_V1: u64 = 44;
+    /// `KERNEL_CALL` request flag: execute the child under static/read-only mode.
+    pub const KERNEL_CALL_FLAG_STATIC_V1: u32 = 1;
 
     /// Lowest assigned v1 syscall ID.
     pub const MIN_SYSCALL_ID_V1: SyscallId = 1;
     /// Highest assigned v1 syscall ID.
-    pub const MAX_SYSCALL_ID_V1: SyscallId = 7;
+    pub const MAX_SYSCALL_ID_V1: SyscallId = 8;
     /// Reserved low ID (never a valid syscall).
     pub const RESERVED_ID_ZERO: SyscallId = 0;
     /// IDs `>= 64` are reserved for future ABI extensions.
@@ -63,7 +73,7 @@ pub mod v1 {
     /// Highest ID in the v1 ABI window (`RESERVED_ID_MIN - 1`).
     pub const ABI_WINDOW_MAX: SyscallId = 63;
 
-    /// Enumerated v1 syscalls (ordering matches the stable IDs 1..=7).
+    /// Enumerated v1 syscalls (ordering matches the stable IDs 1..=8).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     #[repr(u32)]
     pub enum Syscall {
@@ -74,6 +84,7 @@ pub mod v1 {
         StorageScanRange = STORAGE_SCAN_RANGE,
         EmitLog = EMIT_LOG,
         StorageRemove = STORAGE_REMOVE,
+        KernelCall = KERNEL_CALL,
     }
 
     impl Syscall {
@@ -92,6 +103,7 @@ pub mod v1 {
                 STORAGE_SCAN_RANGE => Some(Syscall::StorageScanRange),
                 EMIT_LOG => Some(Syscall::EmitLog),
                 STORAGE_REMOVE => Some(Syscall::StorageRemove),
+                KERNEL_CALL => Some(Syscall::KernelCall),
                 _ => None,
             }
         }
@@ -106,6 +118,7 @@ pub mod v1 {
                 Syscall::StorageScanRange => "STORAGE_SCAN_RANGE",
                 Syscall::EmitLog => "EMIT_LOG",
                 Syscall::StorageRemove => "STORAGE_REMOVE",
+                Syscall::KernelCall => "KERNEL_CALL",
             }
         }
 
@@ -122,6 +135,7 @@ pub mod v1 {
                 Syscall::StorageScanRange => None,
                 Syscall::EmitLog => Some("emit_log"),
                 Syscall::StorageRemove => Some("storage_remove"),
+                Syscall::KernelCall => Some("kernel_call"),
             }
         }
 
@@ -135,6 +149,7 @@ pub mod v1 {
                 Syscall::StorageScanRange => 4,
                 Syscall::EmitLog => 4,
                 Syscall::StorageRemove => 2,
+                Syscall::KernelCall => 4,
             }
         }
 
@@ -174,12 +189,12 @@ pub mod v1 {
         Syscall::from_id(id)
     }
 
-    /// True when `id` is assigned in the v1 ABI (1..=7).
+    /// True when `id` is assigned in the v1 ABI (1..=8).
     pub const fn is_valid_id(id: SyscallId) -> bool {
         id >= MIN_SYSCALL_ID_V1 && id <= MAX_SYSCALL_ID_V1
     }
 
-    /// True when `id` is reserved (0 or >= 64) or unassigned (8..=63).
+    /// True when `id` is reserved (0 or >= 64) or unassigned (9..=63).
     pub const fn is_unassigned_id(id: SyscallId) -> bool {
         !is_valid_id(id)
     }
@@ -198,8 +213,11 @@ mod tests {
         assert_eq!(STORAGE_SCAN_RANGE, 5);
         assert_eq!(EMIT_LOG, 6);
         assert_eq!(STORAGE_REMOVE, 7);
+        assert_eq!(KERNEL_CALL, 8);
+        assert_eq!(KERNEL_CALL_REQUEST_HEADER_BYTES_V1, 44);
+        assert_eq!(KERNEL_CALL_FLAG_STATIC_V1, 1);
         assert_eq!(MIN_SYSCALL_ID_V1, 1);
-        assert_eq!(MAX_SYSCALL_ID_V1, 7);
+        assert_eq!(MAX_SYSCALL_ID_V1, 8);
         assert_eq!(RESERVED_ID_MIN, 64);
     }
 
@@ -212,8 +230,9 @@ mod tests {
         assert_eq!(name(5), Some("STORAGE_SCAN_RANGE"));
         assert_eq!(name(6), Some("EMIT_LOG"));
         assert_eq!(name(7), Some("STORAGE_REMOVE"));
+        assert_eq!(name(8), Some("KERNEL_CALL"));
         assert_eq!(name(0), None);
-        assert_eq!(name(8), None);
+        assert_eq!(name(9), None);
         assert_eq!(name(64), None);
 
         assert_eq!(cost_name(1), Some("gas_left"));
@@ -223,7 +242,8 @@ mod tests {
         assert_eq!(cost_name(5), None);
         assert_eq!(cost_name(6), Some("emit_log"));
         assert_eq!(cost_name(7), Some("storage_remove"));
-        assert_eq!(cost_name(8), None);
+        assert_eq!(cost_name(8), Some("kernel_call"));
+        assert_eq!(cost_name(9), None);
 
         assert_eq!(arity(1), Some(0));
         assert_eq!(arity(2), Some(3));
@@ -232,7 +252,8 @@ mod tests {
         assert_eq!(arity(5), Some(4));
         assert_eq!(arity(6), Some(4));
         assert_eq!(arity(7), Some(2));
-        assert_eq!(arity(8), None);
+        assert_eq!(arity(8), Some(4));
+        assert_eq!(arity(9), None);
     }
 
     #[test]
@@ -245,6 +266,7 @@ mod tests {
             Syscall::StorageScanRange,
             Syscall::EmitLog,
             Syscall::StorageRemove,
+            Syscall::KernelCall,
         ] {
             assert_eq!(Syscall::from_id(s.id()), Some(s));
             assert_eq!(from_id(s.id()), Some(s));
@@ -256,12 +278,12 @@ mod tests {
 
     #[test]
     fn reserved_ids_are_rejected() {
-        for id in [0u32, 8, 9, 63, 64, 65, u32::MAX] {
+        for id in [0u32, 9, 10, 63, 64, 65, u32::MAX] {
             assert!(is_unassigned_id(id));
             assert!(!is_valid_id(id));
             assert_eq!(Syscall::from_id(id), None);
         }
-        for id in 1..=7u32 {
+        for id in 1..=8u32 {
             assert!(is_valid_id(id));
             assert!(!is_unassigned_id(id));
         }

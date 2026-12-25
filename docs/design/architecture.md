@@ -265,7 +265,7 @@ preemption, no scheduling nondeterminism**. Consequences:
   already filters `spawn`/`wait`/`wake`/`map_pages`/etc.
 - `has_system_calls = true` permits `Intrinsic::SystemCall(name)` in MIR, but the
   v1 gate admits only the closed §6.9 host-ABI allowlist and lowers those names
-  to `SYSCALL` IDs 1..=7 (`report` lowers to `EMIT_LOG` with zero topics `(0, 0)`
+  to `SYSCALL` IDs 1..=8 (`report` lowers to `EMIT_LOG` with zero topics `(0, 0)`
   blob). The v1 host syscalls are modelled on the MIR side of Phase 2's
   `IsRunByVm` relation as an axiomatized
   foreign-call/host-effect trace transition: every `SyscallHandler::ecall` emits

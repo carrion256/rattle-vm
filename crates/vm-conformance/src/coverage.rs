@@ -4,11 +4,11 @@
 //! vector in [`crate::corpus::vectors_v1`] step-by-step and decodes each
 //! executed instruction at `(fn_index, pc)` via [`vm_exec_core::decode_at`].
 //! That proves every opcode in [`vm_spec::opcodes::ALL_OPCODES`] (all 67) and
-//! every v1 syscall ID (`1..=7`) is actually dispatched at runtime by at least
+//! every v1 syscall ID (`1..=8`) is actually dispatched at runtime by at least
 //! one validated, deterministic conformance vector.
 //!
 //! Additional boundary audits verify reserved/unassigned syscall IDs
-//! (`0`, `5`, `8..=63`, `>= 64`), argument length caps, region/buffer
+//! (`0`, `5`, `9..=63`, `>= 64`), argument length caps, region/buffer
 //! permissions, storage warm/cold ordering, cumulative log and storage I/O
 //! budgets, and charge-before-effect gas limits.
 
@@ -32,8 +32,8 @@ use vm_spec::ErrorCode;
 use vm_syscalls::{SyscallHandler, TestSyscallHandler, TestSyscallMode};
 use vm_types::{Gas, SyscallId};
 
-/// All assigned v1 syscall IDs (`1..=7`), ascending.
-pub const ALL_V1_SYSCALL_IDS: [SyscallId; 7] = [
+/// All assigned v1 syscall IDs (`1..=8`), ascending.
+pub const ALL_V1_SYSCALL_IDS: [SyscallId; 8] = [
     syscall_v1::GAS_LEFT,
     syscall_v1::READ_CONTEXT,
     syscall_v1::STORAGE_READ,
@@ -41,16 +41,18 @@ pub const ALL_V1_SYSCALL_IDS: [SyscallId; 7] = [
     syscall_v1::STORAGE_SCAN_RANGE,
     syscall_v1::EMIT_LOG,
     syscall_v1::STORAGE_REMOVE,
+    syscall_v1::KERNEL_CALL,
 ];
 
 /// Active (non-deferred) v1 syscall IDs that must have both success and trap coverage.
-pub const ACTIVE_V1_SYSCALL_IDS: [SyscallId; 6] = [
+pub const ACTIVE_V1_SYSCALL_IDS: [SyscallId; 7] = [
     syscall_v1::GAS_LEFT,
     syscall_v1::READ_CONTEXT,
     syscall_v1::STORAGE_READ,
     syscall_v1::STORAGE_WRITE,
     syscall_v1::EMIT_LOG,
     syscall_v1::STORAGE_REMOVE,
+    syscall_v1::KERNEL_CALL,
 ];
 
 /// Documented reserved and unassigned syscall IDs tested at both validator and runtime boundaries.
@@ -72,10 +74,10 @@ pub struct OpcodeCoverageRow {
     pub vectors: Vec<&'static str>,
 }
 
-/// Executed coverage record for one assigned v1 syscall ID (`1..=7`).
+/// Executed coverage record for one assigned v1 syscall ID (`1..=8`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyscallCoverageRow {
-    /// Assigned v1 syscall ID (`1..=7`).
+    /// Assigned v1 syscall ID (`1..=8`).
     pub id: SyscallId,
     /// Canonical uppercase syscall name.
     pub name: &'static str,
@@ -94,7 +96,7 @@ pub struct CoverageInventory {
     pub total_steps_executed: u64,
     /// Per-opcode executed coverage rows, in `ALL_OPCODES` order.
     pub opcodes: Vec<OpcodeCoverageRow>,
-    /// Per-syscall executed coverage rows, in `1..=7` order.
+    /// Per-syscall executed coverage rows, in `1..=8` order.
     pub syscalls: Vec<SyscallCoverageRow>,
 }
 
@@ -116,7 +118,7 @@ impl CoverageInventory {
             .collect()
     }
 
-    /// Number of v1 syscall IDs (`1..=7`) dispatched by at least one vector.
+    /// Number of v1 syscall IDs (`1..=8`) dispatched by at least one vector.
     pub fn covered_syscall_count(&self) -> usize {
         self.syscalls
             .iter()
@@ -124,7 +126,7 @@ impl CoverageInventory {
             .count()
     }
 
-    /// Assigned v1 syscall IDs (`1..=7`) never dispatched by any vector.
+    /// Assigned v1 syscall IDs (`1..=8`) never dispatched by any vector.
     pub fn missing_syscalls(&self) -> Vec<SyscallId> {
         self.syscalls
             .iter()
@@ -133,7 +135,7 @@ impl CoverageInventory {
             .collect()
     }
 
-    /// Active v1 syscall IDs (`1, 2, 3, 4, 6, 7`) missing a successful execution vector.
+    /// Active v1 syscall IDs (`1, 2, 3, 4, 6, 7, 8`) missing a successful execution vector.
     pub fn missing_active_syscall_successes(&self) -> Vec<SyscallId> {
         ACTIVE_V1_SYSCALL_IDS
             .iter()
@@ -147,7 +149,7 @@ impl CoverageInventory {
             .collect()
     }
 
-    /// Assigned v1 syscall IDs (`1..=7`) missing a trapping execution vector.
+    /// Assigned v1 syscall IDs (`1..=8`) missing a trapping execution vector.
     pub fn missing_syscall_traps(&self) -> Vec<SyscallId> {
         self.syscalls
             .iter()
@@ -352,7 +354,7 @@ pub fn audit_vectors_v1() -> Result<CoverageInventory, String> {
 /// Summary of the reserved/unassigned syscall boundary audit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservedSyscallAuditReport {
-    /// Count of reserved/unassigned IDs verified (`0, 8, 63, 64, 65, 65535`).
+    /// Count of reserved/unassigned IDs verified (`0, 9, 63, 64, 65, 65535`).
     pub reserved_ids_checked: usize,
     /// Count of deferred ID 5 (`STORAGE_SCAN_RANGE`) boundary checks verified.
     pub scan_range_checks: usize,
@@ -370,7 +372,7 @@ fn single_syscall_container(id: u16, push_count: usize) -> Vec<u8> {
     build_rvm(&[int_type(8, false)], &[(0, 0)], &[spec], code)
 }
 
-/// Verify reserved (`0`, `>= 64`), unassigned (`8..=63`), and deferred (`5`)
+/// Verify reserved (`0`, `>= 64`), unassigned (`9..=63`), and deferred (`5`)
 /// syscall IDs across `vm-spec`, `vm-validate`, `vm-interp`, and `vm-syscalls`.
 pub fn audit_reserved_and_unassigned_syscalls() -> Result<ReservedSyscallAuditReport, String> {
     let schedule = GasSchedule::v1();
@@ -603,6 +605,9 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
     memory
         .copy_into(HEAP + 256, b"payload_two_longer")
         .map_err(|e| format!("write val2: {e:?}"))?;
+    memory
+        .copy_into(HEAP + 512, &[0u8; 44])
+        .map_err(|e| format!("write kernel request: {e:?}"))?;
 
     let mut length_and_arity_checks = 0usize;
     let mut buffer_region_checks = 0usize;
@@ -1150,7 +1155,7 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
         let write_in = vm_syscalls::storage_write_charge_bytes(5, 11, &limits)
             .map_err(|e| format!("write_in: {e:?}"))?;
 
-        let oog_cases: [(SyscallId, Vec<u64>, Gas); 6] = [
+        let oog_cases: [(SyscallId, Vec<u64>, Gas); 7] = [
             (
                 syscall_v1::GAS_LEFT,
                 vec![],
@@ -1213,6 +1218,18 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
                         .syscall(syscall_v1::STORAGE_REMOVE)
                         .expect("storage_remove"),
                     5,
+                    0,
+                ),
+            ),
+            (
+                syscall_v1::KERNEL_CALL,
+                vec![u64::from(HEAP + 512), 44, u64::from(HEAP_OUT), 0],
+                syscall_cost_total(
+                    schedule,
+                    schedule
+                        .syscall(syscall_v1::KERNEL_CALL)
+                        .expect("kernel_call"),
+                    44,
                     0,
                 ),
             ),

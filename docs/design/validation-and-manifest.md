@@ -252,7 +252,7 @@ the axiom boundary:
 | `Unspecified` | 0 | none — only valid with `Unproven` |
 | `Empty` | 1 | empty list (no `extern`/foreign axioms); digest must equal `vm_spec::manifest::AXIOM_MANIFEST_EMPTY_HASH_V1` |
 | `SyscallsV1Pure` | 2 | only the v1 read-only syscall axioms (`gas_left`, `read_context`, `storage_read`, `storage_scan_range`, `emit_log`); `report` is an intrinsic, not an axiom |
-| `SyscallsV1` | 3 | any subset of the seven v1 syscall axioms |
+| `SyscallsV1` | 3 | any subset of the eight v1 syscall axioms |
 
 Canonical axiom manifest bytes: each axiom's canonical UTF-8 declaration
 followed by `\n`, sorted bytewise ascending; the digest is blake3 over those

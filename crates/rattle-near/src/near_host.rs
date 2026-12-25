@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 
 use vm_gas::{GasMeter, GasSchedule};
 use vm_memory::LinearMemory;
+use vm_spec::limits::{MAX_CALL_ARGS_BYTES_V1, MAX_RETURN_BYTES_V1};
 use vm_spec::syscalls::v1;
 use vm_spec::ErrorCode;
 use vm_syscalls::{
@@ -43,7 +44,7 @@ use vm_types::{
 };
 
 use crate::abi_wire::{encode_host_error_message, encode_vm_error_message};
-use crate::kernels::{required_capability_v1, KernelCapabilitiesV1};
+use crate::kernels::{required_capability_v1, KernelCapabilitiesV1, PendingKernelCallV1};
 use crate::policy::ProgramStakeRecordV1;
 use crate::storage_keys::guest_storage_key;
 use crate::view_policy::validate_view_syscall;
@@ -417,6 +418,14 @@ pub struct HostChangeSetV1 {
     pub storage_stake: Option<ProgramStakeRecordV1>,
 }
 
+/// One active kernel execution scope on the host frame stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostKernelScopeV1 {
+    program_id: [u8; 32],
+    capabilities: KernelCapabilitiesV1,
+    static_mode: bool,
+}
+
 /// Transactional host savepoint for one synchronous kernel frame: pending
 /// storage changes, provisional stake state, and the log high-water mark.
 #[derive(Debug, Clone)]
@@ -435,6 +444,8 @@ pub struct NearHost<B: NearHostBackend> {
     view_mode: bool,
     capabilities: KernelCapabilitiesV1,
     static_mode: bool,
+    kernel_scopes: Vec<HostKernelScopeV1>,
+    pending_kernel_call: Option<PendingKernelCallV1>,
     warm_keys: Vec<Vec<u8>>,
     log_budget: CumulativeLogBudget,
     storage_io_budget: CumulativeStorageIoBudget,
@@ -455,6 +466,8 @@ impl<B: NearHostBackend> NearHost<B> {
             view_mode,
             capabilities: KernelCapabilitiesV1::ALL,
             static_mode: false,
+            kernel_scopes: Vec::new(),
+            pending_kernel_call: None,
             warm_keys: Vec::new(),
             log_budget: CumulativeLogBudget::new(),
             storage_io_budget: CumulativeStorageIoBudget::new(),
@@ -475,6 +488,53 @@ impl<B: NearHostBackend> NearHost<B> {
     /// `ReadOnlyMode` (503) before charging or side effects.
     pub fn set_static_mode(&mut self, static_mode: bool) {
         self.static_mode = static_mode;
+    }
+
+    /// Push an active kernel scope: storage namespace, capability mask, and
+    /// static-call flag apply to all syscalls until the matching pop.
+    pub fn push_kernel_scope(
+        &mut self,
+        program_id: [u8; 32],
+        capabilities: KernelCapabilitiesV1,
+        static_mode: bool,
+    ) {
+        self.kernel_scopes.push(HostKernelScopeV1 {
+            program_id,
+            capabilities,
+            static_mode,
+        });
+    }
+
+    /// Pop the active kernel scope; returns false when the stack is empty.
+    pub fn pop_kernel_scope(&mut self) -> bool {
+        self.kernel_scopes.pop().is_some()
+    }
+
+    /// Take one queued `KERNEL_CALL` request for the interpreter loop to
+    /// dispatch synchronously.
+    pub fn take_pending_kernel_call(&mut self) -> Option<PendingKernelCallV1> {
+        self.pending_kernel_call.take()
+    }
+
+    fn current_program_id(&self) -> [u8; 32] {
+        self.kernel_scopes
+            .last()
+            .map(|scope| scope.program_id)
+            .unwrap_or(self.program_id)
+    }
+
+    fn current_capabilities(&self) -> KernelCapabilitiesV1 {
+        self.kernel_scopes
+            .last()
+            .map(|scope| scope.capabilities)
+            .unwrap_or(self.capabilities)
+    }
+
+    fn current_static_mode(&self) -> bool {
+        self.kernel_scopes
+            .last()
+            .map(|scope| scope.static_mode)
+            .unwrap_or(self.static_mode)
     }
 
     /// Capture a transactional restore point for nested kernel execution.
@@ -813,11 +873,13 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
         if id == v1::STORAGE_SCAN_RANGE {
             return Err(ErrorCode::UnsupportedHostOperation);
         }
-        if self.static_mode && matches!(id, v1::STORAGE_WRITE | v1::STORAGE_REMOVE | v1::EMIT_LOG) {
+        if self.current_static_mode()
+            && matches!(id, v1::STORAGE_WRITE | v1::STORAGE_REMOVE | v1::EMIT_LOG)
+        {
             return Err(ErrorCode::ReadOnlyMode);
         }
         if let Some(required) = required_capability_v1(id) {
-            if !self.capabilities.contains(required) {
+            if !self.current_capabilities().contains(required) {
                 return Err(ErrorCode::UnsupportedHostOperation);
             }
         }
@@ -875,7 +937,7 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 charge_syscall_cost(gas, schedule, schedule.storage_read(warm), key_len, output)?;
                 self.storage_io_budget.commit_io(io)?;
                 mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
-                let prefixed = guest_storage_key(&self.program_id, &key);
+                let prefixed = guest_storage_key(&self.current_program_id(), &key);
                 let value = match self.overlay_lookup(&prefixed) {
                     Some(value) => value,
                     None => self
@@ -914,7 +976,7 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 self.storage_io_budget.commit_io(input)?;
                 mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
                 mark_guest_read_pages(memory, val_ptr as u32, val_len as usize)?;
-                let prefixed = guest_storage_key(&self.program_id, &key);
+                let prefixed = guest_storage_key(&self.current_program_id(), &key);
                 self.upsert_pending_write(prefixed, value)?;
                 if !self
                     .warm_keys
@@ -937,7 +999,7 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 charge_syscall(gas, schedule, id, key_len, 0)?;
                 self.storage_io_budget.commit_io(io)?;
                 mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
-                let prefixed = guest_storage_key(&self.program_id, &key);
+                let prefixed = guest_storage_key(&self.current_program_id(), &key);
                 self.upsert_pending_remove(prefixed);
                 self.warm_keys
                     .retain(|seen| seen.as_slice() != key.as_slice());
@@ -958,6 +1020,53 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 mark_guest_read_pages(memory, topics_ptr as u32, topics_len as usize)?;
                 mark_guest_read_pages(memory, data_ptr as u32, data_len as usize)?;
                 self.logs.push((topics, data));
+                Ok(0)
+            }
+            v1::KERNEL_CALL => {
+                let req_ptr = arg(args, 0)?;
+                let req_len = arg(args, 1)?;
+                let out_ptr = arg(args, 2)?;
+                let out_len = arg(args, 3)?;
+                let header = v1::KERNEL_CALL_REQUEST_HEADER_BYTES_V1;
+                if req_len < header
+                    || req_len - header > MAX_CALL_ARGS_BYTES_V1
+                    || out_len > MAX_RETURN_BYTES_V1
+                    || req_ptr > u32::MAX as u64
+                {
+                    return Err(ErrorCode::BadSyscallArgument);
+                }
+                let request = read_guest_bytes(memory, req_ptr, req_len)?;
+                let mut kernel_hash = [0u8; 32];
+                kernel_hash.copy_from_slice(&request[..32]);
+                let selector =
+                    u32::from_le_bytes([request[32], request[33], request[34], request[35]]);
+                let flags =
+                    u32::from_le_bytes([request[36], request[37], request[38], request[39]]);
+                let input_len =
+                    u32::from_le_bytes([request[40], request[41], request[42], request[43]]);
+                if flags & !v1::KERNEL_CALL_FLAG_STATIC_V1 != 0
+                    || u64::from(input_len) != req_len - header
+                {
+                    return Err(ErrorCode::BadSyscallArgument);
+                }
+                let static_call = flags & v1::KERNEL_CALL_FLAG_STATIC_V1 != 0;
+                if self.current_static_mode() && !static_call {
+                    return Err(ErrorCode::ReadOnlyMode);
+                }
+                validate_guest_output_capacity(memory, out_ptr, out_len)?;
+                if self.pending_kernel_call.is_some() {
+                    return Err(ErrorCode::InternalError);
+                }
+                charge_syscall(gas, schedule, v1::KERNEL_CALL, req_len, out_len)?;
+                mark_guest_read_pages(memory, req_ptr as u32, req_len as usize)?;
+                self.pending_kernel_call = Some(PendingKernelCallV1 {
+                    kernel_hash,
+                    selector,
+                    static_call,
+                    input: request[header as usize..].to_vec(),
+                    out_ptr,
+                    out_len,
+                });
                 Ok(0)
             }
             _ => Err(ErrorCode::IllegalSyscall),

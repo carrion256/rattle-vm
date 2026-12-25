@@ -873,7 +873,7 @@ and `vm-interp` execution including traps and `TestSyscallHost` traces/logs).
      `src/lowerer.rs`;
   3. ~~host-ABI `SystemCall` emission (§7.2/§6.9)~~ — done in `src/lowerer.rs`
      (`report` uses (0, 0) zero topics; `rattle_*` names map 1:1 to `SYSCALL`
-     1..=7);
+     1..=8);
   4. ~~`ConstValue` type inference restricted to `Assign` RHS (§7.2)~~ — done in
      `src/lowerer.rs`;
   5. pipeline input is **decided**: `rattle verdict --mir` (`MirFile`) primary;

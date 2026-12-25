@@ -2050,6 +2050,75 @@ fn syscall_storage_write_oog_traps_vector() -> ConformanceVector {
     v
 }
 
+fn syscall_kernel_call_success_vector() -> ConformanceVector {
+    // Valid 44-byte request: zero kernel hash, selector 0, flags 0, input_len 0.
+    let request = [0u8; 44];
+    let mut cb = CodeBuilder::new();
+    cb.push_static(0);
+    cb.push_const(1); // request_len = 44
+    cb.push_const(0); // out_ptr = 0
+    cb.push_const(0); // out_len = 0
+    cb.syscall(syscall_v1::KERNEL_CALL as u16);
+    cb.ret();
+    let code = cb.finish();
+    let spec = FnSpec::with_locals(code.len() as u32, 0, 0, 4, 0, 0, &[]);
+    let bytecode = build_rvm_with_statics(
+        &[int_type(8, false)],
+        &[(0, 0), (0, 44)],
+        &[StaticSpec {
+            align: 1,
+            bytes: &request,
+        }],
+        &[spec],
+        code,
+    );
+    let expected_gas = DEFAULT_GAS_LIMIT - load_cost(&bytecode) - 578;
+    let mut v = vector(
+        "syscall_kernel_call_success",
+        bytecode,
+        DEFAULT_GAS_LIMIT,
+        ExpectedExit::Ok,
+        Some(expected_gas),
+    );
+    v.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    v.expected_return = Some(0);
+    v
+}
+
+fn syscall_kernel_call_bad_request_traps_vector() -> ConformanceVector {
+    // 43-byte request is shorter than the 44-byte header: 501 before charge.
+    let request = [0u8; 43];
+    let mut cb = CodeBuilder::new();
+    cb.push_static(0);
+    cb.push_const(1); // request_len = 43
+    cb.push_const(0);
+    cb.push_const(0);
+    cb.syscall(syscall_v1::KERNEL_CALL as u16);
+    cb.ret();
+    let code = cb.finish();
+    let spec = FnSpec::with_locals(code.len() as u32, 0, 0, 4, 0, 0, &[]);
+    let bytecode = build_rvm_with_statics(
+        &[int_type(8, false)],
+        &[(0, 0), (0, 43)],
+        &[StaticSpec {
+            align: 1,
+            bytes: &request,
+        }],
+        &[spec],
+        code,
+    );
+    let expected_gas = DEFAULT_GAS_LIMIT - load_cost(&bytecode) - 33;
+    let mut v = vector(
+        "syscall_kernel_call_bad_request_traps",
+        bytecode,
+        DEFAULT_GAS_LIMIT,
+        ExpectedExit::Trap(vm_spec::ErrorCode::BadSyscallArgument),
+        Some(expected_gas),
+    );
+    v.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    v
+}
+
 fn syscall_storage_scan_range_unsupported_vector() -> ConformanceVector {
     // ID 5 (STORAGE_SCAN_RANGE) is assigned in v1 ABI (valid bytecode) but always traps 603 with 0 handler gas.
     let mut cb = CodeBuilder::new();
@@ -2391,6 +2460,8 @@ pub fn vectors_v1() -> Vec<ConformanceVector> {
         syscall_storage_remove_empty_key_traps_vector(),
         syscall_storage_write_oog_traps_vector(),
         syscall_storage_scan_range_unsupported_vector(),
+        syscall_kernel_call_success_vector(),
+        syscall_kernel_call_bad_request_traps_vector(),
         syscall_emit_log_empty_and_structured_topics_vector(),
         syscall_emit_log_malformed_topics_traps_vector(),
         syscall_emit_log_oog_traps_vector(),

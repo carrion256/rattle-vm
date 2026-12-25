@@ -87,7 +87,7 @@ The full cost tables are in `docs/gas-schedules/gas-v1.md`; summarized:
 | --- | --- |
 | Opcode base | `assign` 1, `stack` 1, `arith` 1, `shift_bitmanip` 2, `mul` 5, `div_rem` 20, `compare` 1, `load` 2, `store` 2, `address_of` 1, `alloc_storage` 50, `free_storage` 2, `cast` 2, `aggregate` 4, `layout_query` 1, `branch` 2, `switch` 2, `label` 1, `call` 10, `return` 5, `abort` 1, `syscall` 1 |
 | Memory/page overlay | `load_warm_stack_rodata_aligned` 2, `load_cold_stack_rodata` 6, `load_warm_heap_data` 4, `load_cold_heap_data` 10, `store_warm_stack` 2, `store_warm_heap_data` 6, `store_cold_heap_data` 12, `page_boundary_cross_penalty` 4, `page_fault_first_touch` 50, `dirty_page_first_write` 10, `predecode_per_byte` 1, `mem_init` 1, `mem_copy_per_32b` 2, `mem_zero_per_32b` 1 |
-| Syscalls | dispatch base 30 + `gas_left` 5; `read_context` 20; `storage_read_warm` 8000 + 4/32B key in + 4/32B out; `storage_read_cold` 24000 + 8/32B key in + 8/32B out (out = `out_len + max_storage_value_bytes`); `storage_write` 32000 + 8/32B in (in = `key_len + val_len + max_storage_value_bytes`); `storage_remove` 12000 + 4/32B key in; `emit_log` 6000 + 800/32B topics blob in + 160/32B data out; `storage_scan_range` has no schedule entry and returns 603 `UnsupportedHostOperation` |
+| Syscalls | dispatch base 30 + `gas_left` 5; `read_context` 20; `storage_read_warm` 8000 + 4/32B key in + 4/32B out; `storage_read_cold` 24000 + 8/32B key in + 8/32B out (out = `out_len + max_storage_value_bytes`); `storage_write` 32000 + 8/32B in (in = `key_len + val_len + max_storage_value_bytes`); `storage_remove` 12000 + 4/32B key in; `emit_log` 6000 + 800/32B topics blob in + 160/32B data out; `kernel_call` 500 + 4/32B request in + 4/32B declared output (child VM gas charged separately); `storage_scan_range` has no schedule entry and returns 603 `UnsupportedHostOperation` |
 
 ---
 
@@ -577,7 +577,9 @@ From `ashen: docs/gas-schedules/gas-v1.json` and
   costs are scaled 40–80× onto NEAR's host-to-interpreter ratio:
   `storage_read_warm` 8000 (input 4 / output 4), `storage_read_cold` 24000
   (input 8 / output 8), `storage_write` 32000 (input 8; above cold read base),
-  `storage_remove` 12000 (input 4), `emit_log` 6000 (input 800 / output 160).
+  `storage_remove` 12000 (input 4), `emit_log` 6000 (input 800 / output 160),
+  `kernel_call` 500 (input 4 / output 4; parity with the synchronous internal
+  dispatch boundary and no receipt).
   `storage_read_*` input = declared `key_len`, output = declared `out_len` +
   worst-case full-value bound; `storage_write` input = declared `key_len +
   val_len` + worst-case evicted bound; `storage_remove` input = `key_len`;
@@ -589,7 +591,7 @@ From `ashen: docs/gas-schedules/gas-v1.json` and
   gas-v1 and returns `UnsupportedHostOperation` (603) without a charge entry,
   because NEAR has no native prefix scan and an adapter index cannot bound
   `outer(s) <= k * vm(s)`.
-- **Syscall IDs renumbered** 1..=7 for rattle-vm (`vm_spec::syscalls::v1`,
+- **Syscall IDs renumbered** 1..=8 for rattle-vm (`vm_spec::syscalls::v1`,
   CONVENTIONS §7/§14) rather than ashen's IDs; ID 5 `STORAGE_SCAN_RANGE`
   remains assigned but unsupported (603, no gas entry); ID 7 `STORAGE_REMOVE`
   handles key hygiene; no precompiles/`call`/`static_call`/ashen extras (§7).

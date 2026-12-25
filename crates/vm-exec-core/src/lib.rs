@@ -6047,7 +6047,7 @@ mod tests {
     fn syscall_rejects_unassigned_id() {
         let mut code = Vec::new();
         enc_u16(&mut code, Opcode::Syscall.to_u16());
-        enc_u16(&mut code, 8u16);
+        enc_u16(&mut code, 9u16);
         let mut syscalls = TestSyscallHandler::new();
         // NOTE: the opcode cost is charged first, then IllegalSyscall traps.
         let (result, _, _) = run_single_step(code, Vec::new(), 1_000_000, &mut syscalls);

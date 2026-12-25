@@ -2401,10 +2401,10 @@ fn all_operators_and_casts_program() -> (MirProgram, ProgramImage) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. All 8 host-ABI SystemCall intrinsics (HOST_SYSCALL_ALLOWLIST)
+// 5. All 9 host-ABI SystemCall intrinsics (HOST_SYSCALL_ALLOWLIST)
 // ---------------------------------------------------------------------------
 
-fn all_8_host_syscalls_program() -> (MirProgram, ProgramImage) {
+fn all_9_host_syscalls_program() -> (MirProgram, ProgramImage) {
     // Locals: 0: u64 (result), 1: RawPointer (buf), 2: Usize (len), 3: u64 (mask)
     let mut f = base_fn(
         1,
@@ -2487,6 +2487,18 @@ fn all_8_host_syscalls_program() -> (MirProgram, ProgramImage) {
                     vec![Operand::Copy(1), Operand::Copy(2)],
                 ),
             ),
+            Statement::Assign(
+                0,
+                Rvalue::Intrinsic(
+                    Intrinsic::SystemCall(b"rattle_kernel_call".to_vec()),
+                    vec![
+                        Operand::Copy(1),
+                        Operand::Copy(2),
+                        Operand::Copy(1),
+                        Operand::Copy(2),
+                    ],
+                ),
+            ),
             Statement::Return(Operand::Copy(0)),
         ],
     );
@@ -2529,6 +2541,13 @@ fn all_8_host_syscalls_program() -> (MirProgram, ProgramImage) {
     ins_get_local(&mut code, 1);
     ins_get_local(&mut code, 2);
     ins_syscall(&mut code, 7);
+    ins_set_local(&mut code, 0);
+    // 9. rattle_kernel_call -> 1, 2, 1, 2, SYSCALL 8, SET_LOCAL 0
+    for _ in 0..2 {
+        ins_get_local(&mut code, 1);
+        ins_get_local(&mut code, 2);
+    }
+    ins_syscall(&mut code, 8);
     ins_set_local(&mut code, 0);
     ins_get_local(&mut code, 0);
     ins_return(&mut code);
@@ -2923,7 +2942,7 @@ fn golden_all_8_unary_25_binary_ops_modes_and_4_casts() {
 
 #[test]
 fn golden_all_8_host_abi_syscalls() {
-    let (program, image) = all_8_host_syscalls_program();
+    let (program, image) = all_9_host_syscalls_program();
     assert_golden_lowering("all_host_syscalls", &program, &image, &[0]);
 }
 
@@ -3634,7 +3653,7 @@ fn golden_matrix_exhaustively_covers_every_kept_subset_v1_construct() {
             ("all_ops_and_casts", p, i, vec![0])
         },
         {
-            let (p, i) = all_8_host_syscalls_program();
+            let (p, i) = all_9_host_syscalls_program();
             ("all_host_syscalls", p, i, vec![0])
         },
         {
@@ -3669,7 +3688,7 @@ fn golden_matrix_exhaustively_covers_every_kept_subset_v1_construct() {
     );
     // Modes: 3/3 kept
     assert_eq!(cov.modes, names_of::<ModeKind>(SUBSET_V1.modes));
-    // Intrinsics: 1/1 kept form + 8/8 allowlisted host-ABI syscall names
+    // Intrinsics: 1/1 kept form + 9/9 allowlisted host-ABI syscall names
     assert_eq!(
         cov.intrinsics,
         names_of::<IntrinsicKind>(SUBSET_V1.intrinsics)

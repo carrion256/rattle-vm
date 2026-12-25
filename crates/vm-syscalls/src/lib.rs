@@ -50,7 +50,7 @@ use vm_types::{
 
 /// Re-export of the stable v1 syscall ID table (`vm_spec::syscalls::v1`).
 ///
-/// IDs 1..=7 are assigned; `0` and `>= 64` are reserved; `8..=63` are
+/// IDs 1..=8 are assigned; `0` and `>= 64` are reserved; `9..=63` are
 /// unassigned in v1. IDs are fresh assignments for rattle-vm, not ashen's
 /// numeric values (`docs/design/CONVENTIONS.md` §14).
 pub mod v1 {
@@ -59,7 +59,7 @@ pub mod v1 {
 
 /// Maximum argument slots any v1 syscall pops from the VM value stack
 /// (largest v1 arity is 4: `STORAGE_READ`, `STORAGE_WRITE`,
-/// `STORAGE_SCAN_RANGE`, `EMIT_LOG`; `vm_spec::syscalls::v1::arity`).
+/// `STORAGE_SCAN_RANGE`, `EMIT_LOG`, `KERNEL_CALL`; `vm_spec::syscalls::v1::arity`).
 pub const MAX_SYSCALL_ARGS_V1: usize = 4;
 
 /// Host-side syscall handler — the VM's only interface to the outside world.
@@ -95,7 +95,7 @@ pub trait SyscallHandler {
 
 /// Number of argument slots a v1 syscall pops from the value stack.
 ///
-/// Returns `None` for unassigned/reserved IDs (0, 8..=63, >= 64). The result
+/// Returns `None` for unassigned/reserved IDs (0, 9..=63, >= 64). The result
 /// is a `u8` because v1 arities are 0, 2, 3 or 4 and never exceed
 /// [`MAX_SYSCALL_ARGS_V1`].
 pub fn arity(id: SyscallId) -> Option<u8> {
@@ -128,6 +128,7 @@ pub fn gas_cost_name_v1(id: SyscallId) -> Option<&'static str> {
         v1::READ_CONTEXT => Some("read_context"),
         v1::GAS_LEFT => Some("gas_left"),
         v1::STORAGE_REMOVE => Some("storage_remove"),
+        v1::KERNEL_CALL => Some("kernel_call"),
         _ => None,
     }
 }
@@ -808,9 +809,40 @@ impl TestSyscallHandler {
         let limits = ResourceLimits::default_limits();
 
         // STORAGE_SCAN_RANGE is unsupported in v1 NEAR: 603, no charge, no
-        // schedule entry.
-        if id == v1::STORAGE_SCAN_RANGE {
+        // schedule entry. The generic reference host does not implement
+        // synchronous kernel dispatch; deterministic conformance mode validates
+        // and charges the request without running a child kernel.
+        if id == v1::STORAGE_SCAN_RANGE
+            || (id == v1::KERNEL_CALL && self.mode != TestSyscallMode::DeterministicTestHost)
+        {
             return Err(ErrorCode::UnsupportedHostOperation);
+        }
+        if id == v1::KERNEL_CALL {
+            let req_ptr = args[0];
+            let req_len = args[1];
+            let out_ptr = args[2];
+            let out_len = args[3];
+            let header = v1::KERNEL_CALL_REQUEST_HEADER_BYTES_V1;
+            if req_len < header
+                || req_len - header > vm_spec::limits::MAX_CALL_ARGS_BYTES_V1
+                || out_len > vm_spec::limits::MAX_RETURN_BYTES_V1
+                || req_ptr > u32::MAX as u64
+            {
+                return Err(ErrorCode::BadSyscallArgument);
+            }
+            let request = read_guest_bytes(memory, req_ptr, req_len)?;
+            let flags = u32::from_le_bytes([request[36], request[37], request[38], request[39]]);
+            let input_len =
+                u32::from_le_bytes([request[40], request[41], request[42], request[43]]);
+            if flags & !v1::KERNEL_CALL_FLAG_STATIC_V1 != 0
+                || u64::from(input_len) != req_len - header
+            {
+                return Err(ErrorCode::BadSyscallArgument);
+            }
+            validate_output_capacity(memory, out_ptr, out_len)?;
+            charge_syscall(gas, schedule, id, req_len, out_len)?;
+            mark_guest_read_pages(memory, req_ptr as u32, req_len as usize)?;
+            return Ok(0);
         }
 
         let (input, output, key, topics, log_data, stored_value) = match id {
@@ -1121,7 +1153,8 @@ mod tests {
         assert_eq!(arity(v1::EMIT_LOG), Some(4));
         assert_eq!(arity(v1::STORAGE_REMOVE), Some(2));
         assert_eq!(arity(0), None);
-        assert_eq!(arity(8), None);
+        assert_eq!(arity(8), Some(4));
+        assert_eq!(arity(9), None);
         assert_eq!(arity(64), None);
         assert_eq!(syscall_name_v1(v1::GAS_LEFT), Some("GAS_LEFT"));
         assert_eq!(syscall_name_v1(9), None);
@@ -1136,8 +1169,9 @@ mod tests {
         assert_eq!(gas_cost_name_v1(v1::GAS_LEFT), Some("gas_left"));
         assert_eq!(gas_cost_name_v1(v1::STORAGE_SCAN_RANGE), None);
         assert_eq!(gas_cost_name_v1(v1::STORAGE_REMOVE), Some("storage_remove"));
+        assert_eq!(gas_cost_name_v1(v1::KERNEL_CALL), Some("kernel_call"));
         assert_eq!(gas_cost_name_v1(0), None);
-        assert_eq!(gas_cost_name_v1(8), None);
+        assert_eq!(gas_cost_name_v1(9), None);
         assert_eq!(gas_cost_name_v1(64), None);
         assert_eq!(storage_read_cost_name(true), "storage_read_warm");
         assert_eq!(storage_read_cost_name(false), "storage_read_cold");

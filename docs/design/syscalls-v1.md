@@ -9,7 +9,7 @@ trait and helpers are in `crates/vm-syscalls/src/lib.rs`; this document owns the
 Evidence cited inline:
 - `ashen: crates/vm-syscalls/src/lib.rs` (`SyscallHandler::ecall`,
   `gas_cost_name_v1`, the `STORAGE_READ` warm/cold note)
-- `vm_spec::syscalls::v1` (IDs 1..=7, arities, `Sequence` of names)
+- `vm_spec::syscalls::v1` (IDs 1..=8, arities, `Sequence` of names)
 - `vm_types::ReadContextV1` (Borsh layout), `docs/design/bytecode-v1.md` §6.7–§6.8.
 
 ---
@@ -32,10 +32,12 @@ pub trait SyscallHandler {
   helpers: 400/401/402) or `5xx`/`6xx` (syscall/host faults), and the host
   reverts the whole call atomically (`docs/design/architecture.md` §6).
 - **Single-threaded, synchronous, no reentrancy.** `ecall` runs to completion
-  before the next instruction; there is no `call`/`static_call`/`return`/
+  before the next instruction; there is no NEAR `call`/`static_call`/`return`/
   `promise`/`async`/precompile surface (`CONVENTIONS.md` §7, §13;
-  `docs/design/ashen-alignment.md` §4). No threads, no shared state but host
-  storage, one call at a time.
+  `docs/design/ashen-alignment.md` §4). `KERNEL_CALL` (ID 8) stays inside the
+  same VM call: it queues a child interpreter frame for the outer explicit
+  frame scheduler and creates no NEAR receipt. No threads, no shared state but
+  host storage, one call at a time.
 - **No input syscall: raw-bytes entry ABI.** The host delivers call input
   before execution through the contract's single wasm entry (`selector +
   argument bytes`, `CONVENTIONS.md` §14, `docs/design/architecture.md` §5):
@@ -61,7 +63,7 @@ pub trait SyscallHandler {
 | 400 | `OutOfGas` | Gas meter exhausted while charging a syscall (or the opcode charge in `step`) |
 | 401 | `GasScheduleMismatch` | No schedule entry for an ID (`schedule.syscall(id)` is `None`) |
 | 402 | `GasOverflow` | Checked gas arithmetic overflowed (sane limits make this unreachable) |
-| 500 | `IllegalSyscall` | ID 0, 8..=63 (unassigned), or >= 64 (reserved) |
+| 500 | `IllegalSyscall` | ID 0, 9..=63 (unassigned), or >= 64 (reserved) |
 | 501 | `BadSyscallArgument` | Pointer/length does not fit `u32`, out of region/out of bounds/null page, wrong permission, output buffer too small, malformed topics blob, unknown `READ_CONTEXT` mask bit, storage key/value/IO cap exceeded, log over `max_log_bytes_per_call` |
 | 502 | `HostError` | Host returned an error not attributable to the guest argument; status passed through in 5xx/6xx |
 | 503 | `ReadOnlyMode` | Mutating syscall (`STORAGE_WRITE`, `STORAGE_REMOVE`) attempted from the `view` entry point |
@@ -427,12 +429,41 @@ production NEAR logging adapters are still unimplemented, and
 - Gas: `input_bytes = key_len` (per-32B input rate), `output_bytes = 0`;
   `storage_remove` base covers trie work and the key cap bounds host work.
 
+### 4.8 ID 8 — `KERNEL_CALL` (arity 4, cost `kernel_call`)
+
+- Args: `a0 = req_ptr`, `a1 = req_len`, `a2 = out_ptr`, `a3 = out_len`.
+- Request bytes: `kernel_hash[32] || selector u32 LE || flags u32 LE ||
+  input_len u32 LE || input[input_len]`; `req_len == 44 + input_len`
+  (`input_len <= MAX_CALL_ARGS_BYTES_V1`). `flags` bit 0 selects static mode;
+  unknown flags reject 501. The kernel hash is a pinned canonical blake3
+  commitment of an installed kernel `.rvm`; selectors resolve in that kernel's
+  `EXPORTS` table and entrypoints use the raw `(input_ptr, input_len) -> u64`
+  descriptor ABI.
+- Semantics: synchronously execute the child kernel inside the **same VM call
+  and same NEAR receipt** via the host's explicit kernel-frame stack (no wasm
+  recursion, no receipt/promise). The child runs in its own storage namespace
+  and capability scope; its buffered storage/log effects join the parent's
+  `HostChangeSetV1` and commit or trap atomically. Child VM gas (load +
+  execution + nested calls) charges back to the parent. Result: actual child
+  output length; if it fits `out_len`, output bytes are written to guest memory
+  (marking the written range warm/dirty), else no write occurs. Insufficient
+  capacity therefore never traps; callers may retry with a larger buffer.
+- Gas: `input_bytes = req_len`, `output_bytes = out_len`, plus the child's own
+  VM gas. `kernel_call` base 500 covers request validation and frame
+  bookkeeping; per-32B input/output rates are 4/4.
+- Errors: `501` bad request header/pointer/flags/size, unknown kernel/selector,
+  or malformed entry ABI; `603` missing `KERNEL_CALL` capability; `503` static
+  parent calling non-static, or static child attempting storage write/remove/
+  log; `200` `StackOverflow` at max kernel depth; child traps propagate.
+
 ## 5. Deliberately absent from v1
 
-- **No `call` / `static_call` / `return` / `promise`.** NEAR has no synchronous
-  cross-contract calls; promises are asynchronous (`docs/research/near-constraints.md`),
-  MIR v1 has no async/coroutines and no cross-contract surface
-  (`docs/design/architecture.md` §4; Q8).
+- **No NEAR `call` / `static_call` / `return` / `promise`.** NEAR has no
+  synchronous cross-contract calls; promises are asynchronous
+  (`docs/research/near-constraints.md`), MIR v1 has no async/coroutines and no
+  external cross-contract surface (`docs/design/architecture.md` §4; Q8).
+  `KERNEL_CALL` (ID 8) is different: it dispatches another pinned `.rvm`
+  kernel synchronously **inside the VM** and creates no NEAR receipt.
 - **No precompiles** (`keccak256`, `sha2_256`, `blake3`, `verify_sig`, ...):
   ashen has them; v1 does not (`docs/design/ashen-alignment.md` §4). They
   enlarge the TCB/gas surface and are post-v1.
@@ -454,7 +485,9 @@ production NEAR logging adapters are still unimplemented, and
   post-commit effect outbox consumed by the host wrapper is post-v1 (Q11), and
   NEAR's asynchronous transfer receipt/refund caveat applies there.
 - **No async/continuations**: `ecall` is synchronous; the handler must not
-  reenter the interpreter or call back into another contract.
+  reenter the interpreter or call back into another contract. `KERNEL_CALL`
+  queues a pending request; the outer interpreter frame scheduler performs the
+  child transition explicitly.
 
 ## 6. Determinism notes
 
@@ -564,6 +597,7 @@ be verified against the near-sdk docs/source for the pinned protocol**
 | `STORAGE_REMOVE` (7) | `env::storage_remove(0x01 || program_id || guest_key)` | Mandatory prefix; deletes key (absent no-op), drops warm-set entry. Prevents storage-stake key bloat and post-execution `LackBalanceForState`. Charge `key_len` input; reject in view mode (503). |
 | `STORAGE_SCAN_RANGE` (5) | **Deferred in v1 NEAR.** | No native prefix scan and no production index shipped: adapter returns `UnsupportedHostOperation` (603) before charge with no `gas-v1` entry. A future host must strip the 33-byte `0x01 || program_id ||` prefix and be priced under `gas-v2`. |
 | `EMIT_LOG` (6) | `env::log_utf8(&str)` (UTF-8 checked; `log_binary` unavailable) | Buffer canonical `(topics_blob, data)` events in wasm memory under `CumulativeLogBudget`, flush via `log_utf8` only immediately before a successful return (NEAR keeps pre-trap logs otherwise). Frame arbitrary bytes as canonical ASCII/hex so invalid UTF-8 never triggers an uncatchable `BadUtf8` host panic. Enforce `max_log_bytes_per_call`; empty topics valid. |
+| `KERNEL_CALL` (8) | **No NEAR host import.** | VM-internal synchronous dispatch only: host adapter parses the request, validates capabilities/static mode, and queues a child interpreter frame for the explicit frame scheduler; no receipt, promise, or external call. Storage/log effects share the parent's buffered change set and rollback atomically. |
 
 ### Prefix scan on NEAR — deferred in v1
 
@@ -601,6 +635,6 @@ scan without breaking deployed IDs.
   the immediate predecessor.
 - The v1 MIR bridge is the closed host-ABI `Intrinsic::SystemCall` allowlist
   (`mir-subset-v1.md` §6.9): `report` and the `rattle_*` names lower to
-  `SYSCALL` IDs 1..=7. Adding names beyond that allowlist is a
+  `SYSCALL` IDs 1..=8. Adding names beyond that allowlist is a
   subset/versioning question (`mir-subset-v1.md` §15); other target
   system-call intrinsics remain rejected.

@@ -87,7 +87,7 @@ See `docs/design/mir-subset-v1.md` for the full keep/reject table. Summary:
   use `MaybeUninit`/`Addr`/`WithAddr`/`Bulk` (rejected by the v1 gate), else
   ship a dedicated `WithStorage`-backed arena.
 - **Host boundary**: the v1 closed §6.9 host-ABI allowlist lowers `report` and
-  the seven host syscalls to `SYSCALL` IDs 1..=7; host-limit 5xx/6xx statuses
+  the eight host syscalls to `SYSCALL` IDs 1..=8; host-limit 5xx/6xx statuses
   are explicit `AllowedVmEscape` entries (`docs/design/trust-model.md` §4.1).
 - **`usize`**: in Rattle, `usize` may be 32 bits unless the crate is
   `#![targets("x86_64-linux")]` (`rattle/docs/GUIDE.md`), which fits the

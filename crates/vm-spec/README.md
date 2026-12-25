@@ -11,7 +11,7 @@ Modules:
 | Module | Contents |
 |---|---|
 | `error` | `STATUS_OK`, `ErrorCode` (0 / 1xx..6xx), `as_u32`/`from_u32`/`Display` |
-| `syscalls::v1` | Syscall IDs 1..=7 (`GAS_LEFT` .. `STORAGE_REMOVE`), names, arities |
+| `syscalls::v1` | Syscall IDs 1..=8 (`GAS_LEFT` .. `KERNEL_CALL`), names, arities |
 | `opcodes` | `Opcode` (`u16`, prefixes 0x00xx..0x09xx), operand tag enums, `ArithType`, `ArithMode`, `AbortKind` |
 | `limits` | `ResourceLimits` defaults tuned to NEAR (128 MiB max memory, 4 MiB wasm code, 1 MiB bytecode, 1 MiB stack, 32 MiB heap, 1024 frames, 4 KiB logical page, 64 KiB wasm page) |
 | `manifest` | `ContractDeployManifestV1`, `ProofStatus`, `AxiomProfile` (+ pinned empty-axiom digest), canonical LE encode/decode |

@@ -643,7 +643,7 @@ Pointer↔integer casts are invalid.
 
 | Opcode | Name | Operands | Stack | MIR / semantics |
 |---|---|---|---|---|
-| `0x0800` | `SYSCALL` | `syscall_id: u16` (1..=7) | `arity(id)` -> 1 | Host boundary (`docs/design/syscalls-v1.md`); args popped as `a0..a{arity-1}`; one result slot pushed on `STATUS_OK`; non-zero status traps (4xx/5xx/6xx). Arity table in `vm_spec::syscalls::v1`: `GAS_LEFT` 0, `READ_CONTEXT` 3, `STORAGE_READ` 4, `STORAGE_WRITE` 4, `STORAGE_SCAN_RANGE` 4 (603 unsupported in v1 NEAR), `EMIT_LOG` 4, `STORAGE_REMOVE` 2. |
+| `0x0800` | `SYSCALL` | `syscall_id: u16` (1..=8) | `arity(id)` -> 1 | Host boundary (`docs/design/syscalls-v1.md`); args popped as `a0..a{arity-1}`; one result slot pushed on `STATUS_OK`; non-zero status traps (4xx/5xx/6xx). Arity table in `vm_spec::syscalls::v1`: `GAS_LEFT` 0, `READ_CONTEXT` 3, `STORAGE_READ` 4, `STORAGE_WRITE` 4, `STORAGE_SCAN_RANGE` 4 (603 unsupported in v1 NEAR), `EMIT_LOG` 4, `STORAGE_REMOVE` 2, `KERNEL_CALL` 4 (VM-internal synchronous kernel dispatch, no NEAR receipt). |
 
 ### 5.10 `0x09xx` — reserved; all other numbers invalid
 

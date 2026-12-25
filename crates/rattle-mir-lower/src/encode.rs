@@ -500,7 +500,7 @@ pub fn ins_call(out: &mut Vec<u8>, fn_index: u32) {
     ins_op_u32(out, Opcode::Call, fn_index);
 }
 
-/// `SYSCALL syscall_id` (`0x0800`), ID 1..=7 (`vm_spec::syscalls::v1`).
+/// `SYSCALL syscall_id` (`0x0800`), ID 1..=8 (`vm_spec::syscalls::v1`).
 pub fn ins_syscall(out: &mut Vec<u8>, syscall_id: u16) {
     ins_op_u16(out, Opcode::Syscall, syscall_id);
 }
