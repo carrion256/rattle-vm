@@ -4,8 +4,9 @@ Standalone Rattle source grading the v1 integer math needed by a
 protocol-favored vault. It is **not literal ERC-4626** (no EVM ABI, u256, or
 ERC-20 cross-contract calls).
 
-- `main_mul_div_floor` / `main_mul_div_ceil`: 64x64 -> 128-bit limb product and bounded
-  128-bit long division using only u64/u32-width arithmetic.
+- `main_mul_div_floor` / `main_mul_div_ceil`: 64x64 -> 128-bit limb product,
+  a native u64 multiply/divide fast path when the product high limb is zero,
+  and bounded 128-bit long division fallback otherwise.
 - `main_deposit_shares` / `main_withdraw_shares` / `main_redeem_assets`:
   virtual-offset share accounting; deposits and redemptions round down,
   withdrawals up.
@@ -49,7 +50,7 @@ runs:
 - systematic zero/one/dust/max rounding checks for deposit/withdraw/redeem,
   WAD fee paths, and RAY two-limb conversion;
 - the lowered guest math fixture under a gas ceiling: all 38 vectors consume
-  **2,003,962 gas** (asserted <= 2,100,000).
+  **295,806 gas** (asserted <= 320,000).
 
 ## Storage-backed vault replay
 

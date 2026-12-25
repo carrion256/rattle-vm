@@ -23,7 +23,8 @@ use rattle_near::abi_wire::{
     canonical_bytecode_hash, encode_host_error_message, encode_vm_error_message,
 };
 use rattle_near::lifecycle::{
-    handle_call, handle_install, handle_program_info, handle_validate, CallFailure,
+    handle_call, handle_call_result, handle_install, handle_program_info, handle_validate,
+    CallFailure,
 };
 use rattle_near::near_host::{encode_log_frame, NearHostBackend};
 use rattle_near::state_store::StateStore;
@@ -1387,7 +1388,7 @@ fn erc4626_vault_replays_storage_ledgers_logs_views_and_rollback() {
         // Root input bytes cannot be dereferenced under the v1 subset; the
         // standard raw-entry length field carries the numeric amount.
         let payload = vec![0u8; arg as usize];
-        handle_call(
+        handle_call_result(
             &store,
             backend,
             &encode_call_req(digest, selector, &payload),
@@ -1400,7 +1401,7 @@ fn erc4626_vault_replays_storage_ledgers_logs_views_and_rollback() {
             state: Rc::clone(state),
             view_mode_guard: true,
         };
-        let out = handle_call(
+        let result = handle_call_result(
             &store,
             backend,
             &encode_call_req(digest, selector, &[0u8; 8]),
@@ -1408,31 +1409,46 @@ fn erc4626_vault_replays_storage_ledgers_logs_views_and_rollback() {
             10_000_000,
         )
         .expect("view succeeds");
-        u64::from_le_bytes(out.as_slice().try_into().expect("8-byte view"))
+        let value = u64::from_le_bytes(
+            result
+                .returned
+                .as_slice()
+                .try_into()
+                .expect("8-byte view"),
+        );
+        (value, result.gas_used)
     };
     let assert_totals = |state: &Rc<RefCell<ReplayHostState>>, assets: u64, supply: u64, shares: u64| {
-        assert_eq!(view(0x4626_0004, state), assets);
-        assert_eq!(view(0x4626_0005, state), supply);
-        assert_eq!(view(0x4626_0006, state), shares);
+        assert_eq!(view(0x4626_0004, state).0, assets);
+        assert_eq!(view(0x4626_0005, state).0, supply);
+        assert_eq!(view(0x4626_0006, state).0, shares);
     };
 
     assert_totals(&state, 0, 0, 0);
-    assert_eq!(call_mut(0x4626_0001, 1_000, &state), Ok(Vec::new()));
+    let deposit = call_mut(0x4626_0001, 1_000, &state).expect("deposit");
+    assert!(deposit.returned.is_empty());
+    assert!(deposit.gas_used <= 340_000, "deposit gas {}", deposit.gas_used);
     assert_eq!(state.borrow().logs.last().expect("deposit log"),
         &encode_log_frame(&[], &1_000u64.to_le_bytes()));
     assert_totals(&state, 1_000, 1_000, 1_000);
 
-    assert_eq!(call_mut(0x4626_0001, 250, &state), Ok(Vec::new()));
+    let deposit2 = call_mut(0x4626_0001, 250, &state).expect("deposit2");
+    assert!(deposit2.returned.is_empty());
+    assert!(deposit2.gas_used <= 340_000, "deposit2 gas {}", deposit2.gas_used);
     assert_eq!(state.borrow().logs.last().expect("deposit log"),
         &encode_log_frame(&[], &250u64.to_le_bytes()));
     assert_totals(&state, 1_250, 1_250, 1_250);
 
-    assert_eq!(call_mut(0x4626_0002, 400, &state), Ok(Vec::new()));
+    let withdraw = call_mut(0x4626_0002, 400, &state).expect("withdraw");
+    assert!(withdraw.returned.is_empty());
+    assert!(withdraw.gas_used <= 340_000, "withdraw gas {}", withdraw.gas_used);
     assert_eq!(state.borrow().logs.last().expect("withdraw log"),
         &encode_log_frame(&[], &400u64.to_le_bytes()));
     assert_totals(&state, 850, 850, 850);
 
-    assert_eq!(call_mut(0x4626_0003, 100, &state), Ok(Vec::new()));
+    let redeem = call_mut(0x4626_0003, 100, &state).expect("redeem");
+    assert!(redeem.returned.is_empty());
+    assert!(redeem.gas_used <= 340_000, "redeem gas {}", redeem.gas_used);
     assert_eq!(state.borrow().logs.last().expect("redeem log"),
         &encode_log_frame(&[], &100u64.to_le_bytes()));
     assert_totals(&state, 750, 750, 750);
@@ -1450,4 +1466,6 @@ fn erc4626_vault_replays_storage_ledgers_logs_views_and_rollback() {
         Err(CallFailure::Vm(ErrorCode::UserAbort))
     );
     assert_totals(&state, 750, 750, 750);
+    let view_gas = view(0x4626_0004, &state).1;
+    assert!(view_gas <= 60_000, "view gas {}", view_gas);
 }

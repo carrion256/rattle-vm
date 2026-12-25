@@ -214,5 +214,5 @@ fn guest_math_fixture_runs_within_gas_ceiling() {
     let consumed = gas_limit - result.gas_remaining;
     eprintln!("guest math consumed {consumed} gas");
     assert!(consumed > 0);
-    assert!(consumed <= 2_100_000, "guest math gas {consumed} exceeds ceiling");
+    assert!(consumed <= 320_000, "guest math gas {consumed} exceeds ceiling");
 }

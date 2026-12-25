@@ -31,6 +31,9 @@ fn main_mul_div_floor(a: u64, b: u64, d: u64) -> u64 {
     let mid: u64 = main_shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
     let hi: u64 = p11 + main_shr64(p01, 32) + main_shr64(p10, 32) + main_shr64(mid, 32);
     let lo: u64 = (p00 & 0xFFFF_FFFF) | main_shl64(mid, 32);
+    if hi == 0 {
+        return lo / d;
+    }
     let mut q: u64 = 0;
     let mut r: u64 = 0;
     let mut overflow: bool = false;
@@ -76,6 +79,17 @@ fn main_mul_div_ceil(a: u64, b: u64, d: u64) -> u64 {
     let mid: u64 = main_shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
     let hi: u64 = p11 + main_shr64(p01, 32) + main_shr64(p10, 32) + main_shr64(mid, 32);
     let lo: u64 = (p00 & 0xFFFF_FFFF) | main_shl64(mid, 32);
+    if hi == 0 {
+        let q: u64 = lo / d;
+        let r: u64 = lo % d;
+        if r == 0 {
+            return q;
+        }
+        if q == 0xFFFF_FFFF_FFFF_FFFF {
+            return main_reject(d);
+        }
+        return q + 1;
+    }
     let mut q: u64 = 0;
     let mut r: u64 = 0;
     let mut overflow: bool = false;
@@ -162,6 +176,9 @@ fn main_wad_to_ray_lo(wad: u64) -> u64 {
 }
 
 fn main_ray_to_wad_floor(ray_lo: u64, ray_hi: u64) -> u64 {
+    if ray_hi == 0 {
+        return ray_lo / main_RAY_FACTOR;
+    }
     let mut q: u64 = 0;
     let mut r: u64 = 0;
     let mut overflow: bool = false;
@@ -190,6 +207,17 @@ fn main_ray_to_wad_floor(ray_lo: u64, ray_hi: u64) -> u64 {
 }
 
 fn main_ray_to_wad_ceil(ray_lo: u64, ray_hi: u64) -> u64 {
+    if ray_hi == 0 {
+        let q: u64 = ray_lo / main_RAY_FACTOR;
+        let r: u64 = ray_lo % main_RAY_FACTOR;
+        if r == 0 {
+            return q;
+        }
+        if q == 0xFFFF_FFFF_FFFF_FFFF {
+            return main_reject(main_RAY_FACTOR);
+        }
+        return q + 1;
+    }
     let mut q: u64 = 0;
     let mut r: u64 = 0;
     let mut overflow: bool = false;
@@ -216,6 +244,8 @@ fn main_ray_to_wad_ceil(ray_lo: u64, ray_hi: u64) -> u64 {
     }
     if r == 0 {
         q
+    } else if q == 0xFFFF_FFFF_FFFF_FFFF {
+        main_reject(main_RAY_FACTOR)
     } else {
         q + 1
     }

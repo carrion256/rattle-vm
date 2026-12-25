@@ -140,10 +140,11 @@ Pinned in `CALL_ADAPTER_GAS_CONTRACT_V1`:
 - affine code/input/memory byte overheads stay at 100/100/1.
 
 At a 1000 Tgas caller prepaid, `derive_vm_budget` yields ~2.495M VM gas after
-base/affine overhead. The recorded 38-vector vault math fixture consumes
-**2,003,962 VM gas** (ceiling 2,100,000), fitting that derived budget with
-~491k VM gas headroom. Re-measure per interpreter/wrapper/protocol release
-under Q4.
+base/affine overhead. The optimized 38-vector vault math fixture consumes
+**295,806 VM gas** (ceiling 320,000), fitting that derived budget with ~2.2M
+VM gas headroom. Per-entrypoint host replay ceilings are deposit/withdraw/
+redeem <= 340,000 VM gas (measured ~334k each) and views <= 60,000 (measured
+~50.8k). Re-measure per interpreter/wrapper/protocol release under Q4.
 
 ## Phase 0 exit-evidence mapping
 

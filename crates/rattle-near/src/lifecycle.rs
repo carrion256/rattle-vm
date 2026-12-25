@@ -256,6 +256,8 @@ pub fn handle_program_info<S: StateStore>(
 pub struct CallResultV1 {
     pub returned: Vec<u8>,
     pub change_set: HostChangeSetV1,
+    /// VM gas consumed by this call/view, including load-time mem_init.
+    pub gas_used: Gas,
 }
 
 struct CompletedCall<B: NearHostBackend> {
@@ -263,6 +265,7 @@ struct CompletedCall<B: NearHostBackend> {
     program_id: [u8; 32],
     bytes: Vec<u8>,
     change_set: HostChangeSetV1,
+    gas_used: Gas,
 }
 
 /// Execute a call/view request against a read-only store handle; always
@@ -298,6 +301,7 @@ pub fn handle_call_result<S: StateStore, B: NearHostBackend>(
     Ok(CallResultV1 {
         returned,
         change_set,
+        gas_used: done.gas_used,
     })
 }
 
@@ -367,6 +371,7 @@ pub fn handle_call_result_with_store<S: StateStore, B: NearHostBackend>(
     Ok(CallResultV1 {
         returned,
         change_set,
+        gas_used: done.gas_used,
     })
 }
 
@@ -534,7 +539,9 @@ fn run_loaded_call<B: NearHostBackend>(
         program_id,
         mut interp,
     } = loaded;
-    match interp.run(&mut host, u64::MAX) {
+    let outcome = interp.run(&mut host, u64::MAX);
+    let gas_used = interp.gas.consumed();
+    match outcome {
         Ok(ExitReason::Return(descriptor)) => {
             match copy_return_bytes_from_guest(descriptor, &interp.memory) {
                 Ok(bytes) => {
@@ -544,6 +551,7 @@ fn run_loaded_call<B: NearHostBackend>(
                         program_id,
                         bytes,
                         change_set,
+                        gas_used,
                     })
                 }
                 Err(ReturnCopyError::Host(h)) => {
