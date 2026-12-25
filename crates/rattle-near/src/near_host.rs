@@ -25,9 +25,9 @@ use vm_spec::ErrorCode;
 use vm_syscalls::{
     charge_syscall, charge_syscall_cost, emit_log_topic_input_bytes, mark_guest_read_pages,
     read_guest_bytes, storage_read_charge_bytes, storage_read_result, storage_write_charge_bytes,
-    validate_guest_output_capacity, validate_log_topics_blob_count, validate_read_context_out_len,
-    validate_storage_key_len, write_guest_bytes, CumulativeLogBudget, CumulativeStorageIoBudget,
-    SyscallHandler,
+    validate_guest_output_capacity, validate_log_topics_blob_count, validate_muldiv256_round_up,
+    validate_read_context_out_len, validate_storage_key_len, write_guest_bytes,
+    CumulativeLogBudget, CumulativeStorageIoBudget, SyscallHandler,
 };
 use vm_types::{
     AccountIdV1, Gas, ReadContextV1, SyscallId, READ_CONTEXT_BORSH_MAX_LEN,
@@ -110,6 +110,18 @@ pub trait NearHostBackend {
         _r: &[u8; 32],
         _s: &[u8; 32],
     ) -> Result<Option<[u8; 20]>, HostCode> {
+        Err(HostCode::UnsupportedOperation)
+    }
+    /// Compute checked 256-bit `floor(a * y / d)` or `ceil(a * y / d)` over
+    /// big-endian operands, returning `(quotient_be, status)` where status is
+    /// `0` (success), `1` (division by zero), or `2` (arithmetic overflow).
+    fn mul_div_u256(
+        &mut self,
+        _a: &[u8; 32],
+        _y: &[u8; 32],
+        _d: &[u8; 32],
+        _round_up: bool,
+    ) -> Result<([u8; 32], u8), HostCode> {
         Err(HostCode::UnsupportedOperation)
     }
     /// Emit one UTF-8-safe log line via NEAR `log_utf8`.
@@ -337,6 +349,16 @@ impl NearHostBackend for WasmNearBackend {
         s: &[u8; 32],
     ) -> Result<Option<[u8; 20]>, HostCode> {
         Ok(rattle_morpho_v2::crypto::ecrecover(digest, v, r, s))
+    }
+
+    fn mul_div_u256(
+        &mut self,
+        a: &[u8; 32],
+        y: &[u8; 32],
+        d: &[u8; 32],
+        round_up: bool,
+    ) -> Result<([u8; 32], u8), HostCode> {
+        compute_mul_div_u256(a, y, d, round_up)
     }
 
     fn context(&mut self, mask: u64) -> Result<ReadContextV1, ErrorCode> {
@@ -885,6 +907,33 @@ fn arg(args: &[u64], index: usize) -> Result<u64, ErrorCode> {
         .ok_or(ErrorCode::BadSyscallArgument)
 }
 
+/// Compute checked 256-bit `floor(a * y / d)` or `ceil(a * y / d)` using an
+/// exact 512-bit intermediate product (`rattle_morpho_v2::u256::U256`).
+///
+/// Maps `Ok(q)` to `(q.to_be_bytes(), 0)`, `DivisionByZero` to `([0; 32], 1)`,
+/// and `ArithmeticOverflow` to `([0; 32], 2)`.
+pub fn compute_mul_div_u256(
+    a: &[u8; 32],
+    y: &[u8; 32],
+    d: &[u8; 32],
+    round_up: bool,
+) -> Result<([u8; 32], u8), HostCode> {
+    let a_u256 = rattle_morpho_v2::u256::U256::from_be_bytes(*a);
+    let y_u256 = rattle_morpho_v2::u256::U256::from_be_bytes(*y);
+    let d_u256 = rattle_morpho_v2::u256::U256::from_be_bytes(*d);
+    let res = if round_up {
+        a_u256.mul_div_up(y_u256, d_u256)
+    } else {
+        a_u256.mul_div_down(y_u256, d_u256)
+    };
+    match res {
+        Ok(q) => Ok((q.to_be_bytes(), 0)),
+        Err(rattle_morpho_v2::types::VaultError::DivisionByZero) => Ok(([0u8; 32], 1)),
+        Err(rattle_morpho_v2::types::VaultError::ArithmeticOverflow) => Ok(([0u8; 32], 2)),
+        Err(_) => Err(HostCode::BadRequest),
+    }
+}
+
 fn map_precompile_host_error(code: HostCode) -> ErrorCode {
     match code {
         HostCode::UnsupportedOperation => ErrorCode::UnsupportedHostOperation,
@@ -1166,6 +1215,51 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 };
                 write_guest_bytes(memory, out_ptr, v1::ECRECOVER_OUTPUT_BYTES_V1, &out)?;
                 Ok(status)
+            }
+            v1::MULDIV256 => {
+                let in_ptr = arg(args, 0)?;
+                let in_len = arg(args, 1)?;
+                let out_ptr = arg(args, 2)?;
+                let round_up = arg(args, 3)?;
+                if in_ptr > u32::MAX as u64
+                    || out_ptr > u32::MAX as u64
+                    || in_len != v1::MULDIV256_INPUT_BYTES_V1
+                    || in_len > MAX_PRECOMPILE_INPUT_BYTES_V1
+                {
+                    return Err(ErrorCode::BadSyscallArgument);
+                }
+                let round_up_bool = validate_muldiv256_round_up(round_up)?;
+                let input = read_guest_bytes(memory, in_ptr, in_len)?;
+                validate_guest_output_capacity(memory, out_ptr, v1::MULDIV256_OUTPUT_BYTES_V1)?;
+                if input.len() != v1::MULDIV256_INPUT_BYTES_V1 as usize {
+                    return Err(ErrorCode::BadSyscallArgument);
+                }
+                let mut a = [0u8; 32];
+                a.copy_from_slice(&input[0..32]);
+                let mut y = [0u8; 32];
+                y.copy_from_slice(&input[32..64]);
+                let mut d = [0u8; 32];
+                d.copy_from_slice(&input[64..96]);
+                charge_syscall(gas, schedule, id, in_len, v1::MULDIV256_OUTPUT_BYTES_V1)?;
+                mark_guest_read_pages(memory, in_ptr as u32, in_len as usize)?;
+                let (quotient, status) = self
+                    .backend
+                    .mul_div_u256(&a, &y, &d, round_up_bool)
+                    .map_err(map_precompile_host_error)?;
+                match status {
+                    0 => {
+                        write_guest_bytes(
+                            memory,
+                            out_ptr,
+                            v1::MULDIV256_OUTPUT_BYTES_V1,
+                            &quotient,
+                        )?;
+                        Ok(0)
+                    }
+                    1 => Ok(1),
+                    2 => Ok(2),
+                    _ => Err(ErrorCode::HostError),
+                }
             }
             _ => Err(ErrorCode::IllegalSyscall),
         }
@@ -1677,6 +1771,7 @@ mod tests {
         precompile_error: Option<HostCode>,
         keccak_calls: u32,
         ecrecover_calls: u32,
+        muldiv_calls: u32,
     }
 
     impl PrecompileMockBackend {
@@ -1686,6 +1781,7 @@ mod tests {
                 precompile_error: None,
                 keccak_calls: 0,
                 ecrecover_calls: 0,
+                muldiv_calls: 0,
             }
         }
 
@@ -1695,6 +1791,7 @@ mod tests {
                 precompile_error: Some(code),
                 keccak_calls: 0,
                 ecrecover_calls: 0,
+                muldiv_calls: 0,
             }
         }
     }
@@ -1750,6 +1847,20 @@ mod tests {
             Ok(rattle_morpho_v2::crypto::PrecompilePort::ecrecover(
                 &mut port, digest, v, r, s,
             ))
+        }
+
+        fn mul_div_u256(
+            &mut self,
+            a: &[u8; 32],
+            y: &[u8; 32],
+            d: &[u8; 32],
+            round_up: bool,
+        ) -> Result<([u8; 32], u8), HostCode> {
+            self.muldiv_calls += 1;
+            if let Some(err) = self.precompile_error {
+                return Err(err);
+            }
+            compute_mul_div_u256(a, y, d, round_up)
         }
 
         fn log_utf8(&mut self, bytes: &[u8]) {
@@ -2021,5 +2132,330 @@ mod tests {
             Err(ErrorCode::HostError)
         );
         assert_eq!(memory.slice(256, 32).expect("untouched"), [0xEEu8; 32]);
+    }
+
+    fn u256_be_from_u64(v: u64) -> [u8; 32] {
+        rattle_morpho_v2::u256::U256::from_u64(v).to_be_bytes()
+    }
+
+    fn encode_muldiv_input(a: &[u8; 32], y: &[u8; 32], d: &[u8; 32]) -> [u8; 96] {
+        let mut buf = [0u8; 96];
+        buf[0..32].copy_from_slice(a);
+        buf[32..64].copy_from_slice(y);
+        buf[64..96].copy_from_slice(d);
+        buf
+    }
+
+    #[test]
+    fn precompile_muldiv256_arithmetic_rounding_divzero_and_overflow() {
+        let mut h = make_precompile_host(false);
+        let mut memory = LinearMemory::new(16 * 1024);
+        memory
+            .set_region(0, 4096, PageRegion::ReadOnly)
+            .expect("ro");
+        memory
+            .set_region(4096, 12 * 1024, PageRegion::Heap)
+            .expect("heap");
+        let schedule = GasSchedule::v1();
+        let mut gas = GasMeter::new(1_000_000);
+        let exact_cost = 30 + 5_000 + 3 * 8; // 5054
+        let in_ptr = 4096u32;
+        let out_ptr = 8192u32;
+
+        // 1. Exact division: 6 * 7 / 3 = 14 for both floor and ceil.
+        let payload = encode_muldiv_input(
+            &u256_be_from_u64(6),
+            &u256_be_from_u64(7),
+            &u256_be_from_u64(3),
+        );
+        memory.copy_into(in_ptr, &payload).expect("in");
+        for round_up in [0u64, 1] {
+            memory.copy_into(out_ptr, &[0xAAu8; 32]).expect("sentinel");
+            let before = gas.remaining();
+            assert_eq!(
+                h.ecall(
+                    v1::MULDIV256,
+                    &[u64::from(in_ptr), 96, u64::from(out_ptr), round_up],
+                    &mut memory,
+                    &mut gas,
+                    schedule,
+                ),
+                Ok(0)
+            );
+            assert_eq!(before - gas.remaining(), exact_cost);
+            assert_eq!(
+                memory.slice(out_ptr, 32).expect("quotient"),
+                u256_be_from_u64(14)
+            );
+        }
+
+        // 2. Rounding: 1 * 1 / 2 => floor 0, ceil 1.
+        let payload_half = encode_muldiv_input(
+            &u256_be_from_u64(1),
+            &u256_be_from_u64(1),
+            &u256_be_from_u64(2),
+        );
+        memory.copy_into(in_ptr, &payload_half).expect("half");
+        assert_eq!(
+            h.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr), 0],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            memory.slice(out_ptr, 32).expect("floor 0"),
+            u256_be_from_u64(0)
+        );
+        assert_eq!(
+            h.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr), 1],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            memory.slice(out_ptr, 32).expect("ceil 1"),
+            u256_be_from_u64(1)
+        );
+
+        // 3. 512-bit intermediate product that fits in U256: MAX * MAX / MAX = MAX.
+        let max_bytes = rattle_morpho_v2::u256::U256::MAX.to_be_bytes();
+        let payload_wide = encode_muldiv_input(&max_bytes, &max_bytes, &max_bytes);
+        memory.copy_into(in_ptr, &payload_wide).expect("wide");
+        assert_eq!(
+            h.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr), 1],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(0)
+        );
+        assert_eq!(memory.slice(out_ptr, 32).expect("max"), max_bytes);
+
+        // 4. Division by zero -> status 1, gas charged, read page warm, output untouched/undirtied.
+        let payload_divzero = encode_muldiv_input(
+            &u256_be_from_u64(6),
+            &u256_be_from_u64(7),
+            &u256_be_from_u64(0),
+        );
+        memory.reset_for_call();
+        memory.copy_into(in_ptr, &payload_divzero).expect("divzero");
+        memory.copy_into(out_ptr, &[0xBBu8; 32]).expect("sentinel");
+        let before = gas.remaining();
+        assert_eq!(
+            h.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr), 0],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(1)
+        );
+        assert_eq!(before - gas.remaining(), exact_cost);
+        assert!(memory.is_warm(in_ptr / 4096));
+        assert!(!memory.is_dirty(out_ptr / 4096));
+        assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0xBBu8; 32]);
+
+        // 5. Arithmetic overflow -> status 2, gas charged, read page warm, output untouched/undirtied.
+        let payload_overflow =
+            encode_muldiv_input(&max_bytes, &u256_be_from_u64(2), &u256_be_from_u64(1));
+        memory.reset_for_call();
+        memory
+            .copy_into(in_ptr, &payload_overflow)
+            .expect("overflow");
+        memory.copy_into(out_ptr, &[0xCCu8; 32]).expect("sentinel");
+        let before = gas.remaining();
+        assert_eq!(
+            h.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr), 0],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(2)
+        );
+        assert_eq!(before - gas.remaining(), exact_cost);
+        assert!(memory.is_warm(in_ptr / 4096));
+        assert!(!memory.is_dirty(out_ptr / 4096));
+        assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0xCCu8; 32]);
+
+        // 6. Ceil-only overflow: (MAX - 1)^2 / (MAX - 2) = MAX rem 1 -> floor 0/MAX, ceil 2/no write.
+        let mut max_m1 = max_bytes;
+        max_m1[31] = 0xFE;
+        let mut max_m2 = max_bytes;
+        max_m2[31] = 0xFD;
+        let payload_ceil_ovf = encode_muldiv_input(&max_m1, &max_m1, &max_m2);
+        memory
+            .copy_into(in_ptr, &payload_ceil_ovf)
+            .expect("ceil ovf");
+        assert_eq!(
+            h.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr), 0],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(0)
+        );
+        assert_eq!(memory.slice(out_ptr, 32).expect("floor max"), max_bytes);
+        memory.reset_for_call();
+        memory
+            .copy_into(in_ptr, &payload_ceil_ovf)
+            .expect("ceil ovf");
+        memory.copy_into(out_ptr, &[0xDDu8; 32]).expect("sentinel");
+        assert_eq!(
+            h.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr), 1],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(2)
+        );
+        assert!(!memory.is_dirty(out_ptr / 4096));
+        assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0xDDu8; 32]);
+    }
+
+    #[test]
+    fn precompile_muldiv256_bad_args_oog_static_view_and_backend_errors() {
+        let mut memory = LinearMemory::new(16 * 1024);
+        memory
+            .set_region(0, 4096, PageRegion::ReadOnly)
+            .expect("ro");
+        memory
+            .set_region(4096, 12 * 1024, PageRegion::Heap)
+            .expect("heap");
+        let schedule = GasSchedule::v1();
+        let exact_cost = 30 + 5_000 + 3 * 8;
+        let in_ptr = 4096u32;
+        let out_ptr = 8192u32;
+
+        let payload = encode_muldiv_input(
+            &u256_be_from_u64(6),
+            &u256_be_from_u64(7),
+            &u256_be_from_u64(3),
+        );
+        memory.copy_into(in_ptr, &payload).expect("payload");
+        memory.copy_into(out_ptr, &[0xEEu8; 32]).expect("sentinel");
+
+        // Static mode + view mode + empty capabilities permit MULDIV256.
+        for view_mode in [false, true] {
+            let mut h = make_precompile_host(view_mode);
+            h.set_static_mode(true);
+            h.set_capabilities(KernelCapabilitiesV1::from_bits(0).expect("empty caps"));
+            let mut gas = GasMeter::new(1_000_000);
+            assert_eq!(
+                h.ecall(
+                    v1::MULDIV256,
+                    &[u64::from(in_ptr), 96, u64::from(out_ptr), 0],
+                    &mut memory,
+                    &mut gas,
+                    schedule,
+                ),
+                Ok(0)
+            );
+            assert_eq!(
+                memory.slice(out_ptr, 32).expect("quotient"),
+                u256_be_from_u64(14)
+            );
+        }
+
+        // Bad args trap 501 before charge, 0 backend calls, output untouched.
+        let mut h = make_precompile_host(false);
+        memory.copy_into(out_ptr, &[0xEEu8; 32]).expect("sentinel");
+        let mut gas = GasMeter::new(1_000_000);
+        for bad_args in [
+            [u64::from(in_ptr), 95, u64::from(out_ptr), 0],
+            [u64::from(in_ptr), 97, u64::from(out_ptr), 0],
+            [u64::from(in_ptr), 96, u64::from(out_ptr), 2],
+            [u64::from(in_ptr), 96, u64::from(out_ptr), u64::MAX],
+            [u64::from(in_ptr), 96, 0, 0], // ReadOnly output
+            [u64::from(in_ptr) | (1u64 << 32), 96, u64::from(out_ptr), 0],
+            [u64::from(in_ptr), 96, u64::from(out_ptr) | (1u64 << 32), 0],
+        ] {
+            assert_eq!(
+                h.ecall(v1::MULDIV256, &bad_args, &mut memory, &mut gas, schedule),
+                Err(ErrorCode::BadSyscallArgument)
+            );
+        }
+        assert_eq!(
+            h.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr)],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(gas.remaining(), 1_000_000);
+        assert_eq!(h.backend().muldiv_calls, 0);
+        assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0xEEu8; 32]);
+
+        // OOG at exact_cost - 1 leaves gas, backend, and output untouched.
+        let mut oog_gas = GasMeter::new(exact_cost - 1);
+        assert_eq!(
+            h.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr), 0],
+                &mut memory,
+                &mut oog_gas,
+                schedule,
+            ),
+            Err(ErrorCode::OutOfGas)
+        );
+        assert_eq!(oog_gas.remaining(), exact_cost - 1);
+        assert_eq!(h.backend().muldiv_calls, 0);
+        assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0xEEu8; 32]);
+
+        // Backend error mapping: UnsupportedOperation -> 603, BadRequest -> 502.
+        let mut unsupported = NearHost::new(
+            PrecompileMockBackend::failing(HostCode::UnsupportedOperation),
+            [0x55u8; 32],
+            false,
+        );
+        let mut err_gas = GasMeter::new(1_000_000);
+        assert_eq!(
+            unsupported.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr), 0],
+                &mut memory,
+                &mut err_gas,
+                schedule,
+            ),
+            Err(ErrorCode::UnsupportedHostOperation)
+        );
+        assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0xEEu8; 32]);
+
+        let mut host_err = NearHost::new(
+            PrecompileMockBackend::failing(HostCode::BadRequest),
+            [0x66u8; 32],
+            false,
+        );
+        let mut err_gas2 = GasMeter::new(1_000_000);
+        assert_eq!(
+            host_err.ecall(
+                v1::MULDIV256,
+                &[u64::from(in_ptr), 96, u64::from(out_ptr), 0],
+                &mut memory,
+                &mut err_gas2,
+                schedule,
+            ),
+            Err(ErrorCode::HostError)
+        );
+        assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0xEEu8; 32]);
     }
 }

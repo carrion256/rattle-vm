@@ -2401,11 +2401,11 @@ fn all_operators_and_casts_program() -> (MirProgram, ProgramImage) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. All 9 host-ABI SystemCall intrinsics (HOST_SYSCALL_ALLOWLIST)
+// 5. All 12 host-ABI SystemCall intrinsics (HOST_SYSCALL_ALLOWLIST)
 // ---------------------------------------------------------------------------
 
-fn all_9_host_syscalls_program() -> (MirProgram, ProgramImage) {
-    // Locals: 0: u64 (result), 1: RawPointer (buf), 2: Usize (len), 3: u64 (mask)
+fn all_12_host_syscalls_program() -> (MirProgram, ProgramImage) {
+    // Locals: 0: u64 (result), 1: RawPointer (buf), 2: Usize (len/flag), 3: u64 (mask)
     let mut f = base_fn(
         1,
         "all_syscalls",
@@ -2499,6 +2499,32 @@ fn all_9_host_syscalls_program() -> (MirProgram, ProgramImage) {
                     ],
                 ),
             ),
+            Statement::Assign(
+                0,
+                Rvalue::Intrinsic(
+                    Intrinsic::SystemCall(b"rattle_keccak256".to_vec()),
+                    vec![Operand::Copy(1), Operand::Copy(2), Operand::Copy(1)],
+                ),
+            ),
+            Statement::Assign(
+                0,
+                Rvalue::Intrinsic(
+                    Intrinsic::SystemCall(b"rattle_ecrecover".to_vec()),
+                    vec![Operand::Copy(1), Operand::Copy(2), Operand::Copy(1)],
+                ),
+            ),
+            Statement::Assign(
+                0,
+                Rvalue::Intrinsic(
+                    Intrinsic::SystemCall(b"rattle_muldiv256".to_vec()),
+                    vec![
+                        Operand::Copy(1),
+                        Operand::Copy(2),
+                        Operand::Copy(1),
+                        Operand::Copy(2),
+                    ],
+                ),
+            ),
             Statement::Return(Operand::Copy(0)),
         ],
     );
@@ -2528,7 +2554,7 @@ fn all_9_host_syscalls_program() -> (MirProgram, ProgramImage) {
     ins_get_local(&mut code, 2);
     ins_syscall(&mut code, 2);
     ins_set_local(&mut code, 0);
-    // 4. rattle_storage_read -> 1, 2, 1, 2, SYSCALL 3, SET_LOCAL 0
+    // 4..=7. storage_read/write/scan_range/emit_log -> 1, 2, 1, 2, SYSCALL 3..=6, SET_LOCAL 0
     for id in [3u16, 4, 5, 6] {
         ins_get_local(&mut code, 1);
         ins_get_local(&mut code, 2);
@@ -2548,6 +2574,25 @@ fn all_9_host_syscalls_program() -> (MirProgram, ProgramImage) {
         ins_get_local(&mut code, 2);
     }
     ins_syscall(&mut code, 8);
+    ins_set_local(&mut code, 0);
+    // 10. rattle_keccak256 -> 1, 2, 1, SYSCALL 9, SET_LOCAL 0 (arity 3)
+    ins_get_local(&mut code, 1);
+    ins_get_local(&mut code, 2);
+    ins_get_local(&mut code, 1);
+    ins_syscall(&mut code, 9);
+    ins_set_local(&mut code, 0);
+    // 11. rattle_ecrecover -> 1, 2, 1, SYSCALL 10, SET_LOCAL 0 (arity 3)
+    ins_get_local(&mut code, 1);
+    ins_get_local(&mut code, 2);
+    ins_get_local(&mut code, 1);
+    ins_syscall(&mut code, 10);
+    ins_set_local(&mut code, 0);
+    // 12. rattle_muldiv256 -> 1, 2, 1, 2, SYSCALL 11, SET_LOCAL 0 (arity 4)
+    ins_get_local(&mut code, 1);
+    ins_get_local(&mut code, 2);
+    ins_get_local(&mut code, 1);
+    ins_get_local(&mut code, 2);
+    ins_syscall(&mut code, 11);
     ins_set_local(&mut code, 0);
     ins_get_local(&mut code, 0);
     ins_return(&mut code);
@@ -2941,8 +2986,8 @@ fn golden_all_8_unary_25_binary_ops_modes_and_4_casts() {
 }
 
 #[test]
-fn golden_all_8_host_abi_syscalls() {
-    let (program, image) = all_9_host_syscalls_program();
+fn golden_all_12_host_abi_syscalls() {
+    let (program, image) = all_12_host_syscalls_program();
     assert_golden_lowering("all_host_syscalls", &program, &image, &[0]);
 }
 
@@ -3653,7 +3698,7 @@ fn golden_matrix_exhaustively_covers_every_kept_subset_v1_construct() {
             ("all_ops_and_casts", p, i, vec![0])
         },
         {
-            let (p, i) = all_9_host_syscalls_program();
+            let (p, i) = all_12_host_syscalls_program();
             ("all_host_syscalls", p, i, vec![0])
         },
         {
@@ -3688,7 +3733,7 @@ fn golden_matrix_exhaustively_covers_every_kept_subset_v1_construct() {
     );
     // Modes: 3/3 kept
     assert_eq!(cov.modes, names_of::<ModeKind>(SUBSET_V1.modes));
-    // Intrinsics: 1/1 kept form + 9/9 allowlisted host-ABI syscall names
+    // Intrinsics: 1/1 kept form + 12/12 allowlisted host-ABI syscall names
     assert_eq!(
         cov.intrinsics,
         names_of::<IntrinsicKind>(SUBSET_V1.intrinsics)
@@ -3697,6 +3742,10 @@ fn golden_matrix_exhaustively_covers_every_kept_subset_v1_construct() {
         .iter()
         .map(|b| b.name.to_string())
         .collect();
+    assert_eq!(expected_syscalls.len(), 12);
+    assert!(expected_syscalls.contains("rattle_keccak256"));
+    assert!(expected_syscalls.contains("rattle_ecrecover"));
+    assert!(expected_syscalls.contains("rattle_muldiv256"));
     assert_eq!(cov.syscall_names, expected_syscalls);
     // AbortKinds: 5/5 kept
     assert_eq!(

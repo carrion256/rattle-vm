@@ -265,6 +265,13 @@
         "per_32b_input": 4,
         "per_32b_output": 0,
         "notes": "secp256k1 ECDSA address recovery precompile: fixed 128B EVM input (4x32B input words), fixed 32B output; read-only"
+      },
+      {
+        "name": "muldiv256",
+        "base": 5000,
+        "per_32b_input": 8,
+        "per_32b_output": 0,
+        "notes": "checked 512-bit intermediate U256 mulDiv precompile: fixed 96B BE input (3x32B input words: a||y||d), fixed 32B BE output; read-only"
       }
     ],
     "opcode_category_map": [

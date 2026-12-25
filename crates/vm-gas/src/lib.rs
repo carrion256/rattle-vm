@@ -427,6 +427,9 @@ const SC_KECCAK256_OUT: Gas = 0;
 const SC_ECRECOVER_BASE: Gas = 3_000;
 const SC_ECRECOVER_IN: Gas = 4;
 const SC_ECRECOVER_OUT: Gas = 0;
+const SC_MULDIV256_BASE: Gas = 5_000;
+const SC_MULDIV256_IN: Gas = 8;
+const SC_MULDIV256_OUT: Gas = 0;
 
 /// Syscall-specific cost entry: base charge plus per-32-byte-word input and
 /// output charges (`SyscallCost` shape fixed by the v1 API).
@@ -498,6 +501,11 @@ const SC_ECRECOVER: SyscallCost = SyscallCost {
     per_32b_input: SC_ECRECOVER_IN,
     per_32b_output: SC_ECRECOVER_OUT,
 };
+const SC_MULDIV256: SyscallCost = SyscallCost {
+    base: SC_MULDIV256_BASE,
+    per_32b_input: SC_MULDIV256_IN,
+    per_32b_output: SC_MULDIV256_OUT,
+};
 
 // Addressable static cells so `syscall()` can return true `&'static` refs.
 static SC_DISPATCH_BASE_CELL: SyscallCost = SC_DISPATCH_BASE;
@@ -511,6 +519,7 @@ static SC_EMIT_LOG_CELL: SyscallCost = SC_EMIT_LOG;
 static SC_KERNEL_CALL_CELL: SyscallCost = SC_KERNEL_CALL;
 static SC_KECCAK256_CELL: SyscallCost = SC_KECCAK256;
 static SC_ECRECOVER_CELL: SyscallCost = SC_ECRECOVER;
+static SC_MULDIV256_CELL: SyscallCost = SC_MULDIV256;
 
 /// One row of the compiled `opcode_costs` table (mirrors the JSON entry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -742,7 +751,7 @@ pub const MEMORY_COST_TABLE_V1: [MemoryCostEntry; 14] = [
 /// Compiled `gas-v1` `tables.syscall_costs` (dispatch base + priced v1
 /// syscalls; `storage_read` has warm and cold entries; `storage_scan_range`
 /// is unsupported in v1 and returns 603 without a schedule entry).
-pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 11] = [
+pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 12] = [
     SyscallCostEntry {
         name: "dispatch_base",
         base: SC_DISPATCH_BASE.base,
@@ -819,6 +828,13 @@ pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 11] = [
         per_32b_input: SC_ECRECOVER.per_32b_input,
         per_32b_output: SC_ECRECOVER.per_32b_output,
         notes: "secp256k1 ECDSA address recovery precompile: fixed 128B EVM input (4x32B input words), fixed 32B output; read-only",
+    },
+    SyscallCostEntry {
+        name: "muldiv256",
+        base: SC_MULDIV256.base,
+        per_32b_input: SC_MULDIV256.per_32b_input,
+        per_32b_output: SC_MULDIV256.per_32b_output,
+        notes: "checked 512-bit intermediate U256 mulDiv precompile: fixed 96B BE input (3x32B input words: a||y||d), fixed 32B BE output; read-only",
     },
 ];
 
@@ -929,7 +945,7 @@ impl GasSchedule {
             .ok_or(ErrorCode::GasOverflow)
     }
 
-    /// Syscall-specific cost entry for a v1 syscall ID (1..=10), else `None`.
+    /// Syscall-specific cost entry for a v1 syscall ID (1..=11), else `None`.
     ///
     /// For `STORAGE_READ` (ID 3) this returns the **warm** entry
     /// (`storage_read_warm`); the host warm set selects warm vs cold, and the
@@ -947,6 +963,7 @@ impl GasSchedule {
             syscall_ids::KERNEL_CALL => Some(&SC_KERNEL_CALL_CELL),
             syscall_ids::KECCAK256 => Some(&SC_KECCAK256_CELL),
             syscall_ids::ECRECOVER => Some(&SC_ECRECOVER_CELL),
+            syscall_ids::MULDIV256 => Some(&SC_MULDIV256_CELL),
             _ => None,
         }
     }
@@ -971,6 +988,7 @@ impl GasSchedule {
             "kernel_call" => Some(&SC_KERNEL_CALL_CELL),
             "keccak256" => Some(&SC_KECCAK256_CELL),
             "ecrecover" => Some(&SC_ECRECOVER_CELL),
+            "muldiv256" => Some(&SC_MULDIV256_CELL),
             _ => None,
         }
     }
@@ -1145,7 +1163,7 @@ mod tests {
             assert_eq!(schedule.memory(entry.name), Some(entry.cost));
         }
 
-        assert_eq!(schedule.syscall_costs().len(), 11);
+        assert_eq!(schedule.syscall_costs().len(), 12);
         let mut i = 0usize;
         while i < schedule.syscall_costs().len() {
             let entry = &schedule.syscall_costs()[i];
@@ -1209,6 +1227,11 @@ mod tests {
         assert_eq!(ecrecover.per_32b_input, 4);
         assert_eq!(ecrecover.per_32b_output, 0);
         assert_eq!(schedule.syscall_by_name("ecrecover"), Some(ecrecover));
+        let muldiv256 = schedule.syscall(ids::MULDIV256).expect("muldiv256");
+        assert_eq!(muldiv256.base, 5_000);
+        assert_eq!(muldiv256.per_32b_input, 8);
+        assert_eq!(muldiv256.per_32b_output, 0);
+        assert_eq!(schedule.syscall_by_name("muldiv256"), Some(muldiv256));
         assert_eq!(schedule.syscall(ids::EMIT_LOG).expect("log").base, 6_000);
         assert_eq!(
             schedule.syscall(ids::EMIT_LOG).expect("log").per_32b_input,
@@ -1232,7 +1255,7 @@ mod tests {
         assert_eq!(remove.per_32b_input, 4);
         assert_eq!(remove.per_32b_output, 0);
         // Unassigned/reserved IDs have no cost entry.
-        for id in [0u32, 11, 12, 63, 64, 65, u32::MAX] {
+        for id in [0u32, 12, 13, 63, 64, 65, u32::MAX] {
             assert_eq!(schedule.syscall(id), None);
         }
         // Dispatch base matches the table entry.

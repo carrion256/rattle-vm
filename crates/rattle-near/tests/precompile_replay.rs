@@ -1,9 +1,10 @@
 //! Host-adapter and VM-step replay tests for precompile syscalls
-//! `KECCAK256` (ID 9) and `ECRECOVER` (ID 10).
+//! `KECCAK256` (ID 9), `ECRECOVER` (ID 10), and `MULDIV256` (ID 11).
 
 use rattle_morpho_v2::crypto::{keccak256, PrecompilePort, SoftwarePrecompile};
+use rattle_morpho_v2::u256::U256;
 use rattle_near::kernels::KernelCapabilitiesV1;
-use rattle_near::near_host::{NearHost, NearHostBackend, WasmNearBackend};
+use rattle_near::near_host::{compute_mul_div_u256, NearHost, NearHostBackend, WasmNearBackend};
 use vm_exec_core::{
     step, ExitReason, FunctionInfo, MemoryLayout, Program, StepOutcome, TypeInfo, VmState,
 };
@@ -35,6 +36,7 @@ struct SoftwarePrecompileBackend {
     override_error: Option<HostCode>,
     keccak_calls: u32,
     ecrecover_calls: u32,
+    muldiv_calls: u32,
 }
 
 impl SoftwarePrecompileBackend {
@@ -44,6 +46,7 @@ impl SoftwarePrecompileBackend {
             override_error: None,
             keccak_calls: 0,
             ecrecover_calls: 0,
+            muldiv_calls: 0,
         }
     }
 
@@ -53,6 +56,7 @@ impl SoftwarePrecompileBackend {
             override_error: Some(code),
             keccak_calls: 0,
             ecrecover_calls: 0,
+            muldiv_calls: 0,
         }
     }
 }
@@ -115,6 +119,20 @@ impl NearHostBackend for SoftwarePrecompileBackend {
             return Err(err);
         }
         Ok(self.precompile.ecrecover(digest, v, r, s))
+    }
+
+    fn mul_div_u256(
+        &mut self,
+        a: &[u8; 32],
+        y: &[u8; 32],
+        d: &[u8; 32],
+        round_up: bool,
+    ) -> Result<([u8; 32], u8), HostCode> {
+        self.muldiv_calls += 1;
+        if let Some(err) = self.override_error {
+            return Err(err);
+        }
+        compute_mul_div_u256(a, y, d, round_up)
     }
 
     fn log_utf8(&mut self, _bytes: &[u8]) {}
@@ -800,13 +818,13 @@ fn push_u32(code: &mut Vec<u8>, v: u32) {
 
 fn run_single_syscall_vm(
     syscall_id: u16,
-    args: [u64; 3],
+    args: &[u64],
     memory: &mut LinearMemory,
     host: &mut NearHost<SoftwarePrecompileBackend>,
     budget: Gas,
 ) -> Result<(Word, Gas), ErrorCode> {
     let mut code = Vec::new();
-    for idx in 0u32..3 {
+    for idx in 0u32..(args.len() as u32) {
         push_u16(&mut code, Opcode::PushConst.to_u16());
         push_u32(&mut code, idx);
     }
@@ -834,7 +852,7 @@ fn run_single_syscall_vm(
         local_count: 0,
         local_bytes: 0,
         temp_bytes: 0,
-        max_stack: 4,
+        max_stack: (args.len() as u32).max(4),
         max_storage_depth: 0,
         return_ty: 0,
         locals: Vec::new(),
@@ -872,6 +890,14 @@ fn run_single_syscall_vm(
     panic!("VM did not halt within 32 steps");
 }
 
+fn pack_muldiv_input(a: U256, y: U256, d: U256) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    out[0..32].copy_from_slice(&a.to_be_bytes());
+    out[32..64].copy_from_slice(&y.to_be_bytes());
+    out[64..96].copy_from_slice(&d.to_be_bytes());
+    out
+}
+
 #[test]
 fn vm_step_replay_keccak256_and_ecrecover_through_near_host() {
     let mut memory = make_memory();
@@ -883,7 +909,7 @@ fn vm_step_replay_keccak256_and_ecrecover_through_near_host() {
     let out_keccak = HEAP_BASE + 64;
     let (ret, gas_used) = run_single_syscall_vm(
         v1::KECCAK256 as u16,
-        [u64::from(HEAP_BASE), 3, u64::from(out_keccak)],
+        &[u64::from(HEAP_BASE), 3, u64::from(out_keccak)],
         &mut memory,
         &mut host,
         1_000_000,
@@ -906,7 +932,7 @@ fn vm_step_replay_keccak256_and_ecrecover_through_near_host() {
     memory.copy_into(ec_in, &payload).expect("ec in");
     let (ret, gas_used) = run_single_syscall_vm(
         v1::ECRECOVER as u16,
-        [u64::from(ec_in), 128, u64::from(ec_out)],
+        &[u64::from(ec_in), 128, u64::from(ec_out)],
         &mut memory,
         &mut host,
         1_000_000,
@@ -917,4 +943,113 @@ fn vm_step_replay_keccak256_and_ecrecover_through_near_host() {
     let mut expected_out = [0u8; 32];
     expected_out[12..32].copy_from_slice(&expected_addr);
     assert_eq!(memory.slice(ec_out, 32).expect("ec out"), expected_out);
+}
+
+#[test]
+fn vm_step_replay_muldiv256_through_near_host_and_native_default() {
+    let mut memory = make_memory();
+    let mut host = make_host(true);
+    host.set_static_mode(true);
+    host.set_capabilities(KernelCapabilitiesV1::from_bits(0).expect("empty caps"));
+
+    let md_in = HEAP_BASE + 512;
+    let md_out = STORAGE_STACK_BASE;
+
+    // 1. 6 * 7 / 3 = 14 (floor and ceil).
+    let exact_payload = pack_muldiv_input(U256::from_u64(6), U256::from_u64(7), U256::from_u64(3));
+    memory.copy_into(md_in, &exact_payload).expect("exact in");
+    for round_up in [0u64, 1] {
+        let (ret, gas_used) = run_single_syscall_vm(
+            v1::MULDIV256 as u16,
+            &[u64::from(md_in), 96, u64::from(md_out), round_up],
+            &mut memory,
+            &mut host,
+            1_000_000,
+        )
+        .expect("muldiv exact");
+        assert_eq!(ret, 0);
+        // 4*PUSH_CONST (4*(1+6)=28) + SYSCALL (1+4=5) + handler (5054) + RETURN (5+2=7) = 5094.
+        assert_eq!(gas_used, 5_094);
+        assert_eq!(
+            memory.slice(md_out, 32).expect("out"),
+            U256::from_u64(14).to_be_bytes()
+        );
+    }
+
+    // 2. Rounding: 1 * 1 / 2 -> floor 0, ceil 1.
+    let half_payload = pack_muldiv_input(U256::from_u64(1), U256::from_u64(1), U256::from_u64(2));
+    memory.copy_into(md_in, &half_payload).expect("half in");
+    let (ret_floor, _) = run_single_syscall_vm(
+        v1::MULDIV256 as u16,
+        &[u64::from(md_in), 96, u64::from(md_out), 0],
+        &mut memory,
+        &mut host,
+        1_000_000,
+    )
+    .expect("muldiv floor");
+    assert_eq!(ret_floor, 0);
+    assert_eq!(
+        memory.slice(md_out, 32).expect("floor 0"),
+        U256::ZERO.to_be_bytes()
+    );
+    let (ret_ceil, _) = run_single_syscall_vm(
+        v1::MULDIV256 as u16,
+        &[u64::from(md_in), 96, u64::from(md_out), 1],
+        &mut memory,
+        &mut host,
+        1_000_000,
+    )
+    .expect("muldiv ceil");
+    assert_eq!(ret_ceil, 0);
+    assert_eq!(
+        memory.slice(md_out, 32).expect("ceil 1"),
+        U256::ONE.to_be_bytes()
+    );
+
+    // 3. Division by zero -> status 1, output untouched.
+    let divzero_payload = pack_muldiv_input(U256::from_u64(5), U256::from_u64(9), U256::ZERO);
+    memory.copy_into(md_in, &divzero_payload).expect("divzero");
+    memory.copy_into(md_out, &[0xABu8; 32]).expect("sentinel");
+    let (ret_dz, gas_dz) = run_single_syscall_vm(
+        v1::MULDIV256 as u16,
+        &[u64::from(md_in), 96, u64::from(md_out), 0],
+        &mut memory,
+        &mut host,
+        1_000_000,
+    )
+    .expect("muldiv divzero");
+    assert_eq!(ret_dz, 1);
+    assert_eq!(gas_dz, 5_094);
+    assert_eq!(memory.slice(md_out, 32).expect("untouched"), [0xABu8; 32]);
+
+    // 4. Arithmetic overflow -> status 2, output untouched.
+    let ovf_payload = pack_muldiv_input(U256::MAX, U256::from_u64(2), U256::ONE);
+    memory.copy_into(md_in, &ovf_payload).expect("ovf");
+    memory.copy_into(md_out, &[0xCDu8; 32]).expect("sentinel");
+    let (ret_ovf, gas_ovf) = run_single_syscall_vm(
+        v1::MULDIV256 as u16,
+        &[u64::from(md_in), 96, u64::from(md_out), 1],
+        &mut memory,
+        &mut host,
+        1_000_000,
+    )
+    .expect("muldiv ovf");
+    assert_eq!(ret_ovf, 2);
+    assert_eq!(gas_ovf, 5_094);
+    assert_eq!(memory.slice(md_out, 32).expect("untouched"), [0xCDu8; 32]);
+
+    // 5. Native WasmNearBackend uses default trait impl -> UnsupportedHostOperation (603).
+    let mut native_host = NearHost::new(WasmNearBackend, [0x77u8; 32], false);
+    let mut gas = GasMeter::new(1_000_000);
+    assert_eq!(
+        native_host.ecall(
+            v1::MULDIV256,
+            &[u64::from(md_in), 96, u64::from(md_out), 0],
+            &mut memory,
+            &mut gas,
+            GasSchedule::v1(),
+        ),
+        Err(ErrorCode::UnsupportedHostOperation)
+    );
+    assert_eq!(host.backend().muldiv_calls, 6);
 }

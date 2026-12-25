@@ -52,7 +52,7 @@ The **same allowlist is enforced twice** (defense in depth, `CONVENTIONS.md` §5
    flags all zero, `TYPES` kinds only the seven `TypeKind`s with allowed
    sizes/alignments (including `Enum` tags `0/1/2/4/8` with `u64`
    discriminants), only assigned opcodes (`0x00xx`–`0x08xx`; `0x09xx`
-   invalid), direct `CALL` only, `SYSCALL` only IDs 1..=8, scalar-only constants,
+   invalid), direct `CALL` only, `SYSCALL` only IDs 1..=11, scalar-only constants,
    local/type/function/constant/static counts within `ResourceLimits`. The
    validator cannot see Rattle provenance; it only sees the container.
 
@@ -77,7 +77,7 @@ today's `Target` record (`rattle: logic/semantics/language/src/Target.antt`):
 | `max_atomic_size` | `4` | field is present; atomics are rejected by the gate anyway |
 | `has_fetch` | `λ _ _. false` | same as `x86_64` in `Target.antt`; `fetch` rejected |
 | `page_size` | `65536` | wasm page, `SUBSET_PAGE_SIZE_V1`; pricing page 4096 is separate (CONVENTIONS §4) |
-| `has_system_calls` | `true` | the closed host-ABI allowlist of §6.9 lowers selected `Intrinsic::SystemCall` names to `SYSCALL` 1..=8; the gate rejects every other name |
+| `has_system_calls` | `true` | the closed host-ABI allowlist of §6.9 lowers selected `Intrinsic::SystemCall` names to `SYSCALL` 1..=11; the gate rejects every other name |
 | `has_mapping` | `false` | `map_pages`/`unmap_pages`/`remap_pages` rejected |
 | `has_threads` | `false` | single-threaded (CONVENTIONS §3) |
 | `has_thread_locals` | `false` | thread-locals rejected |
@@ -91,7 +91,7 @@ the fixed host-ABI allowlist in §6.9 (and `report` remains recognized by
 `is_report` on every target). `SUBSET` flag bit7
 (`SUBSET_FLAG_SYSTEM_CALL_INTRINSICS`) stays 0: it flags non-ABI target
 system-call intrinsics; v1's host-ABI `SystemCall` names lower to allowed
-`SYSCALL` opcodes and are re-checked by `vm-validate` as IDs 1..=8. The other
+`SYSCALL` opcodes and are re-checked by `vm-validate` as IDs 1..=11. The other
 `has_intrinsic` rows (wide, funnel
 shifts, select, repeat, black_box, transmute, prefetch, spin_loop, offset,
 distance, addr, with_addr, expose_provenance, with_exposed_provenance, atomics,
@@ -362,7 +362,9 @@ atomic intrinsic is on the allowlist.
 `SystemCall::write` writes it as counted bytes). `Target.antt` supplies
 `has_intrinsic (system_call name) = target.has_system_calls || is_report name`;
 the v1 target sets `has_system_calls = true` (§2) and the gate applies a fixed
-allowlist instead of accepting arbitrary target names. The allowlist is exactly:
+allowlist instead of accepting arbitrary target names. The allowlist has exactly
+12 entries (`report` plus the 11 `rattle_*` names covering `vm_spec::syscalls::v1`
+IDs 1..=11):
 
 | Name | MIR operands | Lowering | Syscall (arity) |
 |---|---|---|---|
@@ -375,6 +377,9 @@ allowlist instead of accepting arbitrary target names. The allowlist is exactly:
 | `rattle_emit_log` | `(topics_ptr, topics_len, data_ptr, data_len)` | `SYSCALL EMIT_LOG` | `EMIT_LOG` (6), arity 4 |
 | `rattle_storage_remove` | `(key_ptr, key_len)` | `SYSCALL STORAGE_REMOVE` | `STORAGE_REMOVE` (7), arity 2 |
 | `rattle_kernel_call` | `(req_ptr, req_len, out_ptr, out_len)` | `SYSCALL KERNEL_CALL` | `KERNEL_CALL` (8), arity 4 (VM-internal synchronous kernel dispatch, no receipt) |
+| `rattle_keccak256` | `(in_ptr, in_len, out_ptr)` | `SYSCALL KECCAK256` | `KECCAK256` (9), arity 3 (read-only 32B Keccak-256 digest; input capped at `MAX_PRECOMPILE_INPUT_BYTES_V1`) |
+| `rattle_ecrecover` | `(in_ptr, in_len, out_ptr)` | `SYSCALL ECRECOVER` | `ECRECOVER` (10), arity 3 (read-only secp256k1 recovery; fixed 128B input, fixed 32B output) |
+| `rattle_muldiv256` | `(in_ptr, in_len, out_ptr, round_up)` | `SYSCALL MULDIV256` | `MULDIV256` (11), arity 4 (read-only 512-bit intermediate `a * y / d`; fixed 96B BE input, fixed 32B BE output, `round_up ∈ {0, 1}`) |
 
 `report` is the legacy Rattle two-operand log call (`is_report` on every
 target); `rattle_emit_log` is the v1 form that makes `EMIT_LOG`'s priced topic
@@ -383,7 +388,10 @@ topics in `syscalls-v1` §4.6 — so no dummy `topic_count` static is needed.
 `rattle_storage_scan_range` lowers to ID 5 but the v1 NEAR adapter returns
 `UnsupportedHostOperation` (603) without charging or side effects. `rattle_gas_left` is a pure read of `GasMeter`;
 `READ_CONTEXT` and `STORAGE_READ`/`STORAGE_SCAN_RANGE` fill their declared
-output buffers; `STORAGE_WRITE`/`STORAGE_REMOVE` read their input buffers. The
+output buffers; `STORAGE_WRITE`/`STORAGE_REMOVE` read their input buffers;
+`rattle_keccak256`/`rattle_ecrecover`/`rattle_muldiv256` lower directly to the
+bounded read-only compute precompiles (IDs 9..=11, valid in static/view mode)
+and write their fixed 32-byte outputs to `out_ptr`. The
 operand list must have exactly the arity in the table (wrong arity is rejected
 `Malformed`); every operand must pass the ordinary `Operand` gate, and lowering
 emits the corresponding `SYSCALL` with the VM stack arity from
@@ -710,7 +718,7 @@ do not establish every lowerer promise:
   invalid) — no vector/bulk/coroutine instruction can appear.
 - `CALL` takes a `u32` function index only: there is no encoding for
   `Method`/`Indirect`/`IndirectC`, no function-pointer or table-pointer operand.
-- `SYSCALL` IDs only 1..=8 (unassigned IDs reject `BadOpcode` 107 at
+- `SYSCALL` IDs only 1..=11 (unassigned IDs reject `BadOpcode` 107 at
   validation; `IllegalSyscall` 500 belongs to the runtime boundary).
 - `CONSTS` scalar-only and canonical (`Unit`→0, `Bool`→0/1, `Int` < 2^N,
   `Ref` ≤ `u32::MAX`).
@@ -758,7 +766,7 @@ validated/executed against `vm-validate`/`vm-interp` in
 | `Mode` | 4 | 3 |
 | `Rounding` | 5 | 0 |
 | `Ordering` | 2 | (type only; no atomic intrinsic kept) |
-| `Intrinsic` | 28 | 1 form (`SystemCall`), §6.9 host-ABI name allowlist |
+| `Intrinsic` | 28 | 1 form (`SystemCall`), 12-entry §6.9 host-ABI name allowlist (IDs 1..=11) |
 | `IntTy` | 10 | 8 |
 | `Format` | 2 | 0 |
 | `Ty` | 10 | 7 (and 8/10 `IntTy`) |

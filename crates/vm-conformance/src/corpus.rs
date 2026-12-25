@@ -2270,6 +2270,161 @@ fn syscall_ecrecover_bad_len_traps_vector() -> ConformanceVector {
     v
 }
 
+fn syscall_muldiv256_success_vector() -> ConformanceVector {
+    // Valid 96-byte BE input: a[32] || y[32] || d[32] with round_up = 0.
+    // Exec: ALLOC_STORAGE (133) + 4*(1+6) + SYSCALL (1+4) + handler (30+5000+3*8) + FREE (2+2) + RET (5+2) = 5231.
+    let mut input = [0u8; 96];
+    input[31] = 6;
+    input[63] = 7;
+    input[95] = 3;
+    let mut cb = CodeBuilder::new();
+    cb.alloc_storage(3, 0);
+    cb.push_static(0);
+    cb.push_const(0); // in_len = 96
+    cb.get_local(0); // out_ptr
+    cb.push_const(1); // round_up = 0
+    cb.syscall(syscall_v1::MULDIV256 as u16);
+    cb.free_storage();
+    cb.ret();
+    let code = cb.finish();
+    let spec = FnSpec::with_locals(code.len() as u32, 0, 0, 4, 1, 0, &[(2, None)]);
+    let bytecode = build_rvm_with_statics(
+        &[
+            int_type(8, false),
+            int_type(1, false),
+            ref_type(),
+            array_type(32, 1, 1, 32, 1),
+        ],
+        &[(0, syscall_v1::MULDIV256_INPUT_BYTES_V1), (0, 0)],
+        &[StaticSpec {
+            align: 1,
+            bytes: &input,
+        }],
+        &[spec],
+        code,
+    );
+    let expected_gas = DEFAULT_GAS_LIMIT - load_cost(&bytecode) - 5_231;
+    let mut v = vector(
+        "syscall_muldiv256_success",
+        bytecode,
+        DEFAULT_GAS_LIMIT,
+        ExpectedExit::Ok,
+        Some(expected_gas),
+    );
+    v.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    v.expected_return = Some(0);
+    v
+}
+
+fn syscall_muldiv256_bad_len_traps_vector() -> ConformanceVector {
+    // 95-byte input (!= 96) -> BadSyscallArgument (501) before handler gas.
+    let input = [0u8; 95];
+    let mut cb = CodeBuilder::new();
+    cb.push_static(0);
+    cb.push_const(0); // in_len = 95
+    cb.push_const(1); // out_ptr = 0
+    cb.push_const(1); // round_up = 0
+    cb.syscall(syscall_v1::MULDIV256 as u16);
+    cb.ret();
+    let code = cb.finish();
+    let spec = FnSpec::with_locals(code.len() as u32, 0, 0, 4, 0, 0, &[]);
+    let bytecode = build_rvm_with_statics(
+        &[int_type(8, false)],
+        &[(0, 95), (0, 0)],
+        &[StaticSpec {
+            align: 1,
+            bytes: &input,
+        }],
+        &[spec],
+        code,
+    );
+    let expected_gas = DEFAULT_GAS_LIMIT - load_cost(&bytecode) - 33; // 4*(1+6) + (1+4) = 33; 0 handler gas
+    let mut v = vector(
+        "syscall_muldiv256_bad_len_traps",
+        bytecode,
+        DEFAULT_GAS_LIMIT,
+        ExpectedExit::Trap(vm_spec::ErrorCode::BadSyscallArgument),
+        Some(expected_gas),
+    );
+    v.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    v
+}
+
+fn syscall_muldiv256_bad_round_up_traps_vector() -> ConformanceVector {
+    // round_up = 2 (not 0 or 1) -> BadSyscallArgument (501) before handler gas.
+    let input = [0u8; 96];
+    let mut cb = CodeBuilder::new();
+    cb.push_static(0);
+    cb.push_const(0); // in_len = 96
+    cb.push_const(1); // out_ptr = 0
+    cb.push_const(2); // round_up = 2
+    cb.syscall(syscall_v1::MULDIV256 as u16);
+    cb.ret();
+    let code = cb.finish();
+    let spec = FnSpec::with_locals(code.len() as u32, 0, 0, 4, 0, 0, &[]);
+    let bytecode = build_rvm_with_statics(
+        &[int_type(8, false)],
+        &[(0, syscall_v1::MULDIV256_INPUT_BYTES_V1), (0, 0), (0, 2)],
+        &[StaticSpec {
+            align: 1,
+            bytes: &input,
+        }],
+        &[spec],
+        code,
+    );
+    let expected_gas = DEFAULT_GAS_LIMIT - load_cost(&bytecode) - 33; // 4*(1+6) + (1+4) = 33; 0 handler gas
+    let mut v = vector(
+        "syscall_muldiv256_bad_round_up_traps",
+        bytecode,
+        DEFAULT_GAS_LIMIT,
+        ExpectedExit::Trap(vm_spec::ErrorCode::BadSyscallArgument),
+        Some(expected_gas),
+    );
+    v.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    v
+}
+
+fn syscall_muldiv256_oog_traps_vector() -> ConformanceVector {
+    // Valid MULDIV256 with budget = load + pre-handler (133 + 28 + 5 = 166) + (5054 - 1) -> OutOfGas leaving 5053.
+    let input = [0u8; 96];
+    let mut cb = CodeBuilder::new();
+    cb.alloc_storage(3, 0);
+    cb.push_static(0);
+    cb.push_const(0); // in_len = 96
+    cb.get_local(0); // out_ptr
+    cb.push_const(1); // round_up = 0
+    cb.syscall(syscall_v1::MULDIV256 as u16);
+    cb.free_storage();
+    cb.ret();
+    let code = cb.finish();
+    let spec = FnSpec::with_locals(code.len() as u32, 0, 0, 4, 1, 0, &[(2, None)]);
+    let bytecode = build_rvm_with_statics(
+        &[
+            int_type(8, false),
+            int_type(1, false),
+            ref_type(),
+            array_type(32, 1, 1, 32, 1),
+        ],
+        &[(0, syscall_v1::MULDIV256_INPUT_BYTES_V1), (0, 0)],
+        &[StaticSpec {
+            align: 1,
+            bytes: &input,
+        }],
+        &[spec],
+        code,
+    );
+    let budget = load_cost(&bytecode) + 166 + 5_053;
+    let mut v = vector(
+        "syscall_muldiv256_oog_traps",
+        bytecode,
+        budget,
+        ExpectedExit::Trap(vm_spec::ErrorCode::OutOfGas),
+        Some(5_053),
+    );
+    v.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    v
+}
+
 fn syscall_storage_scan_range_unsupported_vector() -> ConformanceVector {
     // ID 5 (STORAGE_SCAN_RANGE) is assigned in v1 ABI (valid bytecode) but always traps 603 with 0 handler gas.
     let mut cb = CodeBuilder::new();
@@ -2617,6 +2772,10 @@ pub fn vectors_v1() -> Vec<ConformanceVector> {
         syscall_keccak256_oversized_input_traps_vector(),
         syscall_ecrecover_success_vector(),
         syscall_ecrecover_bad_len_traps_vector(),
+        syscall_muldiv256_success_vector(),
+        syscall_muldiv256_bad_len_traps_vector(),
+        syscall_muldiv256_bad_round_up_traps_vector(),
+        syscall_muldiv256_oog_traps_vector(),
         syscall_emit_log_empty_and_structured_topics_vector(),
         syscall_emit_log_malformed_topics_traps_vector(),
         syscall_emit_log_oog_traps_vector(),

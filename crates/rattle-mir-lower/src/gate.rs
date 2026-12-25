@@ -1301,10 +1301,11 @@ pub struct HostSyscallBinding {
 }
 
 /// Closed v1 host-ABI allowlist (`docs/design/mir-subset-v1.md` §6.9).
-/// `report` is the legacy two-operand Rattle log call; the `rattle_*` names
-/// cover every host syscall in `vm_spec::syscalls::v1` and make the priced
-/// `EMIT_LOG` topics channel reachable from MIR.
-pub const HOST_SYSCALL_ALLOWLIST: [HostSyscallBinding; 9] = [
+/// `report` is the legacy two-operand Rattle log call; the 11 `rattle_*` names
+/// cover every host syscall in `vm_spec::syscalls::v1` (IDs 1..=11, including
+/// the read-only compute precompiles `KECCAK256`, `ECRECOVER`, and `MULDIV256`)
+/// and make the priced `EMIT_LOG` topics channel reachable from MIR.
+pub const HOST_SYSCALL_ALLOWLIST: [HostSyscallBinding; 12] = [
     HostSyscallBinding {
         name: "report",
         mir_arity: 2,
@@ -1349,6 +1350,21 @@ pub const HOST_SYSCALL_ALLOWLIST: [HostSyscallBinding; 9] = [
         name: "rattle_kernel_call",
         mir_arity: 4,
         syscall: Syscall::KernelCall,
+    },
+    HostSyscallBinding {
+        name: "rattle_keccak256",
+        mir_arity: 3,
+        syscall: Syscall::Keccak256,
+    },
+    HostSyscallBinding {
+        name: "rattle_ecrecover",
+        mir_arity: 3,
+        syscall: Syscall::Ecrecover,
+    },
+    HostSyscallBinding {
+        name: "rattle_muldiv256",
+        mir_arity: 4,
+        syscall: Syscall::MulDiv256,
     },
 ];
 
@@ -1662,17 +1678,45 @@ mod tests {
             MirKind::Intrinsic(IntrinsicKind::SystemCall).accepts_v1(),
             Ok(())
         );
-        assert_eq!(HOST_SYSCALL_ALLOWLIST.len(), 9);
+        assert_eq!(HOST_SYSCALL_ALLOWLIST.len(), 12);
+        let mut seen_names = Vec::new();
         for binding in HOST_SYSCALL_ALLOWLIST {
+            assert!(
+                !seen_names.contains(&binding.name),
+                "duplicate host syscall name {}",
+                binding.name
+            );
+            seen_names.push(binding.name);
             assert_eq!(
                 accepts_system_call_name(binding.name.as_bytes()),
                 Ok(()),
                 "{binding:?}"
             );
             assert_eq!(host_syscall_binding(binding.name.as_bytes()), Some(binding));
+            assert_eq!(
+                vm_spec::syscalls::v1::arity(binding.syscall.id()),
+                Some(binding.syscall.arity())
+            );
             if binding.name != "report" {
                 assert_eq!(binding.mir_arity, binding.syscall.arity() as usize);
             }
+        }
+        // Every assigned v1 syscall ID (1..=11) must be reachable through a
+        // `rattle_*` binding whose MIR arity matches `vm_spec::syscalls::v1`.
+        for id in
+            vm_spec::syscalls::v1::MIN_SYSCALL_ID_V1..=vm_spec::syscalls::v1::MAX_SYSCALL_ID_V1
+        {
+            let expected = Syscall::from_id(id).expect("assigned v1 syscall id");
+            let matches: Vec<_> = HOST_SYSCALL_ALLOWLIST
+                .iter()
+                .filter(|b| b.name.starts_with("rattle_") && b.syscall == expected)
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "expected exactly one rattle_* binding for {expected:?} (ID {id})"
+            );
+            assert_eq!(matches[0].mir_arity, expected.arity() as usize);
         }
         // `report` is the legacy two-operand call that lowers to arity-4 EMIT_LOG.
         assert_eq!(
@@ -1683,7 +1727,41 @@ mod tests {
                 syscall: Syscall::EmitLog,
             })
         );
-        for bad in [b"write".as_slice(), b"", b"report ", b"rattle_gas_left\0"] {
+        assert_eq!(
+            host_syscall_binding(b"rattle_keccak256"),
+            Some(HostSyscallBinding {
+                name: "rattle_keccak256",
+                mir_arity: 3,
+                syscall: Syscall::Keccak256,
+            })
+        );
+        assert_eq!(
+            host_syscall_binding(b"rattle_ecrecover"),
+            Some(HostSyscallBinding {
+                name: "rattle_ecrecover",
+                mir_arity: 3,
+                syscall: Syscall::Ecrecover,
+            })
+        );
+        assert_eq!(
+            host_syscall_binding(b"rattle_muldiv256"),
+            Some(HostSyscallBinding {
+                name: "rattle_muldiv256",
+                mir_arity: 4,
+                syscall: Syscall::MulDiv256,
+            })
+        );
+        for bad in [
+            b"write".as_slice(),
+            b"",
+            b"report ",
+            b"rattle_gas_left\0",
+            b"keccak256",
+            b"ecrecover",
+            b"muldiv256",
+            b"rattle_keccak256 ",
+            b"rattle_muldiv256\0",
+        ] {
             assert_eq!(
                 accepts_system_call_name(bad),
                 Err(RejectionReason::SystemCallIntrinsic)

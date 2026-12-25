@@ -14,7 +14,7 @@
 //!   `ErrorCode::BadCode` (116).
 //!
 //! `SYSCALL` ids are decoded syntactically (any `u16`); the *validity* of the
-//! id (1..=8) is checked at execution time (`IllegalSyscall` 500) and by
+//! id (1..=11) is checked at execution time (`IllegalSyscall` 500) and by
 //! `vm-validate` at deploy time (`docs/design/bytecode-v1.md` §6.7: "illegal/
 //! unassigned ID → IllegalSyscall (500) (also rejected by validation)").
 

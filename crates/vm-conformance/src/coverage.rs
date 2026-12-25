@@ -4,11 +4,11 @@
 //! vector in [`crate::corpus::vectors_v1`] step-by-step and decodes each
 //! executed instruction at `(fn_index, pc)` via [`vm_exec_core::decode_at`].
 //! That proves every opcode in [`vm_spec::opcodes::ALL_OPCODES`] (all 67) and
-//! every v1 syscall ID (`1..=10`) is actually dispatched at runtime by at least
+//! every v1 syscall ID (`1..=11`) is actually dispatched at runtime by at least
 //! one validated, deterministic conformance vector.
 //!
 //! Additional boundary audits verify reserved/unassigned syscall IDs
-//! (`0`, `5`, `11..=63`, `>= 64`), argument length caps, region/buffer
+//! (`0`, `5`, `12..=63`, `>= 64`), argument length caps, region/buffer
 //! permissions, storage warm/cold ordering, cumulative log and storage I/O
 //! budgets, and charge-before-effect gas limits.
 
@@ -33,8 +33,8 @@ use vm_spec::ErrorCode;
 use vm_syscalls::{SyscallHandler, TestSyscallHandler, TestSyscallMode};
 use vm_types::{Gas, SyscallId};
 
-/// All assigned v1 syscall IDs (`1..=10`), ascending.
-pub const ALL_V1_SYSCALL_IDS: [SyscallId; 10] = [
+/// All assigned v1 syscall IDs (`1..=11`), ascending.
+pub const ALL_V1_SYSCALL_IDS: [SyscallId; 11] = [
     syscall_v1::GAS_LEFT,
     syscall_v1::READ_CONTEXT,
     syscall_v1::STORAGE_READ,
@@ -45,10 +45,11 @@ pub const ALL_V1_SYSCALL_IDS: [SyscallId; 10] = [
     syscall_v1::KERNEL_CALL,
     syscall_v1::KECCAK256,
     syscall_v1::ECRECOVER,
+    syscall_v1::MULDIV256,
 ];
 
 /// Active (non-deferred) v1 syscall IDs that must have both success and trap coverage.
-pub const ACTIVE_V1_SYSCALL_IDS: [SyscallId; 9] = [
+pub const ACTIVE_V1_SYSCALL_IDS: [SyscallId; 10] = [
     syscall_v1::GAS_LEFT,
     syscall_v1::READ_CONTEXT,
     syscall_v1::STORAGE_READ,
@@ -58,6 +59,7 @@ pub const ACTIVE_V1_SYSCALL_IDS: [SyscallId; 9] = [
     syscall_v1::KERNEL_CALL,
     syscall_v1::KECCAK256,
     syscall_v1::ECRECOVER,
+    syscall_v1::MULDIV256,
 ];
 
 /// Documented reserved and unassigned syscall IDs tested at both validator and runtime boundaries.
@@ -79,10 +81,10 @@ pub struct OpcodeCoverageRow {
     pub vectors: Vec<&'static str>,
 }
 
-/// Executed coverage record for one assigned v1 syscall ID (`1..=10`).
+/// Executed coverage record for one assigned v1 syscall ID (`1..=11`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyscallCoverageRow {
-    /// Assigned v1 syscall ID (`1..=10`).
+    /// Assigned v1 syscall ID (`1..=11`).
     pub id: SyscallId,
     /// Canonical uppercase syscall name.
     pub name: &'static str,
@@ -101,7 +103,7 @@ pub struct CoverageInventory {
     pub total_steps_executed: u64,
     /// Per-opcode executed coverage rows, in `ALL_OPCODES` order.
     pub opcodes: Vec<OpcodeCoverageRow>,
-    /// Per-syscall executed coverage rows, in `1..=10` order.
+    /// Per-syscall executed coverage rows, in `1..=11` order.
     pub syscalls: Vec<SyscallCoverageRow>,
 }
 
@@ -123,7 +125,7 @@ impl CoverageInventory {
             .collect()
     }
 
-    /// Number of v1 syscall IDs (`1..=10`) dispatched by at least one vector.
+    /// Number of v1 syscall IDs (`1..=11`) dispatched by at least one vector.
     pub fn covered_syscall_count(&self) -> usize {
         self.syscalls
             .iter()
@@ -131,7 +133,7 @@ impl CoverageInventory {
             .count()
     }
 
-    /// Assigned v1 syscall IDs (`1..=10`) never dispatched by any vector.
+    /// Assigned v1 syscall IDs (`1..=11`) never dispatched by any vector.
     pub fn missing_syscalls(&self) -> Vec<SyscallId> {
         self.syscalls
             .iter()
@@ -140,7 +142,7 @@ impl CoverageInventory {
             .collect()
     }
 
-    /// Active v1 syscall IDs (`1, 2, 3, 4, 6, 7, 8, 9, 10`) missing a successful execution vector.
+    /// Active v1 syscall IDs (`1, 2, 3, 4, 6, 7, 8, 9, 10, 11`) missing a successful execution vector.
     pub fn missing_active_syscall_successes(&self) -> Vec<SyscallId> {
         ACTIVE_V1_SYSCALL_IDS
             .iter()
@@ -154,7 +156,7 @@ impl CoverageInventory {
             .collect()
     }
 
-    /// Assigned v1 syscall IDs (`1..=10`) missing a trapping execution vector.
+    /// Assigned v1 syscall IDs (`1..=11`) missing a trapping execution vector.
     pub fn missing_syscall_traps(&self) -> Vec<SyscallId> {
         self.syscalls
             .iter()
@@ -359,7 +361,7 @@ pub fn audit_vectors_v1() -> Result<CoverageInventory, String> {
 /// Summary of the reserved/unassigned syscall boundary audit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservedSyscallAuditReport {
-    /// Count of reserved/unassigned IDs verified (`0, 11, 63, 64, 65, 65535`).
+    /// Count of reserved/unassigned IDs verified (`0, 12, 63, 64, 65, 65535`).
     pub reserved_ids_checked: usize,
     /// Count of deferred ID 5 (`STORAGE_SCAN_RANGE`) boundary checks verified.
     pub scan_range_checks: usize,
@@ -377,7 +379,7 @@ fn single_syscall_container(id: u16, push_count: usize) -> Vec<u8> {
     build_rvm(&[int_type(8, false)], &[(0, 0)], &[spec], code)
 }
 
-/// Verify reserved (`0`, `>= 64`), unassigned (`11..=63`), and deferred (`5`)
+/// Verify reserved (`0`, `>= 64`), unassigned (`12..=63`), and deferred (`5`)
 /// syscall IDs across `vm-spec`, `vm-validate`, `vm-interp`, and `vm-syscalls`.
 pub fn audit_reserved_and_unassigned_syscalls() -> Result<ReservedSyscallAuditReport, String> {
     let schedule = GasSchedule::v1();
@@ -816,6 +818,30 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
             }
             length_and_arity_checks += 1;
         }
+
+        // MULDIV256 requires exact 96-byte input and round_up in {0, 1}.
+        for (label, args) in [
+            ("len 95", [u64::from(HEAP), 95u64, u64::from(HEAP_OUT), 0]),
+            ("len 97", [u64::from(HEAP), 97u64, u64::from(HEAP_OUT), 0]),
+            (
+                "round_up 2",
+                [u64::from(HEAP), 96u64, u64::from(HEAP_OUT), 2],
+            ),
+        ] {
+            let before = gas.consumed();
+            if h.ecall(
+                syscall_v1::MULDIV256,
+                &args,
+                &mut memory,
+                &mut gas,
+                schedule,
+            ) != Err(ErrorCode::BadSyscallArgument)
+                || gas.consumed() != before
+            {
+                return Err(format!("MULDIV256 {label} must trap 501 with 0 gas"));
+            }
+            length_and_arity_checks += 1;
+        }
     }
 
     // 3. Buffer & region permissions: ReadOnly/Heap/StorageStack inputs OK;
@@ -933,6 +959,18 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
                 syscall_v1::ECRECOVER,
                 [u64::from(HEAP), 128, u64::from(STACK), 0],
                 3,
+            ),
+            (
+                "ReadOnly output (MULDIV256)",
+                syscall_v1::MULDIV256,
+                [u64::from(HEAP), 96, u64::from(RO), 0],
+                4,
+            ),
+            (
+                "Stack output (MULDIV256)",
+                syscall_v1::MULDIV256,
+                [u64::from(HEAP), 96, u64::from(STACK), 1],
+                4,
             ),
         ];
         for &(label, id, args, arity) in bad_buffers {
@@ -1234,7 +1272,7 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
         let write_in = vm_syscalls::storage_write_charge_bytes(5, 11, &limits)
             .map_err(|e| format!("write_in: {e:?}"))?;
 
-        let oog_cases: [(SyscallId, Vec<u64>, Gas); 9] = [
+        let oog_cases: [(SyscallId, Vec<u64>, Gas); 10] = [
             (
                 syscall_v1::GAS_LEFT,
                 vec![],
@@ -1330,6 +1368,16 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
                     schedule.syscall(syscall_v1::ECRECOVER).expect("ecrecover"),
                     syscall_v1::ECRECOVER_INPUT_BYTES_V1,
                     syscall_v1::ECRECOVER_OUTPUT_BYTES_V1,
+                ),
+            ),
+            (
+                syscall_v1::MULDIV256,
+                vec![u64::from(HEAP), 96, u64::from(HEAP_OUT), 0],
+                syscall_cost_total(
+                    schedule,
+                    schedule.syscall(syscall_v1::MULDIV256).expect("muldiv256"),
+                    syscall_v1::MULDIV256_INPUT_BYTES_V1,
+                    syscall_v1::MULDIV256_OUTPUT_BYTES_V1,
                 ),
             ),
         ];

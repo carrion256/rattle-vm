@@ -50,7 +50,7 @@ use vm_types::{
 
 /// Re-export of the stable v1 syscall ID table (`vm_spec::syscalls::v1`).
 ///
-/// IDs 1..=10 are assigned; `0` and `>= 64` are reserved; `11..=63` are
+/// IDs 1..=11 are assigned; `0` and `>= 64` are reserved; `12..=63` are
 /// unassigned in v1. IDs are fresh assignments for rattle-vm, not ashen's
 /// numeric values (`docs/design/CONVENTIONS.md` §14).
 pub mod v1 {
@@ -59,7 +59,8 @@ pub mod v1 {
 
 /// Maximum argument slots any v1 syscall pops from the VM value stack
 /// (largest v1 arity is 4: `STORAGE_READ`, `STORAGE_WRITE`,
-/// `STORAGE_SCAN_RANGE`, `EMIT_LOG`, `KERNEL_CALL`; `vm_spec::syscalls::v1::arity`).
+/// `STORAGE_SCAN_RANGE`, `EMIT_LOG`, `KERNEL_CALL`, `MULDIV256`;
+/// `vm_spec::syscalls::v1::arity`).
 pub const MAX_SYSCALL_ARGS_V1: usize = 4;
 
 /// Host-side syscall handler — the VM's only interface to the outside world.
@@ -95,7 +96,7 @@ pub trait SyscallHandler {
 
 /// Number of argument slots a v1 syscall pops from the value stack.
 ///
-/// Returns `None` for unassigned/reserved IDs (0, 11..=63, >= 64). The result
+/// Returns `None` for unassigned/reserved IDs (0, 12..=63, >= 64). The result
 /// is a `u8` because v1 arities are 0, 2, 3 or 4 and never exceed
 /// [`MAX_SYSCALL_ARGS_V1`].
 pub fn arity(id: SyscallId) -> Option<u8> {
@@ -131,6 +132,7 @@ pub fn gas_cost_name_v1(id: SyscallId) -> Option<&'static str> {
         v1::KERNEL_CALL => Some("kernel_call"),
         v1::KECCAK256 => Some("keccak256"),
         v1::ECRECOVER => Some("ecrecover"),
+        v1::MULDIV256 => Some("muldiv256"),
         _ => None,
     }
 }
@@ -464,6 +466,23 @@ pub fn validate_ecrecover_input_len(in_len: u64) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+/// Reject a `MULDIV256` input length other than [`v1::MULDIV256_INPUT_BYTES_V1`] (96 bytes) with 501.
+pub fn validate_muldiv256_input_len(in_len: u64) -> Result<(), ErrorCode> {
+    if in_len != v1::MULDIV256_INPUT_BYTES_V1 {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    Ok(())
+}
+
+/// Reject a `MULDIV256` rounding flag other than `0` (floor) or `1` (ceil) with 501.
+pub fn validate_muldiv256_round_up(round_up: u64) -> Result<bool, ErrorCode> {
+    match round_up {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(ErrorCode::BadSyscallArgument),
+    }
+}
+
 /// `STORAGE_READ` result encoding: bit 63 is `found`; bits 0..=31 are the
 /// actual stored value length (zero-extended); bits 32..=62 are zero. Absent
 /// keys return `0`; present empty values return `1 << 63`. A value longer than
@@ -771,13 +790,13 @@ impl SyscallHandler for NullSyscallHandler {
 /// In `Reference` mode, `STORAGE_READ`/`STORAGE_WRITE`/`STORAGE_REMOVE`/
 /// `EMIT_LOG` perform static argument/cap validation and charge their declared
 /// schedule cost, then fail with `UnsupportedHostOperation` (603);
-/// `KECCAK256` and `ECRECOVER` reject with `UnsupportedHostOperation` (603)
-/// without charging.
+/// `KECCAK256`, `ECRECOVER`, and `MULDIV256` reject with
+/// `UnsupportedHostOperation` (603) without charging.
 /// `DeterministicTestHost` mode serves a state-backed in-memory KV store,
 /// records emitted log payloads (matching `syscalls-v1` §4.2–§4.6 semantics),
-/// and provides deterministic documented placeholder `KECCAK256`/`ECRECOVER`
-/// precompile responses (matching `syscalls-v1` §4.9–§4.10 argument/gas/output
-/// contracts).
+/// and provides deterministic documented placeholder `KECCAK256`/`ECRECOVER`/
+/// `MULDIV256` precompile responses (matching `syscalls-v1` §4.9–§4.11
+/// argument/gas/output contracts).
 /// `STORAGE_SCAN_RANGE` is unsupported in v1 and returns 603 without charging
 /// (no `gas-v1` entry). Unassigned/reserved IDs fail with `IllegalSyscall`
 /// (500).
@@ -951,6 +970,21 @@ impl TestSyscallHandler {
             let (out, recovered) = test_placeholder_ecrecover(&input);
             write_guest_bytes(memory, out_ptr, v1::ECRECOVER_OUTPUT_BYTES_V1, &out)?;
             return Ok(recovered);
+        }
+        if id == v1::MULDIV256 {
+            let in_ptr = args[0];
+            let in_len = args[1];
+            let out_ptr = args[2];
+            let round_up = args[3];
+            validate_muldiv256_input_len(in_len)?;
+            let _ = validate_muldiv256_round_up(round_up)?;
+            let _input = read_guest_bytes(memory, in_ptr, in_len)?;
+            validate_output_capacity(memory, out_ptr, v1::MULDIV256_OUTPUT_BYTES_V1)?;
+            charge_syscall(gas, schedule, id, in_len, v1::MULDIV256_OUTPUT_BYTES_V1)?;
+            mark_guest_read_pages(memory, in_ptr as u32, in_len as usize)?;
+            let out = [0u8; v1::MULDIV256_OUTPUT_BYTES_V1 as usize];
+            write_guest_bytes(memory, out_ptr, v1::MULDIV256_OUTPUT_BYTES_V1, &out)?;
+            return Ok(0);
         }
 
         let (input, output, key, topics, log_data, stored_value) = match id {
@@ -1236,7 +1270,9 @@ impl SyscallHandler for TestSyscallHandler {
                 )?;
                 Err(ErrorCode::UnsupportedHostOperation)
             }
-            v1::KECCAK256 | v1::ECRECOVER => Err(ErrorCode::UnsupportedHostOperation),
+            v1::KECCAK256 | v1::ECRECOVER | v1::MULDIV256 => {
+                Err(ErrorCode::UnsupportedHostOperation)
+            }
             _ => Err(ErrorCode::IllegalSyscall),
         }
     }
@@ -1264,13 +1300,15 @@ mod tests {
         assert_eq!(arity(v1::KERNEL_CALL), Some(4));
         assert_eq!(arity(v1::KECCAK256), Some(3));
         assert_eq!(arity(v1::ECRECOVER), Some(3));
+        assert_eq!(arity(v1::MULDIV256), Some(4));
         assert_eq!(arity(0), None);
-        assert_eq!(arity(11), None);
+        assert_eq!(arity(12), None);
         assert_eq!(arity(64), None);
         assert_eq!(syscall_name_v1(v1::GAS_LEFT), Some("GAS_LEFT"));
         assert_eq!(syscall_name_v1(v1::KECCAK256), Some("KECCAK256"));
         assert_eq!(syscall_name_v1(v1::ECRECOVER), Some("ECRECOVER"));
-        assert_eq!(syscall_name_v1(11), None);
+        assert_eq!(syscall_name_v1(v1::MULDIV256), Some("MULDIV256"));
+        assert_eq!(syscall_name_v1(12), None);
     }
 
     #[test]
@@ -1285,8 +1323,9 @@ mod tests {
         assert_eq!(gas_cost_name_v1(v1::KERNEL_CALL), Some("kernel_call"));
         assert_eq!(gas_cost_name_v1(v1::KECCAK256), Some("keccak256"));
         assert_eq!(gas_cost_name_v1(v1::ECRECOVER), Some("ecrecover"));
+        assert_eq!(gas_cost_name_v1(v1::MULDIV256), Some("muldiv256"));
         assert_eq!(gas_cost_name_v1(0), None);
-        assert_eq!(gas_cost_name_v1(11), None);
+        assert_eq!(gas_cost_name_v1(12), None);
         assert_eq!(gas_cost_name_v1(64), None);
         assert_eq!(storage_read_cost_name(true), "storage_read_warm");
         assert_eq!(storage_read_cost_name(false), "storage_read_cold");
@@ -2168,6 +2207,118 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_host_muldiv256_validates_charges_and_writes_zero_output() {
+        let mut memory = LinearMemory::new(16 * 1024);
+        memory
+            .set_region(0, 4096, PageRegion::ReadOnly)
+            .expect("ro");
+        memory
+            .set_region(4096, 12 * 1024, PageRegion::Heap)
+            .expect("heap");
+        memory.copy_into(4096, &[0x11u8; 96]).expect("input");
+        memory.copy_into(8192, &[0xFFu8; 32]).expect("sentinel");
+
+        let schedule = GasSchedule::v1();
+        let mut host = TestSyscallHandler::new_with_mode(TestSyscallMode::DeterministicTestHost);
+        let mut gas = GasMeter::new(100_000);
+        let exact_cost = 30 + 5_000 + 3 * 8; // 5054
+
+        // round_up = 0 succeeds, charges exact cost, marks pages, writes 32 zero bytes.
+        assert_eq!(
+            host.ecall(
+                v1::MULDIV256,
+                &[4096, 96, 8192, 0],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert_eq!(gas.consumed(), exact_cost);
+        assert_eq!(
+            memory.slice(8192, 32).expect("zero out").as_slice(),
+            &[0u8; 32]
+        );
+        assert!(memory.is_warm(1));
+        assert!(memory.is_warm(2));
+        assert!(memory.is_dirty(2));
+
+        // round_up = 1 also succeeds and writes 32 zero bytes.
+        memory.copy_into(8192, &[0xEEu8; 32]).expect("sentinel");
+        let before = gas.consumed();
+        assert_eq!(
+            host.ecall(
+                v1::MULDIV256,
+                &[4096, 96, 8192, 1],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert_eq!(gas.consumed() - before, exact_cost);
+        assert_eq!(
+            memory.slice(8192, 32).expect("zero out").as_slice(),
+            &[0u8; 32]
+        );
+
+        // Malformed requests trap 501 with 0 gas and leave output untouched.
+        let sentinel = [0xAAu8; 32];
+        memory.copy_into(8192, &sentinel).expect("sentinel");
+        let before = gas.consumed();
+        for args in [
+            [4096u64, 95, 8192, 0],        // in_len < 96
+            [4096, 97, 8192, 0],           // in_len > 96
+            [4096, 96, 8192, 2],           // bad round_up
+            [4096, 96, 8192, u64::MAX],    // bad round_up
+            [4096, 96, 0, 0],              // ReadOnly output
+            [1u64 << 32, 96, 8192, 0],     // in_ptr > u32::MAX
+            [4096, 96, 1u64 << 32, 0],     // out_ptr > u32::MAX
+            [16 * 1024 - 32, 96, 8192, 0], // input OOB
+            [4096, 96, 16 * 1024 - 16, 0], // output OOB
+        ] {
+            assert_eq!(
+                host.ecall(v1::MULDIV256, &args, &mut memory, &mut gas, schedule),
+                Err(ErrorCode::BadSyscallArgument)
+            );
+            assert_eq!(gas.consumed(), before);
+        }
+        assert_eq!(
+            host.ecall(
+                v1::MULDIV256,
+                &[4096, 96, 8192],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(gas.consumed(), before);
+        assert_eq!(
+            memory.slice(8192, 32).expect("untouched").as_slice(),
+            &sentinel
+        );
+
+        // OOG at exact_cost - 1 traps 400 with 0 gas and leaves output untouched.
+        let mut oog_gas = GasMeter::new(exact_cost - 1);
+        assert_eq!(
+            host.ecall(
+                v1::MULDIV256,
+                &[4096, 96, 8192, 0],
+                &mut memory,
+                &mut oog_gas,
+                schedule
+            ),
+            Err(ErrorCode::OutOfGas)
+        );
+        assert_eq!(oog_gas.consumed(), 0);
+        assert_eq!(
+            memory.slice(8192, 32).expect("untouched").as_slice(),
+            &sentinel
+        );
+    }
+
+    #[test]
     fn reference_mode_rejects_precompiles_with_603_and_zero_gas() {
         let mut memory = LinearMemory::new(8192);
         memory.set_region(0, 8192, PageRegion::Heap).expect("heap");
@@ -2176,14 +2327,41 @@ mod tests {
         let mut gas = GasMeter::new(100_000);
 
         for (id, args) in [
-            (v1::KECCAK256, [0u64, 32, 64]),
-            (v1::ECRECOVER, [0u64, 128, 256]),
+            (v1::KECCAK256, [0u64, 32, 64].as_slice()),
+            (v1::ECRECOVER, [0u64, 128, 256].as_slice()),
+            (v1::MULDIV256, [0u64, 96, 256, 0].as_slice()),
         ] {
             assert_eq!(
-                host.ecall(id, &args, &mut memory, &mut gas, schedule),
+                host.ecall(id, args, &mut memory, &mut gas, schedule),
                 Err(ErrorCode::UnsupportedHostOperation)
             );
             assert_eq!(gas.consumed(), 0);
         }
+
+        let mut null_host = NullSyscallHandler;
+        assert_eq!(
+            null_host.ecall(
+                v1::MULDIV256,
+                &[0, 96, 256, 0],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::UnsupportedHostOperation)
+        );
+        assert_eq!(gas.consumed(), 0);
+
+        let mut reject_host = TestSyscallHandler::new_with_mode(TestSyscallMode::RejectAll);
+        assert_eq!(
+            reject_host.ecall(
+                v1::MULDIV256,
+                &[0, 96, 256, 0],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::IllegalSyscall)
+        );
+        assert_eq!(gas.consumed(), 0);
     }
 }

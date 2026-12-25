@@ -123,6 +123,9 @@ rodata store rate).
 | 5 | `STORAGE_SCAN_RANGE` | — | — | unsupported in v1: 603 `UnsupportedHostOperation`, no charge entry |
 | 6 | `EMIT_LOG` | `emit_log` | `30 + 6000 + words32(topic_count * 32) * 800 + words32(data_bytes) * 160` | validated topics blob yields `topic_count` (0..=4); `topics_len == 0` = zero topics; one 32B word per topic + declared data bytes; buffered, flushed on success |
 | 8 | `KERNEL_CALL` | `kernel_call` | `30 + 500 + words32(req_len) * 4 + words32(out_len) * 4` | synchronous VM-internal kernel dispatch; child VM gas charged separately; no NEAR receipt |
+| 9 | `KECCAK256` | `keccak256` | `30 + 2000 + words32(in_len) * 6` | Keccak-256 hash precompile; `in_len <= 16 KiB`, fixed 32B output; read-only |
+| 10 | `ECRECOVER` | `ecrecover` | `30 + 3000 + words32(128) * 4` (`3046`) | secp256k1 ECDSA address recovery precompile; fixed 128B EVM input, fixed 32B output; read-only |
+| 11 | `MULDIV256` | `muldiv256` | `30 + 5000 + words32(96) * 8` (`5054`) | checked 512-bit intermediate U256 `mulDiv` precompile; fixed 96B BE input (`a\|\|y\|\|d`), `round_up` in `{0, 1}`, fixed 32B BE output on success; read-only |
 
 JSON/table encoding of the per-32B terms (fixed `SyscallCost` has one input
 and one output rate):
@@ -138,6 +141,9 @@ and one output rate):
 | `storage_remove` | 12000 | 4 | 0 |
 | `emit_log` | 6000 | 800 | 160 |
 | `kernel_call` | 500 | 4 | 4 |
+| `keccak256` | 2000 | 6 | 0 |
+| `ecrecover` | 3000 | 4 | 0 |
+| `muldiv256` | 5000 | 8 | 0 |
 
 `storage_read` charges declared `key_len` as input and declared `out_len` plus
 the worst-case full-value bound (`ResourceLimits::max_storage_value_bytes`,
@@ -172,6 +178,8 @@ opcode base (1) and `predecode_per_byte`.
   `label`, `call`, `return`, `abort`, `syscall`; new memory costs
   `mem_init` 1, `mem_copy_per_32b` 2, `mem_zero_per_32b` 1; schema field
   mapping for syscalls (`per_32b_input`/`per_32b_output` instead of ashen's
-  `per_32b`/`per_topic`); v1 syscall IDs 1..=8 with `STORAGE_SCAN_RANGE`
-  unsupported (603, no cost entry) and `STORAGE_REMOVE` (7) for key hygiene;
-  no precompiles/call/static_call. Full discussion: `docs/design/gas-v1.md` §9.
+  `per_32b`/`per_topic`); v1 syscall IDs 1..=11 with `STORAGE_SCAN_RANGE`
+  unsupported (603, no cost entry), `STORAGE_REMOVE` (7) for key hygiene,
+  `KERNEL_CALL` (8), and bounded read-only compute precompiles `KECCAK256` (9),
+  `ECRECOVER` (10), and `MULDIV256` (11); no cross-contract call/static_call.
+  Full discussion: `docs/design/gas-v1.md` §9.

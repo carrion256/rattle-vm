@@ -2,7 +2,7 @@
 //!
 //! Fails if any `vm_spec::opcodes::ALL_OPCODES` entry (67/67) is not executed
 //! at runtime by at least one validated `corpus::vectors_v1()` program, or if
-//! any v1 syscall ID (`1..=10`), reserved/unassigned ID (`0`, `5`, `11..=63`,
+//! any v1 syscall ID (`1..=11`), reserved/unassigned ID (`0`, `5`, `12..=63`,
 //! `>= 64`), or syscall argument/buffer/storage/log/gas boundary is uncovered.
 
 use vm_conformance::coverage::{
@@ -54,7 +54,7 @@ fn executable_syscall_coverage_maps_every_v1_id_success_and_trap() {
     assert_eq!(
         inventory.missing_syscalls(),
         Vec::new(),
-        "every v1 syscall ID (1..=10) must be dispatched by at least one vector"
+        "every v1 syscall ID (1..=11) must be dispatched by at least one vector"
     );
     assert_eq!(
         inventory.missing_active_syscall_successes(),
@@ -64,7 +64,7 @@ fn executable_syscall_coverage_maps_every_v1_id_success_and_trap() {
     assert_eq!(
         inventory.missing_syscall_traps(),
         Vec::new(),
-        "every v1 syscall ID (1..=10) must have a trapping vector"
+        "every v1 syscall ID (1..=11) must have a trapping vector"
     );
 
     let scan = inventory

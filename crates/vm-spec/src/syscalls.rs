@@ -17,12 +17,14 @@
 //! | 8 | `KERNEL_CALL` | `kernel_call` | 4 | `(req_ptr, req_len, out_ptr, out_len)` -> actual output length; VM-internal synchronous kernel dispatch, no NEAR receipt |
 //! | 9 | `KECCAK256` | `keccak256` | 3 | `(in_ptr, in_len, out_ptr)` -> `0`; fixed 32B digest at `out_ptr`, input capped at `MAX_PRECOMPILE_INPUT_BYTES_V1` (16 KiB), read-only |
 //! | 10 | `ECRECOVER` | `ecrecover` | 3 | `(in_ptr, in_len, out_ptr)` -> `1` if recovered else `0`; fixed 128B EVM input (`digest\|\|v_word\|\|r\|\|s`), fixed 32B output (`12 zero bytes\|\|addr` or 32 zero bytes), read-only |
+//! | 11 | `MULDIV256` | `muldiv256` | 4 | `(in_ptr, in_len, out_ptr, round_up)` -> `0` success (writes 32B BE quotient), `1` division by zero, `2` arithmetic overflow; fixed 96B BE input (`a\|\|y\|\|d`), `round_up` in `{0, 1}`, read-only |
 //!
-//! IDs `0` and `>= 64` are reserved (CONVENTIONS §7). IDs 11..=63 are
+//! IDs `0` and `>= 64` are reserved (CONVENTIONS §7). IDs 12..=63 are
 //! unassigned in v1 and rejected by the validator/interpreter. There are no
 //! NEAR `call`/`static_call`/`return`/`promise` syscalls in v1; `KERNEL_CALL`
 //! stays inside the VM/interpreter and creates no receipt, and `KECCAK256`/
-//! `ECRECOVER` are bounded read-only compute precompiles allowed in static mode.
+//! `ECRECOVER`/`MULDIV256` are bounded read-only compute precompiles allowed
+//! in static/view mode.
 //!
 //! ## Bytecode stack convention (`SYSCALL` opcode 0x0800)
 //!
@@ -62,6 +64,8 @@ pub mod v1 {
     pub const KECCAK256: SyscallId = 9;
     /// Recovers a 20-byte secp256k1 EVM address from a fixed 128-byte EVM precompile input. Arity 3.
     pub const ECRECOVER: SyscallId = 10;
+    /// Checked 512-bit intermediate `a * y / d` over big-endian 256-bit operands (`floor` or `ceil`). Arity 4.
+    pub const MULDIV256: SyscallId = 11;
 
     /// Request header bytes for `KERNEL_CALL`:
     /// `kernel_hash[32] || selector u32 LE || flags u32 LE || input_len u32 LE`.
@@ -74,11 +78,15 @@ pub mod v1 {
     pub const ECRECOVER_INPUT_BYTES_V1: u64 = 128;
     /// Fixed output length in bytes for `ECRECOVER`: `12 zero bytes || address[20]` (or 32 zero bytes).
     pub const ECRECOVER_OUTPUT_BYTES_V1: u64 = 32;
+    /// Fixed input length in bytes for `MULDIV256`: big-endian `a[32] || y[32] || d[32]`.
+    pub const MULDIV256_INPUT_BYTES_V1: u64 = 96;
+    /// Fixed output length in bytes for `MULDIV256`: 32-byte big-endian quotient.
+    pub const MULDIV256_OUTPUT_BYTES_V1: u64 = 32;
 
     /// Lowest assigned v1 syscall ID.
     pub const MIN_SYSCALL_ID_V1: SyscallId = 1;
     /// Highest assigned v1 syscall ID.
-    pub const MAX_SYSCALL_ID_V1: SyscallId = 10;
+    pub const MAX_SYSCALL_ID_V1: SyscallId = 11;
     /// Reserved low ID (never a valid syscall).
     pub const RESERVED_ID_ZERO: SyscallId = 0;
     /// IDs `>= 64` are reserved for future ABI extensions.
@@ -86,7 +94,7 @@ pub mod v1 {
     /// Highest ID in the v1 ABI window (`RESERVED_ID_MIN - 1`).
     pub const ABI_WINDOW_MAX: SyscallId = 63;
 
-    /// Enumerated v1 syscalls (ordering matches the stable IDs 1..=10).
+    /// Enumerated v1 syscalls (ordering matches the stable IDs 1..=11).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     #[repr(u32)]
     pub enum Syscall {
@@ -100,6 +108,7 @@ pub mod v1 {
         KernelCall = KERNEL_CALL,
         Keccak256 = KECCAK256,
         Ecrecover = ECRECOVER,
+        MulDiv256 = MULDIV256,
     }
 
     impl Syscall {
@@ -121,6 +130,7 @@ pub mod v1 {
                 KERNEL_CALL => Some(Syscall::KernelCall),
                 KECCAK256 => Some(Syscall::Keccak256),
                 ECRECOVER => Some(Syscall::Ecrecover),
+                MULDIV256 => Some(Syscall::MulDiv256),
                 _ => None,
             }
         }
@@ -138,6 +148,7 @@ pub mod v1 {
                 Syscall::KernelCall => "KERNEL_CALL",
                 Syscall::Keccak256 => "KECCAK256",
                 Syscall::Ecrecover => "ECRECOVER",
+                Syscall::MulDiv256 => "MULDIV256",
             }
         }
 
@@ -157,6 +168,7 @@ pub mod v1 {
                 Syscall::KernelCall => Some("kernel_call"),
                 Syscall::Keccak256 => Some("keccak256"),
                 Syscall::Ecrecover => Some("ecrecover"),
+                Syscall::MulDiv256 => Some("muldiv256"),
             }
         }
 
@@ -173,6 +185,7 @@ pub mod v1 {
                 Syscall::KernelCall => 4,
                 Syscall::Keccak256 => 3,
                 Syscall::Ecrecover => 3,
+                Syscall::MulDiv256 => 4,
             }
         }
 
@@ -212,12 +225,12 @@ pub mod v1 {
         Syscall::from_id(id)
     }
 
-    /// True when `id` is assigned in the v1 ABI (1..=10).
+    /// True when `id` is assigned in the v1 ABI (1..=11).
     pub const fn is_valid_id(id: SyscallId) -> bool {
         id >= MIN_SYSCALL_ID_V1 && id <= MAX_SYSCALL_ID_V1
     }
 
-    /// True when `id` is reserved (0 or >= 64) or unassigned (11..=63).
+    /// True when `id` is reserved (0 or >= 64) or unassigned (12..=63).
     pub const fn is_unassigned_id(id: SyscallId) -> bool {
         !is_valid_id(id)
     }
@@ -239,13 +252,16 @@ mod tests {
         assert_eq!(KERNEL_CALL, 8);
         assert_eq!(KECCAK256, 9);
         assert_eq!(ECRECOVER, 10);
+        assert_eq!(MULDIV256, 11);
         assert_eq!(KERNEL_CALL_REQUEST_HEADER_BYTES_V1, 44);
         assert_eq!(KERNEL_CALL_FLAG_STATIC_V1, 1);
         assert_eq!(KECCAK256_OUTPUT_BYTES_V1, 32);
         assert_eq!(ECRECOVER_INPUT_BYTES_V1, 128);
         assert_eq!(ECRECOVER_OUTPUT_BYTES_V1, 32);
+        assert_eq!(MULDIV256_INPUT_BYTES_V1, 96);
+        assert_eq!(MULDIV256_OUTPUT_BYTES_V1, 32);
         assert_eq!(MIN_SYSCALL_ID_V1, 1);
-        assert_eq!(MAX_SYSCALL_ID_V1, 10);
+        assert_eq!(MAX_SYSCALL_ID_V1, 11);
         assert_eq!(RESERVED_ID_MIN, 64);
     }
 
@@ -261,8 +277,9 @@ mod tests {
         assert_eq!(name(8), Some("KERNEL_CALL"));
         assert_eq!(name(9), Some("KECCAK256"));
         assert_eq!(name(10), Some("ECRECOVER"));
+        assert_eq!(name(11), Some("MULDIV256"));
         assert_eq!(name(0), None);
-        assert_eq!(name(11), None);
+        assert_eq!(name(12), None);
         assert_eq!(name(64), None);
 
         assert_eq!(cost_name(1), Some("gas_left"));
@@ -275,7 +292,8 @@ mod tests {
         assert_eq!(cost_name(8), Some("kernel_call"));
         assert_eq!(cost_name(9), Some("keccak256"));
         assert_eq!(cost_name(10), Some("ecrecover"));
-        assert_eq!(cost_name(11), None);
+        assert_eq!(cost_name(11), Some("muldiv256"));
+        assert_eq!(cost_name(12), None);
 
         assert_eq!(arity(1), Some(0));
         assert_eq!(arity(2), Some(3));
@@ -287,7 +305,8 @@ mod tests {
         assert_eq!(arity(8), Some(4));
         assert_eq!(arity(9), Some(3));
         assert_eq!(arity(10), Some(3));
-        assert_eq!(arity(11), None);
+        assert_eq!(arity(11), Some(4));
+        assert_eq!(arity(12), None);
     }
 
     #[test]
@@ -303,6 +322,7 @@ mod tests {
             Syscall::KernelCall,
             Syscall::Keccak256,
             Syscall::Ecrecover,
+            Syscall::MulDiv256,
         ] {
             assert_eq!(Syscall::from_id(s.id()), Some(s));
             assert_eq!(from_id(s.id()), Some(s));
@@ -314,12 +334,12 @@ mod tests {
 
     #[test]
     fn reserved_ids_are_rejected() {
-        for id in [0u32, 11, 12, 63, 64, 65, u32::MAX] {
+        for id in [0u32, 12, 13, 63, 64, 65, u32::MAX] {
             assert!(is_unassigned_id(id));
             assert!(!is_valid_id(id));
             assert_eq!(Syscall::from_id(id), None);
         }
-        for id in 1..=10u32 {
+        for id in 1..=11u32 {
             assert!(is_valid_id(id));
             assert!(!is_unassigned_id(id));
         }

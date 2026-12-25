@@ -124,7 +124,7 @@ pub enum ErrorCode {
     GasOverflow = 402,
 
     // ---- 5xx: syscall faults ------------------------------------------------
-    /// Syscall ID is 0, unassigned in 9..=63, or >= 64 (reserved).
+    /// Syscall ID is 0, unassigned in 12..=63, or >= 64 (reserved).
     IllegalSyscall = 500,
     /// Bad syscall pointer/length argument, or output buffer too small.
     BadSyscallArgument = 501,

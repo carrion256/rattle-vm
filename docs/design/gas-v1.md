@@ -87,7 +87,7 @@ The full cost tables are in `docs/gas-schedules/gas-v1.md`; summarized:
 | --- | --- |
 | Opcode base | `assign` 1, `stack` 1, `arith` 1, `shift_bitmanip` 2, `mul` 5, `div_rem` 20, `compare` 1, `load` 2, `store` 2, `address_of` 1, `alloc_storage` 50, `free_storage` 2, `cast` 2, `aggregate` 4, `layout_query` 1, `branch` 2, `switch` 2, `label` 1, `call` 10, `return` 5, `abort` 1, `syscall` 1 |
 | Memory/page overlay | `load_warm_stack_rodata_aligned` 2, `load_cold_stack_rodata` 6, `load_warm_heap_data` 4, `load_cold_heap_data` 10, `store_warm_stack` 2, `store_warm_heap_data` 6, `store_cold_heap_data` 12, `page_boundary_cross_penalty` 4, `page_fault_first_touch` 50, `dirty_page_first_write` 10, `predecode_per_byte` 1, `mem_init` 1, `mem_copy_per_32b` 2, `mem_zero_per_32b` 1 |
-| Syscalls | dispatch base 30 + `gas_left` 5; `read_context` 20; `storage_read_warm` 8000 + 4/32B key in + 4/32B out; `storage_read_cold` 24000 + 8/32B key in + 8/32B out (out = `out_len + max_storage_value_bytes`); `storage_write` 32000 + 8/32B in (in = `key_len + val_len + max_storage_value_bytes`); `storage_remove` 12000 + 4/32B key in; `emit_log` 6000 + 800/32B topics blob in + 160/32B data out; `kernel_call` 500 + 4/32B request in + 4/32B declared output (child VM gas charged separately); `keccak256` 2000 + 6/32B input (capped at 16 KiB, fixed 32B output); `ecrecover` 3000 + 4/32B input (fixed 128B EVM input, fixed 32B output); `storage_scan_range` has no schedule entry and returns 603 `UnsupportedHostOperation` |
+| Syscalls | dispatch base 30 + `gas_left` 5; `read_context` 20; `storage_read_warm` 8000 + 4/32B key in + 4/32B out; `storage_read_cold` 24000 + 8/32B key in + 8/32B out (out = `out_len + max_storage_value_bytes`); `storage_write` 32000 + 8/32B in (in = `key_len + val_len + max_storage_value_bytes`); `storage_remove` 12000 + 4/32B key in; `emit_log` 6000 + 800/32B topics blob in + 160/32B data out; `kernel_call` 500 + 4/32B request in + 4/32B declared output (child VM gas charged separately); `keccak256` 2000 + 6/32B input (capped at 16 KiB, fixed 32B output); `ecrecover` 3000 + 4/32B input (fixed 128B EVM input, fixed 32B output); `muldiv256` 5000 + 8/32B input (fixed 96B BE input, fixed 32B BE output on success); `storage_scan_range` has no schedule entry and returns 603 `UnsupportedHostOperation` |
 
 ---
 
@@ -194,6 +194,13 @@ total = syscall_dispatch_base()                    // 30
   input (`digest[32] || v_word[32] || r[32] || s[32]`, rejected 501 otherwise);
   output is fixed 32 bytes at `out_ptr` (`12 zero bytes || recovered address`,
   or 32 zero bytes on invalid signature). Read-only compute syscall allowed in
+  static/`view` mode.
+- `MULDIV256` (ID 11): 5000 + `words32(96) × 8` (= 24) + `0` output rate
+  (after dispatch base 30, 5054 cycles total). Requires exact 96-byte big-endian
+  input (`a[32] || y[32] || d[32]`) and `round_up` in `{0, 1}` (rejected 501
+  otherwise); output is fixed 32-byte big-endian quotient written to `out_ptr`
+  only on status `0` (division by zero returns `1` and arithmetic overflow
+  returns `2` without writing output). Read-only compute syscall allowed in
   static/`view` mode.
 - Syscall guest-memory buffer reads/writes are validated by `vm-syscalls`
   (bad pointers/lengths → `BadSyscallArgument` 501); they are priced by the
@@ -468,10 +475,11 @@ compute-loop measurements as well as storage-heavy benchmarks (roadmap Phase 0).
 
 ## 7. Not in v1
 
-- **No additional precompiles beyond `keccak256` and `ecrecover`** (e.g.
-  ashen's `sha2_256`, `blake3`, `verify_sig`, `alt_bn128`, …): only bounded
-  read-only `KECCAK256` (ID 9) and `ECRECOVER` (ID 10) are priced in `gas-v1`;
-  further precompiles are post-v1 and need their own subset/semantics/gas story.
+- **No additional precompiles beyond `keccak256`, `ecrecover`, and `muldiv256`**
+  (e.g. ashen's `sha2_256`, `blake3`, `verify_sig`, `alt_bn128`, …): only bounded
+  read-only `KECCAK256` (ID 9), `ECRECOVER` (ID 10), and `MULDIV256` (ID 11) are
+  priced in `gas-v1`; further precompiles are post-v1 and need their own
+  subset/semantics/gas story.
 - **No cross-contract `call`/`static_call` syscalls** (ashen has them): NEAR
   cross-contract calls are asynchronous promises and Rattle MIR v1 has no
   promise/async surface; single-threaded target (CONVENTIONS §3/§7/§13;
@@ -592,8 +600,10 @@ From `ashen: docs/gas-schedules/gas-v1.json` and
   `storage_remove` 12000 (input 4), `emit_log` 6000 (input 800 / output 160),
   `kernel_call` 500 (input 4 / output 4; parity with the synchronous internal
   dispatch boundary and no receipt), `keccak256` 2000 (input 6 / output 0;
-  capped at `MAX_PRECOMPILE_INPUT_BYTES_V1`, fixed 32B output), and `ecrecover`
-  3000 (input 4 / output 0; fixed 128B EVM input, fixed 32B output).
+  capped at `MAX_PRECOMPILE_INPUT_BYTES_V1`, fixed 32B output), `ecrecover`
+  3000 (input 4 / output 0; fixed 128B EVM input, fixed 32B output), and
+  `muldiv256` 5000 (input 8 / output 0; fixed 96B BE input, fixed 32B BE output
+  on success).
   `storage_read_*` input = declared `key_len`, output = declared `out_len` +
   worst-case full-value bound; `storage_write` input = declared `key_len +
   val_len` + worst-case evicted bound; `storage_remove` input = `key_len`;
@@ -605,13 +615,13 @@ From `ashen: docs/gas-schedules/gas-v1.json` and
   gas-v1 and returns `UnsupportedHostOperation` (603) without a charge entry,
   because NEAR has no native prefix scan and an adapter index cannot bound
   `outer(s) <= k * vm(s)`.
-- **Syscall IDs renumbered** 1..=10 for rattle-vm (`vm_spec::syscalls::v1`,
+- **Syscall IDs renumbered** 1..=11 for rattle-vm (`vm_spec::syscalls::v1`,
   CONVENTIONS §7/§14) rather than ashen's IDs; ID 5 `STORAGE_SCAN_RANGE`
   remains assigned but unsupported (603, no gas entry); ID 7 `STORAGE_REMOVE`
   handles key hygiene; ID 8 `KERNEL_CALL` handles VM-internal synchronous
-  dispatch; IDs 9–10 (`KECCAK256`, `ECRECOVER`) provide bounded read-only EVM
-  precompiles; no NEAR cross-contract `call`/`static_call` or other ashen
-  extras (§7).
+  dispatch; IDs 9–11 (`KECCAK256`, `ECRECOVER`, `MULDIV256`) provide bounded
+  read-only compute precompiles; no NEAR cross-contract `call`/`static_call`
+  or other ashen extras (§7).
 - **`GasCategory` meaning:** our `GasCategory` enum names the JSON cost
   categories (opcode + memory entries) and powers `GasSchedule::category` /
   `ashen: crates/vm-gas/src/lib.rs`'s `GasCategory` is a profiling breakdown
