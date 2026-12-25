@@ -34,29 +34,21 @@ fn main_mul_div_floor(a: u64, b: u64, d: u64) -> u64 {
     if hi == 0 {
         return lo / d;
     }
+    // A quotient that fits u64 requires hi < d; then r starts at hi.
+    if hi >= d {
+        return main_reject(d);
+    }
     let mut q: u64 = 0;
-    let mut r: u64 = 0;
-    let mut overflow: bool = false;
-    let mut pos: u64 = 128;
+    let mut r: u64 = hi;
+    let mut pos: u64 = 64;
     while pos > 0 {
         pos = pos - 1;
-        let bit: u64 = if pos < 64 {
-            main_shr64(lo, pos) & 1
-        } else {
-            main_shr64(hi, pos - 64) & 1
-        };
+        let bit: u64 = main_shr64(lo, pos) & 1;
         r = main_shl64(r, 1) | bit;
         if r >= d {
             r = r - d;
-            if pos < 64 {
-                q = q | main_shl64(1, pos);
-            } else {
-                overflow = true;
-            }
+            q = q | main_shl64(1, pos);
         }
-    }
-    if overflow {
-        return main_reject(d);
     }
     q
 }
@@ -90,29 +82,20 @@ fn main_mul_div_ceil(a: u64, b: u64, d: u64) -> u64 {
         }
         return q + 1;
     }
+    if hi >= d {
+        return main_reject(d);
+    }
     let mut q: u64 = 0;
-    let mut r: u64 = 0;
-    let mut overflow: bool = false;
-    let mut pos: u64 = 128;
+    let mut r: u64 = hi;
+    let mut pos: u64 = 64;
     while pos > 0 {
         pos = pos - 1;
-        let bit: u64 = if pos < 64 {
-            main_shr64(lo, pos) & 1
-        } else {
-            main_shr64(hi, pos - 64) & 1
-        };
+        let bit: u64 = main_shr64(lo, pos) & 1;
         r = main_shl64(r, 1) | bit;
         if r >= d {
             r = r - d;
-            if pos < 64 {
-                q = q | main_shl64(1, pos);
-            } else {
-                overflow = true;
-            }
+            q = q | main_shl64(1, pos);
         }
-    }
-    if overflow {
-        return main_reject(d);
     }
     if r == 0 {
         q
@@ -179,29 +162,20 @@ fn main_ray_to_wad_floor(ray_lo: u64, ray_hi: u64) -> u64 {
     if ray_hi == 0 {
         return ray_lo / main_RAY_FACTOR;
     }
+    if ray_hi >= main_RAY_FACTOR {
+        return main_reject(main_RAY_FACTOR);
+    }
     let mut q: u64 = 0;
-    let mut r: u64 = 0;
-    let mut overflow: bool = false;
-    let mut pos: u64 = 128;
+    let mut r: u64 = ray_hi;
+    let mut pos: u64 = 64;
     while pos > 0 {
         pos = pos - 1;
-        let bit: u64 = if pos < 64 {
-            main_shr64(ray_lo, pos) & 1
-        } else {
-            main_shr64(ray_hi, pos - 64) & 1
-        };
+        let bit: u64 = main_shr64(ray_lo, pos) & 1;
         r = main_shl64(r, 1) | bit;
         if r >= main_RAY_FACTOR {
             r = r - main_RAY_FACTOR;
-            if pos < 64 {
-                q = q | main_shl64(1, pos);
-            } else {
-                overflow = true;
-            }
+            q = q | main_shl64(1, pos);
         }
-    }
-    if overflow {
-        return main_reject(main_RAY_FACTOR);
     }
     q
 }
@@ -218,29 +192,20 @@ fn main_ray_to_wad_ceil(ray_lo: u64, ray_hi: u64) -> u64 {
         }
         return q + 1;
     }
+    if ray_hi >= main_RAY_FACTOR {
+        return main_reject(main_RAY_FACTOR);
+    }
     let mut q: u64 = 0;
-    let mut r: u64 = 0;
-    let mut overflow: bool = false;
-    let mut pos: u64 = 128;
+    let mut r: u64 = ray_hi;
+    let mut pos: u64 = 64;
     while pos > 0 {
         pos = pos - 1;
-        let bit: u64 = if pos < 64 {
-            main_shr64(ray_lo, pos) & 1
-        } else {
-            main_shr64(ray_hi, pos - 64) & 1
-        };
+        let bit: u64 = main_shr64(ray_lo, pos) & 1;
         r = main_shl64(r, 1) | bit;
         if r >= main_RAY_FACTOR {
             r = r - main_RAY_FACTOR;
-            if pos < 64 {
-                q = q | main_shl64(1, pos);
-            } else {
-                overflow = true;
-            }
+            q = q | main_shl64(1, pos);
         }
-    }
-    if overflow {
-        return main_reject(main_RAY_FACTOR);
     }
     if r == 0 {
         q
