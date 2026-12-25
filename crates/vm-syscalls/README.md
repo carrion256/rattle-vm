@@ -7,7 +7,7 @@ Stable **syscall ABI v1** host boundary for rattle-vm (`docs/design/CONVENTIONS.
   **only** door out of the VM. It mirrors `ashen: crates/vm-syscalls/src/lib.rs` (synchronous,
   continuation style) but passes the popped VM argument slots `a0..a{arity-1}` and returns the
   single result slot value.
-- Numeric IDs and arities come from `vm_spec::syscalls::v1` (IDs 1..=8; ID 5 scan is deferred/603 in v1; ID 8 is VM-internal KERNEL_CALL); IDs 0 and >= 64 are
+- Numeric IDs and arities come from `vm_spec::syscalls::v1` (IDs 1..=11; ID 5 scan is deferred/603 in v1; ID 8 is VM-internal KERNEL_CALL; IDs 9..=11 are KECCAK256, ECRECOVER, MULDIV256 precompiles); IDs 0 and >= 64 are
   reserved. `v1` is re-exported here.
 - Helpers: `arity(id)`, `gas_cost_name_v1(id)`, `storage_read_cost_name(warm)`,
   `charge_syscall` / `charge_syscall_cost` (dispatch base + entry base + per-32B input/output),

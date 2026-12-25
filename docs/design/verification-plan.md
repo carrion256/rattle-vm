@@ -510,7 +510,7 @@ No Phase 1/2 artifact may claim it.
 `rattle_read_context`, `rattle_storage_read`, `rattle_storage_write`,
 `rattle_storage_scan_range`, `rattle_emit_log`, `rattle_storage_remove`,
 `rattle_kernel_call`), each
-lowered directly to its `SYSCALL` ID (1..=8). T3's MIR correspondence covers
+lowered directly to its `SYSCALL` ID (1..=11). T3's MIR correspondence covers
 those allowlisted calls; host-limit statuses (`501`/`503`/`600`/`601`/`603`)
 and `500`/`602` are **not** `AllowedVmEscape` entries: they are either valid
 host replies inside the trace (same ending under clause 1) or excluded by
@@ -597,7 +597,7 @@ event is recorded for trace equality and does not alter the meter.
   here. Logs are likewise buffered by the adapter so a failed call emits none.
 - **One-to-one syscall mapping.** Every VM syscall ID maps to exactly one
   platform row, and no platform row exists without a syscall (the v1 set is
-  closed: 1..=8; IDs 0, 9..=63, ≥64 reserved/illegal).
+  closed: 1..=11; IDs 0, 12..=63, ≥64 reserved/illegal).
 
 **Effort.** 2–4 weeks (defining seven rows, footprint arithmetic, and the
 validation-vs-footprint lemma; the platform file in Rattle is 75 lines, so the

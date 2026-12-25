@@ -64,7 +64,7 @@ Consequences that every crate must enforce:
   never be lowered to 32-bit `GuestAddr` (`architecture.md` §3 Step 1).
 - `has_system_calls = true` lets Rattle MIR express `Intrinsic::SystemCall(name)`,
   but the v1 gate admits only the closed host-ABI allowlist in
-  `mir-subset-v1.md` §6.9 and lowers those names to `SYSCALL` IDs 1..=8
+  `mir-subset-v1.md` §6.9 and lowers those names to `SYSCALL` IDs 1..=11
   (`report` maps to `EMIT_LOG` with `(0, 0)` empty topics; `rattle_kernel_call`
   maps to VM-internal `KERNEL_CALL`, never a NEAR receipt). Host syscalls remain
   modelled on the MIR side of Phase 2's `IsRunByVm` relation as axiomatized
@@ -224,7 +224,7 @@ Stable numeric IDs in
 
 IDs 0 and `>= 64` reserved. The MIR-side bridge is the closed
 `Intrinsic::SystemCall` allowlist in `mir-subset-v1.md` §6.9 (host-ABI names
-lower 1:1 to IDs 1..=8; `report` maps to `EMIT_LOG` with empty topics
+lower 1:1 to IDs 1..=11; `report` maps to `EMIT_LOG` with empty topics
 `(0, 0)`). Host-imposed 5xx/6xx limits are explicit `AllowedVmEscape` entries.
 No NEAR `call`/`static_call`/`return`/`promise` syscalls in v1; `KERNEL_CALL`
 stays inside the VM/interpreter and creates no receipt. Precompiles are
