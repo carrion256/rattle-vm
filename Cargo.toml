@@ -13,6 +13,7 @@ members = [
     "crates/rattle-mir-lower",
     "crates/rattle-near",
     "crates/rattle-deploy",
+    "crates/rattle-morpho-v2",
 ]
 
 [workspace.package]

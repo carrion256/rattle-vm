@@ -1,0 +1,10 @@
+[package]
+name = "rattle-morpho-v2"
+version.workspace = true
+edition.workspace = true
+license-file = "../../LICENSE"
+description = "Reference kernel suite for a Morpho Vault V2-compatible vault"
+
+[dependencies]
+k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+sha3 = { version = "0.10", default-features = false }
