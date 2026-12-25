@@ -218,7 +218,12 @@ outbox — and how are NEAR async-transfer refunds reconciled?**
 - *Default:* v1 contracts are **accounting/settlement ledgers**; no value leaves
   the VM. A bounded post-commit effect outbox `(AccountId, U128)` consumed by
   the host wrapper (with refund callback/reconciliation) is post-v1; its
-  invariants belong in the wrapper's trust model, not the MIR proof.
+  invariants belong in the wrapper's trust model, not the MIR proof. Kernel
+  royalty payouts use the same outbox/reconciliation model
+  (`docs/design/kernel-composition.md` §5.3): funded fee budget, committed
+  `payout_id` entries, transfer promises after VM commit, idempotent
+  success/refund callbacks, and a persistent in-flight liability ledger. Guest
+  code never sends value or observes promise IDs.
 
 **Q12. Should entry arguments be decoded by the host marshaler into locals (CVE)
 or handed to the entry function as raw bytes so decoding is verified MIR?**

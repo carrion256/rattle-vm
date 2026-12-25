@@ -79,7 +79,9 @@ Each active frame pushes a `NearHost` scope with:
 `HostSavepointV1` snapshots pending storage changes, provisional stake, and the
 log high-water mark for transactional rollback; spent gas remains spent.
 
-## 5. Manifests and royalties
+## 5. Manifests, per-use fees, and royalty payouts
+
+### 5.1 Manifest and fee calculation (implemented accounting)
 
 `KernelManifestV1` carries `code_hash`, capability mask, dependency pins
 `(code_hash, royalty_bps)`, designer account id, and `call_fee`. Registry
@@ -88,8 +90,102 @@ install validates canonical hash, bytecode through
 dependency-before-dependent order (cycles impossible by construction).
 `settle_royalties` splits every successful call fee across the root designer
 and transitive dependencies; shares round down at each edge and dust stays with
-the root. Failed calls produce no ledger. Payout uses the post-commit outbox/
-reconciliation path (Q11), never an in-call transfer.
+the root. Failed calls produce no ledger.
+
+Current accounting rules:
+
+- Both `Call` and `Static` successful invocations accrue `call_fee`. Static
+  invocations still pay designers; read-only mode restricts side effects, not
+  royalty accounting.
+- Each nested kernel invocation adds its own manifest `call_fee` to the
+  same aggregated `RoyaltyLedgerV1`; the ledger coalesces shares by designer in
+  first-occurrence order (deterministic, no `HashMap`).
+- Dependency shares use basis points of the invoking kernel's fee
+  (`sum(royalty_bps) <= 10_000`); a diamond dependency pays each dependency
+  path and dust stays with the invoking root designer.
+- A trapped or failed call yields no royalty ledger and no payout entries;
+  gas already spent remains spent.
+- `call_fee` currently uses abstract `u64` fee units in `KernelManifestV1`.
+  Currency, price scale, and token denomination remain policy fields to pin in
+  the next manifest/policy version (they are not implicitly yoctoNEAR).
+
+### 5.2 Funding and fee charging (target spec; not implemented)
+
+No fee transfer or escrow exists in the current host executor. The accounting
+ledger only reports what a successful transaction owes. Future settlement
+needs explicit funding so the contract never takes unbounded payout liability:
+
+1. **Top-level funding:** a caller funds a `fee_budget` from attached deposit
+   or a prepaid on-contract account ledger. The host computes the budget before
+   execution; an unfunded call rejects before guest effects.
+2. **Reservation:** each kernel call reserves its manifest `call_fee` from the
+   remaining budget before entering the child. A nested call whose fee exceeds
+   the remaining budget rejects with a documented syscall/host error before
+   child execution; the reserved amount returns to the budget when the child
+   traps.
+3. **Commit:** only a successful top-level call commits reserved fees into the
+   royalty outbox. The host debits the funded budget, records the aggregated
+   ledger, and leaves `total(ledger) <= committed_fee_total`.
+4. **Failure:** failed calls charge no kernel fee (gas remains charged), matches
+   the current no-ledger rule. A later "charge on entry" policy would need a
+   separate refund path and theorem update.
+5. **Policy interaction:** kernel royalties stay separate from
+   `InstallPolicyV2.protocol_fee_yocto` (install-time) and `ProgramQuotaV1`
+   (call-count quota); a program may enforce both.
+
+### 5.3 Post-commit payout outbox and async reconciliation (target spec; not implemented)
+
+Native value never leaves through a VM syscall (syscalls-v1 §5; Q11). Payout
+runs in the NEAR host wrapper **after** the synchronous VM call commits:
+
+1. **Outbox entry:** the committed ledger becomes deterministic
+   `KernelPayoutV1` entries: `{ payout_id, designer: AccountIdV1, amount:
+   u128, kernel_hashes: [...], status: Pending }`. The wrapper aggregates by
+   designer in ledger order and caps batch/count by host policy.
+2. **Commit ordering:** commit guest storage changes/logs first, move funded
+   amounts into a persistent in-flight payout ledger, then enqueue NEAR
+   transfer promises (`promise_batch_create` + `promise_batch_action_transfer`
+   per designer, or a batched host policy). The VM call returns no promise ID
+   and performs no transfer itself.
+3. **Accounting invariant:** contract available balance /
+   `>= in_flight_payouts + unclaimed_fees`. A pending payout holds the reserved
+   amount until its receipt settles; designers have no claim against funds
+   still in flight.
+4. **Success callback:** mark the payout `Paid` and remove its in-flight
+   liability exactly once, keyed by `payout_id`; duplicate callbacks are
+   idempotent no-ops.
+5. **Failure/refund reconciliation:** a failed transfer returns funds to the
+   contract asynchronously. A refund callback either re-credits the payer's
+   funded budget or retries with a bounded policy; the contract records
+   `Failed/Refunded` and never re-pays an already-`Paid` entry.
+   `total` and storage accounting must stay conservative across receipt
+   latency.
+6. **Async boundary:** this payout promise is the only async surface described
+   here. Kernel execution itself stays synchronous inside one receipt; payout
+   latency/failure never re-enters guest code or changes VM state.
+
+### 5.4 Attestation and pricing policy (target spec)
+
+- Pay only kernels whose `code_hash` carries valid `VerifiedSource`
+  attestation from the configured `AttesterRegistryV1` (and manifest/bytecode
+  hash match); `VerifiedRuntime` remains rejected. The honest label stays
+  "verified source, unverified runtime".
+- Pin fee currency/scale, `call_fee`, dependency bps, and maximum transitive
+  depth in the manifest/registry policy; changing any field changes the manifest
+  hash or a versioned policy record. No silent price upgrades.
+- Expose the computed ledger and payout status in host logs/state for audit;
+  the caller sees the fee quote before invocation where the ABI permits.
+- A composition's label remains "verified kernels, unverified composition and
+  runtime" until the assume-guarantee composition theorem lands.
+
+### 5.5 Current implementation boundary
+
+Implemented: manifest hash/dependency validation, capability scopes, static
+mode, synchronous `KERNEL_CALL` frames, nested `RoyaltyLedgerV1`
+aggregation, and tests for successful/failed calls. Not implemented: fee
+funding/escrow enforcement, currency scaling, persistent payout outbox,
+promise transfers, callbacks/refund reconciliation, and on-chain attestation
+gating of fee payment. Track those in the standalone Covey kernel-payout tasks.
 
 ## 6. Kernels vs precompiles
 

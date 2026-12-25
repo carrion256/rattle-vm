@@ -95,6 +95,24 @@ Signed message preimage (domain-separated, canonical):
     reject with `HostCode::InstallRejected` (705) before guest execution.
   - Otherwise decrement `remaining_calls` by 1 atomically with the call.
 
+## 4.1 Kernel per-use royalties and payout outbox (design; accounting implemented)
+
+Kernel composition adds per-use designer royalties on top of the install fee
+and quota policy above. `KernelManifestV1.call_fee` and dependency
+`royalty_bps` settle into a deterministic `RoyaltyLedgerV1` (and aggregate
+across nested `KERNEL_CALL` frames). Current host code computes the ledger but
+does not yet enforce fee funding or move value.
+
+The payout path stays outside the VM and uses the Q11 post-commit outbox:
+funded fee budget -> reserve per successful kernel call -> committed payout
+entries `{payout_id, designer, amount, status}` -> NEAR transfer promises after
+VM commit -> success/failure callbacks update an in-flight liability ledger and
+refund or retry failed transfers keyed by `payout_id`. Guest code performs no
+transfer, sees no promise ID, and never re-enters; a failed kernel call pays no
+royalty. Fee currency/scale and attestation-gated eligibility (only attested
+`VerifiedSource` code hashes; `VerifiedRuntime` rejected) remain policy fields
+to pin. Full rules and invariants: `docs/design/kernel-composition.md` §5.
+
 ## 5. Off-Chain Prover & Optimizer Boundary
 
 - **On-chain (`rattle-near`)**: thin, deterministic `.rvm` executor, structural
