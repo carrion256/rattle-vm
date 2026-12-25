@@ -666,6 +666,16 @@ fn prepare_source(
     let packed = fs::read(source_crate)
         .ok()
         .filter(|bytes| bytes.starts_with(b"rattle "));
+    let source_root = if source_crate.is_dir() {
+        let candidate = source_crate.join("src/main.rt");
+        if candidate.is_file() {
+            candidate
+        } else {
+            source_crate.to_path_buf()
+        }
+    } else {
+        source_crate.to_path_buf()
+    };
     let (mir_input, lower_bytes) = if let Some(bytes) = packed {
         (source_crate.to_path_buf(), bytes)
     } else {
@@ -675,7 +685,7 @@ fn prepare_source(
         let mut bodies = Command::new(rattle_bin);
         bodies
             .arg("bodies")
-            .arg(source_crate)
+            .arg(&source_root)
             .arg("--crate-name")
             .arg(&crate_name)
             .arg("--output")
@@ -698,7 +708,7 @@ fn prepare_source(
         let mir_input = workdir.path.join("oracle.mir");
         let mut mir = Command::new(rattle_bin);
         mir.arg("mir")
-            .arg(source_crate)
+            .arg(&source_root)
             .arg("--crate-name")
             .arg(&crate_name)
             .arg("--output")

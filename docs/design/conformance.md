@@ -179,8 +179,23 @@ vs the Rattle `report` channel (stderr, with legacy stdout compatibility),
 exit class/fault mapping, and returned value. Both sides record normalized
 channel/syscall host traces; a real Rattle program's storage post-state remains
 unobservable from the pinned CLI and is therefore unproven. End-to-end tests use a mock `rattle` script
-that exports a synthetic `MirFile` and returns `returned 42`; no built Rattle
-binary is available in this workspace, so real-oracle sweeps are not claimed.
+that exports a synthetic `MirFile` and returns `returned 42`.
+
+Real-oracle evidence (observed locally): OpenRattle `163b039` stage-2 binary
+`/tmp/rattle-lowpower-result/bin/rattle` built with `nix-build /tmp/rattle-lowpower.nix -o /tmp/rattle-lowpower-result`,
+then run against a local `fn main() -> u8 { 42 }` crate at `/tmp/app`:
+
+```sh
+RATTLE_BIN=/tmp/rattle-lowpower-result/bin/rattle \
+  cargo run -q -p vm-conformance --example differential_sweep -- /tmp/app 0 2
+```
+
+Observed result: `seed 0: divergences=0 oracle=Completed vm_returned=Some(42)`,
+`seed 1: divergences=0 oracle=Completed vm_returned=Some(42)`,
+`2 seeds: 2 clean, 0 divergent` (exit 0). This exercises real `rattle bodies`,
+`rattle mir`, and `rattle interpret` versus lowering and `vm-interp`, with
+empty program output/host trace. Storage/context post-state comparison remains
+unproven because the pinned CLI exposes no post-state snapshot.
 
 **Caveat:** the `vm-interp` entry path uses function 0 when it is the lowered
 entry; a non-zero entry currently requires the raw-bytes `(ptr, len)` signature
