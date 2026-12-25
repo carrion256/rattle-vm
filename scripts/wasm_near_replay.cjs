@@ -29,6 +29,7 @@ const ALLOWED_ENV_IMPORTS = new Set([
   'block_index',
   'block_timestamp',
   'current_account_id',
+  'ed25519_verify',
   'epoch_height',
   'input',
   'log_utf8',
@@ -44,6 +45,8 @@ const ALLOWED_ENV_IMPORTS = new Set([
   'storage_usage',
   'storage_write',
   'value_return',
+  'promise_batch_create',
+  'promise_batch_action_transfer',
 ]);
 
 function u16le(n) {
@@ -219,6 +222,9 @@ class NearWasmSim {
         }
         return 0n;
       },
+      ed25519_verify: (_sigLen, _sigPtr, _msgLen, _msgPtr, _pkLen, _pkPtr) => 0n,
+      promise_batch_create: (_len, _ptr) => 1n,
+      promise_batch_action_transfer: (_promise, _amountPtr) => {},
       log_utf8: (len, ptr) => {
         logs.push(readMem(ptr, len).toString('utf8'));
       },

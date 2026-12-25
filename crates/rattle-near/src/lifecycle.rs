@@ -5,7 +5,7 @@ use vm_exec_core::ExitReason;
 use vm_interp::abi::HostCode;
 use vm_interp::{Interpreter, RunError};
 use vm_spec::limits::ResourceLimits;
-use vm_spec::manifest::ContractDeployManifestV1;
+use vm_spec::manifest::{ContractDeployManifestV1, ProofStatus};
 use vm_types::Gas;
 
 use crate::abi_wire::{
@@ -14,10 +14,14 @@ use crate::abi_wire::{
 };
 use crate::dispatch::resolve_call_target;
 use crate::near_host::{HostChangeSetV1, NearHost, NearHostBackend};
-use crate::policy::{InstallCallerContext, InstallPolicyV1};
+use crate::policy::{
+    AttesterRegistryV1, InstallAdmission, InstallCallerContext, InstallPolicyV1, ProgramQuotaV1,
+    QUOTA_RECORD_ENCODED_LEN,
+};
 use crate::state_store::{
-    load_installed_program, read_install_policy, read_manifest, read_program, read_program_stake,
-    store_install_policy, store_program_and_manifest, store_program_stake, StateStore,
+    load_installed_program, read_attesters, read_install_policy, read_manifest, read_program,
+    read_program_quota, read_program_stake, store_attesters, store_install_policy,
+    store_program_and_manifest, store_program_quota, store_program_stake, StateStore,
 };
 
 /// Result of a finished call/view: the VM error code when the guest failed.
@@ -50,23 +54,60 @@ pub fn handle_set_install_policy<S: StateStore>(
 }
 
 /// Install a program after policy, deposit/rent, request/manifest/hash,
-/// canonical `vm-validate`, and duplicate/squatting/manifest-mismatch checks.
+/// canonical `vm-validate`, attestation, and duplicate/squatting checks.
 pub fn handle_install_with_context<S: StateStore>(
     store: &mut S,
     caller: &InstallCallerContext,
     input: &[u8],
 ) -> Result<(), HostCode> {
     let req = InstallRequestV1::decode(input)?;
-    let policy = read_install_policy(store)?;
-    let admission = policy.check_install(caller, req.bytecode.len(), req.manifest.len())?;
+    let mut verify = |_pk: &[u8; 32], _msg: &[u8], _sig: &[u8; 64]| Err(HostCode::InstallRejected);
+    let (admission, is_new) = verify_install(store, caller, &req, &mut verify)?;
+    if admission.protocol_fee_transfer.is_some() {
+        return Err(HostCode::InstallRejected);
+    }
+    if is_new {
+        persist_install(store, &req, &admission)?;
+    }
+    Ok(())
+}
+
+/// Install with backend-authenticated caller context, fee transfer, and
+/// ed25519 `VerifiedSource` attestation verification.
+pub fn handle_install_with_backend<S: StateStore, B: NearHostBackend>(
+    store: &mut S,
+    backend: &mut B,
+    input: &[u8],
+) -> Result<(), HostCode> {
+    let caller = InstallCallerContext::from_backend(backend)?;
+    let req = InstallRequestV1::decode(input)?;
+    let mut verify =
+        |pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]| backend.verify_ed25519(pk, msg, sig);
+    let (admission, is_new) = verify_install(store, &caller, &req, &mut verify)?;
+    if is_new {
+        persist_install(store, &req, &admission)?;
+    }
+    if let Some((treasury, fee)) = admission.protocol_fee_transfer {
+        backend.transfer(&treasury, fee)?;
+    }
+    Ok(())
+}
+
+fn verify_install<S: StateStore>(
+    store: &mut S,
+    caller: &InstallCallerContext,
+    req: &InstallRequestV1<'_>,
+    verify: &mut impl FnMut(&[u8; 32], &[u8], &[u8; 64]) -> Result<bool, HostCode>,
+) -> Result<(InstallAdmission, bool), HostCode> {
     req.validate()?;
+    let policy = read_install_policy(store)?;
+    let mut admission = policy.check_install(caller, req.bytecode.len(), req.manifest.len())?;
     let manifest = ContractDeployManifestV1::decode_valid(req.manifest)
         .map_err(|_| HostCode::InstallRejected)?;
     let program_id = manifest.bytecode_hash;
-    match (
-        read_manifest(store, &program_id)?,
-        read_program(store, &program_id)?,
-    ) {
+    let existing_manifest = read_manifest(store, &program_id)?;
+    let existing_bytecode = read_program(store, &program_id)?;
+    match (existing_manifest, existing_bytecode) {
         (Some(existing_manifest), Some(existing_bytecode)) => {
             if existing_manifest.as_slice() != req.manifest
                 || existing_bytecode.as_slice() != req.bytecode
@@ -76,18 +117,104 @@ pub fn handle_install_with_context<S: StateStore>(
             if matches!(policy, InstallPolicyV1::OpenDeposit { .. }) {
                 return Err(HostCode::InstallRejected);
             }
-            return Ok(());
+            admission.protocol_fee_transfer = None;
+            admission.runtime_stake = None;
+            return Ok((admission, false));
         }
-        (Some(_), None) | (None, Some(_)) => {
-            return Err(HostCode::InstallRejected);
-        }
+        (Some(_), None) | (None, Some(_)) => return Err(HostCode::InstallRejected),
         (None, None) => {}
     }
+    match manifest.proof_status {
+        ProofStatus::Unproven => {}
+        ProofStatus::VerifiedSource => {
+            let trailer = req.attestation.ok_or(HostCode::InstallRejected)?;
+            let mut signature = [0u8; 64];
+            signature.copy_from_slice(&trailer[..64]);
+            let mut pubkey = [0u8; 32];
+            pubkey.copy_from_slice(&trailer[64..]);
+            let registry = read_attesters(store)?;
+            if !registry.contains(&pubkey) {
+                return Err(HostCode::InstallRejected);
+            }
+            let preimage = AttesterRegistryV1::attestation_preimage(&program_id, req.manifest);
+            if !verify(&pubkey, &preimage, &signature)? {
+                return Err(HostCode::InstallRejected);
+            }
+        }
+        ProofStatus::VerifiedRuntime => return Err(HostCode::InstallRejected),
+    }
+    Ok((admission, true))
+}
+
+fn persist_install<S: StateStore>(
+    store: &mut S,
+    req: &InstallRequestV1<'_>,
+    admission: &InstallAdmission,
+) -> Result<(), HostCode> {
+    let manifest = ContractDeployManifestV1::decode_valid(req.manifest)
+        .map_err(|_| HostCode::InstallRejected)?;
+    let program_id = manifest.bytecode_hash;
     store_program_and_manifest(store, &program_id, req.bytecode, req.manifest)?;
     if let Some(stake) = admission.runtime_stake {
         store_program_stake(store, &program_id, &stake)?;
     }
     Ok(())
+}
+
+/// Owner-only update of the ed25519 attester registry.
+pub fn handle_set_attesters<S: StateStore>(
+    store: &mut S,
+    caller: &InstallCallerContext,
+    registry: AttesterRegistryV1,
+) -> Result<(), HostCode> {
+    let policy = read_install_policy(store)?;
+    if !policy.is_owner(caller) {
+        return Err(HostCode::InstallRejected);
+    }
+    store_attesters(store, &registry)
+}
+
+/// Owner-only update of one program's subscription/call quota.
+pub fn handle_set_program_quota<S: StateStore>(
+    store: &mut S,
+    caller: &InstallCallerContext,
+    program_id: &[u8; 32],
+    quota: ProgramQuotaV1,
+) -> Result<(), HostCode> {
+    let policy = read_install_policy(store)?;
+    if !policy.is_owner(caller) {
+        return Err(HostCode::InstallRejected);
+    }
+    if read_manifest(store, program_id)?.is_none() {
+        return Err(HostCode::UnknownProgram);
+    }
+    store_program_quota(store, program_id, &quota)
+}
+
+/// Decode and apply a canonical owner-only attester registry update.
+pub fn handle_set_attesters_input<S: StateStore>(
+    store: &mut S,
+    caller: &InstallCallerContext,
+    input: &[u8],
+) -> Result<(), HostCode> {
+    let registry = AttesterRegistryV1::decode(input)?;
+    handle_set_attesters(store, caller, registry)
+}
+
+/// Decode and apply an owner-only per-program call-quota update.
+/// Wire form: `program_id[32] || remaining_calls(u64 LE) || expires_at_ns(u64 LE)`.
+pub fn handle_set_program_quota_input<S: StateStore>(
+    store: &mut S,
+    caller: &InstallCallerContext,
+    input: &[u8],
+) -> Result<(), HostCode> {
+    if input.len() != 32 + QUOTA_RECORD_ENCODED_LEN {
+        return Err(HostCode::BadRequest);
+    }
+    let mut program_id = [0u8; 32];
+    program_id.copy_from_slice(&input[..32]);
+    let quota = ProgramQuotaV1::decode(&input[32..])?;
+    handle_set_program_quota(store, caller, &program_id, quota)
 }
 
 /// Install a program as the default self-owner caller (for host unit callers).
@@ -191,6 +318,32 @@ pub fn handle_call_result_with_store<S: StateStore, B: NearHostBackend>(
             return Err(CallFailure::Host(code));
         }
     }
+    if !view_mode {
+        let quota = match read_program_quota(store, &done.program_id) {
+            Ok(quota) => quota,
+            Err(code) => {
+                done.host.finish_host_failure(code);
+                return Err(CallFailure::Host(code));
+            }
+        };
+        if let Some(mut quota) = quota {
+            let now_ns = match done.host.backend_mut().block_timestamp_ns() {
+                Ok(ts) => ts,
+                Err(code) => {
+                    done.host.finish_host_failure(code);
+                    return Err(CallFailure::Host(code));
+                }
+            };
+            if let Err(code) = quota.consume_call(now_ns) {
+                done.host.finish_host_failure(code);
+                return Err(CallFailure::Host(code));
+            }
+            if let Err(code) = store_program_quota(store, &done.program_id, &quota) {
+                done.host.finish_host_failure(code);
+                return Err(CallFailure::Host(code));
+            }
+        }
+    }
     let returned = done.bytes;
     done.host.finish_change_set(&change_set);
     Ok(CallResultV1 {
@@ -225,6 +378,29 @@ fn load_call_context<S: StateStore, B: NearHostBackend>(
         let code = HostCode::UnknownProgram;
         host.finish_host_failure(code);
         return Err(CallFailure::Host(code));
+    }
+    if !view_mode {
+        let quota = match read_program_quota(store, &req.program_id) {
+            Ok(quota) => quota,
+            Err(code) => {
+                host.finish_host_failure(code);
+                return Err(CallFailure::Host(code));
+            }
+        };
+        if let Some(mut quota) = quota {
+            let now_ns = match host.backend_mut().block_timestamp_ns() {
+                Ok(ts) => ts,
+                Err(code) => {
+                    host.finish_host_failure(code);
+                    return Err(CallFailure::Host(code));
+                }
+            };
+            if quota.consume_call(now_ns).is_err() {
+                let code = HostCode::InstallRejected;
+                host.finish_host_failure(code);
+                return Err(CallFailure::Host(code));
+            }
+        }
     }
     let (bytecode, manifest_bytes) = match load_installed_program(store, &req.program_id) {
         Ok(pair) => pair,
@@ -378,7 +554,7 @@ fn run_loaded_call<B: NearHostBackend>(
 mod tests {
     use super::*;
     use alloc::string::String;
-    use vm_spec::manifest::ContractDeployManifestV1;
+    use vm_spec::manifest::{AxiomProfile, ContractDeployManifestV1, AXIOM_MANIFEST_EMPTY_HASH_V1};
     use vm_spec::CONTRACT_ABI_VERSION_V1;
 
     const BYTECODE: &[u8] = include_bytes!("../tests/fixtures/return42.rvm");
@@ -426,6 +602,9 @@ mod tests {
         returned: Option<Vec<u8>>,
         failure: Option<Vec<u8>>,
         prepaid_calls: u32,
+        context: Option<vm_types::ReadContextV1>,
+        transfers: Vec<(vm_types::AccountIdV1, u128)>,
+        verify_ok: bool,
     }
 
     struct MockBackend {
@@ -471,7 +650,28 @@ mod tests {
         }
 
         fn context(&mut self, _mask: u64) -> Result<vm_types::ReadContextV1, vm_spec::ErrorCode> {
-            Err(vm_spec::ErrorCode::ContextFault)
+            self.state
+                .borrow()
+                .context
+                .ok_or(vm_spec::ErrorCode::ContextFault)
+        }
+
+        fn verify_ed25519(
+            &mut self,
+            _pubkey: &[u8; 32],
+            _message: &[u8],
+            _signature: &[u8; 64],
+        ) -> Result<bool, HostCode> {
+            Ok(self.state.borrow().verify_ok)
+        }
+
+        fn transfer(
+            &mut self,
+            treasury: &vm_types::AccountIdV1,
+            amount: u128,
+        ) -> Result<(), HostCode> {
+            self.state.borrow_mut().transfers.push((*treasury, amount));
+            Ok(())
         }
 
         fn log_utf8(&mut self, _bytes: &[u8]) {}
@@ -556,6 +756,126 @@ mod tests {
         assert_eq!(
             state.borrow().failure.as_deref(),
             Some(&expected.0[..expected.1])
+        );
+    }
+
+    #[test]
+    fn verified_source_requires_registered_attester_and_valid_trailer() {
+        let mut m = manifest(BYTECODE);
+        m.proof_status = ProofStatus::VerifiedSource;
+        m.allowed_axiom_profile = AxiomProfile::Empty;
+        m.axiom_manifest_hash = AXIOM_MANIFEST_EMPTY_HASH_V1;
+        m.mir_hash[0] = 1;
+        let manifest_bytes = m.encode().expect("manifest encodes");
+        let base_request = install_request(BYTECODE, &manifest_bytes);
+        let req = InstallRequestV1::decode(&base_request).expect("request");
+        let mut store = MemoryStore::new();
+        let caller = InstallCallerContext::self_owner();
+        let mut verify_ok = |_: &[u8; 32], _: &[u8], _: &[u8; 64]| Ok(true);
+
+        // Missing trailer and empty registry both reject.
+        assert_eq!(
+            verify_install(&mut store, &caller, &req, &mut verify_ok),
+            Err(HostCode::InstallRejected)
+        );
+        let pubkey = [7u8; 32];
+        let registry = AttesterRegistryV1::new(alloc::vec![pubkey]).expect("sorted registry");
+        store_attesters(&mut store, &registry).expect("store attesters");
+        assert_eq!(
+            verify_install(&mut store, &caller, &req, &mut verify_ok),
+            Err(HostCode::InstallRejected)
+        );
+
+        // Valid canonical trailer with authorized key succeeds; invalid signature rejects.
+        let mut with_trailer = install_request(BYTECODE, &manifest_bytes);
+        with_trailer.extend_from_slice(&[3u8; 64]);
+        with_trailer.extend_from_slice(&pubkey);
+        let req = InstallRequestV1::decode(&with_trailer).expect("trailer decodes");
+        assert_eq!(
+            verify_install(&mut store, &caller, &req, &mut verify_ok),
+            Ok((
+                InstallAdmission {
+                    runtime_stake: None,
+                    protocol_fee_transfer: None,
+                },
+                true
+            ))
+        );
+        let mut reject = |_: &[u8; 32], _: &[u8], _: &[u8; 64]| Ok(false);
+        assert_eq!(
+            verify_install(&mut store, &caller, &req, &mut reject),
+            Err(HostCode::InstallRejected)
+        );
+        let mut unauthorized = [0u8; 32];
+        unauthorized[0] = 1;
+        let mut bad_key = install_request(BYTECODE, &manifest_bytes);
+        bad_key.extend_from_slice(&[3u8; 64]);
+        bad_key.extend_from_slice(&unauthorized);
+        let req = InstallRequestV1::decode(&bad_key).expect("bad key trailer decodes");
+        assert_eq!(
+            verify_install(&mut store, &caller, &req, &mut verify_ok),
+            Err(HostCode::InstallRejected)
+        );
+    }
+
+    #[test]
+    fn fee_transfer_and_quota_are_enforced_by_lifecycle() {
+        let m = manifest(BYTECODE);
+        let manifest_bytes = m.encode().expect("manifest encodes");
+        let template = install_request(BYTECODE, &manifest_bytes);
+        let payload_len = 2usize + 4 + BYTECODE.len() + 4 + manifest_bytes.len();
+        assert_eq!(template.len(), payload_len);
+
+        let policy = InstallPolicyV1::OpenDepositWithFee {
+            storage_byte_cost: 10_000_000_000_000_000_000,
+            min_balance_buffer: 10u128.pow(21),
+            protocol_fee_yocto: 500_000,
+            treasury: vm_types::AccountIdV1::from_bytes(b"treasury.near").expect("treasury"),
+        };
+        let mut store = MemoryStore::new();
+        store_install_policy(&mut store, &policy).expect("policy");
+        let context = vm_types::ReadContextV1 {
+            predecessor_account_id: vm_types::AccountIdV1::from_bytes(b"alice.near")
+                .expect("alice"),
+            current_account_id: vm_types::AccountIdV1::from_bytes(b"registry.near").expect("reg"),
+            attached_deposit: 10u128.pow(27),
+            storage_usage: 0,
+            account_balance: 10u128.pow(28),
+            ..vm_types::ReadContextV1::default()
+        };
+        let (mut backend, state) = MockBackend::new();
+        state.borrow_mut().context = Some(context);
+        handle_install_with_backend(&mut store, &mut backend, &template).expect("paid install");
+        assert_eq!(state.borrow().transfers.len(), 1);
+        assert_eq!(state.borrow().transfers[0].1, 500_000);
+
+        let owner = InstallCallerContext::self_owner();
+        handle_set_program_quota(
+            &mut store,
+            &owner,
+            &m.bytecode_hash,
+            ProgramQuotaV1 {
+                remaining_calls: 1,
+                expires_at_ns: 0,
+            },
+        )
+        .expect("set quota");
+        let call = call_request(m.bytecode_hash, 0);
+        let (backend, _) = MockBackend::new();
+        handle_call_result_with_store(&mut store, backend, &call, false, 10_000_000)
+            .expect("first call consumes quota");
+        let (backend, state) = MockBackend::new();
+        assert_eq!(
+            handle_call_result(&store, backend, &call, false, 10_000_000).unwrap_err(),
+            CallFailure::Host(HostCode::InstallRejected)
+        );
+        assert!(state.borrow().returned.is_none());
+        assert_eq!(
+            read_program_quota(&store, &m.bytecode_hash).expect("quota read"),
+            Some(ProgramQuotaV1 {
+                remaining_calls: 0,
+                expires_at_ns: 0
+            })
         );
     }
 }

@@ -28,17 +28,18 @@ use vm_syscalls::{
     validate_storage_key_len, write_guest_bytes, CumulativeLogBudget, CumulativeStorageIoBudget,
     SyscallHandler,
 };
+use vm_types::{
+    AccountIdV1, Gas, ReadContextV1, SyscallId, READ_CONTEXT_BORSH_MAX_LEN,
+    READ_CONTEXT_FIELDS_KNOWN_V1,
+};
 #[cfg(target_arch = "wasm32")]
 use vm_types::{
-    AccountIdV1, READ_CONTEXT_FIELD_ACCOUNT_BALANCE, READ_CONTEXT_FIELD_ATTACHED_DEPOSIT,
+    READ_CONTEXT_FIELD_ACCOUNT_BALANCE, READ_CONTEXT_FIELD_ATTACHED_DEPOSIT,
     READ_CONTEXT_FIELD_BLOCK_HEIGHT, READ_CONTEXT_FIELD_BLOCK_INDEX,
     READ_CONTEXT_FIELD_BLOCK_TIMESTAMP, READ_CONTEXT_FIELD_CURRENT_ACCOUNT,
     READ_CONTEXT_FIELD_EPOCH_HEIGHT, READ_CONTEXT_FIELD_PREDECESSOR,
     READ_CONTEXT_FIELD_RANDOM_SEED, READ_CONTEXT_FIELD_SIGNER, READ_CONTEXT_FIELD_STORAGE_USAGE,
     READ_CONTEXT_VERSION_V1,
-};
-use vm_types::{
-    Gas, ReadContextV1, SyscallId, READ_CONTEXT_BORSH_MAX_LEN, READ_CONTEXT_FIELDS_KNOWN_V1,
 };
 
 use crate::abi_wire::{encode_host_error_message, encode_vm_error_message};
@@ -56,6 +57,10 @@ pub trait NearHostBackend {
     /// Current NEAR `prepaid_gas` (call mode only; the adapter guards view mode
     /// before reaching the backend).
     fn prepaid_gas(&mut self) -> Result<Gas, HostCode>;
+    /// Current block timestamp in nanoseconds (0 if unavailable in tests).
+    fn block_timestamp_ns(&mut self) -> Result<u64, HostCode> {
+        Ok(0)
+    }
     /// Current call's attached deposit in yoctoNEAR (call mode only; never
     /// invoked in view mode). Default returns `Ok(0)` for test backends that do
     /// not model deposits; `WasmNearBackend` reads `env::attached_deposit`.
@@ -77,6 +82,20 @@ pub trait NearHostBackend {
     fn storage_remove(&mut self, key: &[u8]) -> Result<(), ErrorCode>;
     /// Read selected `READ_CONTEXT` fields using only the selected host imports.
     fn context(&mut self, mask: u64) -> Result<ReadContextV1, ErrorCode>;
+    /// Verify one ed25519 signature over `message` with `pubkey` (host import
+    /// on wasm32; test backends override deterministically).
+    fn verify_ed25519(
+        &mut self,
+        _pubkey: &[u8; 32],
+        _message: &[u8],
+        _signature: &[u8; 64],
+    ) -> Result<bool, HostCode> {
+        Err(HostCode::UnsupportedOperation)
+    }
+    /// Route one NEAR attached-deposit fee transfer to `treasury`.
+    fn transfer(&mut self, _treasury: &AccountIdV1, _amount: u128) -> Result<(), HostCode> {
+        Err(HostCode::UnsupportedOperation)
+    }
     /// Emit one UTF-8-safe log line via NEAR `log_utf8`.
     fn log_utf8(&mut self, bytes: &[u8]);
     /// Return the successful call value via NEAR `value_return`.
@@ -166,6 +185,16 @@ extern "C" {
     fn log_utf8(len: u64, ptr: u64);
     fn value_return(value_len: u64, value_ptr: u64);
     fn panic_utf8(len: u64, ptr: u64) -> !;
+    fn ed25519_verify(
+        sig_len: u64,
+        sig_ptr: u64,
+        msg_len: u64,
+        msg_ptr: u64,
+        pk_len: u64,
+        pk_ptr: u64,
+    ) -> u64;
+    fn promise_batch_create(account_id_len: u64, account_id_ptr: u64) -> u64;
+    fn promise_batch_action_transfer(promise_index: u64, amount_ptr: u64);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -207,6 +236,10 @@ impl NearHostBackend for WasmNearBackend {
         Ok(unsafe { prepaid_gas() })
     }
 
+    fn block_timestamp_ns(&mut self) -> Result<u64, HostCode> {
+        Ok(unsafe { block_timestamp() })
+    }
+
     fn attached_deposit(&mut self) -> Result<u128, HostCode> {
         let mut buf = [0u8; 16];
         unsafe { attached_deposit(buf.as_mut_ptr() as u64) };
@@ -245,6 +278,34 @@ impl NearHostBackend for WasmNearBackend {
     fn storage_remove(&mut self, key: &[u8]) -> Result<(), ErrorCode> {
         // Returns 0/1 to report whether the key existed; host failures panic.
         let _ = unsafe { storage_remove(key.len() as u64, key.as_ptr() as u64, REGISTER_STORAGE) };
+        Ok(())
+    }
+
+    fn verify_ed25519(
+        &mut self,
+        pubkey: &[u8; 32],
+        message: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<bool, HostCode> {
+        let valid = unsafe {
+            ed25519_verify(
+                64,
+                signature.as_ptr() as u64,
+                message.len() as u64,
+                message.as_ptr() as u64,
+                32,
+                pubkey.as_ptr() as u64,
+            )
+        };
+        Ok(valid != 0)
+    }
+
+    fn transfer(&mut self, treasury: &AccountIdV1, amount: u128) -> Result<(), HostCode> {
+        let account = treasury.as_bytes();
+        let promise =
+            unsafe { promise_batch_create(account.len() as u64, account.as_ptr() as u64) };
+        let amount_bytes = amount.to_le_bytes();
+        unsafe { promise_batch_action_transfer(promise, amount_bytes.as_ptr() as u64) };
         Ok(())
     }
 

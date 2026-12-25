@@ -28,6 +28,8 @@ pub struct InstallRequestV1<'a> {
     pub abi_version: u16,
     pub bytecode: &'a [u8],
     pub manifest: &'a [u8],
+    /// Optional fixed 96-byte attestation trailer: `signature[64] || pubkey[32]`.
+    pub attestation: Option<&'a [u8]>,
 }
 
 /// Decoded `CallRequestV1` (§4): fixed 42-byte header + opaque args bytes.
@@ -97,13 +99,20 @@ impl<'a> InstallRequestV1<'a> {
             return Err(HostCode::BadRequest);
         }
         let manifest = take_bytes(input, &mut offset, manifest_len)?;
-        if offset != input.len() {
-            return Err(HostCode::BadRequest);
-        }
+        let attestation = if offset == input.len() {
+            None
+        } else {
+            let rest = &input[offset..];
+            if rest.len() != 96 {
+                return Err(HostCode::BadRequest);
+            }
+            Some(rest)
+        };
         Ok(Self {
             abi_version,
             bytecode,
             manifest,
+            attestation,
         })
     }
 

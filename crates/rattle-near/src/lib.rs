@@ -23,8 +23,9 @@ pub mod view_policy;
 
 use crate::gas_budget::AdapterGasContract;
 use crate::lifecycle::{
-    handle_call, handle_call_with_store, handle_install_with_context, handle_program_info,
-    handle_set_install_policy, handle_validate,
+    handle_call, handle_call_with_store, handle_install_with_backend, handle_program_info,
+    handle_set_attesters_input, handle_set_install_policy, handle_set_program_quota_input,
+    handle_validate,
 };
 use crate::near_host::{NearHost, NearHostBackend, WasmNearBackend};
 use crate::policy::InstallCallerContext;
@@ -65,6 +66,8 @@ const MAX_CALL_INPUT_BYTES: u64 = 128 * 1024;
 const MAX_INSTALL_INPUT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_INFO_INPUT_BYTES: u64 = 42;
 const MAX_POLICY_INPUT_BYTES: u64 = 128;
+const MAX_ATTESTERS_INPUT_BYTES: u64 = 3 + 32 * 32;
+const MAX_QUOTA_INPUT_BYTES: u64 = 32 + 16;
 
 /// Checked-in hand-lowered `.rvm` for `PUSH_CONST 0; RETURN` with const 0 = 42.
 ///
@@ -269,8 +272,7 @@ pub extern "C" fn __vm_install() {
     let mut host = NearHost::new(backend, [0u8; 32], false);
     let mut store = NearStateStore;
     match backend.input(MAX_INSTALL_INPUT_BYTES).and_then(|input| {
-        let caller = InstallCallerContext::from_backend(&mut backend)?;
-        handle_install_with_context(&mut store, &caller, &input)
+        handle_install_with_backend(&mut store, &mut backend, &input)
     }) {
         Ok(()) => host.finish_success(&[]),
         Err(code) => {
@@ -287,6 +289,38 @@ pub extern "C" fn __vm_set_install_policy() {
     match backend.input(MAX_POLICY_INPUT_BYTES).and_then(|input| {
         let caller = InstallCallerContext::from_backend(&mut backend)?;
         handle_set_install_policy(&mut store, &caller, &input)
+    }) {
+        Ok(()) => host.finish_success(&[]),
+        Err(code) => {
+            host.finish_host_failure(code);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __vm_set_attesters() {
+    let mut backend = WasmNearBackend;
+    let mut host = NearHost::new(backend, [0u8; 32], false);
+    let mut store = NearStateStore;
+    match backend.input(MAX_ATTESTERS_INPUT_BYTES).and_then(|input| {
+        let caller = InstallCallerContext::from_backend(&mut backend)?;
+        handle_set_attesters_input(&mut store, &caller, &input)
+    }) {
+        Ok(()) => host.finish_success(&[]),
+        Err(code) => {
+            host.finish_host_failure(code);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __vm_set_program_quota() {
+    let mut backend = WasmNearBackend;
+    let mut host = NearHost::new(backend, [0u8; 32], false);
+    let mut store = NearStateStore;
+    match backend.input(MAX_QUOTA_INPUT_BYTES).and_then(|input| {
+        let caller = InstallCallerContext::from_backend(&mut backend)?;
+        handle_set_program_quota_input(&mut store, &caller, &input)
     }) {
         Ok(()) => host.finish_success(&[]),
         Err(code) => {
