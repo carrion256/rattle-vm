@@ -251,6 +251,20 @@
         "per_32b_input": 4,
         "per_32b_output": 4,
         "notes": "synchronous VM-internal kernel call: request_len (per 32B input word) + declared out_len (per 32B output word); child VM gas charged separately; no receipts"
+      },
+      {
+        "name": "keccak256",
+        "base": 2000,
+        "per_32b_input": 6,
+        "per_32b_output": 0,
+        "notes": "Keccak-256 hash precompile: in_len (per 32B input word, capped at MAX_PRECOMPILE_INPUT_BYTES_V1), fixed 32B output; read-only"
+      },
+      {
+        "name": "ecrecover",
+        "base": 3000,
+        "per_32b_input": 4,
+        "per_32b_output": 0,
+        "notes": "secp256k1 ECDSA address recovery precompile: fixed 128B EVM input (4x32B input words), fixed 32B output; read-only"
       }
     ],
     "opcode_category_map": [

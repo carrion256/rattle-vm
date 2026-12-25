@@ -17,7 +17,7 @@ vm-spec = { workspace = true }
 vm-types = { workspace = true }
 vm-exec-core = { workspace = true }
 blake3 = { version = "1.8", default-features = false }
+rattle-morpho-v2 = { path = "../rattle-morpho-v2" }
 
 [dev-dependencies]
 rattle-mir-lower = { path = "../rattle-mir-lower" }
-rattle-morpho-v2 = { path = "../rattle-morpho-v2" }

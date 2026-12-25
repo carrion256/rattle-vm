@@ -2119,6 +2119,157 @@ fn syscall_kernel_call_bad_request_traps_vector() -> ConformanceVector {
     v
 }
 
+fn syscall_keccak256_success_vector() -> ConformanceVector {
+    // AllocStorage([u8; 32], l0); KECCAK256(b"rattle-keccak", 13, l0) -> 0.
+    // Exec: ALLOC_STORAGE (133) + 3*(1+6) + SYSCALL (1+4) + handler (30+2000+1*6) + FREE (2+2) + RET (5+2) = 2206.
+    let mut cb = CodeBuilder::new();
+    cb.alloc_storage(3, 0);
+    cb.push_static(0);
+    cb.push_const(0); // in_len = 13
+    cb.get_local(0); // out_ptr
+    cb.syscall(syscall_v1::KECCAK256 as u16);
+    cb.free_storage();
+    cb.ret();
+    let code = cb.finish();
+    let spec = FnSpec::with_locals(code.len() as u32, 0, 0, 3, 1, 0, &[(2, None)]);
+    let bytecode = build_rvm_with_statics(
+        &[
+            int_type(8, false),
+            int_type(1, false),
+            ref_type(),
+            array_type(32, 1, 1, 32, 1),
+        ],
+        &[(0, 13)],
+        &[StaticSpec {
+            align: 1,
+            bytes: b"rattle-keccak",
+        }],
+        &[spec],
+        code,
+    );
+    let expected_gas = DEFAULT_GAS_LIMIT - load_cost(&bytecode) - 2_206;
+    let mut v = vector(
+        "syscall_keccak256_success",
+        bytecode,
+        DEFAULT_GAS_LIMIT,
+        ExpectedExit::Ok,
+        Some(expected_gas),
+    );
+    v.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    v.expected_return = Some(0);
+    v
+}
+
+fn syscall_keccak256_oversized_input_traps_vector() -> ConformanceVector {
+    // Input length MAX_PRECOMPILE_INPUT_BYTES_V1 + 1 (16385) -> BadSyscallArgument (501) before handler gas.
+    let mut cb = CodeBuilder::new();
+    cb.push_const(0); // in_ptr = 0
+    cb.push_const(1); // in_len = 16385 (> 16 KiB)
+    cb.push_const(0); // out_ptr = 0
+    cb.syscall(syscall_v1::KECCAK256 as u16);
+    cb.ret();
+    let code = cb.finish();
+    let spec = FnSpec::with_locals(code.len() as u32, 0, 0, 3, 0, 0, &[]);
+    let bytecode = build_rvm(
+        &[int_type(8, false)],
+        &[
+            (0, 0),
+            (0, vm_spec::limits::MAX_PRECOMPILE_INPUT_BYTES_V1 + 1),
+        ],
+        &[spec],
+        code,
+    );
+    let expected_gas = DEFAULT_GAS_LIMIT - load_cost(&bytecode) - 26; // 3*(1+6) + (1+4) = 26; 0 handler gas
+    let mut v = vector(
+        "syscall_keccak256_oversized_input_traps",
+        bytecode,
+        DEFAULT_GAS_LIMIT,
+        ExpectedExit::Trap(vm_spec::ErrorCode::BadSyscallArgument),
+        Some(expected_gas),
+    );
+    v.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    v
+}
+
+fn syscall_ecrecover_success_vector() -> ConformanceVector {
+    // Valid 128-byte EVM precompile input: digest[32] || v_word[32] (v=27) || r[32] || s[32].
+    // Exec: ALLOC_STORAGE (133) + 3*(1+6) + SYSCALL (1+4) + handler (30+3000+4*4) + FREE (2+2) + RET (5+2) = 3216.
+    let mut input = [0u8; 128];
+    input[0..32].fill(0x11);
+    input[63] = 27;
+    input[64..96].fill(0x22);
+    input[96..128].fill(0x33);
+    let mut cb = CodeBuilder::new();
+    cb.alloc_storage(3, 0);
+    cb.push_static(0);
+    cb.push_const(0); // in_len = 128
+    cb.get_local(0); // out_ptr
+    cb.syscall(syscall_v1::ECRECOVER as u16);
+    cb.free_storage();
+    cb.ret();
+    let code = cb.finish();
+    let spec = FnSpec::with_locals(code.len() as u32, 0, 0, 3, 1, 0, &[(2, None)]);
+    let bytecode = build_rvm_with_statics(
+        &[
+            int_type(8, false),
+            int_type(1, false),
+            ref_type(),
+            array_type(32, 1, 1, 32, 1),
+        ],
+        &[(0, syscall_v1::ECRECOVER_INPUT_BYTES_V1)],
+        &[StaticSpec {
+            align: 1,
+            bytes: &input,
+        }],
+        &[spec],
+        code,
+    );
+    let expected_gas = DEFAULT_GAS_LIMIT - load_cost(&bytecode) - 3_216;
+    let mut v = vector(
+        "syscall_ecrecover_success",
+        bytecode,
+        DEFAULT_GAS_LIMIT,
+        ExpectedExit::Ok,
+        Some(expected_gas),
+    );
+    v.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    v.expected_return = Some(1);
+    v
+}
+
+fn syscall_ecrecover_bad_len_traps_vector() -> ConformanceVector {
+    // 127-byte input (!= 128) -> BadSyscallArgument (501) before handler gas.
+    let input = [0u8; 127];
+    let mut cb = CodeBuilder::new();
+    cb.push_static(0);
+    cb.push_const(0); // in_len = 127
+    cb.push_const(1); // out_ptr = 0
+    cb.syscall(syscall_v1::ECRECOVER as u16);
+    cb.ret();
+    let code = cb.finish();
+    let spec = FnSpec::with_locals(code.len() as u32, 0, 0, 3, 0, 0, &[]);
+    let bytecode = build_rvm_with_statics(
+        &[int_type(8, false)],
+        &[(0, 127), (0, 0)],
+        &[StaticSpec {
+            align: 1,
+            bytes: &input,
+        }],
+        &[spec],
+        code,
+    );
+    let expected_gas = DEFAULT_GAS_LIMIT - load_cost(&bytecode) - 26; // 3*(1+6) + (1+4) = 26; 0 handler gas
+    let mut v = vector(
+        "syscall_ecrecover_bad_len_traps",
+        bytecode,
+        DEFAULT_GAS_LIMIT,
+        ExpectedExit::Trap(vm_spec::ErrorCode::BadSyscallArgument),
+        Some(expected_gas),
+    );
+    v.syscall_strategy = SyscallStrategy::DeterministicTestHost;
+    v
+}
+
 fn syscall_storage_scan_range_unsupported_vector() -> ConformanceVector {
     // ID 5 (STORAGE_SCAN_RANGE) is assigned in v1 ABI (valid bytecode) but always traps 603 with 0 handler gas.
     let mut cb = CodeBuilder::new();
@@ -2462,6 +2613,10 @@ pub fn vectors_v1() -> Vec<ConformanceVector> {
         syscall_storage_scan_range_unsupported_vector(),
         syscall_kernel_call_success_vector(),
         syscall_kernel_call_bad_request_traps_vector(),
+        syscall_keccak256_success_vector(),
+        syscall_keccak256_oversized_input_traps_vector(),
+        syscall_ecrecover_success_vector(),
+        syscall_ecrecover_bad_len_traps_vector(),
         syscall_emit_log_empty_and_structured_topics_vector(),
         syscall_emit_log_malformed_topics_traps_vector(),
         syscall_emit_log_oog_traps_vector(),

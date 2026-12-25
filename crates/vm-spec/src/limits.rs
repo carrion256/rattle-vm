@@ -117,6 +117,10 @@ pub const MAX_LOG_TOPICS_BYTES_V1: u64 =
 /// Maximum opaque data bytes in one `EMIT_LOG` event.
 pub const MAX_LOG_DATA_BYTES_V1: u64 = 64 * 1024;
 
+/// Maximum input byte length accepted by hash/compute precompile syscalls
+/// (`KECCAK256`, 16 KiB).
+pub const MAX_PRECOMPILE_INPUT_BYTES_V1: u64 = 16 * 1024;
+
 /// Maximum length of the raw entry-argument byte slice copied into guest
 /// Heap memory by the host adapter (1 MiB proposed cap, abi-and-lifecycle §14).
 pub const MAX_CALL_ARGS_BYTES_V1: u64 = 64 * 1024;
@@ -448,6 +452,7 @@ mod tests {
         assert_eq!(MAX_GUEST_ADDRESSABLE_BYTES_V1, 0x8000_0000);
         assert_eq!(MAX_EXPORTS_V1, 256);
         assert_eq!(MAX_STORAGE_IO_BYTES_PER_CALL_V1, 2 * 1024 * 1024);
+        assert_eq!(MAX_PRECOMPILE_INPUT_BYTES_V1, 16 * 1024);
         assert_eq!(MAX_SWITCH_ENTRIES_V1, 4096);
         assert_eq!(MAX_SWITCH_TOTAL_KEYS_V1, 1024);
         assert_eq!(MAX_CALL_ARGS_BYTES_V1, 64 * 1024);

@@ -4,11 +4,11 @@
 //! vector in [`crate::corpus::vectors_v1`] step-by-step and decodes each
 //! executed instruction at `(fn_index, pc)` via [`vm_exec_core::decode_at`].
 //! That proves every opcode in [`vm_spec::opcodes::ALL_OPCODES`] (all 67) and
-//! every v1 syscall ID (`1..=8`) is actually dispatched at runtime by at least
+//! every v1 syscall ID (`1..=10`) is actually dispatched at runtime by at least
 //! one validated, deterministic conformance vector.
 //!
 //! Additional boundary audits verify reserved/unassigned syscall IDs
-//! (`0`, `5`, `9..=63`, `>= 64`), argument length caps, region/buffer
+//! (`0`, `5`, `11..=63`, `>= 64`), argument length caps, region/buffer
 //! permissions, storage warm/cold ordering, cumulative log and storage I/O
 //! budgets, and charge-before-effect gas limits.
 
@@ -23,8 +23,9 @@ use vm_interp::{Interpreter, RunError};
 use vm_memory::{LinearMemory, PageRegion};
 use vm_spec::limits::{
     ResourceLimits, MAX_LOG_BYTES_PER_CALL_V1, MAX_LOG_DATA_BYTES_V1, MAX_LOG_TOPICS_V1,
-    MAX_LOG_TOPIC_BYTES_V1, MAX_READ_CONTEXT_OUT_BYTES_V1, MAX_STORAGE_IO_BYTES_PER_CALL_V1,
-    MAX_STORAGE_KEY_BYTES_V1, MAX_STORAGE_READ_OUT_BYTES_V1, MAX_STORAGE_VALUE_BYTES_V1,
+    MAX_LOG_TOPIC_BYTES_V1, MAX_PRECOMPILE_INPUT_BYTES_V1, MAX_READ_CONTEXT_OUT_BYTES_V1,
+    MAX_STORAGE_IO_BYTES_PER_CALL_V1, MAX_STORAGE_KEY_BYTES_V1, MAX_STORAGE_READ_OUT_BYTES_V1,
+    MAX_STORAGE_VALUE_BYTES_V1,
 };
 use vm_spec::opcodes::{Opcode, ALL_OPCODES};
 use vm_spec::syscalls::v1 as syscall_v1;
@@ -32,8 +33,8 @@ use vm_spec::ErrorCode;
 use vm_syscalls::{SyscallHandler, TestSyscallHandler, TestSyscallMode};
 use vm_types::{Gas, SyscallId};
 
-/// All assigned v1 syscall IDs (`1..=8`), ascending.
-pub const ALL_V1_SYSCALL_IDS: [SyscallId; 8] = [
+/// All assigned v1 syscall IDs (`1..=10`), ascending.
+pub const ALL_V1_SYSCALL_IDS: [SyscallId; 10] = [
     syscall_v1::GAS_LEFT,
     syscall_v1::READ_CONTEXT,
     syscall_v1::STORAGE_READ,
@@ -42,10 +43,12 @@ pub const ALL_V1_SYSCALL_IDS: [SyscallId; 8] = [
     syscall_v1::EMIT_LOG,
     syscall_v1::STORAGE_REMOVE,
     syscall_v1::KERNEL_CALL,
+    syscall_v1::KECCAK256,
+    syscall_v1::ECRECOVER,
 ];
 
 /// Active (non-deferred) v1 syscall IDs that must have both success and trap coverage.
-pub const ACTIVE_V1_SYSCALL_IDS: [SyscallId; 7] = [
+pub const ACTIVE_V1_SYSCALL_IDS: [SyscallId; 9] = [
     syscall_v1::GAS_LEFT,
     syscall_v1::READ_CONTEXT,
     syscall_v1::STORAGE_READ,
@@ -53,6 +56,8 @@ pub const ACTIVE_V1_SYSCALL_IDS: [SyscallId; 7] = [
     syscall_v1::EMIT_LOG,
     syscall_v1::STORAGE_REMOVE,
     syscall_v1::KERNEL_CALL,
+    syscall_v1::KECCAK256,
+    syscall_v1::ECRECOVER,
 ];
 
 /// Documented reserved and unassigned syscall IDs tested at both validator and runtime boundaries.
@@ -74,10 +79,10 @@ pub struct OpcodeCoverageRow {
     pub vectors: Vec<&'static str>,
 }
 
-/// Executed coverage record for one assigned v1 syscall ID (`1..=8`).
+/// Executed coverage record for one assigned v1 syscall ID (`1..=10`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyscallCoverageRow {
-    /// Assigned v1 syscall ID (`1..=8`).
+    /// Assigned v1 syscall ID (`1..=10`).
     pub id: SyscallId,
     /// Canonical uppercase syscall name.
     pub name: &'static str,
@@ -96,7 +101,7 @@ pub struct CoverageInventory {
     pub total_steps_executed: u64,
     /// Per-opcode executed coverage rows, in `ALL_OPCODES` order.
     pub opcodes: Vec<OpcodeCoverageRow>,
-    /// Per-syscall executed coverage rows, in `1..=8` order.
+    /// Per-syscall executed coverage rows, in `1..=10` order.
     pub syscalls: Vec<SyscallCoverageRow>,
 }
 
@@ -118,7 +123,7 @@ impl CoverageInventory {
             .collect()
     }
 
-    /// Number of v1 syscall IDs (`1..=8`) dispatched by at least one vector.
+    /// Number of v1 syscall IDs (`1..=10`) dispatched by at least one vector.
     pub fn covered_syscall_count(&self) -> usize {
         self.syscalls
             .iter()
@@ -126,7 +131,7 @@ impl CoverageInventory {
             .count()
     }
 
-    /// Assigned v1 syscall IDs (`1..=8`) never dispatched by any vector.
+    /// Assigned v1 syscall IDs (`1..=10`) never dispatched by any vector.
     pub fn missing_syscalls(&self) -> Vec<SyscallId> {
         self.syscalls
             .iter()
@@ -135,7 +140,7 @@ impl CoverageInventory {
             .collect()
     }
 
-    /// Active v1 syscall IDs (`1, 2, 3, 4, 6, 7, 8`) missing a successful execution vector.
+    /// Active v1 syscall IDs (`1, 2, 3, 4, 6, 7, 8, 9, 10`) missing a successful execution vector.
     pub fn missing_active_syscall_successes(&self) -> Vec<SyscallId> {
         ACTIVE_V1_SYSCALL_IDS
             .iter()
@@ -149,7 +154,7 @@ impl CoverageInventory {
             .collect()
     }
 
-    /// Assigned v1 syscall IDs (`1..=8`) missing a trapping execution vector.
+    /// Assigned v1 syscall IDs (`1..=10`) missing a trapping execution vector.
     pub fn missing_syscall_traps(&self) -> Vec<SyscallId> {
         self.syscalls
             .iter()
@@ -354,7 +359,7 @@ pub fn audit_vectors_v1() -> Result<CoverageInventory, String> {
 /// Summary of the reserved/unassigned syscall boundary audit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservedSyscallAuditReport {
-    /// Count of reserved/unassigned IDs verified (`0, 9, 63, 64, 65, 65535`).
+    /// Count of reserved/unassigned IDs verified (`0, 11, 63, 64, 65, 65535`).
     pub reserved_ids_checked: usize,
     /// Count of deferred ID 5 (`STORAGE_SCAN_RANGE`) boundary checks verified.
     pub scan_range_checks: usize,
@@ -372,7 +377,7 @@ fn single_syscall_container(id: u16, push_count: usize) -> Vec<u8> {
     build_rvm(&[int_type(8, false)], &[(0, 0)], &[spec], code)
 }
 
-/// Verify reserved (`0`, `>= 64`), unassigned (`9..=63`), and deferred (`5`)
+/// Verify reserved (`0`, `>= 64`), unassigned (`11..=63`), and deferred (`5`)
 /// syscall IDs across `vm-spec`, `vm-validate`, `vm-interp`, and `vm-syscalls`.
 pub fn audit_reserved_and_unassigned_syscalls() -> Result<ReservedSyscallAuditReport, String> {
     let schedule = GasSchedule::v1();
@@ -757,6 +762,60 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
             return Err(format!("READ_CONTEXT at 1024B cap failed: {rc:?}"));
         }
         length_and_arity_checks += 1;
+
+        // KECCAK256 exact 16 KiB input succeeds; 16 KiB + 1 traps 501/0 gas.
+        if h.ecall(
+            syscall_v1::KECCAK256,
+            &[
+                u64::from(HEAP),
+                MAX_PRECOMPILE_INPUT_BYTES_V1,
+                u64::from(HEAP_OUT),
+            ],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ) != Ok(0)
+        {
+            return Err("KECCAK256 at exact 16 KiB cap must succeed".into());
+        }
+        length_and_arity_checks += 1;
+
+        let before = gas.consumed();
+        if h.ecall(
+            syscall_v1::KECCAK256,
+            &[
+                u64::from(HEAP),
+                MAX_PRECOMPILE_INPUT_BYTES_V1 + 1,
+                u64::from(HEAP_OUT),
+            ],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ) != Err(ErrorCode::BadSyscallArgument)
+            || gas.consumed() != before
+        {
+            return Err("KECCAK256 input > 16 KiB must trap 501 with 0 gas".into());
+        }
+        length_and_arity_checks += 1;
+
+        // ECRECOVER requires exact 128-byte input; 127 and 129 trap 501/0 gas.
+        for bad_len in [127u64, 129u64] {
+            let before = gas.consumed();
+            if h.ecall(
+                syscall_v1::ECRECOVER,
+                &[u64::from(HEAP), bad_len, u64::from(HEAP_OUT)],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ) != Err(ErrorCode::BadSyscallArgument)
+                || gas.consumed() != before
+            {
+                return Err(format!(
+                    "ECRECOVER input len {bad_len} must trap 501 with 0 gas"
+                ));
+            }
+            length_and_arity_checks += 1;
+        }
     }
 
     // 3. Buffer & region permissions: ReadOnly/Heap/StorageStack inputs OK;
@@ -862,6 +921,18 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
                 syscall_v1::STORAGE_READ,
                 [u64::from(RO), 2, u64::from(STACK), 0],
                 4,
+            ),
+            (
+                "ReadOnly output (KECCAK256)",
+                syscall_v1::KECCAK256,
+                [u64::from(RO), 4, u64::from(RO), 0],
+                3,
+            ),
+            (
+                "Stack output (ECRECOVER)",
+                syscall_v1::ECRECOVER,
+                [u64::from(HEAP), 128, u64::from(STACK), 0],
+                3,
             ),
         ];
         for &(label, id, args, arity) in bad_buffers {
@@ -1149,13 +1220,21 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
         memory
             .copy_into(HEAP_OUT, &sentinel)
             .map_err(|e| format!("write sentinel: {e:?}"))?;
+        let mut ecrecover_in = [0u8; 128];
+        ecrecover_in[0..32].fill(0x11);
+        ecrecover_in[63] = 27;
+        ecrecover_in[64..96].fill(0x22);
+        ecrecover_in[96..128].fill(0x33);
+        memory
+            .copy_into(HEAP + 3072, &ecrecover_in)
+            .map_err(|e| format!("write ecrecover input: {e:?}"))?;
 
         let read_out = vm_syscalls::storage_read_charge_bytes(32, &limits)
             .map_err(|e| format!("read_out: {e:?}"))?;
         let write_in = vm_syscalls::storage_write_charge_bytes(5, 11, &limits)
             .map_err(|e| format!("write_in: {e:?}"))?;
 
-        let oog_cases: [(SyscallId, Vec<u64>, Gas); 7] = [
+        let oog_cases: [(SyscallId, Vec<u64>, Gas); 9] = [
             (
                 syscall_v1::GAS_LEFT,
                 vec![],
@@ -1231,6 +1310,26 @@ pub fn audit_syscall_boundaries() -> Result<SyscallBoundaryAuditReport, String> 
                         .expect("kernel_call"),
                     44,
                     0,
+                ),
+            ),
+            (
+                syscall_v1::KECCAK256,
+                vec![u64::from(HEAP), 5, u64::from(HEAP_OUT)],
+                syscall_cost_total(
+                    schedule,
+                    schedule.syscall(syscall_v1::KECCAK256).expect("keccak256"),
+                    5,
+                    syscall_v1::KECCAK256_OUTPUT_BYTES_V1,
+                ),
+            ),
+            (
+                syscall_v1::ECRECOVER,
+                vec![u64::from(HEAP + 3072), 128, u64::from(HEAP_OUT)],
+                syscall_cost_total(
+                    schedule,
+                    schedule.syscall(syscall_v1::ECRECOVER).expect("ecrecover"),
+                    syscall_v1::ECRECOVER_INPUT_BYTES_V1,
+                    syscall_v1::ECRECOVER_OUTPUT_BYTES_V1,
                 ),
             ),
         ];

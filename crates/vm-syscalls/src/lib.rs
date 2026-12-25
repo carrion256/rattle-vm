@@ -39,8 +39,8 @@ use vm_memory::{LinearMemory, PageRegion};
 use vm_spec::limits::{
     ResourceLimits, LOGICAL_PAGE_BYTES_V1, MAX_LOG_BYTES_PER_CALL_V1, MAX_LOG_DATA_BYTES_V1,
     MAX_LOG_TOPICS_BYTES_V1, MAX_LOG_TOPICS_V1, MAX_LOG_TOPIC_BYTES_V1,
-    MAX_READ_CONTEXT_OUT_BYTES_V1, MAX_STORAGE_IO_BYTES_PER_CALL_V1, MAX_STORAGE_KEY_BYTES_V1,
-    MAX_STORAGE_SCAN_OUT_BYTES_V1, MAX_STORAGE_VALUE_BYTES_V1,
+    MAX_PRECOMPILE_INPUT_BYTES_V1, MAX_READ_CONTEXT_OUT_BYTES_V1, MAX_STORAGE_IO_BYTES_PER_CALL_V1,
+    MAX_STORAGE_KEY_BYTES_V1, MAX_STORAGE_SCAN_OUT_BYTES_V1, MAX_STORAGE_VALUE_BYTES_V1,
 };
 use vm_spec::ErrorCode;
 use vm_types::{
@@ -50,7 +50,7 @@ use vm_types::{
 
 /// Re-export of the stable v1 syscall ID table (`vm_spec::syscalls::v1`).
 ///
-/// IDs 1..=8 are assigned; `0` and `>= 64` are reserved; `9..=63` are
+/// IDs 1..=10 are assigned; `0` and `>= 64` are reserved; `11..=63` are
 /// unassigned in v1. IDs are fresh assignments for rattle-vm, not ashen's
 /// numeric values (`docs/design/CONVENTIONS.md` §14).
 pub mod v1 {
@@ -95,7 +95,7 @@ pub trait SyscallHandler {
 
 /// Number of argument slots a v1 syscall pops from the value stack.
 ///
-/// Returns `None` for unassigned/reserved IDs (0, 9..=63, >= 64). The result
+/// Returns `None` for unassigned/reserved IDs (0, 11..=63, >= 64). The result
 /// is a `u8` because v1 arities are 0, 2, 3 or 4 and never exceed
 /// [`MAX_SYSCALL_ARGS_V1`].
 pub fn arity(id: SyscallId) -> Option<u8> {
@@ -129,6 +129,8 @@ pub fn gas_cost_name_v1(id: SyscallId) -> Option<&'static str> {
         v1::GAS_LEFT => Some("gas_left"),
         v1::STORAGE_REMOVE => Some("storage_remove"),
         v1::KERNEL_CALL => Some("kernel_call"),
+        v1::KECCAK256 => Some("keccak256"),
+        v1::ECRECOVER => Some("ecrecover"),
         _ => None,
     }
 }
@@ -446,6 +448,22 @@ pub fn validate_storage_scan_out_len(out_len: u64) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+/// Reject a `KECCAK256` input length above [`MAX_PRECOMPILE_INPUT_BYTES_V1`] (501).
+pub fn validate_precompile_input_len(in_len: u64) -> Result<(), ErrorCode> {
+    if in_len > MAX_PRECOMPILE_INPUT_BYTES_V1 {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    Ok(())
+}
+
+/// Reject an `ECRECOVER` input length other than [`v1::ECRECOVER_INPUT_BYTES_V1`] (128 bytes) with 501.
+pub fn validate_ecrecover_input_len(in_len: u64) -> Result<(), ErrorCode> {
+    if in_len != v1::ECRECOVER_INPUT_BYTES_V1 {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    Ok(())
+}
+
 /// `STORAGE_READ` result encoding: bit 63 is `found`; bits 0..=31 are the
 /// actual stored value length (zero-extended); bits 32..=62 are zero. Absent
 /// keys return `0`; present empty values return `1 << 63`. A value longer than
@@ -658,6 +676,65 @@ fn arg(args: &[u64], index: usize) -> Result<u64, ErrorCode> {
         .ok_or(ErrorCode::BadSyscallArgument)
 }
 
+/// Deterministic non-cryptographic 32-byte placeholder digest used by
+/// [`TestSyscallHandler`] (`DeterministicTestHost` mode) for `KECCAK256`
+/// conformance coverage. Concrete cryptographic Keccak-256 is implemented and
+/// verified in concrete host adapters (e.g. `rattle-near`).
+fn test_placeholder_keccak256(input: &[u8]) -> [u8; 32] {
+    let mut state = [
+        0x6a09_e667_f3bc_c908u64,
+        0xbb67_ae85_84ca_a73bu64,
+        0x3c6e_f372_fe94_f82bu64,
+        0xa54f_f53a_5f1d_36f1u64,
+    ];
+    state[0] ^= input.len() as u64;
+    for (idx, &byte) in input.iter().enumerate() {
+        let lane = idx & 3;
+        let mixed = state[lane]
+            ^ u64::from(byte).wrapping_add((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        state[lane] = mixed.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        state[(lane + 1) & 3] = state[(lane + 1) & 3].wrapping_add(state[lane]);
+    }
+    let mut lane = 0usize;
+    while lane < 4 {
+        let mut z = state[lane];
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        state[lane] = z ^ (z >> 31);
+        lane += 1;
+    }
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&state[0].to_le_bytes());
+    out[8..16].copy_from_slice(&state[1].to_le_bytes());
+    out[16..24].copy_from_slice(&state[2].to_le_bytes());
+    out[24..32].copy_from_slice(&state[3].to_le_bytes());
+    out
+}
+
+/// Deterministic non-cryptographic placeholder used by [`TestSyscallHandler`]
+/// (`DeterministicTestHost` mode) for `ECRECOVER` conformance coverage.
+/// Enforces the EVM input layout `digest[32] || v_word[32] || r[32] || s[32]`
+/// (`v_word` high 31 bytes zero and last byte 27 or 28; non-zero `r` and `s`):
+/// returns `([0; 12] || placeholder_addr[20], 1)` on valid signature inputs and
+/// `([0; 32], 0)` otherwise. Concrete secp256k1 recovery lives in concrete host
+/// adapters (e.g. `rattle-near`).
+fn test_placeholder_ecrecover(input: &[u8]) -> ([u8; 32], u64) {
+    if input.len() != v1::ECRECOVER_INPUT_BYTES_V1 as usize {
+        return ([0u8; 32], 0);
+    }
+    let v_high_zero = input[32..63].iter().all(|&b| b == 0);
+    let v_byte = input[63];
+    let r_nonzero = input[64..96].iter().any(|&b| b != 0);
+    let s_nonzero = input[96..128].iter().any(|&b| b != 0);
+    if !v_high_zero || (v_byte != 27 && v_byte != 28) || !r_nonzero || !s_nonzero {
+        return ([0u8; 32], 0);
+    }
+    let digest = test_placeholder_keccak256(input);
+    let mut out = [0u8; 32];
+    out[12..32].copy_from_slice(&digest[12..32]);
+    (out, 1)
+}
+
 /// A host with no capabilities: every syscall fails with
 /// `ErrorCode::UnsupportedHostOperation` (603) without charging gas.
 ///
@@ -693,9 +770,14 @@ impl SyscallHandler for NullSyscallHandler {
 ///
 /// In `Reference` mode, `STORAGE_READ`/`STORAGE_WRITE`/`STORAGE_REMOVE`/
 /// `EMIT_LOG` perform static argument/cap validation and charge their declared
-/// schedule cost, then fail with `UnsupportedHostOperation` (603).
-/// `DeterministicTestHost` mode serves a state-backed in-memory KV store and
-/// records emitted log payloads (matching `syscalls-v1` §4.2–§4.6 semantics).
+/// schedule cost, then fail with `UnsupportedHostOperation` (603);
+/// `KECCAK256` and `ECRECOVER` reject with `UnsupportedHostOperation` (603)
+/// without charging.
+/// `DeterministicTestHost` mode serves a state-backed in-memory KV store,
+/// records emitted log payloads (matching `syscalls-v1` §4.2–§4.6 semantics),
+/// and provides deterministic documented placeholder `KECCAK256`/`ECRECOVER`
+/// precompile responses (matching `syscalls-v1` §4.9–§4.10 argument/gas/output
+/// contracts).
 /// `STORAGE_SCAN_RANGE` is unsupported in v1 and returns 603 without charging
 /// (no `gas-v1` entry). Unassigned/reserved IDs fail with `IllegalSyscall`
 /// (500).
@@ -843,6 +925,32 @@ impl TestSyscallHandler {
             charge_syscall(gas, schedule, id, req_len, out_len)?;
             mark_guest_read_pages(memory, req_ptr as u32, req_len as usize)?;
             return Ok(0);
+        }
+        if id == v1::KECCAK256 {
+            let in_ptr = args[0];
+            let in_len = args[1];
+            let out_ptr = args[2];
+            validate_precompile_input_len(in_len)?;
+            let input = read_guest_bytes(memory, in_ptr, in_len)?;
+            validate_output_capacity(memory, out_ptr, v1::KECCAK256_OUTPUT_BYTES_V1)?;
+            charge_syscall(gas, schedule, id, in_len, v1::KECCAK256_OUTPUT_BYTES_V1)?;
+            mark_guest_read_pages(memory, in_ptr as u32, in_len as usize)?;
+            let digest = test_placeholder_keccak256(&input);
+            write_guest_bytes(memory, out_ptr, v1::KECCAK256_OUTPUT_BYTES_V1, &digest)?;
+            return Ok(0);
+        }
+        if id == v1::ECRECOVER {
+            let in_ptr = args[0];
+            let in_len = args[1];
+            let out_ptr = args[2];
+            validate_ecrecover_input_len(in_len)?;
+            let input = read_guest_bytes(memory, in_ptr, in_len)?;
+            validate_output_capacity(memory, out_ptr, v1::ECRECOVER_OUTPUT_BYTES_V1)?;
+            charge_syscall(gas, schedule, id, in_len, v1::ECRECOVER_OUTPUT_BYTES_V1)?;
+            mark_guest_read_pages(memory, in_ptr as u32, in_len as usize)?;
+            let (out, recovered) = test_placeholder_ecrecover(&input);
+            write_guest_bytes(memory, out_ptr, v1::ECRECOVER_OUTPUT_BYTES_V1, &out)?;
+            return Ok(recovered);
         }
 
         let (input, output, key, topics, log_data, stored_value) = match id {
@@ -1128,6 +1236,7 @@ impl SyscallHandler for TestSyscallHandler {
                 )?;
                 Err(ErrorCode::UnsupportedHostOperation)
             }
+            v1::KECCAK256 | v1::ECRECOVER => Err(ErrorCode::UnsupportedHostOperation),
             _ => Err(ErrorCode::IllegalSyscall),
         }
     }
@@ -1152,12 +1261,16 @@ mod tests {
         assert_eq!(arity(v1::STORAGE_SCAN_RANGE), Some(4));
         assert_eq!(arity(v1::EMIT_LOG), Some(4));
         assert_eq!(arity(v1::STORAGE_REMOVE), Some(2));
+        assert_eq!(arity(v1::KERNEL_CALL), Some(4));
+        assert_eq!(arity(v1::KECCAK256), Some(3));
+        assert_eq!(arity(v1::ECRECOVER), Some(3));
         assert_eq!(arity(0), None);
-        assert_eq!(arity(8), Some(4));
-        assert_eq!(arity(9), None);
+        assert_eq!(arity(11), None);
         assert_eq!(arity(64), None);
         assert_eq!(syscall_name_v1(v1::GAS_LEFT), Some("GAS_LEFT"));
-        assert_eq!(syscall_name_v1(9), None);
+        assert_eq!(syscall_name_v1(v1::KECCAK256), Some("KECCAK256"));
+        assert_eq!(syscall_name_v1(v1::ECRECOVER), Some("ECRECOVER"));
+        assert_eq!(syscall_name_v1(11), None);
     }
 
     #[test]
@@ -1170,8 +1283,10 @@ mod tests {
         assert_eq!(gas_cost_name_v1(v1::STORAGE_SCAN_RANGE), None);
         assert_eq!(gas_cost_name_v1(v1::STORAGE_REMOVE), Some("storage_remove"));
         assert_eq!(gas_cost_name_v1(v1::KERNEL_CALL), Some("kernel_call"));
+        assert_eq!(gas_cost_name_v1(v1::KECCAK256), Some("keccak256"));
+        assert_eq!(gas_cost_name_v1(v1::ECRECOVER), Some("ecrecover"));
         assert_eq!(gas_cost_name_v1(0), None);
-        assert_eq!(gas_cost_name_v1(9), None);
+        assert_eq!(gas_cost_name_v1(11), None);
         assert_eq!(gas_cost_name_v1(64), None);
         assert_eq!(storage_read_cost_name(true), "storage_read_warm");
         assert_eq!(storage_read_cost_name(false), "storage_read_cold");
@@ -1843,5 +1958,232 @@ mod tests {
             Err(ErrorCode::BadSyscallArgument)
         );
         assert!(gas.consumed() > before);
+    }
+
+    #[test]
+    fn deterministic_host_keccak256_validates_charges_and_writes_output() {
+        let mut memory = LinearMemory::new(32 * 1024);
+        memory
+            .set_region(0, 4096, PageRegion::ReadOnly)
+            .expect("ro");
+        memory
+            .set_region(4096, 28 * 1024, PageRegion::Heap)
+            .expect("heap");
+        memory.copy_into(4096, b"hello").expect("input");
+        let schedule = GasSchedule::v1();
+        let mut host = TestSyscallHandler::new_with_mode(TestSyscallMode::DeterministicTestHost);
+        let mut gas = GasMeter::new(100_000);
+
+        // Normal 5-byte input -> 1 word -> 30 + 2000 + 6 = 2036.
+        assert_eq!(
+            host.ecall(
+                v1::KECCAK256,
+                &[4096, 5, 8192],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert_eq!(gas.consumed(), 30 + 2_000 + 6);
+        let digest_a = memory.slice(8192, 32).expect("digest");
+        assert_eq!(digest_a.as_slice(), &test_placeholder_keccak256(b"hello"));
+        assert!(memory.is_warm(1));
+        assert!(memory.is_warm(2));
+        assert!(memory.is_dirty(2));
+
+        // Empty input with null pointer succeeds: 30 + 2000 = 2030.
+        let before = gas.consumed();
+        assert_eq!(
+            host.ecall(
+                v1::KECCAK256,
+                &[0, 0, 8192],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert_eq!(gas.consumed() - before, 30 + 2_000);
+        assert_eq!(
+            memory.slice(8192, 32).expect("empty digest").as_slice(),
+            &test_placeholder_keccak256(b"")
+        );
+
+        // Exact 16 KiB input succeeds: 30 + 2000 + 512*6 = 5102.
+        let before = gas.consumed();
+        assert_eq!(
+            host.ecall(
+                v1::KECCAK256,
+                &[4096, MAX_PRECOMPILE_INPUT_BYTES_V1, 24_576],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert_eq!(gas.consumed() - before, 30 + 2_000 + 512 * 6);
+
+        // Oversized input (> 16 KiB) traps 501 with 0 gas.
+        let before = gas.consumed();
+        assert_eq!(
+            host.ecall(
+                v1::KECCAK256,
+                &[4096, MAX_PRECOMPILE_INPUT_BYTES_V1 + 1, 24_576],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(gas.consumed(), before);
+
+        // ReadOnly output traps 501 with 0 gas.
+        assert_eq!(
+            host.ecall(
+                v1::KECCAK256,
+                &[4096, 5, 0],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Err(ErrorCode::BadSyscallArgument)
+        );
+        assert_eq!(gas.consumed(), before);
+
+        // OOG leaves output and gas untouched.
+        let sentinel = [0xAAu8; 32];
+        memory.copy_into(8192, &sentinel).expect("sentinel");
+        let mut oog_gas = GasMeter::new(2_035);
+        assert_eq!(
+            host.ecall(
+                v1::KECCAK256,
+                &[4096, 5, 8192],
+                &mut memory,
+                &mut oog_gas,
+                schedule
+            ),
+            Err(ErrorCode::OutOfGas)
+        );
+        assert_eq!(oog_gas.consumed(), 0);
+        assert_eq!(
+            memory.slice(8192, 32).expect("sentinel").as_slice(),
+            &sentinel
+        );
+    }
+
+    #[test]
+    fn deterministic_host_ecrecover_handles_valid_invalid_and_malformed_calls() {
+        let mut memory = LinearMemory::new(16 * 1024);
+        memory
+            .set_region(0, 4096, PageRegion::ReadOnly)
+            .expect("ro");
+        memory
+            .set_region(4096, 12 * 1024, PageRegion::Heap)
+            .expect("heap");
+
+        let mut valid_input = [0u8; 128];
+        valid_input[0..32].fill(0x11);
+        valid_input[63] = 27;
+        valid_input[64..96].fill(0x22);
+        valid_input[96..128].fill(0x33);
+        memory.copy_into(4096, &valid_input).expect("valid input");
+
+        let schedule = GasSchedule::v1();
+        let mut host = TestSyscallHandler::new_with_mode(TestSyscallMode::DeterministicTestHost);
+        let mut gas = GasMeter::new(100_000);
+
+        // Valid input with v = 27 recovers deterministic 12-zero-padded address and returns 1.
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[4096, 128, 8192],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(1)
+        );
+        assert_eq!(gas.consumed(), 30 + 3_000 + 4 * 4);
+        let out = memory.slice(8192, 32).expect("out");
+        assert_eq!(&out[0..12], &[0u8; 12]);
+        assert_eq!(out.as_slice(), &test_placeholder_ecrecover(&valid_input).0);
+
+        // Invalid signature (bad v_word high byte) charges gas, writes 32 zero bytes, returns 0.
+        let mut bad_v_high = valid_input;
+        bad_v_high[32] = 1;
+        memory.copy_into(4096, &bad_v_high).expect("bad v high");
+        memory.copy_into(8192, &[0xFFu8; 32]).expect("dirty out");
+        let before = gas.consumed();
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[4096, 128, 8192],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert_eq!(gas.consumed() - before, 30 + 3_000 + 4 * 4);
+        assert_eq!(
+            memory.slice(8192, 32).expect("zero out").as_slice(),
+            &[0u8; 32]
+        );
+
+        // Invalid signature (v = 26) also returns 0 and writes 32 zero bytes.
+        let mut bad_v_byte = valid_input;
+        bad_v_byte[63] = 26;
+        memory.copy_into(4096, &bad_v_byte).expect("bad v byte");
+        let before = gas.consumed();
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[4096, 128, 8192],
+                &mut memory,
+                &mut gas,
+                schedule
+            ),
+            Ok(0)
+        );
+        assert_eq!(gas.consumed() - before, 30 + 3_000 + 4 * 4);
+        assert_eq!(
+            memory.slice(8192, 32).expect("zero out").as_slice(),
+            &[0u8; 32]
+        );
+
+        // Wrong input length (127 or 129) or unwritable output traps 501 with 0 gas.
+        let before = gas.consumed();
+        for args in [
+            [4096u64, 127, 8192],
+            [4096, 129, 8192],
+            [4096, 128, 0], // ReadOnly output
+        ] {
+            assert_eq!(
+                host.ecall(v1::ECRECOVER, &args, &mut memory, &mut gas, schedule),
+                Err(ErrorCode::BadSyscallArgument)
+            );
+            assert_eq!(gas.consumed(), before);
+        }
+    }
+
+    #[test]
+    fn reference_mode_rejects_precompiles_with_603_and_zero_gas() {
+        let mut memory = LinearMemory::new(8192);
+        memory.set_region(0, 8192, PageRegion::Heap).expect("heap");
+        let schedule = GasSchedule::v1();
+        let mut host = TestSyscallHandler::new_with_mode(TestSyscallMode::Reference);
+        let mut gas = GasMeter::new(100_000);
+
+        for (id, args) in [
+            (v1::KECCAK256, [0u64, 32, 64]),
+            (v1::ECRECOVER, [0u64, 128, 256]),
+        ] {
+            assert_eq!(
+                host.ecall(id, &args, &mut memory, &mut gas, schedule),
+                Err(ErrorCode::UnsupportedHostOperation)
+            );
+            assert_eq!(gas.consumed(), 0);
+        }
     }
 }

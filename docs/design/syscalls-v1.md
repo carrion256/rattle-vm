@@ -9,7 +9,7 @@ trait and helpers are in `crates/vm-syscalls/src/lib.rs`; this document owns the
 Evidence cited inline:
 - `ashen: crates/vm-syscalls/src/lib.rs` (`SyscallHandler::ecall`,
   `gas_cost_name_v1`, the `STORAGE_READ` warm/cold note)
-- `vm_spec::syscalls::v1` (IDs 1..=8, arities, `Sequence` of names)
+- `vm_spec::syscalls::v1` (IDs 1..=10, arities, `Sequence` of names)
 - `vm_types::ReadContextV1` (Borsh layout), `docs/design/bytecode-v1.md` §6.7–§6.8.
 
 ---
@@ -33,11 +33,13 @@ pub trait SyscallHandler {
   reverts the whole call atomically (`docs/design/architecture.md` §6).
 - **Single-threaded, synchronous, no reentrancy.** `ecall` runs to completion
   before the next instruction; there is no NEAR `call`/`static_call`/`return`/
-  `promise`/`async`/precompile surface (`CONVENTIONS.md` §7, §13;
+  `promise`/`async` surface (`CONVENTIONS.md` §7, §13;
   `docs/design/ashen-alignment.md` §4). `KERNEL_CALL` (ID 8) stays inside the
   same VM call: it queues a child interpreter frame for the outer explicit
-  frame scheduler and creates no NEAR receipt. No threads, no shared state but
-  host storage, one call at a time.
+  frame scheduler and creates no NEAR receipt. `KECCAK256` (ID 9) and
+  `ECRECOVER` (ID 10) are bounded read-only compute precompiles with no storage
+  or log host effects. No threads, no shared state but host storage, one call
+  at a time.
 - **No input syscall: raw-bytes entry ABI.** The host delivers call input
   before execution through the contract's single wasm entry (`selector +
   argument bytes`, `CONVENTIONS.md` §14, `docs/design/architecture.md` §5):
@@ -63,8 +65,8 @@ pub trait SyscallHandler {
 | 400 | `OutOfGas` | Gas meter exhausted while charging a syscall (or the opcode charge in `step`) |
 | 401 | `GasScheduleMismatch` | No schedule entry for an ID (`schedule.syscall(id)` is `None`) |
 | 402 | `GasOverflow` | Checked gas arithmetic overflowed (sane limits make this unreachable) |
-| 500 | `IllegalSyscall` | ID 0, 9..=63 (unassigned), or >= 64 (reserved) |
-| 501 | `BadSyscallArgument` | Pointer/length does not fit `u32`, out of region/out of bounds/null page, wrong permission, output buffer too small, malformed topics blob, unknown `READ_CONTEXT` mask bit, storage key/value/IO cap exceeded, log over `max_log_bytes_per_call` |
+| 500 | `IllegalSyscall` | ID 0, 11..=63 (unassigned), or >= 64 (reserved) |
+| 501 | `BadSyscallArgument` | Pointer/length does not fit `u32`, out of region/out of bounds/null page, wrong permission, output buffer too small, malformed topics blob, unknown `READ_CONTEXT` mask bit, storage key/value/IO cap exceeded, log over `max_log_bytes_per_call`, `KECCAK256` input over `MAX_PRECOMPILE_INPUT_BYTES_V1`, `ECRECOVER` input length `!= 128` |
 | 502 | `HostError` | Host returned an error not attributable to the guest argument; status passed through in 5xx/6xx |
 | 503 | `ReadOnlyMode` | Mutating syscall (`STORAGE_WRITE`, `STORAGE_REMOVE`) attempted from the `view` entry point |
 | 600 | `ContextFault` | Host context unavailable or failed to encode (`READ_CONTEXT`, selected account id empty / call-only field in view mode) |
@@ -170,6 +172,9 @@ write or log/host mutation.
 | 7 `STORAGE_REMOVE` | `storage_remove` | declared `key_len` (per-32B input rate) | 0 | — |
 | 5 `STORAGE_SCAN_RANGE` | — (unsupported in v1; 603) | — | — | — |
 | 6 `EMIT_LOG` | `emit_log` | `topic_count * 32` (validated topic count, one 32-byte word per topic; empty/zero topics = 0) | declared `data_len` (output-rate column is a pricing label, not a guest write) | — |
+| 8 `KERNEL_CALL` | `kernel_call` | declared `req_len` (44B header + input) | declared `out_len` | — |
+| 9 `KECCAK256` | `keccak256` | declared `in_len` (capped at `MAX_PRECOMPILE_INPUT_BYTES_V1` = 16 KiB) | fixed 32 bytes (rate is zero) | — |
+| 10 `ECRECOVER` | `ecrecover` | fixed 128 bytes (4 × 32B EVM input words) | fixed 32 bytes (rate is zero) | — |
 
 `storage_read` is the only warm/cold-dependent entry; `gas_cost_name_v1(STORAGE_READ)`
 returns `None` (ashen parity) and handlers pick the entry via
@@ -210,6 +215,8 @@ compiled into `vm-spec::limits`:
 | `EMIT_LOG` opaque data bytes per event | 64 KiB |
 | Cumulative topics-blob + data bytes across one call | 64 KiB (`MAX_LOG_BYTES_PER_CALL_V1`) |
 | Cumulative storage I/O bytes across one call | 2 MiB (`MAX_STORAGE_IO_BYTES_PER_CALL_V1`, below NEAR's 4 MB receipt proof limit) |
+| `KECCAK256` input bytes | 16 KiB (`MAX_PRECOMPILE_INPUT_BYTES_V1`) |
+| `ECRECOVER` input bytes | exactly 128 bytes (`ECRECOVER_INPUT_BYTES_V1`) |
 
 The topics blob retains §4.6's exact-consumption encoding for nonempty blobs:
 `u32 count`, then count entries of `u32 len + len opaque bytes`; count above 4,
@@ -456,6 +463,60 @@ production NEAR logging adapters are still unimplemented, and
   parent calling non-static, or static child attempting storage write/remove/
   log; `200` `StackOverflow` at max kernel depth; child traps propagate.
 
+### 4.9 ID 9 — `KECCAK256` (arity 3, cost `keccak256`)
+
+- Args: `a0 = in_ptr`, `a1 = in_len`, `a2 = out_ptr`.
+- Input: `in_len` opaque bytes from readable guest memory (`ReadOnly`, `Heap`,
+  or `StorageStack`), with `0 <= in_len <= MAX_PRECOMPILE_INPUT_BYTES_V1`
+  (16 KiB). Zero-length input follows §2 (`in_ptr == 0` or mapped guest-readable
+  region).
+- Output: fixed 32-byte (`KECCAK256_OUTPUT_BYTES_V1`) Keccak-256 digest written
+  to `[out_ptr, out_ptr + 32)` in writable guest memory (`Heap` or
+  `StorageStack`). After the step-3 charge succeeds, input pages over
+  `[in_ptr, in_ptr + in_len)` are marked warm and output pages over
+  `[out_ptr, out_ptr + 32)` are marked warm + dirty.
+- Semantics: pure, read-only compute syscall allowed in static/`view` mode; no
+  storage or log host effects.
+- Result: `0` on success.
+- Errors: `501` before charge when `in_len > MAX_PRECOMPILE_INPUT_BYTES_V1`,
+  `in_ptr`/`in_len`/`out_ptr` do not fit `u32`, input range is unreadable, or
+  the 32-byte output range is unwritable; `400` `OutOfGas`; `603` when the host
+  adapter does not implement precompiles.
+- Gas: `input_bytes = in_len` (`per_32b_input = 6`), `output_bytes = 32`
+  (`per_32b_output = 0`), base `2000` plus `dispatch_base` `30`.
+
+### 4.10 ID 10 — `ECRECOVER` (arity 3, cost `ecrecover`)
+
+- Args: `a0 = in_ptr`, `a1 = in_len`, `a2 = out_ptr`.
+- Input: requires `in_len == 128` (`ECRECOVER_INPUT_BYTES_V1`), laid out as the
+  EVM `ecrecover` precompile input:
+
+  ```text
+  digest[32] || v_word[32] || r[32] || s[32]
+  ```
+
+  `v_word` must have 31 leading zero bytes (`v_word[0..31] == 0`) and last byte
+  `27` or `28`. Input is read from readable guest memory (`ReadOnly`, `Heap`, or
+  `StorageStack`).
+- Output: fixed 32 bytes (`ECRECOVER_OUTPUT_BYTES_V1`) written to
+  `[out_ptr, out_ptr + 32)` in writable guest memory (`Heap` or `StorageStack`):
+  `12 zero bytes || recovered_address[20]` when signature recovery succeeds, or
+  32 zero bytes on an invalid signature (including invalid `v_word` or
+  unrecoverable `(r, s)`). After the step-3 charge succeeds, input pages over
+  `[in_ptr, in_ptr + 128)` are marked warm and output pages over
+  `[out_ptr, out_ptr + 32)` are marked warm + dirty.
+- Semantics: pure, read-only compute syscall allowed in static/`view` mode; no
+  storage or log host effects.
+- Result: `1` when a signer address was recovered; `0` otherwise (invalid
+  signature writes 32 zero bytes and does not trap).
+- Errors: `501` before charge when `in_len != 128`, pointers do not fit `u32`,
+  the 128-byte input range is unreadable, or the 32-byte output range is
+  unwritable; `400` `OutOfGas`; `603` when the host adapter does not implement
+  precompiles.
+- Gas: `input_bytes = 128` (`words32(128) = 4`, `per_32b_input = 4`),
+  `output_bytes = 32` (`per_32b_output = 0`), base `3000` plus `dispatch_base`
+  `30` (3046 total cycles).
+
 ## 5. Deliberately absent from v1
 
 - **No NEAR `call` / `static_call` / `return` / `promise`.** NEAR has no
@@ -464,9 +525,10 @@ production NEAR logging adapters are still unimplemented, and
   external cross-contract surface (`docs/design/architecture.md` §4; Q8).
   `KERNEL_CALL` (ID 8) is different: it dispatches another pinned `.rvm`
   kernel synchronously **inside the VM** and creates no NEAR receipt.
-- **No precompiles** (`keccak256`, `sha2_256`, `blake3`, `verify_sig`, ...):
-  ashen has them; v1 does not (`docs/design/ashen-alignment.md` §4). They
-  enlarge the TCB/gas surface and are post-v1.
+- **No additional precompiles beyond `KECCAK256` (ID 9) and `ECRECOVER` (ID 10)**
+  (`sha2_256`, `blake3`, `ed25519`, `alt_bn128`, ...): v1 ships only bounded,
+  read-only EVM-compatible `KECCAK256` and `ECRECOVER`; additional cryptographic
+  precompiles remain post-v1 and require their own schedule/semantics.
 - **No input syscall** (see §1): arguments are raw bytes copied into a guest
   Heap slice; the entry point receives `(input_ptr, input_len)` and decodes
   them in verified MIR (no host-side typed marshaler). Variable-length output
@@ -598,6 +660,8 @@ be verified against the near-sdk docs/source for the pinned protocol**
 | `STORAGE_SCAN_RANGE` (5) | **Deferred in v1 NEAR.** | No native prefix scan and no production index shipped: adapter returns `UnsupportedHostOperation` (603) before charge with no `gas-v1` entry. A future host must strip the 33-byte `0x01 || program_id ||` prefix and be priced under `gas-v2`. |
 | `EMIT_LOG` (6) | `env::log_utf8(&str)` (UTF-8 checked; `log_binary` unavailable) | Buffer canonical `(topics_blob, data)` events in wasm memory under `CumulativeLogBudget`, flush via `log_utf8` only immediately before a successful return (NEAR keeps pre-trap logs otherwise). Frame arbitrary bytes as canonical ASCII/hex so invalid UTF-8 never triggers an uncatchable `BadUtf8` host panic. Enforce `max_log_bytes_per_call`; empty topics valid. |
 | `KERNEL_CALL` (8) | **No NEAR host import.** | VM-internal synchronous dispatch only: host adapter parses the request, validates capabilities/static mode, and queues a child interpreter frame for the explicit frame scheduler; no receipt, promise, or external call. Storage/log effects share the parent's buffered change set and rollback atomically. |
+| `KECCAK256` (9) | `env::keccak256(input)` | Read-only compute syscall allowed in static/`view` mode. Cap `in_len <= MAX_PRECOMPILE_INPUT_BYTES_V1` (16 KiB); write fixed 32-byte digest to `[out_ptr, out_ptr + 32)`; return `0`. No storage/log effects. |
+| `ECRECOVER` (10) | `env::ecrecover(digest, sig, v, malleability_flag)` + `env::keccak256(pubkey)[12..32]` | Read-only compute syscall allowed in static/`view` mode. Require `in_len == 128` (`digest[32] \|\| v_word[32] \|\| r[32] \|\| s[32]`); invalid `v_word` (high 31 bytes non-zero or last byte not 27/28) or failed recovery writes 32 zero bytes and returns `0`; recovered signer writes `12 zero bytes \|\| address[20]` and returns `1`. No storage/log effects. |
 
 ### Prefix scan on NEAR — deferred in v1
 
@@ -635,6 +699,6 @@ scan without breaking deployed IDs.
   the immediate predecessor.
 - The v1 MIR bridge is the closed host-ABI `Intrinsic::SystemCall` allowlist
   (`mir-subset-v1.md` §6.9): `report` and the `rattle_*` names lower to
-  `SYSCALL` IDs 1..=8. Adding names beyond that allowlist is a
+  `SYSCALL` IDs 1..=10. Adding names beyond that allowlist is a
   subset/versioning question (`mir-subset-v1.md` §15); other target
   system-call intrinsics remain rejected.

@@ -1,0 +1,920 @@
+//! Host-adapter and VM-step replay tests for precompile syscalls
+//! `KECCAK256` (ID 9) and `ECRECOVER` (ID 10).
+
+use rattle_morpho_v2::crypto::{keccak256, PrecompilePort, SoftwarePrecompile};
+use rattle_near::kernels::KernelCapabilitiesV1;
+use rattle_near::near_host::{NearHost, NearHostBackend, WasmNearBackend};
+use vm_exec_core::{
+    step, ExitReason, FunctionInfo, MemoryLayout, Program, StepOutcome, TypeInfo, VmState,
+};
+use vm_gas::{words32, GasMeter, GasSchedule};
+use vm_interp::abi::HostCode;
+use vm_memory::{LinearMemory, PageRegion};
+use vm_spec::bytecode::TypeKind;
+use vm_spec::limits::MAX_PRECOMPILE_INPUT_BYTES_V1;
+use vm_spec::opcodes::Opcode;
+use vm_spec::syscalls::v1;
+use vm_spec::ErrorCode;
+use vm_syscalls::SyscallHandler;
+use vm_types::{AccountIdV1, Gas, ReadContextV1, Word, READ_CONTEXT_VERSION_V1};
+
+/// secp256k1 curve order `n`.
+const SECP256K1_N: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+];
+
+/// secp256k1 generator `G.x`.
+const SECP256K1_GX: [u8; 32] = [
+    0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07,
+    0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98,
+];
+
+struct SoftwarePrecompileBackend {
+    precompile: SoftwarePrecompile,
+    override_error: Option<HostCode>,
+    keccak_calls: u32,
+    ecrecover_calls: u32,
+}
+
+impl SoftwarePrecompileBackend {
+    fn new() -> Self {
+        Self {
+            precompile: SoftwarePrecompile,
+            override_error: None,
+            keccak_calls: 0,
+            ecrecover_calls: 0,
+        }
+    }
+
+    fn with_error(code: HostCode) -> Self {
+        Self {
+            precompile: SoftwarePrecompile,
+            override_error: Some(code),
+            keccak_calls: 0,
+            ecrecover_calls: 0,
+        }
+    }
+}
+
+impl NearHostBackend for SoftwarePrecompileBackend {
+    fn input(&mut self, _max_len: u64) -> Result<Vec<u8>, HostCode> {
+        Ok(Vec::new())
+    }
+
+    fn prepaid_gas(&mut self) -> Result<Gas, HostCode> {
+        Ok(1_000_000_000)
+    }
+
+    fn storage_read(&mut self, _key: &[u8], _max_len: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
+        Ok(None)
+    }
+
+    fn storage_write(&mut self, _key: &[u8], _value: &[u8]) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    fn storage_remove(&mut self, _key: &[u8]) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    fn context(&mut self, _mask: u64) -> Result<ReadContextV1, ErrorCode> {
+        Ok(ReadContextV1 {
+            version: READ_CONTEXT_VERSION_V1,
+            predecessor_account_id: AccountIdV1::empty(),
+            signer_account_id: AccountIdV1::empty(),
+            attached_deposit: 0,
+            block_height: 0,
+            block_timestamp: 0,
+            block_index: 0,
+            epoch_height: 0,
+            random_seed: [0u8; 32],
+            current_account_id: AccountIdV1::empty(),
+            storage_usage: 0,
+            account_balance: 0,
+        })
+    }
+
+    fn keccak256(&mut self, data: &[u8]) -> Result<[u8; 32], HostCode> {
+        self.keccak_calls += 1;
+        if let Some(err) = self.override_error {
+            return Err(err);
+        }
+        Ok(self.precompile.keccak256(data))
+    }
+
+    fn ecrecover(
+        &mut self,
+        digest: &[u8; 32],
+        v: u8,
+        r: &[u8; 32],
+        s: &[u8; 32],
+    ) -> Result<Option<[u8; 20]>, HostCode> {
+        self.ecrecover_calls += 1;
+        if let Some(err) = self.override_error {
+            return Err(err);
+        }
+        Ok(self.precompile.ecrecover(digest, v, r, s))
+    }
+
+    fn log_utf8(&mut self, _bytes: &[u8]) {}
+
+    fn value_return(&mut self, _bytes: &[u8]) {}
+
+    fn fail_utf8(&mut self, _bytes: &[u8]) -> ErrorCode {
+        ErrorCode::HostError
+    }
+}
+
+/// Guest memory layout with distinct Null, ReadOnly, Heap, StorageStack, and Stack regions.
+fn make_memory() -> LinearMemory {
+    let mut mem = LinearMemory::new(256 * 1024);
+    mem.set_region(0, 65_536, PageRegion::Null).expect("null");
+    mem.set_region(65_536, 4_096, PageRegion::ReadOnly)
+        .expect("readonly");
+    mem.set_region(69_632, 65_536, PageRegion::Heap)
+        .expect("heap");
+    mem.set_region(135_168, 4_096, PageRegion::StorageStack)
+        .expect("storage stack");
+    mem.set_region(139_264, 16_384, PageRegion::Stack)
+        .expect("stack");
+    mem.set_region(155_648, 256 * 1024 - 155_648, PageRegion::Null)
+        .expect("tail null");
+    mem
+}
+
+const RO_BASE: u32 = 65_536;
+const HEAP_BASE: u32 = 69_632;
+const STORAGE_STACK_BASE: u32 = 135_168;
+const STACK_BASE: u32 = 139_264;
+
+fn make_host(view_mode: bool) -> NearHost<SoftwarePrecompileBackend> {
+    NearHost::new(SoftwarePrecompileBackend::new(), [0x55u8; 32], view_mode)
+}
+
+fn known_eth_vector() -> ([u8; 32], u8, [u8; 32], [u8; 32], [u8; 20]) {
+    // Independent Ethereum signing vector (ethers-rs / web3.js):
+    // privkey: 0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318
+    // address: 0x2c7536E3605D9C16a7a3D7b1898e529396a65c23
+    let msg: [u8; 42] = [
+        0xe9, 0x80, 0x85, 0x04, 0xe3, 0xb2, 0x92, 0x00, 0x83, 0x1e, 0x84, 0x80, 0x94, 0xf0, 0x10,
+        0x9f, 0xc8, 0xdf, 0x28, 0x30, 0x27, 0xb6, 0x28, 0x5c, 0xc8, 0x89, 0xf5, 0xaa, 0x62, 0x4e,
+        0xac, 0x1f, 0x55, 0x84, 0x3b, 0x9a, 0xca, 0x00, 0x80, 0x01, 0x80, 0x80,
+    ];
+    let digest = keccak256(&msg);
+    let r: [u8; 32] = [
+        0xc9, 0xcf, 0x86, 0x33, 0x3b, 0xcb, 0x06, 0x5d, 0x14, 0x00, 0x32, 0xec, 0xaa, 0xb5, 0xd9,
+        0x28, 0x1b, 0xde, 0x80, 0xf2, 0x1b, 0x96, 0x87, 0xb3, 0xe9, 0x41, 0x61, 0xde, 0x42, 0xd5,
+        0x18, 0x95,
+    ];
+    let s: [u8; 32] = [
+        0x72, 0x7a, 0x10, 0x8a, 0x0b, 0x8d, 0x10, 0x14, 0x65, 0x41, 0x40, 0x33, 0xc3, 0xf7, 0x05,
+        0xa9, 0xc7, 0xb8, 0x26, 0xe5, 0x96, 0x76, 0x60, 0x46, 0xee, 0x11, 0x83, 0xdb, 0xc8, 0xae,
+        0xaa, 0x68,
+    ];
+    let expected_addr: [u8; 20] = [
+        0x2c, 0x75, 0x36, 0xe3, 0x60, 0x5d, 0x9c, 0x16, 0xa7, 0xa3, 0xd7, 0xb1, 0x89, 0x8e, 0x52,
+        0x93, 0x96, 0xa6, 0x5c, 0x23,
+    ];
+    (digest, 27, r, s, expected_addr)
+}
+
+fn sub_be_u256(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut borrow = 0u16;
+    for i in (0..32).rev() {
+        let lhs = u16::from(a[i]);
+        let rhs = u16::from(b[i]) + borrow;
+        if lhs >= rhs {
+            out[i] = (lhs - rhs) as u8;
+            borrow = 0;
+        } else {
+            out[i] = (lhs + 256 - rhs) as u8;
+            borrow = 1;
+        }
+    }
+    assert_eq!(borrow, 0, "underflow in sub_be_u256");
+    out
+}
+
+fn pack_ecrecover_input(
+    digest: &[u8; 32],
+    v_word: &[u8; 32],
+    r: &[u8; 32],
+    s: &[u8; 32],
+) -> [u8; 128] {
+    let mut out = [0u8; 128];
+    out[0..32].copy_from_slice(digest);
+    out[32..64].copy_from_slice(v_word);
+    out[64..96].copy_from_slice(r);
+    out[96..128].copy_from_slice(s);
+    out
+}
+
+fn expected_syscall_charge(schedule: &GasSchedule, id: u32, in_len: u64, out_len: u64) -> Gas {
+    let entry = schedule.syscall(id).expect("scheduled precompile syscall");
+    schedule.syscall_dispatch_base()
+        + entry.base
+        + entry.per_32b_input * words32(in_len)
+        + entry.per_32b_output * words32(out_len)
+}
+
+#[test]
+fn keccak256_known_vectors_and_page_overlay() {
+    let mut host = make_host(false);
+    let mut memory = make_memory();
+    let schedule = GasSchedule::v1();
+    let mut gas = GasMeter::new(1_000_000);
+
+    // 1. Empty input with in_ptr == 0.
+    let expected_empty: [u8; 32] = [
+        0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03,
+        0xc0, 0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85,
+        0xa4, 0x70,
+    ];
+    let out_ptr = u64::from(HEAP_BASE + 128);
+    let before = gas.remaining();
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[0, 0, out_ptr],
+            &mut memory,
+            &mut gas,
+            schedule
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        memory.slice(out_ptr as u32, 32).expect("digest"),
+        expected_empty
+    );
+    assert_eq!(
+        before - gas.remaining(),
+        expected_syscall_charge(schedule, v1::KECCAK256, 0, 32)
+    );
+
+    // 2. "abc" from ReadOnly region into Heap output.
+    memory
+        .set_region(RO_BASE, 4_096, PageRegion::Heap)
+        .expect("stage ro");
+    memory.copy_into(RO_BASE, b"abc").expect("load ro");
+    memory
+        .set_region(RO_BASE, 4_096, PageRegion::ReadOnly)
+        .expect("seal ro");
+    memory.reset_for_call();
+    let expected_abc: [u8; 32] = [
+        0x4e, 0x03, 0x65, 0x7a, 0xea, 0x45, 0xa9, 0x4f, 0xc7, 0xd4, 0x7b, 0xa8, 0x26, 0xc8, 0xd6,
+        0x67, 0xc0, 0xd1, 0xe6, 0xe3, 0x3a, 0x64, 0xa0, 0x36, 0xec, 0x44, 0xf5, 0x8f, 0xa1, 0x2d,
+        0x6c, 0x45,
+    ];
+    let out_ptr2 = u64::from(HEAP_BASE + 256);
+    let before = gas.remaining();
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[u64::from(RO_BASE), 3, out_ptr2],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        memory.slice(out_ptr2 as u32, 32).expect("abc digest"),
+        expected_abc
+    );
+    assert_eq!(
+        before - gas.remaining(),
+        expected_syscall_charge(schedule, v1::KECCAK256, 3, 32)
+    );
+    assert!(memory.is_warm(RO_BASE / 4096));
+    assert!(memory.is_dirty(out_ptr2 as u32 / 4096));
+
+    // 3. Max allowed input size (MAX_PRECOMPILE_INPUT_BYTES_V1 = 16 KiB) succeeds.
+    let max_len = MAX_PRECOMPILE_INPUT_BYTES_V1 as usize;
+    let big_input = vec![0x42u8; max_len];
+    let big_in_ptr = HEAP_BASE + 4096;
+    let big_out_ptr = HEAP_BASE + 4096 + max_len as u32 + 64;
+    memory.copy_into(big_in_ptr, &big_input).expect("big input");
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[
+                u64::from(big_in_ptr),
+                MAX_PRECOMPILE_INPUT_BYTES_V1,
+                u64::from(big_out_ptr)
+            ],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        memory.slice(big_out_ptr, 32).expect("big digest"),
+        keccak256(&big_input)
+    );
+    assert_eq!(host.backend().keccak_calls, 3);
+}
+
+#[test]
+fn ecrecover_valid_v27_v28_and_invalid_recovery_cases() {
+    let mut host = make_host(false);
+    let mut memory = make_memory();
+    let schedule = GasSchedule::v1();
+    let mut gas = GasMeter::new(5_000_000);
+
+    let (digest, v, r, s, expected_addr) = known_eth_vector();
+    let mut expected_out = [0u8; 32];
+    expected_out[12..32].copy_from_slice(&expected_addr);
+
+    let in_ptr = HEAP_BASE;
+    let out_ptr = HEAP_BASE + 256;
+
+    // 1. Valid low-s (v = 27) signature recovers expected address and returns 1.
+    let mut v_word = [0u8; 32];
+    v_word[31] = v;
+    let payload = pack_ecrecover_input(&digest, &v_word, &r, &s);
+    memory.copy_into(in_ptr, &payload).expect("in");
+    memory.copy_into(out_ptr, &[0xFFu8; 32]).expect("sentinel");
+    let before = gas.remaining();
+    assert_eq!(
+        host.ecall(
+            v1::ECRECOVER,
+            &[u64::from(in_ptr), 128, u64::from(out_ptr)],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Ok(1)
+    );
+    assert_eq!(memory.slice(out_ptr, 32).expect("out"), expected_out);
+    assert_eq!(
+        before - gas.remaining(),
+        expected_syscall_charge(schedule, v1::ECRECOVER, 128, 32)
+    );
+
+    // 2. Malleable high-s twin (v = 28, s' = n - s) recovers the same address and returns 1.
+    let high_s = sub_be_u256(&SECP256K1_N, &s);
+    let mut v28_word = [0u8; 32];
+    v28_word[31] = 28;
+    let high_s_payload = pack_ecrecover_input(&digest, &v28_word, &r, &high_s);
+    memory
+        .copy_into(in_ptr, &high_s_payload)
+        .expect("high-s in");
+    memory.copy_into(out_ptr, &[0xEEu8; 32]).expect("sentinel");
+    assert_eq!(
+        host.ecall(
+            v1::ECRECOVER,
+            &[u64::from(in_ptr), 128, u64::from(out_ptr)],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Ok(1)
+    );
+    assert_eq!(memory.slice(out_ptr, 32).expect("out"), expected_out);
+
+    // 3. Invalid v byte (high 31 bytes zero) -> charges gas, returns 0, writes 32 zero bytes.
+    for bad_v in [0u8, 1, 26, 29, 35, 255] {
+        let mut bad_v_word = [0u8; 32];
+        bad_v_word[31] = bad_v;
+        let bad_payload = pack_ecrecover_input(&digest, &bad_v_word, &r, &s);
+        memory.copy_into(in_ptr, &bad_payload).expect("bad v in");
+        memory.copy_into(out_ptr, &[0xAAu8; 32]).expect("sentinel");
+        let before_case = gas.remaining();
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[u64::from(in_ptr), 128, u64::from(out_ptr)],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(0),
+            "bad v={bad_v}"
+        );
+        assert_eq!(
+            before_case - gas.remaining(),
+            expected_syscall_charge(schedule, v1::ECRECOVER, 128, 32)
+        );
+        assert_eq!(
+            memory.slice(out_ptr, 32).expect("zeroed"),
+            [0u8; 32],
+            "bad v={bad_v}"
+        );
+    }
+
+    // 4. Invalid scalars and point-at-infinity -> returns 0 with 32 zero bytes.
+    let zero = [0u8; 32];
+    let mut non_curve_r = [0u8; 32];
+    non_curve_r[31] = 5;
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    let invalid_cases = [
+        ("zero_r", digest, 27u8, zero, s),
+        ("zero_s", digest, 27u8, r, zero),
+        ("r_ge_n", digest, 27u8, SECP256K1_N, s),
+        ("non_curve_r", digest, 27u8, non_curve_r, s),
+        ("point_at_infinity", one, 27u8, SECP256K1_GX, one),
+    ];
+    for (label, d, v_byte, r_val, s_val) in invalid_cases {
+        let mut vw = [0u8; 32];
+        vw[31] = v_byte;
+        let bad_payload = pack_ecrecover_input(&d, &vw, &r_val, &s_val);
+        memory.copy_into(in_ptr, &bad_payload).expect("invalid in");
+        memory.copy_into(out_ptr, &[0xBBu8; 32]).expect("sentinel");
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[u64::from(in_ptr), 128, u64::from(out_ptr)],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(0),
+            "{label}"
+        );
+        assert_eq!(
+            memory.slice(out_ptr, 32).expect("zeroed"),
+            [0u8; 32],
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn precompile_malformed_arguments_trap_501_before_charge() {
+    let mut host = make_host(false);
+    let mut memory = make_memory();
+    let schedule = GasSchedule::v1();
+    let mut gas = GasMeter::new(1_000_000);
+    let start_gas = gas.remaining();
+
+    let in_ptr = u64::from(HEAP_BASE);
+    let out_ptr = u64::from(HEAP_BASE + 512);
+    memory
+        .copy_into(out_ptr as u32, &[0xCCu8; 32])
+        .expect("sentinel");
+
+    // KECCAK256: in_len > MAX_PRECOMPILE_INPUT_BYTES_V1 traps 501 before charge.
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[in_ptr, MAX_PRECOMPILE_INPUT_BYTES_V1 + 1, out_ptr],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+    // Pointer upper 32 bits set.
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[in_ptr | (1u64 << 32), 4, out_ptr],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[in_ptr, 4, out_ptr | (1u64 << 32)],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+    // Out-of-bounds / wrong region (ReadOnly output, Stack input/output, Null non-zero).
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[in_ptr, 4, u64::from(RO_BASE)],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[u64::from(STACK_BASE), 4, out_ptr],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[in_ptr, 4, u64::from(STACK_BASE)],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[128, 0, out_ptr],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+    // Output crossing beyond mapped Heap end.
+    let near_heap_end = u64::from(HEAP_BASE + 65_536 - 16);
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[in_ptr, 4, near_heap_end],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+
+    // ECRECOVER: wrong in_len traps 501 before charge.
+    for bad_len in [0u64, 32, 127, 129, MAX_PRECOMPILE_INPUT_BYTES_V1 + 1] {
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[in_ptr, bad_len, out_ptr],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Err(ErrorCode::BadSyscallArgument),
+            "bad_len={bad_len}"
+        );
+    }
+
+    // ECRECOVER: non-zero byte anywhere in v_word[0..31] traps 501 before charge.
+    let (digest, _, r, s, _) = known_eth_vector();
+    for bad_idx in [0usize, 15, 30] {
+        let mut bad_v_word = [0u8; 32];
+        bad_v_word[bad_idx] = 0x01;
+        bad_v_word[31] = 27;
+        let payload = pack_ecrecover_input(&digest, &bad_v_word, &r, &s);
+        memory.copy_into(in_ptr as u32, &payload).expect("payload");
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[in_ptr, 128, out_ptr],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Err(ErrorCode::BadSyscallArgument),
+            "bad v_word[{bad_idx}]"
+        );
+    }
+
+    // ECRECOVER: out-of-bounds input or output traps 501 before charge.
+    assert_eq!(
+        host.ecall(
+            v1::ECRECOVER,
+            &[u64::from(HEAP_BASE + 65_536 - 64), 128, out_ptr],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+    assert_eq!(
+        host.ecall(
+            v1::ECRECOVER,
+            &[in_ptr, 128, u64::from(RO_BASE)],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+    // Wrong arity traps 501 before charge.
+    assert_eq!(
+        host.ecall(v1::KECCAK256, &[in_ptr, 4], &mut memory, &mut gas, schedule),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+    assert_eq!(
+        host.ecall(
+            v1::ECRECOVER,
+            &[in_ptr, 128, out_ptr, 0],
+            &mut memory,
+            &mut gas,
+            schedule
+        ),
+        Err(ErrorCode::BadSyscallArgument)
+    );
+
+    assert_eq!(gas.remaining(), start_gas);
+    assert_eq!(host.backend().keccak_calls, 0);
+    assert_eq!(host.backend().ecrecover_calls, 0);
+    assert_eq!(
+        memory.slice(out_ptr as u32, 32).expect("untouched"),
+        [0xCCu8; 32]
+    );
+}
+
+#[test]
+fn precompile_oog_leaves_gas_untouched_and_writes_no_output() {
+    let mut host = make_host(false);
+    let mut memory = make_memory();
+    let schedule = GasSchedule::v1();
+
+    let in_ptr = HEAP_BASE;
+    let out_ptr = HEAP_BASE + 256;
+
+    // KECCAK256 OOG with budget = required - 1.
+    memory.copy_into(in_ptr, b"hello world").expect("in");
+    memory.copy_into(out_ptr, &[0x99u8; 32]).expect("sentinel");
+    let keccak_cost = expected_syscall_charge(schedule, v1::KECCAK256, 11, 32);
+    let mut gas = GasMeter::new(keccak_cost - 1);
+    assert_eq!(
+        host.ecall(
+            v1::KECCAK256,
+            &[u64::from(in_ptr), 11, u64::from(out_ptr)],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::OutOfGas)
+    );
+    assert_eq!(gas.remaining(), keccak_cost - 1);
+    assert_eq!(host.backend().keccak_calls, 0);
+    assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0x99u8; 32]);
+
+    // ECRECOVER OOG with budget = required - 1.
+    let (digest, v, r, s, _) = known_eth_vector();
+    let mut v_word = [0u8; 32];
+    v_word[31] = v;
+    let payload = pack_ecrecover_input(&digest, &v_word, &r, &s);
+    memory.copy_into(in_ptr, &payload).expect("in");
+    memory.copy_into(out_ptr, &[0x88u8; 32]).expect("sentinel");
+    let ecrecover_cost = expected_syscall_charge(schedule, v1::ECRECOVER, 128, 32);
+    let mut gas2 = GasMeter::new(ecrecover_cost - 1);
+    assert_eq!(
+        host.ecall(
+            v1::ECRECOVER,
+            &[u64::from(in_ptr), 128, u64::from(out_ptr)],
+            &mut memory,
+            &mut gas2,
+            schedule,
+        ),
+        Err(ErrorCode::OutOfGas)
+    );
+    assert_eq!(gas2.remaining(), ecrecover_cost - 1);
+    assert_eq!(host.backend().ecrecover_calls, 0);
+    assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0x88u8; 32]);
+}
+
+#[test]
+fn static_mode_view_mode_and_zero_capabilities_permit_precompiles() {
+    let mut memory = make_memory();
+    let schedule = GasSchedule::v1();
+    let (digest, v, r, s, expected_addr) = known_eth_vector();
+    let mut v_word = [0u8; 32];
+    v_word[31] = v;
+    let payload = pack_ecrecover_input(&digest, &v_word, &r, &s);
+
+    memory.copy_into(HEAP_BASE, &payload).expect("in");
+    let out_ptr = STORAGE_STACK_BASE;
+
+    for view_mode in [false, true] {
+        let mut host = make_host(view_mode);
+        host.set_static_mode(true);
+        host.set_capabilities(KernelCapabilitiesV1::from_bits(0).expect("empty caps"));
+        let mut gas = GasMeter::new(1_000_000);
+
+        assert_eq!(
+            host.ecall(
+                v1::KECCAK256,
+                &[u64::from(HEAP_BASE), 32, u64::from(out_ptr)],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(0)
+        );
+        assert_eq!(memory.slice(out_ptr, 32).expect("hash"), keccak256(&digest));
+
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[u64::from(HEAP_BASE), 128, u64::from(out_ptr)],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(1)
+        );
+        let mut expected_out = [0u8; 32];
+        expected_out[12..32].copy_from_slice(&expected_addr);
+        assert_eq!(memory.slice(out_ptr, 32).expect("addr"), expected_out);
+    }
+}
+
+#[test]
+fn backend_error_mapping_and_native_default_backend_unsupported() {
+    let mut memory = make_memory();
+    let schedule = GasSchedule::v1();
+    let (digest, v, r, s, _) = known_eth_vector();
+    let mut v_word = [0u8; 32];
+    v_word[31] = v;
+    let payload = pack_ecrecover_input(&digest, &v_word, &r, &s);
+    memory.copy_into(HEAP_BASE, &payload).expect("in");
+    let out_ptr = HEAP_BASE + 256;
+    memory.copy_into(out_ptr, &[0x77u8; 32]).expect("sentinel");
+
+    // Native WasmNearBackend uses default trait impl -> UnsupportedHostOperation (603).
+    let mut native_host = NearHost::new(WasmNearBackend, [0x11u8; 32], false);
+    let mut gas = GasMeter::new(1_000_000);
+    assert_eq!(
+        native_host.ecall(
+            v1::KECCAK256,
+            &[u64::from(HEAP_BASE), 32, u64::from(out_ptr)],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::UnsupportedHostOperation)
+    );
+    assert_eq!(
+        native_host.ecall(
+            v1::ECRECOVER,
+            &[u64::from(HEAP_BASE), 128, u64::from(out_ptr)],
+            &mut memory,
+            &mut gas,
+            schedule,
+        ),
+        Err(ErrorCode::UnsupportedHostOperation)
+    );
+    assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0x77u8; 32]);
+
+    // Non-UnsupportedOperation HostCode maps to HostError (502).
+    let mut failing_host = NearHost::new(
+        SoftwarePrecompileBackend::with_error(HostCode::BadRequest),
+        [0x12u8; 32],
+        false,
+    );
+    let mut gas2 = GasMeter::new(1_000_000);
+    assert_eq!(
+        failing_host.ecall(
+            v1::KECCAK256,
+            &[u64::from(HEAP_BASE), 32, u64::from(out_ptr)],
+            &mut memory,
+            &mut gas2,
+            schedule,
+        ),
+        Err(ErrorCode::HostError)
+    );
+    assert_eq!(
+        failing_host.ecall(
+            v1::ECRECOVER,
+            &[u64::from(HEAP_BASE), 128, u64::from(out_ptr)],
+            &mut memory,
+            &mut gas2,
+            schedule,
+        ),
+        Err(ErrorCode::HostError)
+    );
+    assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0x77u8; 32]);
+}
+
+fn push_u16(code: &mut Vec<u8>, v: u16) {
+    code.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u32(code: &mut Vec<u8>, v: u32) {
+    code.extend_from_slice(&v.to_le_bytes());
+}
+
+fn run_single_syscall_vm(
+    syscall_id: u16,
+    args: [u64; 3],
+    memory: &mut LinearMemory,
+    host: &mut NearHost<SoftwarePrecompileBackend>,
+    budget: Gas,
+) -> Result<(Word, Gas), ErrorCode> {
+    let mut code = Vec::new();
+    for idx in 0u32..3 {
+        push_u16(&mut code, Opcode::PushConst.to_u16());
+        push_u32(&mut code, idx);
+    }
+    push_u16(&mut code, Opcode::Syscall.to_u16());
+    push_u16(&mut code, syscall_id);
+    push_u16(&mut code, Opcode::Return.to_u16());
+
+    let u64_ty = TypeInfo {
+        kind: TypeKind::Int,
+        flags: 0,
+        size: 8,
+        align: 8,
+        fields: Vec::new(),
+        tag_offset: 0,
+        tag_size: 0,
+        variants: Vec::new(),
+        elem_ty: 0,
+        count: 0,
+        elem_stride: 0,
+    };
+    let func = FunctionInfo {
+        code_offset: 0,
+        code_len: code.len() as u32,
+        param_count: 0,
+        local_count: 0,
+        local_bytes: 0,
+        temp_bytes: 0,
+        max_stack: 4,
+        max_storage_depth: 0,
+        return_ty: 0,
+        locals: Vec::new(),
+    };
+    let boundaries = vec![Program::compute_boundaries(&code).expect("boundaries")];
+    let program = Program {
+        functions: vec![func],
+        types: vec![u64_ty],
+        consts: args.to_vec(),
+        statics: Vec::new(),
+        code,
+        boundaries,
+    };
+    let layout = MemoryLayout {
+        readonly_base: RO_BASE,
+        heap_base: HEAP_BASE,
+        heap_limit: HEAP_BASE + 65_536,
+        storage_base: STORAGE_STACK_BASE,
+        storage_limit: STORAGE_STACK_BASE + 4_096,
+        stack_base: STACK_BASE,
+        stack_limit: STACK_BASE + 16_384,
+    };
+    let mut state = VmState::new(program, 0, layout).expect("vm state");
+    let mut gas = GasMeter::new(budget);
+    let schedule = GasSchedule::v1();
+    for _ in 0..32 {
+        match step(&mut state, memory, host, &mut gas, schedule) {
+            Ok(StepOutcome::Continue) => {}
+            Ok(StepOutcome::Halted(ExitReason::Return(val))) => {
+                return Ok((val, gas.consumed()));
+            }
+            Err(err) => return Err(err.code()),
+        }
+    }
+    panic!("VM did not halt within 32 steps");
+}
+
+#[test]
+fn vm_step_replay_keccak256_and_ecrecover_through_near_host() {
+    let mut memory = make_memory();
+    let mut host = make_host(false);
+    host.set_static_mode(true);
+
+    // Replay KECCAK256("abc") via Opcode::Syscall.
+    memory.copy_into(HEAP_BASE, b"abc").expect("in");
+    let out_keccak = HEAP_BASE + 64;
+    let (ret, gas_used) = run_single_syscall_vm(
+        v1::KECCAK256 as u16,
+        [u64::from(HEAP_BASE), 3, u64::from(out_keccak)],
+        &mut memory,
+        &mut host,
+        1_000_000,
+    )
+    .expect("keccak vm run");
+    assert_eq!(ret, 0);
+    assert!(gas_used > 0);
+    assert_eq!(
+        memory.slice(out_keccak, 32).expect("keccak out"),
+        keccak256(b"abc")
+    );
+
+    // Replay ECRECOVER via Opcode::Syscall.
+    let (digest, v, r, s, expected_addr) = known_eth_vector();
+    let mut v_word = [0u8; 32];
+    v_word[31] = v;
+    let payload = pack_ecrecover_input(&digest, &v_word, &r, &s);
+    let ec_in = HEAP_BASE + 128;
+    let ec_out = HEAP_BASE + 384;
+    memory.copy_into(ec_in, &payload).expect("ec in");
+    let (ret, gas_used) = run_single_syscall_vm(
+        v1::ECRECOVER as u16,
+        [u64::from(ec_in), 128, u64::from(ec_out)],
+        &mut memory,
+        &mut host,
+        1_000_000,
+    )
+    .expect("ecrecover vm run");
+    assert_eq!(ret, 1);
+    assert!(gas_used > 0);
+    let mut expected_out = [0u8; 32];
+    expected_out[12..32].copy_from_slice(&expected_addr);
+    assert_eq!(memory.slice(ec_out, 32).expect("ec out"), expected_out);
+}

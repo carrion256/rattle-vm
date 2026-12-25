@@ -2118,11 +2118,11 @@ fn mutations_code_opcodes_operands_blocks_and_stack() {
             ErrorCode::BadOpcode,
         ),
         (
-            "op_syscall_id_9",
+            "op_syscall_id_12",
             {
                 let mut c = Vec::new();
                 push_u16(&mut c, Opcode::Syscall.to_u16());
-                push_u16(&mut c, 9);
+                push_u16(&mut c, 12);
                 push_u16(&mut c, Opcode::Unreachable.to_u16());
                 c
             },

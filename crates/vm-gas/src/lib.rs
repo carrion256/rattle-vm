@@ -421,6 +421,12 @@ const SC_EMIT_LOG_OUT: Gas = 160;
 const SC_KERNEL_CALL_BASE: Gas = 500;
 const SC_KERNEL_CALL_IN: Gas = 4;
 const SC_KERNEL_CALL_OUT: Gas = 4;
+const SC_KECCAK256_BASE: Gas = 2_000;
+const SC_KECCAK256_IN: Gas = 6;
+const SC_KECCAK256_OUT: Gas = 0;
+const SC_ECRECOVER_BASE: Gas = 3_000;
+const SC_ECRECOVER_IN: Gas = 4;
+const SC_ECRECOVER_OUT: Gas = 0;
 
 /// Syscall-specific cost entry: base charge plus per-32-byte-word input and
 /// output charges (`SyscallCost` shape fixed by the v1 API).
@@ -482,6 +488,16 @@ const SC_KERNEL_CALL: SyscallCost = SyscallCost {
     per_32b_input: SC_KERNEL_CALL_IN,
     per_32b_output: SC_KERNEL_CALL_OUT,
 };
+const SC_KECCAK256: SyscallCost = SyscallCost {
+    base: SC_KECCAK256_BASE,
+    per_32b_input: SC_KECCAK256_IN,
+    per_32b_output: SC_KECCAK256_OUT,
+};
+const SC_ECRECOVER: SyscallCost = SyscallCost {
+    base: SC_ECRECOVER_BASE,
+    per_32b_input: SC_ECRECOVER_IN,
+    per_32b_output: SC_ECRECOVER_OUT,
+};
 
 // Addressable static cells so `syscall()` can return true `&'static` refs.
 static SC_DISPATCH_BASE_CELL: SyscallCost = SC_DISPATCH_BASE;
@@ -493,6 +509,8 @@ static SC_STORAGE_WRITE_CELL: SyscallCost = SC_STORAGE_WRITE;
 static SC_STORAGE_REMOVE_CELL: SyscallCost = SC_STORAGE_REMOVE;
 static SC_EMIT_LOG_CELL: SyscallCost = SC_EMIT_LOG;
 static SC_KERNEL_CALL_CELL: SyscallCost = SC_KERNEL_CALL;
+static SC_KECCAK256_CELL: SyscallCost = SC_KECCAK256;
+static SC_ECRECOVER_CELL: SyscallCost = SC_ECRECOVER;
 
 /// One row of the compiled `opcode_costs` table (mirrors the JSON entry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -724,7 +742,7 @@ pub const MEMORY_COST_TABLE_V1: [MemoryCostEntry; 14] = [
 /// Compiled `gas-v1` `tables.syscall_costs` (dispatch base + priced v1
 /// syscalls; `storage_read` has warm and cold entries; `storage_scan_range`
 /// is unsupported in v1 and returns 603 without a schedule entry).
-pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 9] = [
+pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 11] = [
     SyscallCostEntry {
         name: "dispatch_base",
         base: SC_DISPATCH_BASE.base,
@@ -787,6 +805,20 @@ pub const SYSCALL_COST_TABLE_V1: [SyscallCostEntry; 9] = [
         per_32b_input: SC_KERNEL_CALL.per_32b_input,
         per_32b_output: SC_KERNEL_CALL.per_32b_output,
         notes: "synchronous VM-internal kernel call: request_len (per 32B input word) + declared out_len (per 32B output word); child VM gas charged separately; no receipts",
+    },
+    SyscallCostEntry {
+        name: "keccak256",
+        base: SC_KECCAK256.base,
+        per_32b_input: SC_KECCAK256.per_32b_input,
+        per_32b_output: SC_KECCAK256.per_32b_output,
+        notes: "Keccak-256 hash precompile: in_len (per 32B input word, capped at MAX_PRECOMPILE_INPUT_BYTES_V1), fixed 32B output; read-only",
+    },
+    SyscallCostEntry {
+        name: "ecrecover",
+        base: SC_ECRECOVER.base,
+        per_32b_input: SC_ECRECOVER.per_32b_input,
+        per_32b_output: SC_ECRECOVER.per_32b_output,
+        notes: "secp256k1 ECDSA address recovery precompile: fixed 128B EVM input (4x32B input words), fixed 32B output; read-only",
     },
 ];
 
@@ -897,7 +929,7 @@ impl GasSchedule {
             .ok_or(ErrorCode::GasOverflow)
     }
 
-    /// Syscall-specific cost entry for a v1 syscall ID (1..=8), else `None`.
+    /// Syscall-specific cost entry for a v1 syscall ID (1..=10), else `None`.
     ///
     /// For `STORAGE_READ` (ID 3) this returns the **warm** entry
     /// (`storage_read_warm`); the host warm set selects warm vs cold, and the
@@ -913,6 +945,8 @@ impl GasSchedule {
             syscall_ids::STORAGE_REMOVE => Some(&SC_STORAGE_REMOVE_CELL),
             syscall_ids::EMIT_LOG => Some(&SC_EMIT_LOG_CELL),
             syscall_ids::KERNEL_CALL => Some(&SC_KERNEL_CALL_CELL),
+            syscall_ids::KECCAK256 => Some(&SC_KECCAK256_CELL),
+            syscall_ids::ECRECOVER => Some(&SC_ECRECOVER_CELL),
             _ => None,
         }
     }
@@ -935,6 +969,8 @@ impl GasSchedule {
             "storage_remove" => Some(&SC_STORAGE_REMOVE_CELL),
             "emit_log" => Some(&SC_EMIT_LOG_CELL),
             "kernel_call" => Some(&SC_KERNEL_CALL_CELL),
+            "keccak256" => Some(&SC_KECCAK256_CELL),
+            "ecrecover" => Some(&SC_ECRECOVER_CELL),
             _ => None,
         }
     }
@@ -1109,7 +1145,7 @@ mod tests {
             assert_eq!(schedule.memory(entry.name), Some(entry.cost));
         }
 
-        assert_eq!(schedule.syscall_costs().len(), 9);
+        assert_eq!(schedule.syscall_costs().len(), 11);
         let mut i = 0usize;
         while i < schedule.syscall_costs().len() {
             let entry = &schedule.syscall_costs()[i];
@@ -1163,6 +1199,16 @@ mod tests {
         assert_eq!(kernel_call.base, 500);
         assert_eq!(kernel_call.per_32b_input, 4);
         assert_eq!(kernel_call.per_32b_output, 4);
+        let keccak256 = schedule.syscall(ids::KECCAK256).expect("keccak256");
+        assert_eq!(keccak256.base, 2_000);
+        assert_eq!(keccak256.per_32b_input, 6);
+        assert_eq!(keccak256.per_32b_output, 0);
+        assert_eq!(schedule.syscall_by_name("keccak256"), Some(keccak256));
+        let ecrecover = schedule.syscall(ids::ECRECOVER).expect("ecrecover");
+        assert_eq!(ecrecover.base, 3_000);
+        assert_eq!(ecrecover.per_32b_input, 4);
+        assert_eq!(ecrecover.per_32b_output, 0);
+        assert_eq!(schedule.syscall_by_name("ecrecover"), Some(ecrecover));
         assert_eq!(schedule.syscall(ids::EMIT_LOG).expect("log").base, 6_000);
         assert_eq!(
             schedule.syscall(ids::EMIT_LOG).expect("log").per_32b_input,
@@ -1186,7 +1232,7 @@ mod tests {
         assert_eq!(remove.per_32b_input, 4);
         assert_eq!(remove.per_32b_output, 0);
         // Unassigned/reserved IDs have no cost entry.
-        for id in [0u32, 9, 10, 63, 64, 65, u32::MAX] {
+        for id in [0u32, 11, 12, 63, 64, 65, u32::MAX] {
             assert_eq!(schedule.syscall(id), None);
         }
         // Dispatch base matches the table entry.
