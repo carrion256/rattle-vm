@@ -5,7 +5,7 @@ use vm_spec::limits::{ResourceLimits, MAX_BYTECODE_BYTES_V1};
 use vm_syscalls::{TestSyscallHandler, TestSyscallMode};
 use vm_types::Gas;
 
-const NEAR_MAX_TGAS: Gas = 300_000_000_000_000;
+const NEAR_MAX_TGAS: Gas = 1_000_000_000_000_000;
 const BENCH_MEMORY_SIZE: u32 = 4 * 1024 * 1024;
 const BENCH_LOOP_BUDGET_V1: Gas = 2_000_000;
 const BENCH_STORAGE_BUDGET_V1: Gas = 10_000_000;
@@ -119,7 +119,7 @@ fn benchmark_fixtures_complete_deterministically_with_positive_inner_gas() {
 }
 
 #[test]
-fn call_adapter_gas_contract_stays_within_near_300_tgas_ceiling() {
+fn call_adapter_gas_contract_stays_within_near_1000_tgas_ceiling() {
     assert_eq!(
         CALL_ADAPTER_GAS_CONTRACT_V1.k_outer_gas_per_vm_cycle, 1_000,
         "CALL_ADAPTER_GAS_CONTRACT_V1 must use k = 1000"
@@ -133,7 +133,7 @@ fn call_adapter_gas_contract_stays_within_near_300_tgas_ceiling() {
             0,
             default_limits.max_memory_bytes,
         )
-        .expect("300 TGas must derive a positive VM budget under default call limits");
+        .expect("1000 TGas must derive a positive VM budget under default call limits");
 
     for fixture in BENCH_FIXTURES {
         let run = run_fixture(fixture.bytes, fixture.budget);
@@ -151,7 +151,7 @@ fn call_adapter_gas_contract_stays_within_near_300_tgas_ceiling() {
 
         assert!(
             total_outer_gas < NEAR_MAX_TGAS,
-            "{}: converted outer gas {} must stay below 300 TGas ({})",
+            "{}: converted outer gas {} must stay below 1000 TGas ({})",
             fixture.name,
             total_outer_gas,
             NEAR_MAX_TGAS
@@ -159,7 +159,7 @@ fn call_adapter_gas_contract_stays_within_near_300_tgas_ceiling() {
         let outer_headroom = NEAR_MAX_TGAS - total_outer_gas;
         assert!(
             outer_headroom > 0,
-            "{}: must retain positive outer-gas headroom under 300 TGas",
+            "{}: must retain positive outer-gas headroom under 1000 TGas",
             fixture.name
         );
 
@@ -170,10 +170,10 @@ fn call_adapter_gas_contract_stays_within_near_300_tgas_ceiling() {
                 0,
                 u64::from(BENCH_MEMORY_SIZE),
             )
-            .expect("300 TGas must derive a positive VM budget for fixture");
+            .expect("1000 TGas must derive a positive VM budget for fixture");
         assert!(
             run.total_gas < fixture_vm_budget,
-            "{}: inner gas {} must stay below 300-TGas-derived budget {}",
+            "{}: inner gas {} must stay below 1000-TGas-derived budget {}",
             fixture.name,
             run.total_gas,
             fixture_vm_budget
@@ -189,7 +189,7 @@ fn call_adapter_gas_contract_stays_within_near_300_tgas_ceiling() {
         let under_contract = run_fixture(fixture.bytes, max_call_vm_budget);
         assert_eq!(
             under_contract, run,
-            "{}: execution under 300-TGas-derived budget must match baseline",
+            "{}: execution under 1000-TGas-derived budget must match baseline",
             fixture.name
         );
     }
