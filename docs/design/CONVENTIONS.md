@@ -498,4 +498,5 @@ file and can shell out only in tools/tests).
   (contract self) and supports `OpenDeposit` requiring attached deposit >=
   NEAR storage rent plus per-program runtime storage-stake tracking under
   `0x00 || program_id || 0x03`.
+- **Synchronous kernel composition:** in-receipt kernel calls stay synchronous inside one NEAR receipt and buffered `HostChangeSetV1`; guest-to-guest dispatch needs a versioned v2 syscall ABI because v1 freezes IDs 1..=7. Shared design: `docs/design/kernel-composition.md`; current host foundation lives in `crates/rattle-near/src/kernels.rs`.
 - **Doc location:** the open-questions doc is `docs/open-questions.md`.

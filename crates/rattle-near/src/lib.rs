@@ -15,6 +15,7 @@ extern crate alloc;
 pub mod abi_wire;
 pub mod dispatch;
 pub mod gas_budget;
+pub mod kernels;
 pub mod lifecycle;
 pub mod near_host;
 pub mod policy;

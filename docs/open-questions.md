@@ -160,10 +160,13 @@ AOT-compiled subset with refinement, or explicit TCB?**
   §3, §13). For **consuming** a safety-critical predicate, do not wait for
   promises: embed `vm-interp` as a `no_std` library in the co-hosted contract
   and evaluate the pinned `.rvm` synchronously before acting — no receipt race,
-  no extra promise gas (see `examples/safety-critical-policy-predicates`). If
-  cross-contract calls are ever added, model them explicitly as an asynchronous
-  extension with a host-promise trace and the TOCTOU/latency/gas costs, not as a
-  synchronous syscall; start from Rattle's coroutine denotation once it
+  no extra promise gas (see `examples/safety-critical-policy-predicates`).
+  Internal **kernel composition** stays synchronous in the same receipt with
+  buffered transactional effects (`docs/design/kernel-composition.md`); only
+  calls that leave to another NEAR contract or transfer native value become
+  asynchronous promises. If external cross-contract calls are added, model them
+  explicitly with a host-promise trace and the TOCTOU/latency/gas/refund costs,
+  not as a synchronous syscall; start from Rattle's coroutine denotation once it
   stabilizes.
 
 **Q9. What are the recursion-depth limit and stack-abort semantics, given wasm's

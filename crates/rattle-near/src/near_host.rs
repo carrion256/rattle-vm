@@ -43,6 +43,7 @@ use vm_types::{
 };
 
 use crate::abi_wire::{encode_host_error_message, encode_vm_error_message};
+use crate::kernels::{required_capability_v1, KernelCapabilitiesV1};
 use crate::policy::ProgramStakeRecordV1;
 use crate::storage_keys::guest_storage_key;
 use crate::view_policy::validate_view_syscall;
@@ -416,11 +417,24 @@ pub struct HostChangeSetV1 {
     pub storage_stake: Option<ProgramStakeRecordV1>,
 }
 
+/// Transactional host savepoint for one synchronous kernel frame: pending
+/// storage changes, provisional stake state, and the log high-water mark.
+#[derive(Debug, Clone)]
+pub struct HostSavepointV1 {
+    pending_changes: Vec<StorageChangeV1>,
+    pending_stake: Option<ProgramStakeRecordV1>,
+    storage_stake: Option<ProgramStakeRecordV1>,
+    storage_stake_dirty: bool,
+    logs_len: usize,
+}
+
 /// `value_return` / log / error-path adapter policy for a v1 NEAR call.
 pub struct NearHost<B: NearHostBackend> {
     backend: B,
     program_id: [u8; 32],
     view_mode: bool,
+    capabilities: KernelCapabilitiesV1,
+    static_mode: bool,
     warm_keys: Vec<Vec<u8>>,
     log_budget: CumulativeLogBudget,
     storage_io_budget: CumulativeStorageIoBudget,
@@ -439,6 +453,8 @@ impl<B: NearHostBackend> NearHost<B> {
             backend,
             program_id,
             view_mode,
+            capabilities: KernelCapabilitiesV1::ALL,
+            static_mode: false,
             warm_keys: Vec::new(),
             log_budget: CumulativeLogBudget::new(),
             storage_io_budget: CumulativeStorageIoBudget::new(),
@@ -448,6 +464,38 @@ impl<B: NearHostBackend> NearHost<B> {
             pending_stake: None,
             logs: Vec::new(),
         }
+    }
+
+    /// Restrict host syscalls to a kernel capability mask (603 on denial).
+    pub fn set_capabilities(&mut self, capabilities: KernelCapabilitiesV1) {
+        self.capabilities = capabilities;
+    }
+
+    /// Enable static-call mode: mutating storage and log syscalls reject with
+    /// `ReadOnlyMode` (503) before charging or side effects.
+    pub fn set_static_mode(&mut self, static_mode: bool) {
+        self.static_mode = static_mode;
+    }
+
+    /// Capture a transactional restore point for nested kernel execution.
+    pub fn savepoint(&self) -> HostSavepointV1 {
+        HostSavepointV1 {
+            pending_changes: self.pending_changes.clone(),
+            pending_stake: self.pending_stake,
+            storage_stake: self.storage_stake,
+            storage_stake_dirty: self.storage_stake_dirty,
+            logs_len: self.logs.len(),
+        }
+    }
+
+    /// Restore all buffered effects to `mark`; already-spent gas and host
+    /// budgets remain spent.
+    pub fn rollback_to(&mut self, mark: HostSavepointV1) {
+        self.pending_changes = mark.pending_changes;
+        self.pending_stake = mark.pending_stake;
+        self.storage_stake = mark.storage_stake;
+        self.storage_stake_dirty = mark.storage_stake_dirty;
+        self.logs.truncate(mark.logs_len);
     }
 
     /// Attach a per-program runtime storage-stake ledger (multi-tenant open
@@ -764,6 +812,14 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
         }
         if id == v1::STORAGE_SCAN_RANGE {
             return Err(ErrorCode::UnsupportedHostOperation);
+        }
+        if self.static_mode && matches!(id, v1::STORAGE_WRITE | v1::STORAGE_REMOVE | v1::EMIT_LOG) {
+            return Err(ErrorCode::ReadOnlyMode);
+        }
+        if let Some(required) = required_capability_v1(id) {
+            if !self.capabilities.contains(required) {
+                return Err(ErrorCode::UnsupportedHostOperation);
+            }
         }
         if self.view_mode && matches!(id, v1::STORAGE_WRITE | v1::STORAGE_REMOVE) {
             return Err(ErrorCode::ReadOnlyMode);
