@@ -249,14 +249,16 @@ chain it invalidates every claim. Checklist to match abi-and-lifecycle §12.
 
 **Host-side and `wasm32` cdylib install checks implemented.** `rattle-near`
 exports `__vm_validate`, `__vm_install`, `__vm_program_info`,
-`__vm_set_install_policy`, `call`, and `view`. `InstallRequestV1::validate`
+`__vm_uninstall`, `__vm_set_install_policy`, `__vm_set_attesters`,
+`__vm_set_program_quota`, `call`, and `view`. `InstallRequestV1::validate`
 runs manifest field checks (`validate_manifest_fields`), full manifest-free
 canonical `vm-validate` (`validate_bytecode_manifest_free`, rejecting embedded
 `MANIFEST` before hashing/storage), canonical `blake3(canonical_hash_parts(bytecode))
 == manifest.bytecode_hash`, zero-hash rejection, and the `EXPORTS`/`entry_points`
-mirror check before any durable write. `handle_install_with_context` enforces
-the stored `InstallPolicyV1` (`OwnerOnly` by default, or `OpenDeposit` covering
-storage rent + balance headroom), rejects non-identical manifests/partial slots
+mirror check before any durable write. `handle_install_with_backend` enforces
+the stored `InstallPolicyV1` (`OwnerOnly` by default, `OpenDeposit`, or
+`OpenDepositWithFee` covering storage rent, balance headroom, and a treasury
+protocol fee),, rejects non-identical manifests/partial slots
 and open-registry duplicates (`705`), and initializes per-program runtime
 storage-stake ledgers (`0x00 || program_id || 0x03`). Live `near-sandbox`
 execution remains a separate external-tooling gate when `near-sandbox` is not
@@ -269,12 +271,13 @@ items 1–11) is the target, not an achieved guarantee. Current code checks full
 opcode decode, layout invariants, reachable stack depths/targets and
 `max_stack`/`temp_bytes` coverage and typed-stack checks (including Bool
 returns and scalar-Ref-as-AggPtr blocking); WithStorage LIFO/balance is
-enforced; unreachable branch-target checks remain pending.
+enforced; unreachable branch-target checks are enforced across all decoded
+instructions (`vm-validate/src/code.rs`, `mutation_corpus.rs`).
 
 | # | Gap | Consequence | Mitigation / decision | Status | Land |
 |---|---|---|---|---|---|
-| I.1 | A deployer can bypass the tool and install bytes that pass only the cheap checks | Decision: **(a)** full canonical validator compiled into the contract path — `vm-interp` depends on `vm-validate` and re-exports `validate_bytecode`; `__vm_install`/`__vm_validate` run `validate` once before storing; the interpreter is also hardened against arbitrary bytes as defense in depth. Unreachable-target checks remain the tracked pending validator item (§12 checklist); typed-stack consistency is enforced; `rattle-near::abi_wire::InstallRequestV1::validate` enforces manifest-free validation plus the canonical blake3 digest and mirror check (wasm export wiring pending) | decided + code/docs; typed-stack enforced, unreachable targets pending | P1 |
-| I.2 | Attestor trust: `proof_status = VerifiedSource` cannot be checked on-chain | A registry owner (or whoever writes the field) can claim it; consumers can be misled | v1: no attestor; `Unproven` by policy without attestation (helpers can encode `VerifiedSource`); a registry may store the manifest verbatim and treat the badge as metadata; the attestation content (commands, `rattle_commit`, source hash, verdict, sorted `NAME.verdict.axioms`) is the dossier of examples/reduced-audit-surface/README.md, checked off-chain; every non-`Unproven` manifest pins an axiom boundary (`allowed_axiom_profile` + `axiom_manifest_hash`), a single false `extern` axiom voiding all guarantees, and registries may restrict profiles (`empty`/`syscalls-v1-pure` for predicates); a challenge window is a later design | design (Q5; trust-model §6; validation-and-manifest §5) | P1 |
+| I.1 | A deployer can bypass the tool and install bytes that pass only the cheap checks | Decision: **(a)** full canonical validator compiled into the contract path — `vm-interp` depends on `vm-validate` and re-exports `validate_bytecode`; `__vm_install`/`__vm_validate` run `validate` once before storing; the interpreter is also hardened against arbitrary bytes as defense in depth. Unreachable-target checks are enforced over every decoded instruction; typed-stack consistency is enforced; `rattle-near::abi_wire::InstallRequestV1::validate` enforces manifest-free validation plus the canonical blake3 digest and mirror check, and all state-mode exports route through this validation | decided + code/docs; typed-stack enforced, unreachable targets pending | P1 |
+| I.2 | Attestor trust: `proof_status = VerifiedSource` cannot be checked on-chain | A registry owner (or whoever writes the field) can claim it; consumers can be misled | v1 on-chain attestation: `Unproven` installs pass; `VerifiedSource` requires a 96-byte trailer (`ed25519 signature[64] || pubkey[32]`) from a key in the owner-managed `AttesterRegistryV1` over the domain-separated preimage `"rattle-vm-attest-v1\0" || bytecode_hash || manifest`, verified through `env::ed25519_verify`; `VerifiedRuntime` is rejected unconditionally. The attestation content (commands, `rattle_commit`, source hash, verdict, sorted `NAME.verdict.axioms`) is the dossier of examples/reduced-audit-surface/README.md, checked off-chain; every non-`Unproven` manifest pins an axiom boundary (`allowed_axiom_profile` + `axiom_manifest_hash`), a single false `extern` axiom voiding all guarantees, and registries may restrict profiles (`empty`/`syscalls-v1-pure` for predicates); a challenge window is a later design | design (Q5; trust-model §6; validation-and-manifest §5) | P1 |
 | I.3 | Off-chain tooling compromises: a compromised deploy tool (or the owner key) installs anything | The chain cannot tell a valid tool from a malicious one; it only checks the hash of the bytes it is given | the tool is audit surface (pure Rust, deterministic); `vm-validate` is fuzz-tested (T7); on-chain install validation removes trust in the off-chain validator; mandatory `.rvm` EXPORTS section keeps `manifest.entry_points` a checked mirror; keys are the perimeter | design + test | P1 |
 | I.4 | Data-section mode: the contract's code hash commits to bytes, but nothing re-checks the validator's verdict on-chain | Same as I.1 but the commitment is stronger (code hash) and the attacker is the deployer themselves | build-time `vm-validate` + reproducible build + dossier; on-chain `__vm_install` should run the shared `#![no_std]` validator at install time (zero per-invocation cost) where size budget allows | design + note | P1 |
 

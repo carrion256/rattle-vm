@@ -173,11 +173,12 @@ run `rattle-mir-lower::lower_file`, then `run_seed_sweep` runs
 its own session (`setsid`) with a hard 30 s bound; expiry returns the named
 `DifferentialError::Timeout` (`CASE TIMEOUT: <operation> after <n> ms`) and
 kills the whole process group, never a skip or pass. `parse_oracle_output`
-extracts stdout/exit/`faulted:` or `returned <value>` from `--output`, and
-`compare_oracle_and_vm` enforces exit-status agreement, exact flattened
-`VmReport.logs` vs oracle stdout, exit class, and returned value. VM host-call
-trace is collected canonically; oracle trace extraction and post-state
-comparison remain pending evidence. End-to-end tests use a mock `rattle` script
+captures stdout/stderr/exit and extracts the verdict from `--output`, and
+`compare_oracle_and_vm` enforces exit-status, exact flattened `VmReport.logs`
+vs the Rattle `report` channel (stderr, with legacy stdout compatibility),
+exit class/fault mapping, and returned value. Both sides record normalized
+channel/syscall host traces; a real Rattle program's storage post-state remains
+unobservable from the pinned CLI and is therefore unproven. End-to-end tests use a mock `rattle` script
 that exports a synthetic `MirFile` and returns `returned 42`; no built Rattle
 binary is available in this workspace, so real-oracle sweeps are not claimed.
 

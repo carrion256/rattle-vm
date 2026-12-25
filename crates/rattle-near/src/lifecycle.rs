@@ -20,8 +20,9 @@ use crate::policy::{
 };
 use crate::state_store::{
     load_installed_program, read_attesters, read_install_policy, read_manifest, read_program,
-    read_program_quota, read_program_stake, store_attesters, store_install_policy,
-    store_program_and_manifest, store_program_quota, store_program_stake, StateStore,
+    read_program_quota, read_program_stake, remove_program_and_manifest, store_attesters,
+    store_install_policy, store_program_and_manifest, store_program_quota, store_program_stake,
+    StateStore,
 };
 
 /// Result of a finished call/view: the VM error code when the guest failed.
@@ -220,6 +221,23 @@ pub fn handle_set_program_quota_input<S: StateStore>(
 /// Install a program as the default self-owner caller (for host unit callers).
 pub fn handle_install<S: StateStore>(store: &mut S, input: &[u8]) -> Result<(), HostCode> {
     handle_install_with_context(store, &InstallCallerContext::self_owner(), input)
+}
+
+/// Owner-only removal of an installed program, manifest, stake, and quota record.
+pub fn handle_uninstall<S: StateStore>(
+    store: &mut S,
+    caller: &InstallCallerContext,
+    input: &[u8],
+) -> Result<(), HostCode> {
+    let policy = read_install_policy(store)?;
+    if !policy.is_owner(caller) {
+        return Err(HostCode::InstallRejected);
+    }
+    let req = ProgramInfoRequestV1::decode(input)?;
+    if read_manifest(store, &req.program_id)?.is_none() {
+        return Err(HostCode::UnknownProgram);
+    }
+    remove_program_and_manifest(store, &req.program_id)
 }
 
 /// Program info metadata for a stored program.
@@ -876,6 +894,49 @@ mod tests {
                 remaining_calls: 0,
                 expires_at_ns: 0
             })
+        );
+    }
+
+    #[test]
+    fn uninstall_is_owner_only_and_removes_all_program_records() {
+        let m = manifest(BYTECODE);
+        let manifest_bytes = m.encode().expect("manifest encodes");
+        let mut store = MemoryStore::new();
+        handle_install(&mut store, &install_request(BYTECODE, &manifest_bytes)).expect("install");
+        let mut info = Vec::new();
+        info.extend_from_slice(&CONTRACT_ABI_VERSION_V1.to_le_bytes());
+        info.extend_from_slice(&m.bytecode_hash);
+
+        let foreign = InstallCallerContext {
+            current_account_id: vm_types::AccountIdV1::from_bytes(b"registry.near").expect("acct"),
+            predecessor_account_id: vm_types::AccountIdV1::from_bytes(b"alice.near")
+                .expect("foreign"),
+            attached_deposit: 0,
+            storage_usage: 0,
+            account_balance: 0,
+        };
+        assert_eq!(
+            handle_uninstall(&mut store, &foreign, &info),
+            Err(HostCode::InstallRejected)
+        );
+        assert!(read_manifest(&store, &m.bytecode_hash)
+            .expect("manifest")
+            .is_some());
+
+        handle_uninstall(&mut store, &InstallCallerContext::self_owner(), &info)
+            .expect("owner uninstall");
+        assert!(read_manifest(&store, &m.bytecode_hash)
+            .expect("manifest")
+            .is_none());
+        assert!(read_program(&store, &m.bytecode_hash)
+            .expect("program")
+            .is_none());
+        assert!(read_program_stake(&store, &m.bytecode_hash)
+            .expect("stake")
+            .is_none());
+        assert_eq!(
+            handle_uninstall(&mut store, &InstallCallerContext::self_owner(), &info),
+            Err(HostCode::UnknownProgram)
         );
     }
 }

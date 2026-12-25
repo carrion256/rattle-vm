@@ -1,5 +1,6 @@
 //! NEAR wrapper around `vm-interp` (Phase 0 smoke exports plus state-mode
-//! `call`, `view`, `__vm_install`, `__vm_validate`, `__vm_program_info`).
+//! `call`, `view`, `__vm_install`, `__vm_validate`, `__vm_program_info`,
+//! `__vm_uninstall`, policy/attester/quota configuration exports).
 //!
 //! Trusted here: host import boundary, request decoding and state-store keys.
 //! Guest memory, gas and syscall semantics remain `vm-interp`'s responsibility.
@@ -25,7 +26,7 @@ use crate::gas_budget::AdapterGasContract;
 use crate::lifecycle::{
     handle_call, handle_call_with_store, handle_install_with_backend, handle_program_info,
     handle_set_attesters_input, handle_set_install_policy, handle_set_program_quota_input,
-    handle_validate,
+    handle_uninstall, handle_validate,
 };
 use crate::near_host::{NearHost, NearHostBackend, WasmNearBackend};
 use crate::policy::InstallCallerContext;
@@ -271,9 +272,10 @@ pub extern "C" fn __vm_install() {
     let mut backend = WasmNearBackend;
     let mut host = NearHost::new(backend, [0u8; 32], false);
     let mut store = NearStateStore;
-    match backend.input(MAX_INSTALL_INPUT_BYTES).and_then(|input| {
-        handle_install_with_backend(&mut store, &mut backend, &input)
-    }) {
+    match backend
+        .input(MAX_INSTALL_INPUT_BYTES)
+        .and_then(|input| handle_install_with_backend(&mut store, &mut backend, &input))
+    {
         Ok(()) => host.finish_success(&[]),
         Err(code) => {
             host.finish_host_failure(code);
@@ -339,6 +341,22 @@ pub extern "C" fn __vm_program_info() {
         manifest.encode().map_err(|_| HostCode::ProgramMismatch)
     }) {
         Ok(bytes) => host.finish_success(&bytes),
+        Err(code) => {
+            host.finish_host_failure(code);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __vm_uninstall() {
+    let mut backend = WasmNearBackend;
+    let mut host = NearHost::new(backend, [0u8; 32], false);
+    let mut store = NearStateStore;
+    match backend.input(MAX_INFO_INPUT_BYTES).and_then(|input| {
+        let caller = InstallCallerContext::from_backend(&mut backend)?;
+        handle_uninstall(&mut store, &caller, &input)
+    }) {
+        Ok(()) => host.finish_success(&[]),
         Err(code) => {
             host.finish_host_failure(code);
         }

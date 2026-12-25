@@ -8,7 +8,8 @@ the `no_std` library to `libvm_interp.rlib`, not a `.wasm` contract.
 
 - `abi::HostCode`: frozen host-ABI codes 700–708 with numeric/name conversion
   and `Display` (`docs/design/CONVENTIONS.md` §15; `abi-and-lifecycle.md` §10.2).
-  Definitions only: host wrappers do not yet emit them; interpreter traps remain `ErrorCode`.
+  `rattle-near` emits these codes through its `abi_wire`/lifecycle host
+  framing; interpreter traps remain `ErrorCode`.
 - `Interpreter { state: VmState, memory: LinearMemory, gas: GasMeter, schedule: &'static GasSchedule }`.
 - `Interpreter::new(bytecode, memory_size, gas_limit)` loads a `.rvm` container, partitions
   guest memory into the fixed regions (`Null` unmapped, `ReadOnly`, `Heap`,

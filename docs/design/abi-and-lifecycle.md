@@ -209,7 +209,10 @@ byte string is `u32` length + bytes (Borsh-compatible).
 | `__vm_install` | state/global mode | `InstallRequestV1` (§2.3) | empty | state, global |
 | `__vm_validate` | optional | `InstallRequestV1` | empty | either |
 | `__vm_program_info` | optional | `ProgramInfoRequestV1` (§3.3) | manifest bytes | state |
-| `__vm_set_install_policy` | optional (owner-only) | `InstallPolicyV1` (`0x00` owner / `0x01` open-deposit) | empty | state |
+| `__vm_set_install_policy` | optional (owner-only) | `InstallPolicyV1` (`0x00` owner / `0x01` open-deposit / `0x02` open-deposit-with-fee) | empty | state |
+| `__vm_uninstall` | optional (owner-only) | `ProgramInfoRequestV1` (§3.3) | empty | state |
+| `__vm_set_attesters` | optional (owner-only) | `AttesterRegistryV1` | empty | state |
+| `__vm_set_program_quota` | optional (owner-only) | `program_id[32] || remaining_calls:u64 || expires_at_ns:u64` | empty | state |
 
 There is **no wasm export per MIR function**; the entry point is data in the
 mandatory `.rvm` `EXPORTS` table `(selector_id, func_idx, is_view,

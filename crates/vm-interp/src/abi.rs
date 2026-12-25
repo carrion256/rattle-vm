@@ -3,8 +3,9 @@
 //! Trusted ABI definitions: frozen numeric assignments and names from
 //! `docs/design/CONVENTIONS.md` §15 and
 //! `docs/design/abi-and-lifecycle.md` §10.2. These are separate from
-//! `vm_spec::ErrorCode`, the only interpreter trap type. Host wrappers are
-//! not implemented here; no runtime callers currently emit these codes.
+//! `vm_spec::ErrorCode`, the only interpreter trap type. Host wrappers live in
+//! `rattle-near`; its `abi_wire` and lifecycle paths emit these codes through
+//! the canonical `RVM-HOST-ERR` framing.
 
 /// Host-ABI failure (7xx), not a VM trap or success status.
 #[repr(u32)]

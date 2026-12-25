@@ -6,9 +6,11 @@
 
 use crate::near_host::{NearHostBackend, WasmNearBackend};
 use crate::policy::{AttesterRegistryV1, InstallPolicyV1, ProgramQuotaV1, ProgramStakeRecordV1};
+#[cfg(test)]
+use crate::storage_keys::guest_storage_key;
 use crate::storage_keys::{
-    config_key, guest_storage_key, manifest_record_key, program_record_key, quota_record_key,
-    stake_record_key, ATTESTERS_CONFIG_NAME, INSTALL_POLICY_CONFIG_NAME,
+    config_key, manifest_record_key, program_record_key, quota_record_key, stake_record_key,
+    ATTESTERS_CONFIG_NAME, INSTALL_POLICY_CONFIG_NAME,
 };
 use alloc::vec::Vec;
 use vm_interp::abi::HostCode;
@@ -184,6 +186,7 @@ pub fn store_program_quota(
     store.write(&quota_record_key(program_id), &quota.encode())
 }
 
+#[cfg(test)]
 pub fn guest_storage_read(
     store: &impl StateStore,
     program_id: &[u8; 32],
@@ -192,6 +195,7 @@ pub fn guest_storage_read(
     store.read(&guest_storage_key(program_id, guest_key))
 }
 
+#[cfg(test)]
 pub fn guest_storage_write(
     store: &mut impl StateStore,
     program_id: &[u8; 32],
@@ -201,6 +205,7 @@ pub fn guest_storage_write(
     store.write(&guest_storage_key(program_id, guest_key), value)
 }
 
+#[cfg(test)]
 pub fn guest_storage_remove(
     store: &mut impl StateStore,
     program_id: &[u8; 32],
