@@ -64,7 +64,7 @@ fn main() -> ExitCode {
         seed_start,
         seed_count,
         max_interpreted_steps: None,
-        vm_gas_limit: 1_000_000,
+        vm_gas_limit: 5_000_000,
     };
     let report = match run_seed_sweep(&config) {
         Ok(report) => report,

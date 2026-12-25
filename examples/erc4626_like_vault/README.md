@@ -9,8 +9,12 @@ ERC-20 cross-contract calls).
 - `main_deposit_shares` / `main_withdraw_shares` / `main_redeem_assets`:
   virtual-offset share accounting; deposits and redemptions round down,
   withdrawals up.
-- Precondition: divisor is non-zero, below `2^63`, and the exact quotient
-  fits in u64. Division by zero traps `DivisionByZero`.
+- Bounded u64/u128 policy: divisor must be non-zero and below `2^63`; quotient
+  overflow (including the ceil carry from `u64::MAX`) is rejected with a trap
+  rather than wrapping.
+- WAD (`1e18`) scaling and fee paths use `mul_div_floor`/`mul_div_ceil`.
+  RAY (`1e27`) values exceed u64 and use explicit two-limb (lo/hi) conversion
+  helpers with checked 128-bit division and floor/ceil rounding.
 - Helpers use the `main_` prefix so canonical function-name ordering keeps
   `main` at function index 0 (the zero-argument VM entry API).
 
@@ -35,6 +39,17 @@ The source avoids literal shift counts that Rattle's optimizer turns into
 operands U64 for the v1 integer stack rules. The sweep lowered the program,
 passed `vm-validate`, and matched oracle and VM return value `0` for every
 check vector (including 128-bit-product and protocol-favored rounding cases).
+
+## Hardened math verification
+
+`cargo test -p vm-conformance --test erc4626_math_reference -- --nocapture`
+runs:
+- 20,000 deterministic fuzz cases comparing the limb/bounded-division algorithm
+  against a wide u128 reference, including overflow and rounding direction;
+- systematic zero/one/dust/max rounding checks for deposit/withdraw/redeem,
+  WAD fee paths, and RAY two-limb conversion;
+- the lowered guest math fixture under a gas ceiling: all 38 vectors consume
+  **2,003,962 gas** (asserted <= 2,100,000).
 
 ## Storage-backed vault replay
 

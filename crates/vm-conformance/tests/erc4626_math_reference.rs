@@ -1,0 +1,218 @@
+//! Wide-precision property/fuzz reference and guest gas-ceiling checks for
+//! the ERC-4626-like vault integer core (`examples/erc4626_like_vault`).
+
+use rattle_mir_lower::{decode_file_bytes, lower};
+use vm_conformance::corpus::DEFAULT_MEMORY_SIZE;
+use vm_conformance::{run_vector, ConformanceVector, ExpectedExit, SyscallStrategy};
+
+const WAD: u128 = 1_000_000_000_000_000_000;
+const RAY_FACTOR: u128 = 1_000_000_000;
+const MAX_DENOM: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn reference_floor(a: u64, b: u64, d: u64) -> Option<u64> {
+    if d == 0 || d > MAX_DENOM {
+        return None;
+    }
+    let q = (u128::from(a) * u128::from(b)) / u128::from(d);
+    u64::try_from(q).ok()
+}
+
+fn reference_ceil(a: u64, b: u64, d: u64) -> Option<u64> {
+    if d == 0 || d > MAX_DENOM {
+        return None;
+    }
+    let product = u128::from(a) * u128::from(b);
+    let q = product / u128::from(d);
+    let r = product % u128::from(d);
+    let q = if r == 0 { q } else { q.checked_add(1)? };
+    u64::try_from(q).ok()
+}
+
+/// Mirrors the guest limb decomposition and 128-step bounded division loop.
+fn software_parts(a: u64, b: u64) -> (u64, u64) {
+    let a0 = u128::from(a & 0xFFFF_FFFF);
+    let a1 = u128::from(a >> 32);
+    let b0 = u128::from(b & 0xFFFF_FFFF);
+    let b1 = u128::from(b >> 32);
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    let lo = (p00 & 0xFFFF_FFFF) | (mid << 32);
+    (lo as u64, hi as u64)
+}
+
+fn software_div128(lo: u64, hi: u64, d: u64, ceil: bool) -> Option<u64> {
+    if d == 0 || d > MAX_DENOM {
+        return None;
+    }
+    let mut q = 0u64;
+    let mut r = 0u64;
+    let mut pos = 128u64;
+    while pos > 0 {
+        pos -= 1;
+        let bit = if pos < 64 { (lo >> pos) & 1 } else { (hi >> (pos - 64)) & 1 };
+        r = (r << 1) | bit;
+        if r >= d {
+            r -= d;
+            if pos < 64 {
+                q |= 1 << pos;
+            } else {
+                return None;
+            }
+        }
+    }
+    if ceil && r != 0 {
+        q = q.checked_add(1)?;
+    }
+    Some(q)
+}
+
+fn software_floor(a: u64, b: u64, d: u64) -> Option<u64> {
+    let (lo, hi) = software_parts(a, b);
+    software_div128(lo, hi, d, false)
+}
+
+fn software_ceil(a: u64, b: u64, d: u64) -> Option<u64> {
+    let (lo, hi) = software_parts(a, b);
+    software_div128(lo, hi, d, true)
+}
+
+fn deposit_shares(assets: u64, total_assets: u64, total_supply: u64) -> Option<u64> {
+    software_floor(assets, total_supply.checked_add(1)?, total_assets.checked_add(1)?)
+}
+
+fn withdraw_shares(assets: u64, total_assets: u64, total_supply: u64) -> Option<u64> {
+    software_ceil(assets, total_supply.checked_add(1)?, total_assets.checked_add(1)?)
+}
+
+fn redeem_assets(shares: u64, total_assets: u64, total_supply: u64) -> Option<u64> {
+    software_floor(shares, total_assets.checked_add(1)?, total_supply.checked_add(1)?)
+}
+
+fn wad_to_ray(wad: u64) -> u128 {
+    u128::from(wad) * RAY_FACTOR
+}
+
+fn ray_to_wad_floor(lo: u64, hi: u64) -> Option<u64> {
+    software_div128(lo, hi, RAY_FACTOR as u64, false)
+}
+
+fn ray_to_wad_ceil(lo: u64, hi: u64) -> Option<u64> {
+    software_div128(lo, hi, RAY_FACTOR as u64, true)
+}
+
+#[test]
+fn software_mul_div_matches_u128_reference_and_rounds_protocol_favored() {
+    let mut state = 0xA5A5_1234_DEAD_BEEF;
+    let boundaries = [0u64, 1, 2, 3, 10, MAX_DENOM, u64::MAX];
+    for &d in &[0u64, 1, 2, 3, 7, 1000, MAX_DENOM, MAX_DENOM + 1, u64::MAX] {
+        for &a in &boundaries {
+            for &b in &boundaries {
+                assert_eq!(software_floor(a, b, d), reference_floor(a, b, d));
+                assert_eq!(software_ceil(a, b, d), reference_ceil(a, b, d));
+            }
+        }
+    }
+    for _ in 0..20_000 {
+        let a = splitmix(&mut state);
+        let b = splitmix(&mut state);
+        let d = match splitmix(&mut state) % 4 {
+            0 => (splitmix(&mut state) % 64) + 1,
+            1 => splitmix(&mut state) & 0xFFFF_FFFF,
+            2 => (splitmix(&mut state) & MAX_DENOM) | 1,
+            _ => splitmix(&mut state) & MAX_DENOM,
+        };
+        let f = software_floor(a, b, d);
+        let fc = software_ceil(a, b, d);
+        assert_eq!(f, reference_floor(a, b, d));
+        assert_eq!(fc, reference_ceil(a, b, d));
+        if let (Some(fl), Some(cl)) = (f, fc) {
+            assert!(cl >= fl);
+            assert!(cl - fl <= 1);
+        }
+    }
+}
+
+#[test]
+fn systematic_rounding_and_wad_ray_invariants_hold() {
+    // Deposit floor, withdraw ceil, redeem floor on zero/dust boundaries.
+    assert_eq!(deposit_shares(0, 0, 0), Some(0));
+    assert_eq!(deposit_shares(1, 0, 0), Some(1));
+    assert_eq!(deposit_shares(1, 3, 2), Some(0));
+    assert_eq!(withdraw_shares(1, 3, 4), Some(2));
+    assert_eq!(withdraw_shares(1, 3, 2), Some(1));
+    assert_eq!(redeem_assets(1, 4, 2), Some(1));
+    assert_eq!(redeem_assets(1, 3, 2), Some(1));
+    // Quotient and ceil carry boundaries reject rather than wrap.
+    assert_eq!(software_floor(u64::MAX, u64::MAX, 1), None);
+    assert_eq!(software_ceil(u64::MAX, 1, 1), Some(u64::MAX));
+    assert_eq!(software_ceil(u64::MAX, 1, 2), Some(1 << 63));
+    assert_eq!(software_floor(MAX_DENOM, MAX_DENOM, MAX_DENOM), Some(MAX_DENOM));
+    assert_eq!(software_floor(1, 1, 0), None);
+    assert_eq!(software_floor(1, 1, MAX_DENOM + 1), None);
+    // WAD scaling and fee rounding.
+    assert_eq!(software_floor(WAD as u64, WAD as u64, WAD as u64), Some(WAD as u64));
+    assert_eq!(software_floor(1, 1, WAD as u64), Some(0));
+    assert_eq!(software_ceil(1, 1, WAD as u64), Some(1));
+    assert_eq!(software_floor(1001, 1_000_000_000_000_000, WAD as u64), Some(1));
+    assert_eq!(software_ceil(1001, 1_000_000_000_000_000, WAD as u64), Some(2));
+    // RAY pair round-trips WAD values and rounds dust explicitly.
+    for value in [0u64, 1, 2_000_000_000_000_000_000, u64::MAX / 2] {
+        let ray = wad_to_ray(value);
+        let lo = ray as u64;
+        let hi = (ray >> 64) as u64;
+        assert_eq!(ray_to_wad_floor(lo, hi), Some(value));
+        assert_eq!(ray_to_wad_ceil(lo, hi), Some(value));
+    }
+    assert_eq!(ray_to_wad_floor(1, 0), Some(0));
+    assert_eq!(ray_to_wad_ceil(1, 0), Some(1));
+    assert_eq!(ray_to_wad_floor(999_999_999, 0), Some(0));
+}
+
+#[test]
+fn guest_math_fixture_runs_within_gas_ceiling() {
+    let fixture = include_bytes!("../../rattle-near/tests/fixtures/erc4626_math.bodies");
+    let mut program = decode_file_bytes(fixture).expect("decode guest bodies");
+    let main_id = program
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("::main"))
+        .expect("main")
+        .id;
+    program.roots = vec![main_id];
+    let lowered = lower(&program).expect("lower guest math");
+    assert_eq!(lowered.entry_points, vec![0]);
+    let bytecode = lowered.encode();
+    let gas_limit = 5_000_000u64;
+    let vector = ConformanceVector {
+        name: "erc4626-math",
+        bytecode,
+        initial_memory_size: DEFAULT_MEMORY_SIZE,
+        gas_limit,
+        max_steps: 1_000_000,
+        syscall_strategy: SyscallStrategy::RejectAll,
+        expected_exit: ExpectedExit::Ok,
+        expected_gas_remaining: None,
+        expected_return: Some(0),
+        expected_logs: Vec::new(),
+        expected_host_events: Vec::new(),
+        entry_fn: 0,
+        raw_input: None,
+    };
+    let result = run_vector(&vector).expect("guest math vectors succeed");
+    let consumed = gas_limit - result.gas_remaining;
+    eprintln!("guest math consumed {consumed} gas");
+    assert!(consumed > 0);
+    assert!(consumed <= 2_100_000, "guest math gas {consumed} exceeds ceiling");
+}
