@@ -4420,6 +4420,9 @@ const RECEIVE_GATE_CALL: &str = "receiveSharesGate()";
 const SEND_GATE_CALL: &str = "sendSharesGate()";
 const AUTHORITY_VIEWS: [&str; 2] = [OWNER_CALL, CURATOR_CALL];
 const SHARE_GATE_VIEWS: [&str; 2] = [RECEIVE_GATE_CALL, SEND_GATE_CALL];
+const RECEIVE_ASSETS_CALL: &str = "receiveAssetsGate()";
+const SEND_ASSETS_CALL: &str = "sendAssetsGate()";
+const ASSET_GATE_VIEWS: [&str; 2] = [RECEIVE_ASSETS_CALL, SEND_ASSETS_CALL];
 const ST_SEND_GATE: u64 = 1052;
 const ST_RECEIVE_GATE: u64 = 1053;
 
@@ -4456,7 +4459,7 @@ fn address_view(b: &mut FnBuilder, input: u32, id: u64, len: u64) -> Vec<Stateme
 }
 
 fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Function {
-    use rattle_morpho_v2::{abi::selector, authority, erc4626};
+    use rattle_morpho_v2::{abi::selector, authority, erc4626, gates};
     const ASSET: u64 = 1040;
     const TOTAL: u64 = 1041;
     const ADDRESS: u64 = 1042;
@@ -4468,6 +4471,12 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
     const CURATOR_KEY: u64 = 1048;
     const RECEIVE_GATE: u64 = 1071;
     const SEND_GATE: u64 = 1072;
+    const RECEIVE_ASSETS: u64 = 1073;
+    const SEND_ASSETS: u64 = 1074;
+    const RECEIVE_ASSETS_KEY: u64 = 1075;
+    const SEND_ASSETS_KEY: u64 = 1076;
+    let receive_assets = scalar_key(gates::MODULE, "receive_assets_gate");
+    let send_assets = scalar_key(gates::MODULE, "send_assets_gate");
     let [send, receive] = share_gate_keys();
     let owner = scalar_key(authority::MODULE, "owner");
     let curator = scalar_key(authority::MODULE, "curator");
@@ -4477,6 +4486,12 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
         (ADDRESS, "asset_address", key.as_slice()),
         (OWNER_KEY, "owner", owner.as_slice()),
         (CURATOR_KEY, "curator", curator.as_slice()),
+        (
+            RECEIVE_ASSETS_KEY,
+            "receive_assets",
+            receive_assets.as_slice(),
+        ),
+        (SEND_ASSETS_KEY, "send_assets", send_assets.as_slice()),
         (SHARES_KEY, "virtual_shares", shares_key.as_slice()),
     ] {
         let (ty, st) = bytes_static_decls(id + 50, id, name, bytes);
@@ -4535,6 +4550,16 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
             SEND_GATE,
             SEND_GATE_CALL,
             address(ST_SEND_GATE, send.len() as u64),
+        ),
+        (
+            RECEIVE_ASSETS,
+            RECEIVE_ASSETS_CALL,
+            address(RECEIVE_ASSETS_KEY, receive_assets.len() as u64),
+        ),
+        (
+            SEND_ASSETS,
+            SEND_ASSETS_CALL,
+            address(SEND_ASSETS_KEY, send_assets.len() as u64),
         ),
     ] {
         let (ty, st) = bytes_static_decls(id + 50, id, signature, &selector(signature));
@@ -4824,7 +4849,8 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL => 68,
         NONCES_CALL => 36,
-        DOMAIN_CALL | OWNER_CALL | CURATOR_CALL | RECEIVE_GATE_CALL | SEND_GATE_CALL => 4,
+        DOMAIN_CALL | OWNER_CALL | CURATOR_CALL | RECEIVE_GATE_CALL | SEND_GATE_CALL
+        | RECEIVE_ASSETS_CALL | SEND_ASSETS_CALL => 4,
         _ => unreachable!(),
     };
     let abort = vec![Statement::Abort(AbortKind::UserAbort)];
@@ -5196,6 +5222,7 @@ fn build_preview_router() -> Vec<u8> {
             .into_iter()
             .chain(AUTHORITY_VIEWS)
             .chain(SHARE_GATE_VIEWS)
+            .chain(ASSET_GATE_VIEWS)
             .map(|signature| ExportEntry {
                 selector_id: u32::from_be_bytes(selector(signature)),
                 func_idx: lowered.entry_points[3],
@@ -5957,10 +5984,32 @@ mod vault_entry {
         check(&store);
     }
 
+    #[test]
+    fn router_asset_gate_views_match_native_without_effects() {
+        assert_eq!(selector(RECEIVE_ASSETS_CALL), [0x54, 0xcd, 0xe1, 0x3e]);
+        assert_eq!(selector(SEND_ASSETS_CALL), [0x8e, 0xed, 0xe8, 0x01]);
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        let tokens = MemoryAssetPort::new(18);
+        check_asset_views(&code, store.clone(), tokens.clone(), &ASSET_GATE_VIEWS);
+
+        // Keep the share gates distinct to catch reads from the wrong gate family.
+        gates::set_receive_shares_gate(&mut store, ALICE).unwrap();
+        gates::set_send_shares_gate(&mut store, BOB).unwrap();
+        gates::set_receive_assets_gate(&mut store, std::array::from_fn(|i| i as u8)).unwrap();
+        gates::set_send_assets_gate(&mut store, std::array::from_fn(|i| 255 - i as u8)).unwrap();
+        check_asset_views(&code, store.clone(), tokens.clone(), &ASSET_GATE_VIEWS);
+
+        gates::set_receive_assets_gate(&mut store, ZERO_ADDR).unwrap();
+        gates::set_send_assets_gate(&mut store, ZERO_ADDR).unwrap();
+        check_asset_views(&code, store, tokens, &ASSET_GATE_VIEWS);
+    }
+
     fn accepts_trailing_words(signature: &str) -> bool {
         PERMIT_VIEWS.contains(&signature)
             || AUTHORITY_VIEWS.contains(&signature)
             || SHARE_GATE_VIEWS.contains(&signature)
+            || ASSET_GATE_VIEWS.contains(&signature)
     }
 
     fn view_calldata(signature: &str) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
@@ -6005,6 +6054,16 @@ mod vault_entry {
             malformed.push(dirty);
             malformed.push(data[..start].to_vec());
             malformed.push(data[..start + 31].to_vec());
+        }
+        if ASSET_GATE_VIEWS.contains(&signature) {
+            for i in 0..4 {
+                let mut near_miss = data.clone();
+                near_miss[i] ^= 1;
+                malformed.push(near_miss);
+            }
+            let mut partial = data.clone();
+            partial.extend([0xff; 31]);
+            malformed.push(partial);
         }
         if accepts_trailing_words(signature) {
             let mut trailing = data.clone();
