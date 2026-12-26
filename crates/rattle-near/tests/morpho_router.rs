@@ -4414,6 +4414,10 @@ fn build_vault_mutation(
 const ASSET_CALL: &str = "asset()";
 const TOTAL_ASSETS_CALL: &str = "totalAssets()";
 const VIRTUAL_SHARES_CALL: &str = "virtualShares()";
+const FIRST_TOTAL_CALL: &str = "firstTotalAssets()";
+const STORED_TOTAL_CALL: &str = "_totalAssets()";
+const LAST_UPDATE_CALL: &str = "lastUpdate()";
+const ACCOUNTING_VIEWS: [&str; 3] = [FIRST_TOTAL_CALL, STORED_TOTAL_CALL, LAST_UPDATE_CALL];
 const REGISTRY_CALL: &str = "adapterRegistry()";
 const SENTINEL_CALL: &str = "isSentinel(address)";
 const ALLOCATOR_CALL: &str = "isAllocator(address)";
@@ -4479,6 +4483,10 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
     const SEND_ASSETS: u64 = 1074;
     const RECEIVE_ASSETS_KEY: u64 = 1075;
     const SEND_ASSETS_KEY: u64 = 1076;
+    const FIRST_KEY: u64 = 1086;
+    const UPDATE_KEY: u64 = 1087;
+    let first = scalar_key(rattle_morpho_v2::caps::MODULE, "first_total_assets");
+    let update = scalar_key(rattle_morpho_v2::fees::MODULE, "last_update");
     const REGISTRY_KEY: u64 = 1080;
     const SENTINEL_PREFIX: u64 = 1081;
     const ALLOCATOR_PREFIX: u64 = 1082;
@@ -4499,6 +4507,8 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
     let key = scalar_key(erc4626::MODULE, "asset");
     for (id, name, bytes) in [
         (ADDRESS, "asset_address", key.as_slice()),
+        (FIRST_KEY, "first_total_assets", first.as_slice()),
+        (UPDATE_KEY, "last_update", update.as_slice()),
         (REGISTRY_KEY, "registry", registry.as_slice()),
         (SENTINEL_PREFIX, "sentinel", sentinel.as_slice()),
         (ALLOCATOR_PREFIX, "allocator", allocator.as_slice()),
@@ -4539,14 +4549,40 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
         bin(bad, BinaryOp::Ne, U8, cp(status), c8(0)),
         cond(bad, abort.clone(), vec![]),
     ];
-    let virtual_shares = vec![
-        Statement::Assign(ptr, Rvalue::StaticPointer(SHARES_KEY)),
-        call(
-            unit,
-            H_READ_U256_OR_ZERO,
-            vec![cp(ptr), c32(shares_key.len() as u64), cp(input)],
+    let word = |id, len| {
+        vec![
+            Statement::Assign(ptr, Rvalue::StaticPointer(id)),
+            call(
+                unit,
+                H_READ_U256_OR_ZERO,
+                vec![cp(ptr), c32(len), cp(input)],
+            ),
+        ]
+    };
+    // Reverse the stored little-endian timestamp into the low eight ABI bytes.
+    let mut timestamp = vec![
+        Statement::Assign(ptr, Rvalue::StaticPointer(UPDATE_KEY)),
+        sys(
+            rc,
+            b"rattle_storage_read",
+            vec![cp(ptr), c32(update.len() as u64), cp(input), c32(8)],
         ),
+        bin(matched, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | 8)),
     ];
+    let mut encode = Vec::new();
+    for i in 0..8 {
+        encode.push(Statement::Assign(
+            status,
+            Rvalue::Load(u8_at(input, c32(i))),
+        ));
+        encode.push(Statement::Store(u8_at(input, c32(31 - i)), cp(status)));
+    }
+    encode.push(call(unit, H_ZERO, vec![cp(input), c32(24)]));
+    timestamp.push(cond(
+        matched,
+        encode,
+        vec![call(unit, H_ZERO, vec![cp(input), c32(32)])],
+    ));
     let role = |id, len: u64| {
         vec![
             ptr_off(ptr, input, 4),
@@ -4589,7 +4625,14 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
     let mut address = |id, len| address_view(&mut b, input, id, len);
     for (id, signature, handler) in [
         (TOTAL, TOTAL_ASSETS_CALL, total),
-        (VIRTUAL, VIRTUAL_SHARES_CALL, virtual_shares),
+        (
+            VIRTUAL,
+            VIRTUAL_SHARES_CALL,
+            word(SHARES_KEY, shares_key.len() as u64),
+        ),
+        (1088, FIRST_TOTAL_CALL, word(FIRST_KEY, first.len() as u64)),
+        (1089, STORED_TOTAL_CALL, word(ST_ASSETS, total_len)),
+        (1090, LAST_UPDATE_CALL, timestamp),
         (ASSET, ASSET_CALL, address(ADDRESS, key.len() as u64)),
         (
             1083,
@@ -4920,7 +4963,7 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL => 68,
         NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => 36,
-        REGISTRY_CALL => 4,
+        REGISTRY_CALL | FIRST_TOTAL_CALL | STORED_TOTAL_CALL | LAST_UPDATE_CALL => 4,
         DOMAIN_CALL | OWNER_CALL | CURATOR_CALL | RECEIVE_GATE_CALL | SEND_GATE_CALL
         | RECEIVE_ASSETS_CALL | SEND_ASSETS_CALL => 4,
         _ => unreachable!(),
@@ -5296,6 +5339,7 @@ fn build_preview_router() -> Vec<u8> {
             .chain(SHARE_GATE_VIEWS)
             .chain(ASSET_GATE_VIEWS)
             .chain(REGISTRY_ROLE_VIEWS)
+            .chain(ACCOUNTING_VIEWS)
             .map(|signature| ExportEntry {
                 selector_id: u32::from_be_bytes(selector(signature)),
                 func_idx: lowered.entry_points[3],
@@ -6104,8 +6148,22 @@ mod vault_entry {
         check(&store);
     }
 
+    #[test]
+    fn router_accounting_views_match_native_without_effects() {
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        let tokens = MemoryAssetPort::new(18);
+        check_asset_views(&code, store.clone(), tokens.clone(), &ACCOUNTING_VIEWS);
+
+        caps::set_first_total_assets_if_unset(&mut store, U256::MAX).unwrap();
+        fees::set_total_assets(&mut store, U256::from_u128((1 << 100) + 37)).unwrap();
+        fees::set_last_update(&mut store, 0x0102_0304_0506_0708).unwrap();
+        check_asset_views(&code, store, tokens, &ACCOUNTING_VIEWS);
+    }
+
     fn accepts_trailing_words(signature: &str) -> bool {
-        PERMIT_VIEWS.contains(&signature)
+        ACCOUNTING_VIEWS.contains(&signature)
+            || PERMIT_VIEWS.contains(&signature)
             || AUTHORITY_VIEWS.contains(&signature)
             || SHARE_GATE_VIEWS.contains(&signature)
             || ASSET_GATE_VIEWS.contains(&signature)
