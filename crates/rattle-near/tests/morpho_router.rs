@@ -1,0 +1,3081 @@
+//! End-to-end lowered MIR -> validated `.rvm` differential fixture for the
+//! Morpho Vault V2 ERC-20 share-token kernel (`rattle_morpho_v2::share_token`,
+//! `crates/rattle-morpho-v2/src/share_token.rs` lines 108-402).
+//!
+//! # Scope and trust-boundary note
+//!
+//! Constructs a `rattle_mir_lower::mir::MirProgram` covering every public
+//! entrypoint of `rattle_morpho_v2::share_token`:
+//!
+//! - Views (`EXPORT_FLAG_VIEW_V1`):
+//!   - `name`, `symbol`, `decimals`, `total_supply`, `balance_of`,
+//!     `allowance`, `nonce`
+//! - Mutators:
+//!   - `initialize`, `set_name`, `set_symbol`, `approve`, `set_allowance`,
+//!     `transfer`, `transfer_from`, `create_shares`, `delete_shares`,
+//!     `next_nonce`, `consume_nonce`
+//!
+//! The program lowers through `rattle_mir_lower::lower` into an `.rvm`
+//! container using direct `rattle_storage_read` / `rattle_storage_write`
+//! syscalls and exact full-width 256-bit big-endian arithmetic (never
+//! narrowed to `u64`), validates via both `vm_interp::validate_bytecode` and
+//! `vm_interp::validate_bytecode_manifest_free`, and executes through
+//! `vm_interp::Interpreter` + `rattle_near::near_host::NearHost` + `GasMeter`.
+//! Native `rattle_morpho_v2::share_token` serves solely as an independent
+//! behavioral and byte-for-byte storage oracle.
+//!
+//! Status note: tests lowered execution parity against the native reference
+//! only (unverified source, unverified runtime).
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use rattle_mir_lower::lower;
+use rattle_mir_lower::mir::{
+    AbortKind, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function, FunctionRef,
+    Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr, Rvalue,
+    Statement, Static, TargetProfile, Term, Ty, TypeDefinition,
+};
+use rattle_morpho_v2::share_token;
+use rattle_morpho_v2::storage_codec::{
+    map_key, pair_map_key, scalar_key, MemoryStorage, VaultStorage,
+};
+use rattle_morpho_v2::types::{Address, VaultError, VaultResult, MAX_ACTION_BYTES};
+use rattle_morpho_v2::u256::U256;
+use rattle_near::abi_wire::{
+    canonical_bytecode_hash, copy_return_bytes_from_guest, resolve_export_selector,
+};
+use rattle_near::near_host::{NearHost, NearHostBackend};
+use rattle_near::storage_keys::guest_storage_key;
+use vm_exec_core::ExitReason;
+use vm_gas::{words32, GasMeter, GasSchedule};
+use vm_interp::abi::HostCode;
+use vm_interp::{Interpreter, RunError, DEFAULT_MEMORY_SIZE_BYTES_V1};
+use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
+use vm_spec::limits::ResourceLimits;
+use vm_spec::ErrorCode;
+use vm_types::{AccountIdV1, Gas, ReadContextV1, READ_CONTEXT_VERSION_V1};
+
+const VM_GAS_BUDGET: Gas = 4_000_000;
+const MAX_META_LEN: u64 = MAX_ACTION_BYTES as u64;
+
+const ZERO_ADDR: Address = [0u8; 20];
+const ALICE: Address = [0x11; 20];
+const BOB: Address = [0x22; 20];
+const CAROL: Address = [0x33; 20];
+const SPENDER: Address = [0x44; 20];
+
+// Wire status tags returned by lowered entrypoints.
+const STATUS_OK: u8 = 0;
+const ERR_INVALID_INPUT: u8 = 1;
+const ERR_ZERO_ADDRESS: u8 = 2;
+const ERR_INSUFFICIENT_BALANCE: u8 = 3;
+const ERR_INSUFFICIENT_ALLOWANCE: u8 = 4;
+const ERR_ARITHMETIC_OVERFLOW: u8 = 5;
+const ERR_STORAGE_FAILURE: u8 = 6;
+
+// Alphabetically assigned root indices (`c_*` roots precede `h_*` helpers).
+const FN_ALLOWANCE: u32 = 0;
+const FN_APPROVE: u32 = 1;
+const FN_BALANCE_OF: u32 = 2;
+const FN_CONSUME_NONCE: u32 = 3;
+const FN_CREATE_SHARES: u32 = 4;
+const FN_DECIMALS: u32 = 5;
+const FN_DELETE_SHARES: u32 = 6;
+const FN_INITIALIZE: u32 = 7;
+const FN_NAME: u32 = 8;
+const FN_NEXT_NONCE: u32 = 9;
+const FN_NONCE: u32 = 10;
+const FN_SET_ALLOWANCE: u32 = 11;
+const FN_SET_NAME: u32 = 12;
+const FN_SET_SYMBOL: u32 = 13;
+const FN_SYMBOL: u32 = 14;
+const FN_TOTAL_SUPPLY: u32 = 15;
+const FN_TRANSFER: u32 = 16;
+const FN_TRANSFER_FROM: u32 = 17;
+
+// Export selectors.
+const SEL_NAME: u32 = 0x7001;
+const SEL_SYMBOL: u32 = 0x7002;
+const SEL_DECIMALS: u32 = 0x7003;
+const SEL_TOTAL_SUPPLY: u32 = 0x7004;
+const SEL_BALANCE_OF: u32 = 0x7005;
+const SEL_ALLOWANCE: u32 = 0x7006;
+const SEL_NONCE: u32 = 0x7007;
+const SEL_INITIALIZE: u32 = 0x7008;
+const SEL_SET_NAME: u32 = 0x7009;
+const SEL_SET_SYMBOL: u32 = 0x700A;
+const SEL_APPROVE: u32 = 0x700B;
+const SEL_SET_ALLOWANCE: u32 = 0x700C;
+const SEL_TRANSFER: u32 = 0x700D;
+const SEL_TRANSFER_FROM: u32 = 0x700E;
+const SEL_CREATE_SHARES: u32 = 0x700F;
+const SEL_DELETE_SHARES: u32 = 0x7010;
+const SEL_NEXT_NONCE: u32 = 0x7011;
+const SEL_CONSUME_NONCE: u32 = 0x7012;
+
+// MIR root function IDs (1..=18).
+const ID_NAME: u64 = 1;
+const ID_SYMBOL: u64 = 2;
+const ID_DECIMALS: u64 = 3;
+const ID_TOTAL_SUPPLY: u64 = 4;
+const ID_BALANCE_OF: u64 = 5;
+const ID_ALLOWANCE: u64 = 6;
+const ID_NONCE: u64 = 7;
+const ID_INITIALIZE: u64 = 8;
+const ID_SET_NAME: u64 = 9;
+const ID_SET_SYMBOL: u64 = 10;
+const ID_APPROVE: u64 = 11;
+const ID_SET_ALLOWANCE: u64 = 12;
+const ID_TRANSFER: u64 = 13;
+const ID_TRANSFER_FROM: u64 = 14;
+const ID_CREATE_SHARES: u64 = 15;
+const ID_DELETE_SHARES: u64 = 16;
+const ID_NEXT_NONCE: u64 = 17;
+const ID_CONSUME_NONCE: u64 = 18;
+
+// MIR helper function IDs.
+const H_ZERO: u64 = 30;
+const H_COPY: u64 = 31;
+const H_IS_ZERO: u64 = 32;
+const H_BYTES_EQ: u64 = 33;
+const H_READ_LE_U32: u64 = 34;
+const H_BUILD_MAP_KEY: u64 = 35;
+const H_BUILD_PAIR_KEY: u64 = 36;
+const H_U256_IS_MAX: u64 = 37;
+const H_U256_ADD: u64 = 38;
+const H_U256_SUB: u64 = 39;
+const H_U256_INC: u64 = 40;
+const H_READ_U256_OR_ZERO: u64 = 41;
+const H_READ_U256_CHECKED: u64 = 42;
+const H_WRITE: u64 = 43;
+const H_SET_ALLOWANCE: u64 = 44;
+const H_NEXT_NONCE: u64 = 45;
+
+// MIR type and static declaration IDs.
+const TY_BUF_32: u64 = 100;
+const TY_BUF_64: u64 = 101;
+const TY_BUF_96: u64 = 102;
+const TY_KEY_BASE: u64 = 110;
+const ST_KEY_BASE: u64 = 210;
+
+const ST_K_NAME: u64 = ST_KEY_BASE;
+const ST_K_SYMBOL: u64 = ST_KEY_BASE + 1;
+const ST_K_DECIMALS: u64 = ST_KEY_BASE + 2;
+const ST_K_TOTAL_SUPPLY: u64 = ST_KEY_BASE + 3;
+const ST_PFX_BALANCE: u64 = ST_KEY_BASE + 4;
+const ST_PFX_ALLOWANCE: u64 = ST_KEY_BASE + 5;
+const ST_PFX_NONCES: u64 = ST_KEY_BASE + 6;
+
+const U8: Ty = Ty::Int(IntTy::U8);
+const U32: Ty = Ty::Int(IntTy::U32);
+const U64: Ty = Ty::Int(IntTy::U64);
+
+// ============================================================================
+// Deterministic NEAR test backend and namespaced KV view
+// ============================================================================
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct KvState {
+    entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    logs: Vec<Vec<u8>>,
+    returned: Option<Vec<u8>>,
+    failure: Option<Vec<u8>>,
+    storage_write_calls: u32,
+    fail_storage_writes: bool,
+}
+
+struct TestNearBackend {
+    kv: Rc<RefCell<KvState>>,
+}
+
+impl NearHostBackend for TestNearBackend {
+    fn input(&mut self, _max_len: u64) -> Result<Vec<u8>, HostCode> {
+        Err(HostCode::UnsupportedOperation)
+    }
+
+    fn prepaid_gas(&mut self) -> Result<Gas, HostCode> {
+        Ok(300_000_000_000_000)
+    }
+
+    fn storage_read(&mut self, key: &[u8], max_len: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
+        match self.kv.borrow().entries.get(key) {
+            None => Ok(None),
+            Some(v) if v.len() as u64 > max_len => Err(ErrorCode::StorageFault),
+            Some(v) => Ok(Some(v.clone())),
+        }
+    }
+
+    fn storage_write(&mut self, key: &[u8], value: &[u8]) -> Result<(), ErrorCode> {
+        let mut st = self.kv.borrow_mut();
+        st.storage_write_calls += 1;
+        if st.fail_storage_writes {
+            return Err(ErrorCode::StorageFault);
+        }
+        st.entries.insert(key.to_vec(), value.to_vec());
+        Ok(())
+    }
+
+    fn storage_remove(&mut self, key: &[u8]) -> Result<(), ErrorCode> {
+        let mut st = self.kv.borrow_mut();
+        if st.fail_storage_writes {
+            return Err(ErrorCode::StorageFault);
+        }
+        st.entries.remove(key);
+        Ok(())
+    }
+
+    fn context(&mut self, _mask: u64) -> Result<ReadContextV1, ErrorCode> {
+        let acct = |b: &[u8]| AccountIdV1::from_bytes(b).expect("acct");
+        Ok(ReadContextV1 {
+            version: READ_CONTEXT_VERSION_V1,
+            predecessor_account_id: acct(b"caller.near"),
+            signer_account_id: acct(b"caller.near"),
+            attached_deposit: 0,
+            block_height: 1,
+            block_timestamp: 1_700_000_000,
+            block_index: 1,
+            epoch_height: 1,
+            random_seed: [0u8; 32],
+            current_account_id: acct(b"vault.near"),
+            storage_usage: 0,
+            account_balance: 0,
+        })
+    }
+
+    fn log_utf8(&mut self, bytes: &[u8]) {
+        self.kv.borrow_mut().logs.push(bytes.to_vec());
+    }
+
+    fn value_return(&mut self, bytes: &[u8]) {
+        self.kv.borrow_mut().returned = Some(bytes.to_vec());
+    }
+
+    fn fail_utf8(&mut self, bytes: &[u8]) -> ErrorCode {
+        self.kv.borrow_mut().failure = Some(bytes.to_vec());
+        ErrorCode::HostError
+    }
+}
+
+struct NamespacedKvView {
+    kv: Rc<RefCell<KvState>>,
+    program_id: [u8; 32],
+}
+
+impl NamespacedKvView {
+    fn snapshot_morpho(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut pfx = vec![0x01];
+        pfx.extend_from_slice(&self.program_id);
+        let st = self.kv.borrow();
+        st.entries
+            .iter()
+            .filter_map(|(k, v)| {
+                k.strip_prefix(pfx.as_slice())
+                    .map(|s| (s.to_vec(), v.clone()))
+            })
+            .collect()
+    }
+}
+
+impl VaultStorage for NamespacedKvView {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let k = guest_storage_key(&self.program_id, key);
+        self.kv.borrow().entries.get(&k).cloned()
+    }
+
+    fn put(&mut self, key: &[u8], value: &[u8]) {
+        let k = guest_storage_key(&self.program_id, key);
+        self.kv.borrow_mut().entries.insert(k, value.to_vec());
+    }
+
+    fn del(&mut self, key: &[u8]) {
+        let k = guest_storage_key(&self.program_id, key);
+        self.kv.borrow_mut().entries.remove(&k);
+    }
+}
+
+fn oracle_map(store: &MemoryStorage) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    store.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+// ============================================================================
+// Compact MIR builder helpers
+// ============================================================================
+
+fn cp(l: u32) -> Operand {
+    Operand::Copy(l)
+}
+fn c8(v: u64) -> Operand {
+    Operand::Constant(U8, v)
+}
+fn c32(v: u64) -> Operand {
+    Operand::Constant(U32, v)
+}
+fn c64(v: u64) -> Operand {
+    Operand::Constant(U64, v)
+}
+fn unit_ret() -> Statement {
+    Statement::Return(Operand::Constant(Ty::Unit, 0))
+}
+fn set(dst: u32, v: Operand) -> Statement {
+    Statement::Assign(dst, Rvalue::Operand(v))
+}
+fn bin(dst: u32, op: BinaryOp, ty: Ty, a: Operand, b: Operand) -> Statement {
+    Statement::Assign(dst, Rvalue::Binary(op, ty, a, b))
+}
+fn cast(dst: u32, from: Ty, to: Ty, v: Operand) -> Statement {
+    Statement::Assign(dst, Rvalue::Cast(from, to, v))
+}
+fn call(dst: u32, id: u64, args: Vec<Operand>) -> Statement {
+    Statement::Call(dst, FunctionRef::Function(id, Vec::new()), args)
+}
+fn sys(dst: u32, name: &[u8], args: Vec<Operand>) -> Statement {
+    Statement::Assign(
+        dst,
+        Rvalue::Intrinsic(Intrinsic::SystemCall(name.to_vec()), args),
+    )
+}
+fn cond(c: u32, t: Vec<Statement>, e: Vec<Statement>) -> Statement {
+    Statement::Cond(cp(c), t, e)
+}
+fn u8_at(ptr: u32, off: Operand) -> Place {
+    Place {
+        pointer: cp(ptr),
+        ty: U8,
+        projections: vec![Projection::Further(off)],
+    }
+}
+fn raw_ptr(dst: u32, src: u32) -> Statement {
+    let p = Place {
+        pointer: Operand::Constant(Ty::RawPointer, 0),
+        ty: U8,
+        projections: vec![Projection::Further(cp(src))],
+    };
+    Statement::Assign(dst, Rvalue::AddressOf(p))
+}
+fn ptr_off(dst: u32, base: u32, off: u64) -> Statement {
+    Statement::Assign(dst, Rvalue::AddressOf(u8_at(base, c32(off))))
+}
+fn ptr_off_op(dst: u32, base: u32, off: Operand) -> Statement {
+    Statement::Assign(dst, Rvalue::AddressOf(u8_at(base, off)))
+}
+
+struct FnBuilder {
+    params: Vec<Ty>,
+    vars: Vec<Ty>,
+    terms: Vec<Term>,
+}
+
+impl FnBuilder {
+    fn new(params: Vec<Ty>, terms: Vec<Term>) -> Self {
+        Self {
+            params,
+            vars: Vec::new(),
+            terms,
+        }
+    }
+    fn local(&mut self, ty: Ty) -> u32 {
+        let idx = (self.params.len() + self.vars.len()) as u32;
+        self.vars.push(ty);
+        idx
+    }
+    fn locals<const N: usize>(&mut self, ty: Ty) -> [u32; N] {
+        std::array::from_fn(|_| self.local(ty))
+    }
+    fn build(self, id: u64, name: &str, result: Ty, body: Vec<Statement>) -> Function {
+        Function {
+            id,
+            name: name.to_string(),
+            generics: Generics {
+                parameter_count: 0,
+                terms: self.terms,
+            },
+            parameters: self.params,
+            result,
+            variables: self.vars,
+            entry: Entry::Start,
+            body,
+        }
+    }
+}
+
+fn word_buf_decl(id: u64, name: &str, u64_count: usize) -> Declaration {
+    Declaration {
+        id,
+        name: name.to_string(),
+        kind: DeclarationKind::Type(TypeDefinition {
+            generics: Generics {
+                parameter_count: 0,
+                terms: Vec::new(),
+            },
+            variants: vec![vec![U64; u64_count]],
+            repr: Repr::default(),
+            hides_niche: false,
+        }),
+    }
+}
+
+fn byte_buf_decl(id: u64, name: &str, len: usize) -> Declaration {
+    Declaration {
+        id,
+        name: name.to_string(),
+        kind: DeclarationKind::Type(TypeDefinition {
+            generics: Generics {
+                parameter_count: 0,
+                terms: Vec::new(),
+            },
+            variants: vec![vec![U8; len]],
+            repr: Repr::default(),
+            hides_niche: false,
+        }),
+    }
+}
+
+fn bytes_static_decls(tid: u64, sid: u64, name: &str, bytes: &[u8]) -> (Declaration, Declaration) {
+    let ty_d = byte_buf_decl(tid, &format!("KeyTy_{name}"), bytes.len());
+    let fields = bytes
+        .iter()
+        .map(|&b| Constant::Scalar(U8, u128::from(b)))
+        .collect();
+    let st = Static {
+        id: sid,
+        name: name.to_string(),
+        terms: vec![Term::Named(tid, Vec::new())],
+        ty: Ty::Term(0),
+        initial: Constant::Aggregate(Ty::Term(0), 0, fields),
+        writable: false,
+    };
+    (
+        ty_d,
+        Declaration {
+            id: sid,
+            name: name.to_string(),
+            kind: DeclarationKind::Static(st),
+        },
+    )
+}
+
+fn loop_u32(idx: u32, done: u32, limit: Operand, mut inner: Vec<Statement>) -> Vec<Statement> {
+    let mut body = vec![
+        bin(done, BinaryOp::Ge, U32, cp(idx), limit),
+        cond(done, vec![Statement::Exit(1)], Vec::new()),
+    ];
+    body.append(&mut inner);
+    body.push(bin(idx, BinaryOp::Add(Mode::Strict), U32, cp(idx), c32(1)));
+    vec![
+        set(idx, c32(0)),
+        Statement::Block(vec![Statement::Loop(body)]),
+    ]
+}
+
+fn require_len(len_l: u32, expected: u64, bad: u32) -> Vec<Statement> {
+    vec![
+        bin(bad, BinaryOp::Ne, U32, cp(len_l), c32(expected)),
+        cond(
+            bad,
+            vec![Statement::Abort(AbortKind::UserAbort)],
+            Vec::new(),
+        ),
+    ]
+}
+
+fn pack_desc(ptr: u32, len: u64, p64: u32, desc: u32) -> Vec<Statement> {
+    vec![
+        cast(p64, U32, U64, cp(ptr)),
+        bin(desc, BinaryOp::BitOr, U64, cp(p64), c64(len << 32)),
+        Statement::Return(cp(desc)),
+    ]
+}
+
+fn ret_status(ptr_u32: u32, ptr_ref: u32, st: u8, p64: u32, desc: u32) -> Vec<Statement> {
+    let mut out = vec![Statement::Store(u8_at(ptr_ref, c32(0)), c8(u64::from(st)))];
+    out.extend(pack_desc(ptr_u32, 1, p64, desc));
+    out
+}
+
+// ============================================================================
+// MIR helper functions (`h_*`)
+// ============================================================================
+
+fn build_zero_bytes_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer, U32], Vec::new());
+    let (idx, done) = (b.local(U32), b.local(Ty::Bool));
+    let mut body = loop_u32(
+        idx,
+        done,
+        cp(1),
+        vec![Statement::Store(u8_at(0, cp(idx)), c8(0))],
+    );
+    body.push(unit_ret());
+    b.build(H_ZERO, "h_zero_bytes", Ty::Unit, body)
+}
+
+fn build_copy_bytes_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer, Ty::RawPointer, U32], Vec::new());
+    let (idx, done, byte) = (b.local(U32), b.local(Ty::Bool), b.local(U8));
+    let inner = vec![
+        Statement::Assign(byte, Rvalue::Load(u8_at(0, cp(idx)))),
+        Statement::Store(u8_at(1, cp(idx)), cp(byte)),
+    ];
+    let mut body = loop_u32(idx, done, cp(2), inner);
+    body.push(unit_ret());
+    b.build(H_COPY, "h_copy_bytes", Ty::Unit, body)
+}
+
+fn build_bytes_is_zero_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer, U32], Vec::new());
+    let (idx, byte) = (b.local(U32), b.local(U8));
+    let [done, nz] = b.locals(Ty::Bool);
+    let inner = vec![
+        Statement::Assign(byte, Rvalue::Load(u8_at(0, cp(idx)))),
+        bin(nz, BinaryOp::Ne, U8, cp(byte), c8(0)),
+        cond(
+            nz,
+            vec![Statement::Return(Operand::Constant(Ty::Bool, 0))],
+            Vec::new(),
+        ),
+    ];
+    let mut body = loop_u32(idx, done, cp(1), inner);
+    body.push(Statement::Return(Operand::Constant(Ty::Bool, 1)));
+    b.build(H_IS_ZERO, "h_bytes_is_zero", Ty::Bool, body)
+}
+
+fn build_bytes_eq_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer, Ty::RawPointer, U32], Vec::new());
+    let idx = b.local(U32);
+    let [ba, bb] = b.locals(U8);
+    let [done, ne] = b.locals(Ty::Bool);
+    let inner = vec![
+        Statement::Assign(ba, Rvalue::Load(u8_at(0, cp(idx)))),
+        Statement::Assign(bb, Rvalue::Load(u8_at(1, cp(idx)))),
+        bin(ne, BinaryOp::Ne, U8, cp(ba), cp(bb)),
+        cond(
+            ne,
+            vec![Statement::Return(Operand::Constant(Ty::Bool, 0))],
+            Vec::new(),
+        ),
+    ];
+    let mut body = loop_u32(idx, done, cp(2), inner);
+    body.push(Statement::Return(Operand::Constant(Ty::Bool, 1)));
+    b.build(H_BYTES_EQ, "h_bytes_eq", Ty::Bool, body)
+}
+
+fn build_read_le_u32_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer], Vec::new());
+    let [b0, b1, b2, b3] = b.locals(U8);
+    let [w0, w1, w2, w3, s1, s2, s3, o1, o2, out] = b.locals(U32);
+    let body = vec![
+        Statement::Assign(b0, Rvalue::Load(u8_at(0, c32(0)))),
+        Statement::Assign(b1, Rvalue::Load(u8_at(0, c32(1)))),
+        Statement::Assign(b2, Rvalue::Load(u8_at(0, c32(2)))),
+        Statement::Assign(b3, Rvalue::Load(u8_at(0, c32(3)))),
+        cast(w0, U8, U32, cp(b0)),
+        cast(w1, U8, U32, cp(b1)),
+        cast(w2, U8, U32, cp(b2)),
+        cast(w3, U8, U32, cp(b3)),
+        bin(s1, BinaryOp::Shl(Mode::Strict), U32, cp(w1), c32(8)),
+        bin(s2, BinaryOp::Shl(Mode::Strict), U32, cp(w2), c32(16)),
+        bin(s3, BinaryOp::Shl(Mode::Strict), U32, cp(w3), c32(24)),
+        bin(o1, BinaryOp::BitOr, U32, cp(w0), cp(s1)),
+        bin(o2, BinaryOp::BitOr, U32, cp(o1), cp(s2)),
+        bin(out, BinaryOp::BitOr, U32, cp(o2), cp(s3)),
+        Statement::Return(cp(out)),
+    ];
+    b.build(H_READ_LE_U32, "h_read_le_u32", U32, body)
+}
+
+fn build_map_key_helper() -> Function {
+    // (pfx, pfx_len, addr, dst)
+    let mut b = FnBuilder::new(
+        vec![Ty::RawPointer, U32, Ty::RawPointer, Ty::RawPointer],
+        Vec::new(),
+    );
+    let (unit, tail) = (b.local(Ty::Unit), b.local(Ty::RawPointer));
+    let body = vec![
+        call(unit, H_COPY, vec![cp(0), cp(3), cp(1)]),
+        ptr_off_op(tail, 3, cp(1)),
+        call(unit, H_COPY, vec![cp(2), cp(tail), c32(20)]),
+        unit_ret(),
+    ];
+    b.build(H_BUILD_MAP_KEY, "h_build_map_key", Ty::Unit, body)
+}
+
+fn build_pair_map_key_helper() -> Function {
+    // (pfx, pfx_len, owner, spender, dst)
+    let mut b = FnBuilder::new(
+        vec![
+            Ty::RawPointer,
+            U32,
+            Ty::RawPointer,
+            Ty::RawPointer,
+            Ty::RawPointer,
+        ],
+        Vec::new(),
+    );
+    let unit = b.local(Ty::Unit);
+    let [p1, p2, p3] = b.locals(Ty::RawPointer);
+    let [off2, off3] = b.locals(U32);
+    let body = vec![
+        call(unit, H_COPY, vec![cp(0), cp(4), cp(1)]),
+        ptr_off_op(p1, 4, cp(1)),
+        call(unit, H_COPY, vec![cp(2), cp(p1), c32(20)]),
+        bin(off2, BinaryOp::Add(Mode::Strict), U32, cp(1), c32(20)),
+        ptr_off_op(p2, 4, cp(off2)),
+        Statement::Store(u8_at(p2, c32(0)), c8(20)),
+        Statement::Store(u8_at(p2, c32(1)), c8(0)),
+        Statement::Store(u8_at(p2, c32(2)), c8(0)),
+        Statement::Store(u8_at(p2, c32(3)), c8(0)),
+        bin(off3, BinaryOp::Add(Mode::Strict), U32, cp(off2), c32(4)),
+        ptr_off_op(p3, 4, cp(off3)),
+        call(unit, H_COPY, vec![cp(3), cp(p3), c32(20)]),
+        unit_ret(),
+    ];
+    b.build(H_BUILD_PAIR_KEY, "h_build_pair_key", Ty::Unit, body)
+}
+
+fn build_u256_is_max_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer], Vec::new());
+    let (idx, byte) = (b.local(U32), b.local(U8));
+    let [done, ne] = b.locals(Ty::Bool);
+    let inner = vec![
+        Statement::Assign(byte, Rvalue::Load(u8_at(0, cp(idx)))),
+        bin(ne, BinaryOp::Ne, U8, cp(byte), c8(0xFF)),
+        cond(
+            ne,
+            vec![Statement::Return(Operand::Constant(Ty::Bool, 0))],
+            Vec::new(),
+        ),
+    ];
+    let mut body = loop_u32(idx, done, c32(32), inner);
+    body.push(Statement::Return(Operand::Constant(Ty::Bool, 1)));
+    b.build(H_U256_IS_MAX, "h_u256_is_max", Ty::Bool, body)
+}
+
+/// Full-width 256-bit big-endian checked addition (`out = a + b`); safe for `out == a`.
+fn build_u256_checked_add_helper() -> Function {
+    let mut b = FnBuilder::new(
+        vec![Ty::RawPointer, Ty::RawPointer, Ty::RawPointer],
+        Vec::new(),
+    );
+    let [k, idx, carry, wa, wb, s0, sum, lo32] = b.locals(U32);
+    let [ba, bb, lo8] = b.locals(U8);
+    let [done, ok] = b.locals(Ty::Bool);
+    let inner = vec![
+        bin(idx, BinaryOp::Sub(Mode::Strict), U32, c32(31), cp(k)),
+        Statement::Assign(ba, Rvalue::Load(u8_at(0, cp(idx)))),
+        Statement::Assign(bb, Rvalue::Load(u8_at(1, cp(idx)))),
+        cast(wa, U8, U32, cp(ba)),
+        cast(wb, U8, U32, cp(bb)),
+        bin(s0, BinaryOp::Add(Mode::Strict), U32, cp(wa), cp(wb)),
+        bin(sum, BinaryOp::Add(Mode::Strict), U32, cp(s0), cp(carry)),
+        bin(lo32, BinaryOp::BitAnd, U32, cp(sum), c32(0xFF)),
+        cast(lo8, U32, U8, cp(lo32)),
+        Statement::Store(u8_at(2, cp(idx)), cp(lo8)),
+        bin(carry, BinaryOp::Shr(Mode::Strict), U32, cp(sum), c32(8)),
+    ];
+    let mut body = vec![set(carry, c32(0))];
+    body.extend(loop_u32(k, done, c32(32), inner));
+    body.push(bin(ok, BinaryOp::Eq, U32, cp(carry), c32(0)));
+    body.push(Statement::Return(cp(ok)));
+    b.build(H_U256_ADD, "h_u256_checked_add", Ty::Bool, body)
+}
+
+/// Full-width 256-bit big-endian checked subtraction (`out = a - b`); safe for `out == a`.
+fn build_u256_checked_sub_helper() -> Function {
+    let mut b = FnBuilder::new(
+        vec![Ty::RawPointer, Ty::RawPointer, Ty::RawPointer],
+        Vec::new(),
+    );
+    let [k, idx, borrow, wa, wb, need, wa256, diff] = b.locals(U32);
+    let [ba, bb, d8] = b.locals(U8);
+    let [done, under, ok] = b.locals(Ty::Bool);
+    let under_arm = vec![
+        bin(wa256, BinaryOp::Add(Mode::Strict), U32, cp(wa), c32(256)),
+        bin(diff, BinaryOp::Sub(Mode::Strict), U32, cp(wa256), cp(need)),
+        set(borrow, c32(1)),
+    ];
+    let ok_arm = vec![
+        bin(diff, BinaryOp::Sub(Mode::Strict), U32, cp(wa), cp(need)),
+        set(borrow, c32(0)),
+    ];
+    let inner = vec![
+        bin(idx, BinaryOp::Sub(Mode::Strict), U32, c32(31), cp(k)),
+        Statement::Assign(ba, Rvalue::Load(u8_at(0, cp(idx)))),
+        Statement::Assign(bb, Rvalue::Load(u8_at(1, cp(idx)))),
+        cast(wa, U8, U32, cp(ba)),
+        cast(wb, U8, U32, cp(bb)),
+        bin(need, BinaryOp::Add(Mode::Strict), U32, cp(wb), cp(borrow)),
+        bin(under, BinaryOp::Lt, U32, cp(wa), cp(need)),
+        cond(under, under_arm, ok_arm),
+        cast(d8, U32, U8, cp(diff)),
+        Statement::Store(u8_at(2, cp(idx)), cp(d8)),
+    ];
+    let mut body = vec![set(borrow, c32(0))];
+    body.extend(loop_u32(k, done, c32(32), inner));
+    body.push(bin(ok, BinaryOp::Eq, U32, cp(borrow), c32(0)));
+    body.push(Statement::Return(cp(ok)));
+    b.build(H_U256_SUB, "h_u256_checked_sub", Ty::Bool, body)
+}
+
+/// Full-width 256-bit big-endian checked increment (`out = a + 1`).
+fn build_u256_checked_inc_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer, Ty::RawPointer], Vec::new());
+    let [k, idx, carry, wa, sum, lo32] = b.locals(U32);
+    let [ba, lo8] = b.locals(U8);
+    let [done, ok] = b.locals(Ty::Bool);
+    let inner = vec![
+        bin(idx, BinaryOp::Sub(Mode::Strict), U32, c32(31), cp(k)),
+        Statement::Assign(ba, Rvalue::Load(u8_at(0, cp(idx)))),
+        cast(wa, U8, U32, cp(ba)),
+        bin(sum, BinaryOp::Add(Mode::Strict), U32, cp(wa), cp(carry)),
+        bin(lo32, BinaryOp::BitAnd, U32, cp(sum), c32(0xFF)),
+        cast(lo8, U32, U8, cp(lo32)),
+        Statement::Store(u8_at(1, cp(idx)), cp(lo8)),
+        bin(carry, BinaryOp::Shr(Mode::Strict), U32, cp(sum), c32(8)),
+    ];
+    let mut body = vec![set(carry, c32(1))];
+    body.extend(loop_u32(k, done, c32(32), inner));
+    body.push(bin(ok, BinaryOp::Eq, U32, cp(carry), c32(0)));
+    body.push(Statement::Return(cp(ok)));
+    b.build(H_U256_INC, "h_u256_checked_inc", Ty::Bool, body)
+}
+
+fn build_read_u256_or_zero_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer, U32, Ty::RawPointer], Vec::new());
+    let desc = b.local(U64);
+    let (bad, unit) = (b.local(Ty::Bool), b.local(Ty::Unit));
+    let body = vec![
+        sys(
+            desc,
+            b"rattle_storage_read",
+            vec![cp(0), cp(1), cp(2), c32(32)],
+        ),
+        bin(bad, BinaryOp::Ne, U64, cp(desc), c64((1u64 << 63) | 32)),
+        cond(
+            bad,
+            vec![call(unit, H_ZERO, vec![cp(2), c32(32)])],
+            Vec::new(),
+        ),
+        unit_ret(),
+    ];
+    b.build(H_READ_U256_OR_ZERO, "h_read_u256_or_zero", Ty::Unit, body)
+}
+
+fn build_read_u256_checked_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer, U32, Ty::RawPointer], Vec::new());
+    let desc = b.local(U64);
+    let [absent, bad] = b.locals(Ty::Bool);
+    let unit = b.local(Ty::Unit);
+    let ok_ret = Statement::Return(c8(u64::from(STATUS_OK)));
+    let abs_arm = vec![call(unit, H_ZERO, vec![cp(2), c32(32)]), ok_ret.clone()];
+    let err_arm = vec![Statement::Return(c8(u64::from(ERR_STORAGE_FAILURE)))];
+    let body = vec![
+        sys(
+            desc,
+            b"rattle_storage_read",
+            vec![cp(0), cp(1), cp(2), c32(32)],
+        ),
+        bin(absent, BinaryOp::Eq, U64, cp(desc), c64(0)),
+        cond(absent, abs_arm, Vec::new()),
+        bin(bad, BinaryOp::Ne, U64, cp(desc), c64((1u64 << 63) | 32)),
+        cond(bad, err_arm, Vec::new()),
+        ok_ret,
+    ];
+    b.build(H_READ_U256_CHECKED, "h_read_u256_checked", U8, body)
+}
+
+fn build_write_bytes_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer, U32, Ty::RawPointer, U32], Vec::new());
+    let st = b.local(U64);
+    let body = vec![
+        sys(
+            st,
+            b"rattle_storage_write",
+            vec![cp(0), cp(1), cp(2), cp(3)],
+        ),
+        unit_ret(),
+    ];
+    b.build(H_WRITE, "h_write_bytes", Ty::Unit, body)
+}
+
+fn build_set_allowance_helper(pfx_allow_len: u64) -> Function {
+    let allow_klen = pfx_allow_len + 44;
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(TY_BUF_96, Vec::new())]);
+    let [bad, owner_z] = b.locals(Ty::Bool);
+    let [in_ref, spender_p, shares_p, pfx_p, key_buf] = b.locals(Ty::RawPointer);
+    let unit = b.local(Ty::Unit);
+    let [p64, desc] = b.locals(U64);
+    let zero_arm = ret_status(0, in_ref, ERR_ZERO_ADDRESS, p64, desc);
+    let inner = vec![
+        Statement::Assign(pfx_p, Rvalue::StaticPointer(ST_PFX_ALLOWANCE)),
+        ptr_off(spender_p, in_ref, 20),
+        ptr_off(shares_p, in_ref, 40),
+        call(
+            unit,
+            H_BUILD_PAIR_KEY,
+            vec![
+                cp(pfx_p),
+                c32(pfx_allow_len),
+                cp(in_ref),
+                cp(spender_p),
+                cp(key_buf),
+            ],
+        ),
+        call(
+            unit,
+            H_WRITE,
+            vec![cp(key_buf), c32(allow_klen), cp(shares_p), c32(32)],
+        ),
+    ];
+    let mut body = require_len(1, 72, bad);
+    body.extend([
+        raw_ptr(in_ref, 0),
+        call(owner_z, H_IS_ZERO, vec![cp(in_ref), c32(20)]),
+        cond(owner_z, zero_arm, Vec::new()),
+        Statement::WithStorage(key_buf, Ty::Term(0), inner),
+    ]);
+    body.extend(ret_status(0, in_ref, STATUS_OK, p64, desc));
+    b.build(H_SET_ALLOWANCE, "h_set_allowance", U64, body)
+}
+
+fn build_next_nonce_helper(pfx_nonce_len: u64) -> Function {
+    let nonce_klen = pfx_nonce_len + 20;
+    let mut b = FnBuilder::new(
+        vec![U32, U32],
+        vec![
+            Term::Named(TY_BUF_64, Vec::new()),
+            Term::Named(TY_BUF_32, Vec::new()),
+        ],
+    );
+    let [bad, owner_z, r_err, inc_ok] = b.locals(Ty::Bool);
+    let [in_ref, pfx_p, key_buf, cur_buf, inc_buf, dst] = b.locals(Ty::RawPointer);
+    let (r_st, unit) = (b.local(U8), b.local(Ty::Unit));
+    let [p64, desc] = b.locals(U64);
+    let zero_arm = ret_status(0, in_ref, ERR_ZERO_ADDRESS, p64, desc);
+    let sf_arm = ret_status(0, in_ref, ERR_STORAGE_FAILURE, p64, desc);
+    let ovf_arm = ret_status(0, in_ref, ERR_ARITHMETIC_OVERFLOW, p64, desc);
+
+    let inner_inc = vec![
+        Statement::Assign(pfx_p, Rvalue::StaticPointer(ST_PFX_NONCES)),
+        call(
+            unit,
+            H_BUILD_MAP_KEY,
+            vec![cp(pfx_p), c32(pfx_nonce_len), cp(in_ref), cp(key_buf)],
+        ),
+        call(
+            r_st,
+            H_READ_U256_CHECKED,
+            vec![cp(key_buf), c32(nonce_klen), cp(cur_buf)],
+        ),
+        bin(r_err, BinaryOp::Ne, U8, cp(r_st), c8(u64::from(STATUS_OK))),
+        cond(r_err, sf_arm, Vec::new()),
+        call(inc_ok, H_U256_INC, vec![cp(cur_buf), cp(inc_buf)]),
+        cond(inc_ok, Vec::new(), ovf_arm),
+        call(
+            unit,
+            H_WRITE,
+            vec![cp(key_buf), c32(nonce_klen), cp(inc_buf), c32(32)],
+        ),
+        Statement::Store(u8_at(in_ref, c32(0)), c8(u64::from(STATUS_OK))),
+        ptr_off(dst, in_ref, 1),
+        call(unit, H_COPY, vec![cp(cur_buf), cp(dst), c32(32)]),
+    ];
+    let inner_cur = vec![Statement::WithStorage(inc_buf, Ty::Term(1), inner_inc)];
+    let inner_key = vec![Statement::WithStorage(cur_buf, Ty::Term(1), inner_cur)];
+
+    let mut body = require_len(1, 20, bad);
+    body.extend([
+        raw_ptr(in_ref, 0),
+        call(owner_z, H_IS_ZERO, vec![cp(in_ref), c32(20)]),
+        cond(owner_z, zero_arm, Vec::new()),
+        Statement::WithStorage(key_buf, Ty::Term(0), inner_key),
+    ]);
+    body.extend(pack_desc(0, 33, p64, desc));
+    b.build(H_NEXT_NONCE, "h_next_nonce", U64, body)
+}
+
+// ============================================================================
+// MIR root entrypoints (`c_*`, 18 functions)
+// ============================================================================
+
+fn build_meta_getter(id: u64, name: &str, key_st: u64, klen: u64) -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let [bad, found, too_big] = b.locals(Ty::Bool);
+    let [in_ref, key_p, dst] = b.locals(Ty::RawPointer);
+    let [rdesc, alen, total, sh, p64, desc] = b.locals(U64);
+    let mut body = require_len(1, 0, bad);
+    body.extend([
+        raw_ptr(in_ref, 0),
+        Statement::Store(u8_at(in_ref, c32(0)), c8(u64::from(STATUS_OK))),
+        Statement::Assign(key_p, Rvalue::StaticPointer(key_st)),
+        ptr_off(dst, in_ref, 1),
+        sys(
+            rdesc,
+            b"rattle_storage_read",
+            vec![cp(key_p), c32(klen), cp(dst), c32(MAX_META_LEN)],
+        ),
+        bin(found, BinaryOp::Ge, U64, cp(rdesc), c64(1u64 << 63)),
+        bin(alen, BinaryOp::BitAnd, U64, cp(rdesc), c64(0xFFFF_FFFF)),
+        cond(found, Vec::new(), vec![set(alen, c64(0))]),
+        bin(too_big, BinaryOp::Gt, U64, cp(alen), c64(MAX_META_LEN)),
+        cond(too_big, vec![set(alen, c64(0))], Vec::new()),
+        bin(total, BinaryOp::Add(Mode::Strict), U64, cp(alen), c64(1)),
+        bin(sh, BinaryOp::Shl(Mode::Strict), U64, cp(total), c64(32)),
+        cast(p64, U32, U64, cp(0)),
+        bin(desc, BinaryOp::BitOr, U64, cp(p64), cp(sh)),
+        Statement::Return(cp(desc)),
+    ]);
+    b.build(id, name, U64, body)
+}
+
+fn build_decimals_getter(klen: u64) -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let [bad, not_one] = b.locals(Ty::Bool);
+    let [in_ref, key_p, dst] = b.locals(Ty::RawPointer);
+    let [rdesc, p64, desc] = b.locals(U64);
+    let mut body = require_len(1, 0, bad);
+    body.extend([
+        raw_ptr(in_ref, 0),
+        Statement::Store(u8_at(in_ref, c32(0)), c8(u64::from(STATUS_OK))),
+        Statement::Assign(key_p, Rvalue::StaticPointer(ST_K_DECIMALS)),
+        ptr_off(dst, in_ref, 1),
+        sys(
+            rdesc,
+            b"rattle_storage_read",
+            vec![cp(key_p), c32(klen), cp(dst), c32(1)],
+        ),
+        bin(not_one, BinaryOp::Ne, U64, cp(rdesc), c64((1u64 << 63) | 1)),
+        cond(
+            not_one,
+            vec![Statement::Store(u8_at(in_ref, c32(1)), c8(0))],
+            Vec::new(),
+        ),
+    ]);
+    body.extend(pack_desc(0, 2, p64, desc));
+    b.build(ID_DECIMALS, "c_decimals", U64, body)
+}
+
+fn build_total_supply_getter(klen: u64) -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let (bad, unit) = (b.local(Ty::Bool), b.local(Ty::Unit));
+    let [in_ref, key_p, dst] = b.locals(Ty::RawPointer);
+    let [p64, desc] = b.locals(U64);
+    let mut body = require_len(1, 0, bad);
+    body.extend([
+        raw_ptr(in_ref, 0),
+        Statement::Store(u8_at(in_ref, c32(0)), c8(u64::from(STATUS_OK))),
+        Statement::Assign(key_p, Rvalue::StaticPointer(ST_K_TOTAL_SUPPLY)),
+        ptr_off(dst, in_ref, 1),
+        call(
+            unit,
+            H_READ_U256_OR_ZERO,
+            vec![cp(key_p), c32(klen), cp(dst)],
+        ),
+    ]);
+    body.extend(pack_desc(0, 33, p64, desc));
+    b.build(ID_TOTAL_SUPPLY, "c_total_supply", U64, body)
+}
+
+fn build_addr_u256_getter(id: u64, name: &str, pfx_st: u64, pfx_len: u64) -> Function {
+    let full_klen = pfx_len + 20;
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(TY_BUF_64, Vec::new())]);
+    let (bad, unit) = (b.local(Ty::Bool), b.local(Ty::Unit));
+    let [in_ref, pfx_p, key_buf, dst] = b.locals(Ty::RawPointer);
+    let [p64, desc] = b.locals(U64);
+    let inner = vec![
+        Statement::Assign(pfx_p, Rvalue::StaticPointer(pfx_st)),
+        call(
+            unit,
+            H_BUILD_MAP_KEY,
+            vec![cp(pfx_p), c32(pfx_len), cp(in_ref), cp(key_buf)],
+        ),
+        Statement::Store(u8_at(in_ref, c32(0)), c8(u64::from(STATUS_OK))),
+        ptr_off(dst, in_ref, 1),
+        call(
+            unit,
+            H_READ_U256_OR_ZERO,
+            vec![cp(key_buf), c32(full_klen), cp(dst)],
+        ),
+    ];
+    let mut body = require_len(1, 20, bad);
+    body.push(raw_ptr(in_ref, 0));
+    body.push(Statement::WithStorage(key_buf, Ty::Term(0), inner));
+    body.extend(pack_desc(0, 33, p64, desc));
+    b.build(id, name, U64, body)
+}
+
+fn build_allowance_getter(pfx_len: u64) -> Function {
+    let full_klen = pfx_len + 44;
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(TY_BUF_96, Vec::new())]);
+    let (bad, unit) = (b.local(Ty::Bool), b.local(Ty::Unit));
+    let [in_ref, spender_p, pfx_p, key_buf, dst] = b.locals(Ty::RawPointer);
+    let [p64, desc] = b.locals(U64);
+    let inner = vec![
+        Statement::Assign(pfx_p, Rvalue::StaticPointer(ST_PFX_ALLOWANCE)),
+        ptr_off(spender_p, in_ref, 20),
+        call(
+            unit,
+            H_BUILD_PAIR_KEY,
+            vec![
+                cp(pfx_p),
+                c32(pfx_len),
+                cp(in_ref),
+                cp(spender_p),
+                cp(key_buf),
+            ],
+        ),
+        Statement::Store(u8_at(in_ref, c32(0)), c8(u64::from(STATUS_OK))),
+        ptr_off(dst, in_ref, 1),
+        call(
+            unit,
+            H_READ_U256_OR_ZERO,
+            vec![cp(key_buf), c32(full_klen), cp(dst)],
+        ),
+    ];
+    let mut body = require_len(1, 40, bad);
+    body.push(raw_ptr(in_ref, 0));
+    body.push(Statement::WithStorage(key_buf, Ty::Term(0), inner));
+    body.extend(pack_desc(0, 33, p64, desc));
+    b.build(ID_ALLOWANCE, "c_allowance", U64, body)
+}
+
+fn build_initialize_entry(k_name: u64, k_sym: u64, k_dec: u64, k_sup: u64) -> Function {
+    // Wire: name_len(u32 LE) || name || sym_len(u32 LE) || sym || decimals(u8) || supply(32B BE)
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let [b_lt4, b_no_n, b_lt4b, b_no_s, b_rem, n_z, n_hi, s_z, s_hi] = b.locals(Ty::Bool);
+    let [nlen, rem0, rem1, slen_off, slen, rem2, rem3, sym_off, dec_off, sup_off] = b.locals(U32);
+    let [in_ref, slen_p, name_p, sym_p, dec_p, sup_p, kp] = b.locals(Ty::RawPointer);
+    let unit = b.local(Ty::Unit);
+    let [p64, desc] = b.locals(U64);
+    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+    let inv = ret_status(0, in_ref, ERR_INVALID_INPUT, p64, desc);
+
+    let mut body = vec![
+        bin(b_lt4, BinaryOp::Lt, U32, cp(1), c32(4)),
+        cond(b_lt4, abort.clone(), Vec::new()),
+        raw_ptr(in_ref, 0),
+        call(nlen, H_READ_LE_U32, vec![cp(in_ref)]),
+        bin(rem0, BinaryOp::Sub(Mode::Strict), U32, cp(1), c32(4)),
+        bin(b_no_n, BinaryOp::Gt, U32, cp(nlen), cp(rem0)),
+        cond(b_no_n, abort.clone(), Vec::new()),
+        bin(rem1, BinaryOp::Sub(Mode::Strict), U32, cp(rem0), cp(nlen)),
+        bin(b_lt4b, BinaryOp::Lt, U32, cp(rem1), c32(4)),
+        cond(b_lt4b, abort.clone(), Vec::new()),
+        bin(slen_off, BinaryOp::Add(Mode::Strict), U32, c32(4), cp(nlen)),
+        ptr_off_op(slen_p, in_ref, cp(slen_off)),
+        call(slen, H_READ_LE_U32, vec![cp(slen_p)]),
+        bin(rem2, BinaryOp::Sub(Mode::Strict), U32, cp(rem1), c32(4)),
+        bin(b_no_s, BinaryOp::Gt, U32, cp(slen), cp(rem2)),
+        cond(b_no_s, abort.clone(), Vec::new()),
+        bin(rem3, BinaryOp::Sub(Mode::Strict), U32, cp(rem2), cp(slen)),
+        bin(b_rem, BinaryOp::Ne, U32, cp(rem3), c32(33)),
+        cond(b_rem, abort, Vec::new()),
+        // Validate metadata bounds before any storage write.
+        bin(n_z, BinaryOp::Eq, U32, cp(nlen), c32(0)),
+        cond(n_z, inv.clone(), Vec::new()),
+        bin(n_hi, BinaryOp::Gt, U32, cp(nlen), c32(MAX_META_LEN)),
+        cond(n_hi, inv.clone(), Vec::new()),
+        bin(s_z, BinaryOp::Eq, U32, cp(slen), c32(0)),
+        cond(s_z, inv.clone(), Vec::new()),
+        bin(s_hi, BinaryOp::Gt, U32, cp(slen), c32(MAX_META_LEN)),
+        cond(s_hi, inv, Vec::new()),
+        // Write name, symbol, decimals, total_supply.
+        ptr_off(name_p, in_ref, 4),
+        bin(
+            sym_off,
+            BinaryOp::Add(Mode::Strict),
+            U32,
+            cp(slen_off),
+            c32(4),
+        ),
+        ptr_off_op(sym_p, in_ref, cp(sym_off)),
+        bin(
+            dec_off,
+            BinaryOp::Add(Mode::Strict),
+            U32,
+            cp(sym_off),
+            cp(slen),
+        ),
+        ptr_off_op(dec_p, in_ref, cp(dec_off)),
+        bin(
+            sup_off,
+            BinaryOp::Add(Mode::Strict),
+            U32,
+            cp(dec_off),
+            c32(1),
+        ),
+        ptr_off_op(sup_p, in_ref, cp(sup_off)),
+        Statement::Assign(kp, Rvalue::StaticPointer(ST_K_NAME)),
+        call(
+            unit,
+            H_WRITE,
+            vec![cp(kp), c32(k_name), cp(name_p), cp(nlen)],
+        ),
+        Statement::Assign(kp, Rvalue::StaticPointer(ST_K_SYMBOL)),
+        call(unit, H_WRITE, vec![cp(kp), c32(k_sym), cp(sym_p), cp(slen)]),
+        Statement::Assign(kp, Rvalue::StaticPointer(ST_K_DECIMALS)),
+        call(unit, H_WRITE, vec![cp(kp), c32(k_dec), cp(dec_p), c32(1)]),
+        Statement::Assign(kp, Rvalue::StaticPointer(ST_K_TOTAL_SUPPLY)),
+        call(unit, H_WRITE, vec![cp(kp), c32(k_sup), cp(sup_p), c32(32)]),
+    ];
+    body.extend(ret_status(0, in_ref, STATUS_OK, p64, desc));
+    b.build(ID_INITIALIZE, "c_initialize", U64, body)
+}
+
+fn build_meta_setter(id: u64, name: &str, key_st: u64, klen: u64) -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let [is_z, is_hi] = b.locals(Ty::Bool);
+    let [in_ref, kp] = b.locals(Ty::RawPointer);
+    let unit = b.local(Ty::Unit);
+    let [p64, desc] = b.locals(U64);
+    let inv = ret_status(0, in_ref, ERR_INVALID_INPUT, p64, desc);
+    let mut body = vec![
+        raw_ptr(in_ref, 0),
+        bin(is_z, BinaryOp::Eq, U32, cp(1), c32(0)),
+        cond(is_z, inv.clone(), Vec::new()),
+        bin(is_hi, BinaryOp::Gt, U32, cp(1), c32(MAX_META_LEN)),
+        cond(is_hi, inv, Vec::new()),
+        Statement::Assign(kp, Rvalue::StaticPointer(key_st)),
+        call(unit, H_WRITE, vec![cp(kp), c32(klen), cp(in_ref), cp(1)]),
+    ];
+    body.extend(ret_status(0, in_ref, STATUS_OK, p64, desc));
+    b.build(id, name, U64, body)
+}
+
+fn build_delegate_entry(id: u64, name: &str, helper_id: u64) -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let out = b.local(U64);
+    let body = vec![
+        call(out, helper_id, vec![cp(0), cp(1)]),
+        Statement::Return(cp(out)),
+    ];
+    b.build(id, name, U64, body)
+}
+
+fn build_transfer_entry(pfx_bal_len: u64) -> Function {
+    // Wire: from[20] || to[20] || shares[32] (72B)
+    let bal_klen = pfx_bal_len + 20;
+    let mut b = FnBuilder::new(
+        vec![U32, U32],
+        vec![
+            Term::Named(TY_BUF_64, Vec::new()),
+            Term::Named(TY_BUF_32, Vec::new()),
+        ],
+    );
+    let [bad, from_z, to_z, r_err, sub_ok, same_ft, add_ok] = b.locals(Ty::Bool);
+    let [in_ref, to_p, shares_p, pfx_p, fk, tk, fb, tb] = b.locals(Ty::RawPointer);
+    let (r_st, unit) = (b.local(U8), b.local(Ty::Unit));
+    let [p64, desc] = b.locals(U64);
+
+    let zero_arm = ret_status(0, in_ref, ERR_ZERO_ADDRESS, p64, desc);
+    let sf_arm = ret_status(0, in_ref, ERR_STORAGE_FAILURE, p64, desc);
+    let ins_bal = ret_status(0, in_ref, ERR_INSUFFICIENT_BALANCE, p64, desc);
+    let ovf_arm = ret_status(0, in_ref, ERR_ARITHMETIC_OVERFLOW, p64, desc);
+    let ok_arm = ret_status(0, in_ref, STATUS_OK, p64, desc);
+
+    let inner_tb = vec![
+        Statement::Assign(pfx_p, Rvalue::StaticPointer(ST_PFX_BALANCE)),
+        call(
+            unit,
+            H_BUILD_MAP_KEY,
+            vec![cp(pfx_p), c32(pfx_bal_len), cp(in_ref), cp(fk)],
+        ),
+        call(
+            r_st,
+            H_READ_U256_CHECKED,
+            vec![cp(fk), c32(bal_klen), cp(fb)],
+        ),
+        bin(r_err, BinaryOp::Ne, U8, cp(r_st), c8(u64::from(STATUS_OK))),
+        cond(r_err, sf_arm.clone(), Vec::new()),
+        call(sub_ok, H_U256_SUB, vec![cp(fb), cp(shares_p), cp(fb)]),
+        cond(sub_ok, Vec::new(), ins_bal),
+        call(same_ft, H_BYTES_EQ, vec![cp(in_ref), cp(to_p), c32(20)]),
+        cond(same_ft, ok_arm.clone(), Vec::new()),
+        call(
+            unit,
+            H_BUILD_MAP_KEY,
+            vec![cp(pfx_p), c32(pfx_bal_len), cp(to_p), cp(tk)],
+        ),
+        call(
+            r_st,
+            H_READ_U256_CHECKED,
+            vec![cp(tk), c32(bal_klen), cp(tb)],
+        ),
+        bin(r_err, BinaryOp::Ne, U8, cp(r_st), c8(u64::from(STATUS_OK))),
+        cond(r_err, sf_arm, Vec::new()),
+        call(add_ok, H_U256_ADD, vec![cp(tb), cp(shares_p), cp(tb)]),
+        cond(add_ok, Vec::new(), ovf_arm),
+        call(unit, H_WRITE, vec![cp(fk), c32(bal_klen), cp(fb), c32(32)]),
+        call(unit, H_WRITE, vec![cp(tk), c32(bal_klen), cp(tb), c32(32)]),
+    ];
+    let inner_fb = vec![Statement::WithStorage(tb, Ty::Term(1), inner_tb)];
+    let inner_tk = vec![Statement::WithStorage(fb, Ty::Term(1), inner_fb)];
+    let inner_fk = vec![Statement::WithStorage(tk, Ty::Term(0), inner_tk)];
+
+    let mut body = require_len(1, 72, bad);
+    body.extend([
+        raw_ptr(in_ref, 0),
+        ptr_off(to_p, in_ref, 20),
+        ptr_off(shares_p, in_ref, 40),
+        call(from_z, H_IS_ZERO, vec![cp(in_ref), c32(20)]),
+        cond(from_z, zero_arm.clone(), Vec::new()),
+        call(to_z, H_IS_ZERO, vec![cp(to_p), c32(20)]),
+        cond(to_z, zero_arm, Vec::new()),
+        Statement::WithStorage(fk, Ty::Term(0), inner_fk),
+    ]);
+    body.extend(ok_arm);
+    b.build(ID_TRANSFER, "c_transfer", U64, body)
+}
+
+fn build_transfer_from_entry(pfx_bal_len: u64, pfx_allow_len: u64) -> Function {
+    // Wire: caller[20] || from[20] || to[20] || shares[32] (92B)
+    let bal_klen = pfx_bal_len + 20;
+    let allow_klen = pfx_allow_len + 44;
+    let mut b = FnBuilder::new(
+        vec![U32, U32],
+        vec![
+            Term::Named(TY_BUF_96, Vec::new()),
+            Term::Named(TY_BUF_64, Vec::new()),
+            Term::Named(TY_BUF_32, Vec::new()),
+        ],
+    );
+    let [bad, z_c, z_f, z_t, self_spend, is_max, has_allow_wr, r_err, sub_ok, same_ft, add_ok] =
+        b.locals(Ty::Bool);
+    let [in_ref, from_p, to_p, shares_p, pfx_a, pfx_b, ak, fk, tk, ab, fb, tb] =
+        b.locals(Ty::RawPointer);
+    let (r_st, unit) = (b.local(U8), b.local(Ty::Unit));
+    let [p64, desc] = b.locals(U64);
+
+    let zero_arm = ret_status(0, in_ref, ERR_ZERO_ADDRESS, p64, desc);
+    let sf_arm = ret_status(0, in_ref, ERR_STORAGE_FAILURE, p64, desc);
+    let ins_allow = ret_status(0, in_ref, ERR_INSUFFICIENT_ALLOWANCE, p64, desc);
+    let ins_bal = ret_status(0, in_ref, ERR_INSUFFICIENT_BALANCE, p64, desc);
+    let ovf_arm = ret_status(0, in_ref, ERR_ARITHMETIC_OVERFLOW, p64, desc);
+
+    let finite_allow_arm = vec![
+        call(sub_ok, H_U256_SUB, vec![cp(ab), cp(shares_p), cp(ab)]),
+        cond(sub_ok, Vec::new(), ins_allow),
+        set(has_allow_wr, Operand::Constant(Ty::Bool, 1)),
+    ];
+    let check_allow_arm = vec![
+        Statement::Assign(pfx_a, Rvalue::StaticPointer(ST_PFX_ALLOWANCE)),
+        call(
+            unit,
+            H_BUILD_PAIR_KEY,
+            vec![
+                cp(pfx_a),
+                c32(pfx_allow_len),
+                cp(from_p),
+                cp(in_ref),
+                cp(ak),
+            ],
+        ),
+        call(
+            r_st,
+            H_READ_U256_CHECKED,
+            vec![cp(ak), c32(allow_klen), cp(ab)],
+        ),
+        bin(r_err, BinaryOp::Ne, U8, cp(r_st), c8(u64::from(STATUS_OK))),
+        cond(r_err, sf_arm.clone(), Vec::new()),
+        call(is_max, H_U256_IS_MAX, vec![cp(ab)]),
+        cond(is_max, Vec::new(), finite_allow_arm),
+    ];
+
+    let check_to_arm = vec![
+        call(
+            unit,
+            H_BUILD_MAP_KEY,
+            vec![cp(pfx_b), c32(pfx_bal_len), cp(to_p), cp(tk)],
+        ),
+        call(
+            r_st,
+            H_READ_U256_CHECKED,
+            vec![cp(tk), c32(bal_klen), cp(tb)],
+        ),
+        bin(r_err, BinaryOp::Ne, U8, cp(r_st), c8(u64::from(STATUS_OK))),
+        cond(r_err, sf_arm.clone(), Vec::new()),
+        call(add_ok, H_U256_ADD, vec![cp(tb), cp(shares_p), cp(tb)]),
+        cond(add_ok, Vec::new(), ovf_arm),
+    ];
+
+    let write_balances_arm = vec![
+        call(unit, H_WRITE, vec![cp(fk), c32(bal_klen), cp(fb), c32(32)]),
+        call(unit, H_WRITE, vec![cp(tk), c32(bal_klen), cp(tb), c32(32)]),
+    ];
+
+    let inner_tb = vec![
+        set(has_allow_wr, Operand::Constant(Ty::Bool, 0)),
+        call(
+            self_spend,
+            H_BYTES_EQ,
+            vec![cp(in_ref), cp(from_p), c32(20)],
+        ),
+        cond(self_spend, Vec::new(), check_allow_arm),
+        // Read and check `from` balance.
+        Statement::Assign(pfx_b, Rvalue::StaticPointer(ST_PFX_BALANCE)),
+        call(
+            unit,
+            H_BUILD_MAP_KEY,
+            vec![cp(pfx_b), c32(pfx_bal_len), cp(from_p), cp(fk)],
+        ),
+        call(
+            r_st,
+            H_READ_U256_CHECKED,
+            vec![cp(fk), c32(bal_klen), cp(fb)],
+        ),
+        bin(r_err, BinaryOp::Ne, U8, cp(r_st), c8(u64::from(STATUS_OK))),
+        cond(r_err, sf_arm, Vec::new()),
+        call(sub_ok, H_U256_SUB, vec![cp(fb), cp(shares_p), cp(fb)]),
+        cond(sub_ok, Vec::new(), ins_bal),
+        // Check `to` balance when `from != to`.
+        call(same_ft, H_BYTES_EQ, vec![cp(from_p), cp(to_p), c32(20)]),
+        cond(same_ft, Vec::new(), check_to_arm),
+        // Commit writes only after every check passed.
+        cond(
+            has_allow_wr,
+            vec![call(
+                unit,
+                H_WRITE,
+                vec![cp(ak), c32(allow_klen), cp(ab), c32(32)],
+            )],
+            Vec::new(),
+        ),
+        cond(same_ft, Vec::new(), write_balances_arm),
+    ];
+
+    let inner_fb = vec![Statement::WithStorage(tb, Ty::Term(2), inner_tb)];
+    let inner_ab = vec![Statement::WithStorage(fb, Ty::Term(2), inner_fb)];
+    let inner_tk = vec![Statement::WithStorage(ab, Ty::Term(2), inner_ab)];
+    let inner_fk = vec![Statement::WithStorage(tk, Ty::Term(1), inner_tk)];
+    let inner_ak = vec![Statement::WithStorage(fk, Ty::Term(1), inner_fk)];
+
+    let mut body = require_len(1, 92, bad);
+    body.extend([
+        raw_ptr(in_ref, 0),
+        ptr_off(from_p, in_ref, 20),
+        ptr_off(to_p, in_ref, 40),
+        ptr_off(shares_p, in_ref, 60),
+        call(z_c, H_IS_ZERO, vec![cp(in_ref), c32(20)]),
+        cond(z_c, zero_arm.clone(), Vec::new()),
+        call(z_f, H_IS_ZERO, vec![cp(from_p), c32(20)]),
+        cond(z_f, zero_arm.clone(), Vec::new()),
+        call(z_t, H_IS_ZERO, vec![cp(to_p), c32(20)]),
+        cond(z_t, zero_arm, Vec::new()),
+        Statement::WithStorage(ak, Ty::Term(0), inner_ak),
+    ]);
+    body.extend(ret_status(0, in_ref, STATUS_OK, p64, desc));
+    b.build(ID_TRANSFER_FROM, "c_transfer_from", U64, body)
+}
+
+fn build_supply_delta_entry(
+    id: u64,
+    name: &str,
+    is_mint: bool,
+    pfx_bal_len: u64,
+    k_sup_len: u64,
+) -> Function {
+    // Wire: account[20] || shares[32] (52B)
+    let bal_klen = pfx_bal_len + 20;
+    let mut b = FnBuilder::new(
+        vec![U32, U32],
+        vec![
+            Term::Named(TY_BUF_64, Vec::new()),
+            Term::Named(TY_BUF_32, Vec::new()),
+        ],
+    );
+    let [bad, addr_z, r_err, ok_bal, ok_sup] = b.locals(Ty::Bool);
+    let [in_ref, shares_p, pfx_p, sup_k, bal_k, bal_buf, sup_buf] = b.locals(Ty::RawPointer);
+    let (r_st, unit) = (b.local(U8), b.local(Ty::Unit));
+    let [p64, desc] = b.locals(U64);
+
+    let zero_arm = ret_status(0, in_ref, ERR_ZERO_ADDRESS, p64, desc);
+    let sf_arm = ret_status(0, in_ref, ERR_STORAGE_FAILURE, p64, desc);
+    let bal_err = ret_status(
+        0,
+        in_ref,
+        if is_mint {
+            ERR_ARITHMETIC_OVERFLOW
+        } else {
+            ERR_INSUFFICIENT_BALANCE
+        },
+        p64,
+        desc,
+    );
+    let sup_err = ret_status(0, in_ref, ERR_ARITHMETIC_OVERFLOW, p64, desc);
+    let op_helper = if is_mint { H_U256_ADD } else { H_U256_SUB };
+
+    let inner_sup = vec![
+        Statement::Assign(pfx_p, Rvalue::StaticPointer(ST_PFX_BALANCE)),
+        call(
+            unit,
+            H_BUILD_MAP_KEY,
+            vec![cp(pfx_p), c32(pfx_bal_len), cp(in_ref), cp(bal_k)],
+        ),
+        call(
+            r_st,
+            H_READ_U256_CHECKED,
+            vec![cp(bal_k), c32(bal_klen), cp(bal_buf)],
+        ),
+        bin(r_err, BinaryOp::Ne, U8, cp(r_st), c8(u64::from(STATUS_OK))),
+        cond(r_err, sf_arm.clone(), Vec::new()),
+        Statement::Assign(sup_k, Rvalue::StaticPointer(ST_K_TOTAL_SUPPLY)),
+        call(
+            r_st,
+            H_READ_U256_CHECKED,
+            vec![cp(sup_k), c32(k_sup_len), cp(sup_buf)],
+        ),
+        bin(r_err, BinaryOp::Ne, U8, cp(r_st), c8(u64::from(STATUS_OK))),
+        cond(r_err, sf_arm, Vec::new()),
+        call(
+            ok_bal,
+            op_helper,
+            vec![cp(bal_buf), cp(shares_p), cp(bal_buf)],
+        ),
+        cond(ok_bal, Vec::new(), bal_err),
+        call(
+            ok_sup,
+            op_helper,
+            vec![cp(sup_buf), cp(shares_p), cp(sup_buf)],
+        ),
+        cond(ok_sup, Vec::new(), sup_err),
+        call(
+            unit,
+            H_WRITE,
+            vec![cp(bal_k), c32(bal_klen), cp(bal_buf), c32(32)],
+        ),
+        call(
+            unit,
+            H_WRITE,
+            vec![cp(sup_k), c32(k_sup_len), cp(sup_buf), c32(32)],
+        ),
+    ];
+    let inner_bal = vec![Statement::WithStorage(sup_buf, Ty::Term(1), inner_sup)];
+    let inner_k = vec![Statement::WithStorage(bal_buf, Ty::Term(1), inner_bal)];
+
+    let mut body = require_len(1, 52, bad);
+    body.extend([
+        raw_ptr(in_ref, 0),
+        ptr_off(shares_p, in_ref, 20),
+        call(addr_z, H_IS_ZERO, vec![cp(in_ref), c32(20)]),
+        cond(addr_z, zero_arm, Vec::new()),
+        Statement::WithStorage(bal_k, Ty::Term(0), inner_k),
+    ]);
+    body.extend(ret_status(0, in_ref, STATUS_OK, p64, desc));
+    b.build(id, name, U64, body)
+}
+
+// ============================================================================
+// Lowering, validation, and VM execution harness
+// ============================================================================
+
+struct LoweredShareTokenSlice {
+    bytecode: Vec<u8>,
+    program_id: [u8; 32],
+    code_bytes: usize,
+    function_count: usize,
+    export_count: usize,
+    static_count: usize,
+    total_supply_klen: usize,
+    balance_klen: usize,
+    allowance_klen: usize,
+    nonce_klen: usize,
+}
+
+fn build_lowered_share_token_slice() -> LoweredShareTokenSlice {
+    let k_name = scalar_key(share_token::MODULE, "name");
+    let k_symbol = scalar_key(share_token::MODULE, "symbol");
+    let k_decimals = scalar_key(share_token::MODULE, "decimals");
+    let k_total_supply = scalar_key(share_token::MODULE, "total_supply");
+
+    let sample_bal = map_key(share_token::MODULE, "balance_of", &ALICE);
+    let pfx_bal = sample_bal[..sample_bal.len() - 20].to_vec();
+    let sample_nonce = map_key(share_token::MODULE, "nonces", &ALICE);
+    let pfx_nonce = sample_nonce[..sample_nonce.len() - 20].to_vec();
+    let sample_allow = pair_map_key(share_token::MODULE, "allowance", &ALICE, &BOB);
+    let pfx_allow = sample_allow[..sample_allow.len() - 44].to_vec();
+
+    // Verify prefix layouts match `storage_codec` byte-for-byte.
+    let mut check_allow = pfx_allow.clone();
+    check_allow.extend_from_slice(&ALICE);
+    check_allow.extend_from_slice(&20u32.to_le_bytes());
+    check_allow.extend_from_slice(&BOB);
+    assert_eq!(check_allow, sample_allow);
+    assert!(sample_bal.len() <= 64);
+    assert!(sample_nonce.len() <= 64);
+    assert!(sample_allow.len() <= 96);
+
+    let mut declarations = vec![
+        word_buf_decl(TY_BUF_32, "Buf32", 4),
+        word_buf_decl(TY_BUF_64, "Buf64", 8),
+        word_buf_decl(TY_BUF_96, "Buf96", 12),
+    ];
+    let static_specs: [(&str, &[u8]); 7] = [
+        ("k_name", &k_name),
+        ("k_symbol", &k_symbol),
+        ("k_decimals", &k_decimals),
+        ("k_total_supply", &k_total_supply),
+        ("pfx_balance", &pfx_bal),
+        ("pfx_allowance", &pfx_allow),
+        ("pfx_nonces", &pfx_nonce),
+    ];
+    for (i, (label, bytes)) in static_specs.iter().enumerate() {
+        let (t, s) =
+            bytes_static_decls(TY_KEY_BASE + i as u64, ST_KEY_BASE + i as u64, label, bytes);
+        declarations.extend([t, s]);
+    }
+
+    let pfx_bal_len = pfx_bal.len() as u64;
+    let pfx_allow_len = pfx_allow.len() as u64;
+    let pfx_nonce_len = pfx_nonce.len() as u64;
+
+    let program = MirProgram {
+        functions: vec![
+            // 18 roots
+            build_meta_getter(ID_NAME, "c_name", ST_K_NAME, k_name.len() as u64),
+            build_meta_getter(ID_SYMBOL, "c_symbol", ST_K_SYMBOL, k_symbol.len() as u64),
+            build_decimals_getter(k_decimals.len() as u64),
+            build_total_supply_getter(k_total_supply.len() as u64),
+            build_addr_u256_getter(ID_BALANCE_OF, "c_balance_of", ST_PFX_BALANCE, pfx_bal_len),
+            build_allowance_getter(pfx_allow_len),
+            build_addr_u256_getter(ID_NONCE, "c_nonce", ST_PFX_NONCES, pfx_nonce_len),
+            build_initialize_entry(
+                k_name.len() as u64,
+                k_symbol.len() as u64,
+                k_decimals.len() as u64,
+                k_total_supply.len() as u64,
+            ),
+            build_meta_setter(ID_SET_NAME, "c_set_name", ST_K_NAME, k_name.len() as u64),
+            build_meta_setter(
+                ID_SET_SYMBOL,
+                "c_set_symbol",
+                ST_K_SYMBOL,
+                k_symbol.len() as u64,
+            ),
+            build_delegate_entry(ID_APPROVE, "c_approve", H_SET_ALLOWANCE),
+            build_delegate_entry(ID_SET_ALLOWANCE, "c_set_allowance", H_SET_ALLOWANCE),
+            build_transfer_entry(pfx_bal_len),
+            build_transfer_from_entry(pfx_bal_len, pfx_allow_len),
+            build_supply_delta_entry(
+                ID_CREATE_SHARES,
+                "c_create_shares",
+                true,
+                pfx_bal_len,
+                k_total_supply.len() as u64,
+            ),
+            build_supply_delta_entry(
+                ID_DELETE_SHARES,
+                "c_delete_shares",
+                false,
+                pfx_bal_len,
+                k_total_supply.len() as u64,
+            ),
+            build_delegate_entry(ID_NEXT_NONCE, "c_next_nonce", H_NEXT_NONCE),
+            build_delegate_entry(ID_CONSUME_NONCE, "c_consume_nonce", H_NEXT_NONCE),
+            // 16 helpers
+            build_zero_bytes_helper(),
+            build_copy_bytes_helper(),
+            build_bytes_is_zero_helper(),
+            build_bytes_eq_helper(),
+            build_read_le_u32_helper(),
+            build_map_key_helper(),
+            build_pair_map_key_helper(),
+            build_u256_is_max_helper(),
+            build_u256_checked_add_helper(),
+            build_u256_checked_sub_helper(),
+            build_u256_checked_inc_helper(),
+            build_read_u256_or_zero_helper(),
+            build_read_u256_checked_helper(),
+            build_write_bytes_helper(),
+            build_set_allowance_helper(pfx_allow_len),
+            build_next_nonce_helper(pfx_nonce_len),
+        ],
+        declarations,
+        roots: (1..=18).collect(),
+        target: TargetProfile::RATTLE_VM_V1,
+    };
+
+    let mut lowered = lower(&program).expect("Morpho share_token MIR lowers");
+    assert_eq!(lowered.entry_points, (0..18).collect::<Vec<u32>>());
+
+    let exports = [
+        (SEL_NAME, FN_NAME, true),
+        (SEL_SYMBOL, FN_SYMBOL, true),
+        (SEL_DECIMALS, FN_DECIMALS, true),
+        (SEL_TOTAL_SUPPLY, FN_TOTAL_SUPPLY, true),
+        (SEL_BALANCE_OF, FN_BALANCE_OF, true),
+        (SEL_ALLOWANCE, FN_ALLOWANCE, true),
+        (SEL_NONCE, FN_NONCE, true),
+        (SEL_INITIALIZE, FN_INITIALIZE, false),
+        (SEL_SET_NAME, FN_SET_NAME, false),
+        (SEL_SET_SYMBOL, FN_SET_SYMBOL, false),
+        (SEL_APPROVE, FN_APPROVE, false),
+        (SEL_SET_ALLOWANCE, FN_SET_ALLOWANCE, false),
+        (SEL_TRANSFER, FN_TRANSFER, false),
+        (SEL_TRANSFER_FROM, FN_TRANSFER_FROM, false),
+        (SEL_CREATE_SHARES, FN_CREATE_SHARES, false),
+        (SEL_DELETE_SHARES, FN_DELETE_SHARES, false),
+        (SEL_NEXT_NONCE, FN_NEXT_NONCE, false),
+        (SEL_CONSUME_NONCE, FN_CONSUME_NONCE, false),
+    ];
+    lowered.image.exports = exports
+        .iter()
+        .map(|&(selector_id, func_idx, is_view)| ExportEntry {
+            selector_id,
+            func_idx,
+            flags: if is_view { EXPORT_FLAG_VIEW_V1 } else { 0 },
+        })
+        .collect();
+
+    let bytecode = lowered.encode();
+    let validated = vm_interp::validate_bytecode(&bytecode)
+        .expect("share_token .rvm must pass vm_interp::validate_bytecode");
+    vm_interp::validate_bytecode_manifest_free(&bytecode)
+        .expect("share_token .rvm must pass vm_interp::validate_bytecode_manifest_free");
+    assert_eq!(validated.exports().len(), 18);
+
+    for (sel, fidx, is_view) in exports {
+        let got = resolve_export_selector(validated.exports(), sel, is_view)
+            .expect("selector must resolve in EXPORTS");
+        assert_eq!(got.func_idx, fidx);
+        assert_eq!(
+            resolve_export_selector(validated.exports(), sel, !is_view),
+            Err(HostCode::BadSelector),
+            "selector {sel:#x} must reject opposite view_mode"
+        );
+    }
+    assert_eq!(
+        resolve_export_selector(validated.exports(), 0x7FFF, true),
+        Err(HostCode::BadSelector)
+    );
+    assert_eq!(
+        resolve_export_selector(validated.exports(), 0x7FFF, false),
+        Err(HostCode::BadSelector)
+    );
+
+    let program_id = canonical_bytecode_hash(&bytecode).expect("canonical bytecode hash");
+    LoweredShareTokenSlice {
+        bytecode,
+        program_id,
+        code_bytes: lowered.image.code.len(),
+        function_count: lowered.image.functions.len(),
+        export_count: lowered.image.exports.len(),
+        static_count: lowered.image.statics.len(),
+        total_supply_klen: k_total_supply.len(),
+        balance_klen: sample_bal.len(),
+        allowance_klen: sample_allow.len(),
+        nonce_klen: sample_nonce.len(),
+    }
+}
+
+fn decode_wire(b: &[u8]) -> VaultResult<&[u8]> {
+    assert!(!b.is_empty(), "wire payload must include status tag");
+    if b[0] == STATUS_OK {
+        return Ok(&b[1..]);
+    }
+    assert_eq!(b.len(), 1, "error wire payload must be 1 byte");
+    Err(match b[0] {
+        ERR_INVALID_INPUT => VaultError::InvalidInput,
+        ERR_ZERO_ADDRESS => VaultError::ZeroAddress,
+        ERR_INSUFFICIENT_BALANCE => VaultError::InsufficientBalance,
+        ERR_INSUFFICIENT_ALLOWANCE => VaultError::InsufficientAllowance,
+        ERR_ARITHMETIC_OVERFLOW => VaultError::ArithmeticOverflow,
+        ERR_STORAGE_FAILURE => VaultError::StorageFailure,
+        other => panic!("unexpected wire error tag {other}"),
+    })
+}
+
+fn decode_u256_be(b: &[u8]) -> VaultResult<U256> {
+    let raw: [u8; 32] = decode_wire(b)?
+        .try_into()
+        .expect("explicit 32-byte BE U256 output");
+    Ok(U256::from_be_bytes(raw))
+}
+
+fn enc_initialize(name: &[u8], symbol: &[u8], decimals: u8, supply: U256) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + name.len() + 4 + symbol.len() + 33);
+    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(&(symbol.len() as u32).to_le_bytes());
+    out.extend_from_slice(symbol);
+    out.push(decimals);
+    out.extend_from_slice(&supply.to_be_bytes());
+    out
+}
+
+fn enc_pair(a: Address, b: Address) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    out.extend_from_slice(&a);
+    out.extend_from_slice(&b);
+    out
+}
+
+fn enc_addr_u256(a: Address, v: U256) -> Vec<u8> {
+    let mut out = Vec::with_capacity(52);
+    out.extend_from_slice(&a);
+    out.extend_from_slice(&v.to_be_bytes());
+    out
+}
+
+fn enc_pair_u256(a: Address, b: Address, v: U256) -> Vec<u8> {
+    let mut out = Vec::with_capacity(72);
+    out.extend_from_slice(&a);
+    out.extend_from_slice(&b);
+    out.extend_from_slice(&v.to_be_bytes());
+    out
+}
+
+fn enc_transfer_from(caller: Address, from: Address, to: Address, v: U256) -> Vec<u8> {
+    let mut out = Vec::with_capacity(92);
+    out.extend_from_slice(&caller);
+    out.extend_from_slice(&from);
+    out.extend_from_slice(&to);
+    out.extend_from_slice(&v.to_be_bytes());
+    out
+}
+
+fn run_vm(
+    bytecode: &[u8],
+    host: &mut NearHost<TestNearBackend>,
+    entry_fn: u32,
+    raw_input: &[u8],
+    budget: Gas,
+) -> Result<(Vec<u8>, Gas), (ErrorCode, Gas)> {
+    let mut interp = Interpreter::new_with_entry(
+        bytecode,
+        DEFAULT_MEMORY_SIZE_BYTES_V1,
+        budget,
+        entry_fn,
+        raw_input,
+    )
+    .map_err(|e| (e.code(), 0))?;
+    match interp.run(host, u64::MAX) {
+        Ok(ExitReason::Return(desc)) => {
+            let meter: &GasMeter = &interp.gas;
+            assert_eq!(meter.consumed() + meter.remaining(), budget);
+            let out = copy_return_bytes_from_guest(desc, &interp.memory)
+                .map_err(|_| (ErrorCode::OutOfBounds, meter.consumed()))?;
+            Ok((out, meter.consumed()))
+        }
+        Err(RunError::Trap(e)) => Err((e.code(), interp.gas.consumed())),
+        Err(RunError::StepLimit) => Err((ErrorCode::OutOfGas, interp.gas.consumed())),
+    }
+}
+
+fn exec_mutating_on_host(
+    bytecode: &[u8],
+    host: &mut NearHost<TestNearBackend>,
+    entry_fn: u32,
+    raw_input: &[u8],
+    budget: Gas,
+) -> Result<(Vec<u8>, Gas), (ErrorCode, Gas)> {
+    match run_vm(bytecode, host, entry_fn, raw_input, budget) {
+        Ok((ret, gas)) => {
+            if ret[0] == STATUS_OK {
+                let mut cs = host.take_change_set(&ret);
+                if let Err(code) = host.commit_storage_changes(&mut cs) {
+                    host.finish_vm_failure(code);
+                    return Err((code, gas));
+                }
+                host.finish_change_set(&cs);
+            } else {
+                // Logical revert: ensure no uncommitted mutations are applied.
+                let cs = host.take_change_set(&ret);
+                assert!(
+                    cs.storage_changes.is_empty(),
+                    "logical failure must not stage storage writes"
+                );
+            }
+            Ok((ret, gas))
+        }
+        Err((code, gas)) => {
+            host.finish_vm_failure(code);
+            Err((code, gas))
+        }
+    }
+}
+
+struct Harness {
+    slice: LoweredShareTokenSlice,
+    kv: Rc<RefCell<KvState>>,
+    view: NamespacedKvView,
+}
+
+impl Harness {
+    fn new(slice: LoweredShareTokenSlice) -> Self {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let view = NamespacedKvView {
+            kv: kv.clone(),
+            program_id: slice.program_id,
+        };
+        Self { slice, kv, view }
+    }
+
+    fn host(&self, view_mode: bool) -> NearHost<TestNearBackend> {
+        NearHost::new(
+            TestNearBackend {
+                kv: self.kv.clone(),
+            },
+            self.slice.program_id,
+            view_mode,
+        )
+    }
+
+    fn view_raw(&self, f: u32, input: &[u8]) -> Result<(Vec<u8>, Gas), (ErrorCode, Gas)> {
+        let mut h = self.host(true);
+        run_vm(&self.slice.bytecode, &mut h, f, input, VM_GAS_BUDGET)
+    }
+
+    fn get_name(&self) -> Vec<u8> {
+        let (b, _) = self.view_raw(FN_NAME, &[]).unwrap();
+        decode_wire(&b).unwrap().to_vec()
+    }
+
+    fn get_symbol(&self) -> Vec<u8> {
+        let (b, _) = self.view_raw(FN_SYMBOL, &[]).unwrap();
+        decode_wire(&b).unwrap().to_vec()
+    }
+
+    fn get_decimals(&self) -> u8 {
+        let (b, _) = self.view_raw(FN_DECIMALS, &[]).unwrap();
+        let p = decode_wire(&b).unwrap();
+        assert_eq!(p.len(), 1);
+        p[0]
+    }
+
+    fn get_total_supply(&self) -> U256 {
+        let (b, _) = self.view_raw(FN_TOTAL_SUPPLY, &[]).unwrap();
+        decode_u256_be(&b).unwrap()
+    }
+
+    fn get_balance_of(&self, a: Address) -> U256 {
+        let (b, _) = self.view_raw(FN_BALANCE_OF, &a).unwrap();
+        decode_u256_be(&b).unwrap()
+    }
+
+    fn get_allowance(&self, owner: Address, spender: Address) -> U256 {
+        let (b, _) = self
+            .view_raw(FN_ALLOWANCE, &enc_pair(owner, spender))
+            .unwrap();
+        decode_u256_be(&b).unwrap()
+    }
+
+    fn get_nonce(&self, owner: Address) -> U256 {
+        let (b, _) = self.view_raw(FN_NONCE, &owner).unwrap();
+        decode_u256_be(&b).unwrap()
+    }
+
+    fn call_unit(&self, f: u32, input: &[u8]) -> VaultResult<()> {
+        let mut h = self.host(false);
+        let (ret, _) =
+            exec_mutating_on_host(&self.slice.bytecode, &mut h, f, input, VM_GAS_BUDGET).unwrap();
+        decode_wire(&ret).map(|p| assert!(p.is_empty()))
+    }
+
+    fn call_u256(&self, f: u32, input: &[u8]) -> VaultResult<U256> {
+        let mut h = self.host(false);
+        let (ret, _) =
+            exec_mutating_on_host(&self.slice.bytecode, &mut h, f, input, VM_GAS_BUDGET).unwrap();
+        decode_u256_be(&ret)
+    }
+
+    fn assert_storage_parity(&self, oracle: &MemoryStorage) {
+        assert_eq!(
+            self.view.snapshot_morpho(),
+            oracle_map(oracle),
+            "VM storage must match native share_token oracle byte-for-byte"
+        );
+    }
+
+    fn assert_all_getters_match(&self, oracle: &MemoryStorage, addrs: &[Address]) {
+        assert_eq!(self.get_name(), share_token::name(oracle));
+        assert_eq!(self.get_symbol(), share_token::symbol(oracle));
+        assert_eq!(self.get_decimals(), share_token::decimals(oracle));
+        let supply_check = share_token::total_supply;
+        assert_eq!(self.get_total_supply(), supply_check(oracle));
+        for &a in addrs {
+            assert_eq!(self.get_balance_of(a), share_token::balance_of(oracle, a));
+            assert_eq!(self.get_nonce(a), share_token::nonce(oracle, a));
+            for &b in addrs {
+                assert_eq!(
+                    self.get_allowance(a, b),
+                    share_token::allowance(oracle, a, b)
+                );
+            }
+        }
+    }
+}
+
+fn expected_read_delta(key_lens: &[usize]) -> Gas {
+    let sched = GasSchedule::v1();
+    let limits = ResourceLimits::default_limits();
+    let ow = words32(32 + limits.max_storage_value_bytes);
+    let (cold, warm) = (sched.storage_read(false), sched.storage_read(true));
+    key_lens
+        .iter()
+        .map(|&len| {
+            let kw = words32(len as u64);
+            (cold.base + cold.per_32b_input * kw + cold.per_32b_output * ow)
+                - (warm.base + warm.per_32b_input * kw + warm.per_32b_output * ow)
+        })
+        .sum()
+}
+
+/// Constructs an explicit full-width 256-bit value spanning all 4 64-bit limbs.
+fn u256_limbs(l0: u64, l1: u64, l2: u64, l3: u64) -> U256 {
+    let mut raw = [0u8; 32];
+    raw[0..8].copy_from_slice(&l0.to_be_bytes());
+    raw[8..16].copy_from_slice(&l1.to_be_bytes());
+    raw[16..24].copy_from_slice(&l2.to_be_bytes());
+    raw[24..32].copy_from_slice(&l3.to_be_bytes());
+    U256::from_be_bytes(raw)
+}
+
+// ============================================================================
+// Differential tests
+// ============================================================================
+
+#[test]
+fn share_token_metadata_init_and_getters_parity() {
+    let h = Harness::new(build_lowered_share_token_slice());
+    let mut oracle = MemoryStorage::new();
+    let addrs = [ALICE, BOB, SPENDER];
+
+    // 1. Uninitialized defaults.
+    h.assert_all_getters_match(&oracle, &addrs);
+    h.assert_storage_parity(&oracle);
+
+    // 2. Hostile initialize inputs (empty or > MAX_ACTION_BYTES) reject atomically before writes.
+    let over_max = "X".repeat(MAX_ACTION_BYTES + 1);
+    for (n, s) in [
+        ("", "mvUSDC"),
+        ("Morpho", ""),
+        (over_max.as_str(), "mvUSDC"),
+        ("Morpho", over_max.as_str()),
+    ] {
+        let vm_res = h.call_unit(
+            FN_INITIALIZE,
+            &enc_initialize(n.as_bytes(), s.as_bytes(), 18, U256::from_u64(42)),
+        );
+        let or_res = share_token::initialize(&mut oracle, n, s, 18, U256::from_u64(42));
+        assert_eq!(vm_res, Err(VaultError::InvalidInput));
+        assert_eq!(vm_res, or_res);
+        h.assert_storage_parity(&oracle);
+    }
+
+    // 3. Valid initialize with full-width 256-bit initial supply (all 4 limbs non-zero).
+    let init_supply = u256_limbs(
+        0x0123_4567_89AB_CDEF,
+        0xFEDC_BA98_7654_3210,
+        0xCAFE_BABE_DEAD_BEEF,
+        0x0000_0000_FFFF_FFFF,
+    );
+    assert_eq!(
+        h.call_unit(
+            FN_INITIALIZE,
+            &enc_initialize(b"Morpho Vault V2 Shares", b"mvV2", 18, init_supply)
+        ),
+        share_token::initialize(
+            &mut oracle,
+            "Morpho Vault V2 Shares",
+            "mvV2",
+            18,
+            init_supply
+        )
+    );
+    assert_eq!(h.get_total_supply(), init_supply);
+    h.assert_all_getters_match(&oracle, &addrs);
+    h.assert_storage_parity(&oracle);
+
+    // 4. set_name / set_symbol: exact boundary lengths (1 and MAX_ACTION_BYTES) and invalid bounds.
+    let max_name = "N".repeat(MAX_ACTION_BYTES);
+    let max_sym = "S".repeat(MAX_ACTION_BYTES);
+    assert_eq!(
+        h.call_unit(FN_SET_NAME, b""),
+        share_token::set_name(&mut oracle, "")
+    );
+    assert_eq!(
+        h.call_unit(FN_SET_NAME, over_max.as_bytes()),
+        share_token::set_name(&mut oracle, &over_max)
+    );
+    assert_eq!(
+        h.call_unit(FN_SET_SYMBOL, b""),
+        share_token::set_symbol(&mut oracle, "")
+    );
+    assert_eq!(
+        h.call_unit(FN_SET_SYMBOL, over_max.as_bytes()),
+        share_token::set_symbol(&mut oracle, &over_max)
+    );
+    assert_eq!(
+        h.call_unit(FN_SET_NAME, max_name.as_bytes()),
+        share_token::set_name(&mut oracle, &max_name)
+    );
+    assert_eq!(
+        h.call_unit(FN_SET_SYMBOL, max_sym.as_bytes()),
+        share_token::set_symbol(&mut oracle, &max_sym)
+    );
+    assert_eq!(h.get_name(), max_name.as_bytes());
+    assert_eq!(h.get_symbol(), max_sym.as_bytes());
+    h.assert_storage_parity(&oracle);
+
+    assert_eq!(
+        h.call_unit(FN_SET_NAME, b"A"),
+        share_token::set_name(&mut oracle, "A")
+    );
+    assert_eq!(
+        h.call_unit(FN_SET_SYMBOL, b"B"),
+        share_token::set_symbol(&mut oracle, "B")
+    );
+    // Multi-byte UTF-8 metadata and boundary decimals (0, 6, 255).
+    for (dec, name, sym) in [
+        (0u8, "Morpho € Vault", "mv€"),
+        (6u8, "USDC Vault", "mvUSDC"),
+        (255u8, "MaxDec", "MD"),
+    ] {
+        assert_eq!(
+            h.call_unit(
+                FN_INITIALIZE,
+                &enc_initialize(name.as_bytes(), sym.as_bytes(), dec, init_supply)
+            ),
+            share_token::initialize(&mut oracle, name, sym, dec, init_supply)
+        );
+        assert_eq!(h.get_decimals(), dec);
+        h.assert_all_getters_match(&oracle, &addrs);
+        h.assert_storage_parity(&oracle);
+    }
+}
+
+#[test]
+fn share_token_mint_burn_transfer_allowance_and_full_u256_extremes() {
+    let h = Harness::new(build_lowered_share_token_slice());
+    let mut oracle = MemoryStorage::new();
+    let addrs = [ALICE, BOB, CAROL, SPENDER, ZERO_ADDR];
+
+    // Full-width U256 values exercising carries/borrows across every 64-bit limb boundary.
+    let big_a = u256_limbs(
+        0x7FFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_FFFF_FFFE,
+    );
+    let cross_carry = u256_limbs(0, 0, 0, 5);
+    let big_b = u256_limbs(
+        0x4000_0000_0000_0000,
+        0x0000_0000_0000_0001,
+        0x8000_0000_0000_0000,
+        0x0000_0000_0000_0003,
+    );
+
+    // Mint full-width shares and cross-limb addition.
+    assert_eq!(
+        h.call_unit(FN_CREATE_SHARES, &enc_addr_u256(ALICE, big_a)),
+        share_token::create_shares(&mut oracle, ALICE, big_a)
+    );
+    assert_eq!(
+        h.call_unit(FN_CREATE_SHARES, &enc_addr_u256(ALICE, cross_carry)),
+        share_token::create_shares(&mut oracle, ALICE, cross_carry)
+    );
+    let alice_expected = big_a.checked_add(cross_carry).unwrap();
+    assert_eq!(h.get_balance_of(ALICE), alice_expected);
+    assert_eq!(h.get_total_supply(), alice_expected);
+    h.assert_storage_parity(&oracle);
+
+    // Zero mint / zero burn are valid no-op value updates.
+    assert_eq!(
+        h.call_unit(FN_CREATE_SHARES, &enc_addr_u256(BOB, U256::ZERO)),
+        share_token::create_shares(&mut oracle, BOB, U256::ZERO)
+    );
+    assert_eq!(
+        h.call_unit(FN_DELETE_SHARES, &enc_addr_u256(BOB, U256::ZERO)),
+        share_token::delete_shares(&mut oracle, BOB, U256::ZERO)
+    );
+    h.assert_storage_parity(&oracle);
+
+    // Direct transfer: finite full-width, zero transfer, self-transfer (within and above balance).
+    assert_eq!(
+        h.call_unit(FN_TRANSFER, &enc_pair_u256(ALICE, BOB, big_b)),
+        share_token::transfer(&mut oracle, ALICE, BOB, big_b)
+    );
+    assert_eq!(
+        h.call_unit(FN_TRANSFER, &enc_pair_u256(ALICE, BOB, U256::ZERO)),
+        share_token::transfer(&mut oracle, ALICE, BOB, U256::ZERO)
+    );
+    assert_eq!(
+        h.call_unit(FN_TRANSFER, &enc_pair_u256(BOB, BOB, big_b)),
+        share_token::transfer(&mut oracle, BOB, BOB, big_b)
+    );
+    // Self-transfer on unset CAROL with 0 shares must NOT materialize a storage slot.
+    assert_eq!(
+        h.call_unit(FN_TRANSFER, &enc_pair_u256(CAROL, CAROL, U256::ZERO)),
+        share_token::transfer(&mut oracle, CAROL, CAROL, U256::ZERO)
+    );
+    // Self-transfer exceeding balance fails with InsufficientBalance.
+    let too_much = big_b.checked_add(U256::ONE).unwrap();
+    assert_eq!(
+        h.call_unit(FN_TRANSFER, &enc_pair_u256(BOB, BOB, too_much)),
+        share_token::transfer(&mut oracle, BOB, BOB, too_much)
+    );
+    h.assert_all_getters_match(&oracle, &addrs);
+    h.assert_storage_parity(&oracle);
+
+    // Approve & set_allowance (including zero spender allowed by Morpho Vault V2, and U256::MAX).
+    assert_eq!(
+        h.call_unit(FN_APPROVE, &enc_pair_u256(ALICE, ZERO_ADDR, U256::ONE)),
+        share_token::approve(&mut oracle, ALICE, ZERO_ADDR, U256::ONE)
+    );
+    let finite_allow = u256_limbs(0x1000_0000_0000_0000, 0, 0, 0x0000_0000_0000_0010);
+    assert_eq!(
+        h.call_unit(FN_APPROVE, &enc_pair_u256(ALICE, SPENDER, finite_allow)),
+        share_token::approve(&mut oracle, ALICE, SPENDER, finite_allow)
+    );
+    let spend_part = u256_limbs(
+        0x0FFF_FFFF_FFFF_FFFF,
+        u64::MAX,
+        u64::MAX,
+        0xFFFF_FFFF_FFFF_FFFF,
+    );
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, ALICE, CAROL, spend_part)
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, ALICE, CAROL, spend_part)
+    );
+    // Exact finite allowance remainder (cross-limb borrow check): 0x11.
+    assert_eq!(h.get_allowance(ALICE, SPENDER), U256::from_u64(0x11));
+
+    // Self-transfer_from by finite spender STILL decrements allowance while leaving balances unchanged!
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, ALICE, ALICE, U256::from_u64(7))
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, ALICE, ALICE, U256::from_u64(7))
+    );
+    assert_eq!(h.get_allowance(ALICE, SPENDER), U256::from_u64(0x0A));
+
+    // Self-spend (`caller == from`) bypasses allowance even when allowance == 0.
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(CAROL, CAROL, BOB, U256::from_u64(123))
+        ),
+        share_token::transfer_from(&mut oracle, CAROL, CAROL, BOB, U256::from_u64(123))
+    );
+
+    // Infinite allowance (`U256::MAX`) via `set_allowance` is never decremented (including self-transfer & zero).
+    assert_eq!(
+        h.call_unit(FN_SET_ALLOWANCE, &enc_pair_u256(BOB, SPENDER, U256::MAX)),
+        share_token::set_allowance(&mut oracle, BOB, SPENDER, U256::MAX)
+    );
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, BOB, BOB, U256::from_u64(5))
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, BOB, BOB, U256::from_u64(5))
+    );
+    assert_eq!(h.get_allowance(BOB, SPENDER), U256::MAX);
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, BOB, CAROL, U256::ZERO)
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, BOB, CAROL, U256::ZERO)
+    );
+    assert_eq!(h.get_allowance(BOB, SPENDER), U256::MAX);
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, BOB, CAROL, big_b)
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, BOB, CAROL, big_b)
+    );
+    assert_eq!(h.get_allowance(BOB, SPENDER), U256::MAX);
+
+    // Exact finite allowance drain to zero, zero-value transfer_from, then 1-wei spend fails.
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, ALICE, CAROL, U256::ZERO)
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, ALICE, CAROL, U256::ZERO)
+    );
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, ALICE, CAROL, U256::from_u64(0x0A))
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, ALICE, CAROL, U256::from_u64(0x0A))
+    );
+    assert_eq!(h.get_allowance(ALICE, SPENDER), U256::ZERO);
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, ALICE, CAROL, U256::ONE)
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, ALICE, CAROL, U256::ONE)
+    );
+    // Overwrite infinite allowance back to zero via `approve`.
+    assert_eq!(
+        h.call_unit(FN_APPROVE, &enc_pair_u256(BOB, SPENDER, U256::ZERO)),
+        share_token::approve(&mut oracle, BOB, SPENDER, U256::ZERO)
+    );
+    assert_eq!(h.get_allowance(BOB, SPENDER), U256::ZERO);
+
+    // Delete (burn) shares with cross-limb borrow.
+    assert_eq!(
+        h.call_unit(FN_DELETE_SHARES, &enc_addr_u256(CAROL, spend_part)),
+        share_token::delete_shares(&mut oracle, CAROL, spend_part)
+    );
+    h.assert_all_getters_match(&oracle, &addrs);
+    h.assert_storage_parity(&oracle);
+
+    // Exact U256::MAX mint ceiling & full burn back to zero (explicit 32-byte BE output decoding).
+    let h_max = Harness::new(build_lowered_share_token_slice());
+    let mut oracle_max = MemoryStorage::new();
+    let max_minus_1 = U256::MAX.checked_sub(U256::ONE).unwrap();
+    assert_eq!(
+        h_max.call_unit(FN_CREATE_SHARES, &enc_addr_u256(ALICE, max_minus_1)),
+        share_token::create_shares(&mut oracle_max, ALICE, max_minus_1)
+    );
+    assert_eq!(
+        h_max.call_unit(FN_CREATE_SHARES, &enc_addr_u256(ALICE, U256::ONE)),
+        share_token::create_shares(&mut oracle_max, ALICE, U256::ONE)
+    );
+    let (raw_bal, _) = h_max.view_raw(FN_BALANCE_OF, &ALICE).unwrap();
+    assert_eq!(decode_wire(&raw_bal).unwrap(), &[0xFFu8; 32]);
+    assert_eq!(h_max.get_total_supply(), U256::MAX);
+    // +1 past U256::MAX fails atomically.
+    assert_eq!(
+        h_max.call_unit(FN_CREATE_SHARES, &enc_addr_u256(ALICE, U256::ONE)),
+        share_token::create_shares(&mut oracle_max, ALICE, U256::ONE)
+    );
+    // Burn entire U256::MAX back to exact U256::ZERO.
+    assert_eq!(
+        h_max.call_unit(FN_DELETE_SHARES, &enc_addr_u256(ALICE, U256::MAX)),
+        share_token::delete_shares(&mut oracle_max, ALICE, U256::MAX)
+    );
+    assert_eq!(h_max.get_balance_of(ALICE), U256::ZERO);
+    assert_eq!(h_max.get_total_supply(), U256::ZERO);
+    h_max.assert_storage_parity(&oracle_max);
+}
+
+#[test]
+fn share_token_nonces_and_u256_max_overflow_parity() {
+    let mut h = Harness::new(build_lowered_share_token_slice());
+    let mut oracle = MemoryStorage::new();
+
+    // Sequential next_nonce & consume_nonce starting from 0.
+    assert_eq!(h.get_nonce(ALICE), U256::ZERO);
+    assert_eq!(
+        h.call_u256(FN_NEXT_NONCE, &ALICE),
+        share_token::next_nonce(&mut oracle, ALICE)
+    );
+    assert_eq!(
+        h.call_u256(FN_CONSUME_NONCE, &ALICE),
+        share_token::consume_nonce(&mut oracle, ALICE)
+    );
+    assert_eq!(h.get_nonce(ALICE), U256::from_u64(2));
+    h.assert_storage_parity(&oracle);
+
+    // Cross-limb carry: seed `0x00..00 || 0xFF..FF || 0xFF..FF || 0xFF..FF` -> increments limb 0!
+    let k_nonce_bob = map_key(share_token::MODULE, "nonces", &BOB);
+    let pre_carry = u256_limbs(0, u64::MAX, u64::MAX, u64::MAX);
+    h.view.put(&k_nonce_bob, &pre_carry.to_be_bytes());
+    oracle.put(&k_nonce_bob, &pre_carry.to_be_bytes());
+
+    let vm_old = h.call_u256(FN_NEXT_NONCE, &BOB);
+    let or_old = share_token::next_nonce(&mut oracle, BOB);
+    assert_eq!(vm_old, Ok(pre_carry));
+    assert_eq!(vm_old, or_old);
+    assert_eq!(h.get_nonce(BOB), u256_limbs(1, 0, 0, 0));
+    h.assert_storage_parity(&oracle);
+
+    // Extreme U256::MAX nonce: both next_nonce and consume_nonce overflow atomically without mutating storage.
+    let k_nonce_carol = map_key(share_token::MODULE, "nonces", &CAROL);
+    h.view.put(&k_nonce_carol, &U256::MAX.to_be_bytes());
+    oracle.put(&k_nonce_carol, &U256::MAX.to_be_bytes());
+
+    assert_eq!(
+        h.call_u256(FN_NEXT_NONCE, &CAROL),
+        share_token::next_nonce(&mut oracle, CAROL)
+    );
+    assert_eq!(
+        h.call_u256(FN_CONSUME_NONCE, &CAROL),
+        share_token::consume_nonce(&mut oracle, CAROL)
+    );
+    assert_eq!(h.get_nonce(CAROL), U256::MAX);
+    h.assert_storage_parity(&oracle);
+
+    // Zero-address owner rejected.
+    assert_eq!(
+        h.call_u256(FN_NEXT_NONCE, &ZERO_ADDR),
+        share_token::next_nonce(&mut oracle, ZERO_ADDR)
+    );
+    assert_eq!(
+        h.call_u256(FN_CONSUME_NONCE, &ZERO_ADDR),
+        share_token::consume_nonce(&mut oracle, ZERO_ADDR)
+    );
+    h.assert_storage_parity(&oracle);
+}
+
+#[test]
+fn share_token_hostile_zero_addr_overflow_underflow_and_atomic_rollback() {
+    let mut h = Harness::new(build_lowered_share_token_slice());
+    let mut oracle = MemoryStorage::new();
+
+    // Seed ALICE with `U256::MAX - 10`, BOB with `20`, total_supply = `U256::MAX - 5`
+    // (deliberately near U256::MAX to trigger independent balance and supply overflow paths).
+    let k_bal_a = map_key(share_token::MODULE, "balance_of", &ALICE);
+    let k_bal_b = map_key(share_token::MODULE, "balance_of", &BOB);
+    let k_sup = scalar_key(share_token::MODULE, "total_supply");
+    let near_max = U256::MAX.checked_sub(U256::from_u64(10)).unwrap();
+    let sup_near_max = U256::MAX.checked_sub(U256::from_u64(5)).unwrap();
+    for (k, v) in [
+        (&k_bal_a, near_max),
+        (&k_bal_b, U256::from_u64(20)),
+        (&k_sup, sup_near_max),
+    ] {
+        h.view.put(k, &v.to_be_bytes());
+        oracle.put(k, &v.to_be_bytes());
+    }
+    assert_eq!(
+        h.call_unit(FN_APPROVE, &enc_pair_u256(BOB, SPENDER, U256::from_u64(15))),
+        share_token::approve(&mut oracle, BOB, SPENDER, U256::from_u64(15))
+    );
+    h.assert_storage_parity(&oracle);
+
+    // 1. Hostile zero addresses across every mutator.
+    assert_eq!(
+        h.call_unit(FN_APPROVE, &enc_pair_u256(ZERO_ADDR, SPENDER, U256::ONE)),
+        share_token::approve(&mut oracle, ZERO_ADDR, SPENDER, U256::ONE)
+    );
+    assert_eq!(
+        h.call_unit(
+            FN_SET_ALLOWANCE,
+            &enc_pair_u256(ZERO_ADDR, SPENDER, U256::ONE)
+        ),
+        share_token::set_allowance(&mut oracle, ZERO_ADDR, SPENDER, U256::ONE)
+    );
+    assert_eq!(
+        h.call_unit(FN_TRANSFER, &enc_pair_u256(ZERO_ADDR, BOB, U256::ONE)),
+        share_token::transfer(&mut oracle, ZERO_ADDR, BOB, U256::ONE)
+    );
+    assert_eq!(
+        h.call_unit(FN_TRANSFER, &enc_pair_u256(BOB, ZERO_ADDR, U256::ONE)),
+        share_token::transfer(&mut oracle, BOB, ZERO_ADDR, U256::ONE)
+    );
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(ZERO_ADDR, BOB, CAROL, U256::ONE)
+        ),
+        share_token::transfer_from(&mut oracle, ZERO_ADDR, BOB, CAROL, U256::ONE)
+    );
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, ZERO_ADDR, CAROL, U256::ONE)
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, ZERO_ADDR, CAROL, U256::ONE)
+    );
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, BOB, ZERO_ADDR, U256::ONE)
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, BOB, ZERO_ADDR, U256::ONE)
+    );
+    assert_eq!(
+        h.call_unit(FN_CREATE_SHARES, &enc_addr_u256(ZERO_ADDR, U256::ONE)),
+        share_token::create_shares(&mut oracle, ZERO_ADDR, U256::ONE)
+    );
+    assert_eq!(
+        h.call_unit(FN_DELETE_SHARES, &enc_addr_u256(ZERO_ADDR, U256::ONE)),
+        share_token::delete_shares(&mut oracle, ZERO_ADDR, U256::ONE)
+    );
+
+    // 2. Insufficient allowance, insufficient balance, and recipient overflow rollback in transfer_from.
+    //    Allowance = 15, BOB balance = 20, ALICE balance = U256::MAX - 10.
+    // 2a. Allowance insufficient (16 > 15):
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, BOB, CAROL, U256::from_u64(16))
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, BOB, CAROL, U256::from_u64(16))
+    );
+    // 2b. Allowance sufficient (15), recipient ALICE overflows (near_max + 11 > U256::MAX):
+    //     MUST NOT decrement SPENDER's allowance or BOB's balance!
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, BOB, ALICE, U256::from_u64(11))
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, BOB, ALICE, U256::from_u64(11))
+    );
+    assert_eq!(h.get_allowance(BOB, SPENDER), U256::from_u64(15));
+    assert_eq!(h.get_balance_of(BOB), U256::from_u64(20));
+
+    // 2c. Direct transfer recipient overflow: BOB -> ALICE by 11 leaves both untouched.
+    assert_eq!(
+        h.call_unit(FN_TRANSFER, &enc_pair_u256(BOB, ALICE, U256::from_u64(11))),
+        share_token::transfer(&mut oracle, BOB, ALICE, U256::from_u64(11))
+    );
+    // 2d. Direct transfer insufficient balance: BOB -> CAROL by 21.
+    assert_eq!(
+        h.call_unit(FN_TRANSFER, &enc_pair_u256(BOB, CAROL, U256::from_u64(21))),
+        share_token::transfer(&mut oracle, BOB, CAROL, U256::from_u64(21))
+    );
+    // 2e. transfer_from insufficient balance when allowance >= shares:
+    assert_eq!(
+        h.call_unit(FN_APPROVE, &enc_pair_u256(BOB, SPENDER, U256::from_u64(50))),
+        share_token::approve(&mut oracle, BOB, SPENDER, U256::from_u64(50))
+    );
+    assert_eq!(
+        h.call_unit(
+            FN_TRANSFER_FROM,
+            &enc_transfer_from(SPENDER, BOB, CAROL, U256::from_u64(25))
+        ),
+        share_token::transfer_from(&mut oracle, SPENDER, BOB, CAROL, U256::from_u64(25))
+    );
+    assert_eq!(h.get_allowance(BOB, SPENDER), U256::from_u64(50));
+
+    // 3. create_shares overflow:
+    //    3a. balance fits (20 + 6 = 26) but total_supply overflows (U256::MAX - 5 + 6):
+    //        MUST leave both BOB's balance and total_supply unchanged.
+    assert_eq!(
+        h.call_unit(FN_CREATE_SHARES, &enc_addr_u256(BOB, U256::from_u64(6))),
+        share_token::create_shares(&mut oracle, BOB, U256::from_u64(6))
+    );
+    //    3b. balance itself overflows (U256::MAX - 10 + 11):
+    assert_eq!(
+        h.call_unit(FN_CREATE_SHARES, &enc_addr_u256(ALICE, U256::from_u64(11))),
+        share_token::create_shares(&mut oracle, ALICE, U256::from_u64(11))
+    );
+
+    // 4. delete_shares underflow:
+    //    4a. balance insufficient (21 > 20) -> InsufficientBalance.
+    assert_eq!(
+        h.call_unit(FN_DELETE_SHARES, &enc_addr_u256(BOB, U256::from_u64(21))),
+        share_token::delete_shares(&mut oracle, BOB, U256::from_u64(21))
+    );
+    //    4b. balance sufficient (20 >= 10) while total_supply < 10 -> ArithmeticOverflow without mutating balance!
+    h.view.put(&k_sup, &U256::from_u64(5).to_be_bytes());
+    oracle.put(&k_sup, &U256::from_u64(5).to_be_bytes());
+    let vm_del = h.call_unit(FN_DELETE_SHARES, &enc_addr_u256(BOB, U256::from_u64(10)));
+    let or_del = share_token::delete_shares(&mut oracle, BOB, U256::from_u64(10));
+    assert_eq!(vm_del, Err(VaultError::ArithmeticOverflow));
+    assert_eq!(vm_del, or_del);
+    assert_eq!(h.get_balance_of(BOB), U256::from_u64(20));
+    assert_eq!(h.get_total_supply(), U256::from_u64(5));
+    h.assert_storage_parity(&oracle);
+
+    // 5. Mid-execution OutOfGas rollback on multi-write `initialize` (4 writes):
+    //    Measure exact full initialize gas first on an isolated copy, then run with half budget
+    //    so early writes stage into NearHost::pending_changes before trapping OutOfGas.
+    let before_entries = h.kv.borrow().entries.clone();
+    let init_payload = enc_initialize(b"RollbackVault", b"RBV", 18, U256::from_u64(999));
+    let full_init_gas = {
+        let probe_h = Harness::new(build_lowered_share_token_slice());
+        let mut ph = probe_h.host(false);
+        exec_mutating_on_host(
+            &probe_h.slice.bytecode,
+            &mut ph,
+            FN_INITIALIZE,
+            &init_payload,
+            VM_GAS_BUDGET,
+        )
+        .unwrap()
+        .1
+    };
+    {
+        h.kv.borrow_mut().returned = None;
+        h.kv.borrow_mut().failure = None;
+        h.kv.borrow_mut().logs.clear();
+        let mut oog_host = h.host(false);
+        let oog = exec_mutating_on_host(
+            &h.slice.bytecode,
+            &mut oog_host,
+            FN_INITIALIZE,
+            &init_payload,
+            full_init_gas / 2,
+        )
+        .unwrap_err();
+        assert_eq!(oog.0, ErrorCode::OutOfGas);
+        // Staged writes discarded; no value_return; no logs; canonical RVM-ERR 400 failure recorded.
+        assert_eq!(h.kv.borrow().entries, before_entries);
+        assert!(h.kv.borrow().returned.is_none());
+        assert!(h.kv.borrow().logs.is_empty());
+        assert_eq!(
+            h.kv.borrow().failure.as_deref(),
+            Some(b"RVM-ERR 400".as_slice())
+        );
+        // Drain change set to verify NearHost cleared all staged changes on finish_vm_failure.
+        let cs = oog_host.take_change_set(&[]);
+        assert!(cs.storage_changes.is_empty());
+        assert!(cs.logs.is_empty());
+    }
+
+    // 5b. Mid-execution OutOfGas on 3-write `transfer_from` (allowance + from + to):
+    //     run with `full_gas - 20_000` so early `STORAGE_WRITE` stages allowance before OOG fires,
+    //     confirming allowance and both balances roll back atomically.
+    let xf_payload = enc_transfer_from(SPENDER, BOB, CAROL, U256::from_u64(5));
+    let full_xf_gas = {
+        let probe_h = Harness::new(build_lowered_share_token_slice());
+        probe_h.kv.borrow_mut().entries = before_entries.clone();
+        let mut ph = probe_h.host(false);
+        exec_mutating_on_host(
+            &probe_h.slice.bytecode,
+            &mut ph,
+            FN_TRANSFER_FROM,
+            &xf_payload,
+            VM_GAS_BUDGET,
+        )
+        .unwrap()
+        .1
+    };
+    {
+        h.kv.borrow_mut().returned = None;
+        h.kv.borrow_mut().failure = None;
+        let mut oog_host = h.host(false);
+        let oog = exec_mutating_on_host(
+            &h.slice.bytecode,
+            &mut oog_host,
+            FN_TRANSFER_FROM,
+            &xf_payload,
+            full_xf_gas - 20_000,
+        )
+        .unwrap_err();
+        assert_eq!(oog.0, ErrorCode::OutOfGas);
+        assert_eq!(h.kv.borrow().entries, before_entries);
+        assert!(h.kv.borrow().returned.is_none());
+        assert_eq!(
+            h.kv.borrow().failure.as_deref(),
+            Some(b"RVM-ERR 400".as_slice())
+        );
+        assert!(oog_host.take_change_set(&[]).storage_changes.is_empty());
+    }
+
+    // 6. Host StorageFault on commit rolls back staged effects cleanly.
+    {
+        h.kv.borrow_mut().returned = None;
+        h.kv.borrow_mut().failure = None;
+        h.kv.borrow_mut().logs.clear();
+        h.kv.borrow_mut().fail_storage_writes = true;
+        let mut fail_host = h.host(false);
+        let err = exec_mutating_on_host(
+            &h.slice.bytecode,
+            &mut fail_host,
+            FN_SET_NAME,
+            b"ShouldNotCommit",
+            VM_GAS_BUDGET,
+        )
+        .unwrap_err();
+        h.kv.borrow_mut().fail_storage_writes = false;
+        assert_eq!(err.0, ErrorCode::StorageFault);
+        assert_eq!(h.kv.borrow().entries, before_entries);
+        assert!(h.kv.borrow().returned.is_none());
+        assert!(h.kv.borrow().logs.is_empty());
+        assert_eq!(
+            h.kv.borrow().failure.as_deref(),
+            Some(b"RVM-ERR 601".as_slice())
+        );
+    }
+
+    // 7. NearHost savepoint/rollback_to discards staged multi-write changes atomically.
+    {
+        let mut sp_host = h.host(false);
+        let mark = sp_host.savepoint();
+        let (ret, _) = run_vm(
+            &h.slice.bytecode,
+            &mut sp_host,
+            FN_INITIALIZE,
+            &init_payload,
+            VM_GAS_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(ret, vec![STATUS_OK]);
+        sp_host.rollback_to(mark);
+        let cs = sp_host.take_change_set(&[]);
+        assert!(cs.storage_changes.is_empty());
+        assert!(cs.logs.is_empty());
+        assert_eq!(h.kv.borrow().entries, before_entries);
+    }
+
+    h.assert_storage_parity(&oracle);
+}
+
+#[test]
+fn share_token_view_mode_malformed_inputs_and_corrupt_storage_parity() {
+    let mut h = Harness::new(build_lowered_share_token_slice());
+    let mut oracle = MemoryStorage::new();
+
+    assert_eq!(
+        h.call_unit(
+            FN_INITIALIZE,
+            &enc_initialize(b"Morpho", b"MRPH", 18, U256::from_u64(100))
+        ),
+        share_token::initialize(&mut oracle, "Morpho", "MRPH", 18, U256::from_u64(100))
+    );
+    assert_eq!(
+        h.call_unit(FN_CREATE_SHARES, &enc_addr_u256(ALICE, U256::from_u64(50))),
+        share_token::create_shares(&mut oracle, ALICE, U256::from_u64(50))
+    );
+
+    // 1. View-mode NearHost rejects every mutating entrypoint on STORAGE_WRITE with ReadOnlyMode.
+    let mut_cases: &[(u32, Vec<u8>)] = &[
+        (
+            FN_INITIALIZE,
+            enc_initialize(b"X", b"Y", 6, U256::from_u64(1)),
+        ),
+        (FN_SET_NAME, b"NewName".to_vec()),
+        (FN_SET_SYMBOL, b"NEW".to_vec()),
+        (FN_APPROVE, enc_pair_u256(ALICE, SPENDER, U256::ONE)),
+        (FN_SET_ALLOWANCE, enc_pair_u256(ALICE, SPENDER, U256::ONE)),
+        (FN_TRANSFER, enc_pair_u256(ALICE, BOB, U256::ONE)),
+        (
+            FN_TRANSFER_FROM,
+            enc_transfer_from(ALICE, ALICE, BOB, U256::ONE),
+        ),
+        (FN_CREATE_SHARES, enc_addr_u256(ALICE, U256::ONE)),
+        (FN_DELETE_SHARES, enc_addr_u256(ALICE, U256::ONE)),
+        (FN_NEXT_NONCE, ALICE.to_vec()),
+        (FN_CONSUME_NONCE, ALICE.to_vec()),
+    ];
+    for (func, payload) in mut_cases {
+        let err = h.view_raw(*func, payload).unwrap_err();
+        assert_eq!(err.0, ErrorCode::ReadOnlyMode, "fn {func} in view mode");
+    }
+    h.assert_storage_parity(&oracle);
+
+    // 2. Malformed ABI inputs trap UserAbort without touching storage.
+    let mut init_trailing = enc_initialize(b"A", b"B", 18, U256::ZERO);
+    init_trailing.push(0xFF);
+    let mut init_bad_nlen = vec![0u8; 40];
+    init_bad_nlen[0..4].copy_from_slice(&100u32.to_le_bytes());
+    let malformed: &[(u32, &[u8])] = &[
+        (FN_NAME, &[0x01]),
+        (FN_SYMBOL, &[0x01]),
+        (FN_DECIMALS, &[0x01]),
+        (FN_TOTAL_SUPPLY, &[0x01]),
+        (FN_BALANCE_OF, &[0u8; 19]),
+        (FN_ALLOWANCE, &[0u8; 39]),
+        (FN_NONCE, &[0u8; 21]),
+        (FN_INITIALIZE, &[0u8; 3]),
+        (FN_INITIALIZE, &init_trailing),
+        (FN_INITIALIZE, &init_bad_nlen),
+        (FN_APPROVE, &[0u8; 71]),
+        (FN_SET_ALLOWANCE, &[0u8; 73]),
+        (FN_TRANSFER, &[0u8; 71]),
+        (FN_TRANSFER_FROM, &[0u8; 91]),
+        (FN_CREATE_SHARES, &[0u8; 51]),
+        (FN_DELETE_SHARES, &[0u8; 53]),
+        (FN_NEXT_NONCE, &[0u8; 19]),
+        (FN_CONSUME_NONCE, &[0u8; 21]),
+    ];
+    for &(func, bad_in) in malformed {
+        let mut host = h.host(false);
+        let err = exec_mutating_on_host(&h.slice.bytecode, &mut host, func, bad_in, VM_GAS_BUDGET)
+            .unwrap_err();
+        assert_eq!(err.0, ErrorCode::UserAbort, "malformed input for fn {func}");
+    }
+    h.assert_storage_parity(&oracle);
+
+    // 3. Corrupt storage slots: infallible getters default cleanly; checked mutators return StorageFailure.
+    let k_dec = scalar_key(share_token::MODULE, "decimals");
+    for bad_dec in [&[][..], &[18u8, 19u8][..]] {
+        h.view.put(&k_dec, bad_dec);
+        oracle.put(&k_dec, bad_dec);
+        assert_eq!(h.get_decimals(), 0);
+        assert_eq!(h.get_decimals(), share_token::decimals(&oracle));
+    }
+
+    let k_bal_b = map_key(share_token::MODULE, "balance_of", &BOB);
+    let k_allow_ab = pair_map_key(share_token::MODULE, "allowance", &ALICE, &SPENDER);
+    let k_nonce_b = map_key(share_token::MODULE, "nonces", &BOB);
+    for (bad_len, fill) in [(31usize, 0xAAu8), (33usize, 0xBBu8)] {
+        let corrupt = vec![fill; bad_len];
+        for k in [&k_bal_b, &k_allow_ab, &k_nonce_b] {
+            h.view.put(k, &corrupt);
+            oracle.put(k, &corrupt);
+        }
+        assert_eq!(h.get_balance_of(BOB), U256::ZERO);
+        assert_eq!(h.get_balance_of(BOB), share_token::balance_of(&oracle, BOB));
+        assert_eq!(h.get_allowance(ALICE, SPENDER), U256::ZERO);
+        assert_eq!(
+            h.get_allowance(ALICE, SPENDER),
+            share_token::allowance(&oracle, ALICE, SPENDER)
+        );
+        assert_eq!(h.get_nonce(BOB), U256::ZERO);
+        assert_eq!(h.get_nonce(BOB), share_token::nonce(&oracle, BOB));
+
+        assert_eq!(
+            h.call_unit(FN_TRANSFER, &enc_pair_u256(ALICE, BOB, U256::ONE)),
+            Err(VaultError::StorageFailure)
+        );
+        assert_eq!(
+            share_token::transfer(&mut oracle, ALICE, BOB, U256::ONE),
+            Err(VaultError::StorageFailure)
+        );
+        assert_eq!(
+            h.call_unit(
+                FN_TRANSFER_FROM,
+                &enc_transfer_from(SPENDER, ALICE, CAROL, U256::ONE)
+            ),
+            Err(VaultError::StorageFailure)
+        );
+        assert_eq!(
+            share_token::transfer_from(&mut oracle, SPENDER, ALICE, CAROL, U256::ONE),
+            Err(VaultError::StorageFailure)
+        );
+        assert_eq!(
+            h.call_u256(FN_NEXT_NONCE, &BOB),
+            Err(VaultError::StorageFailure)
+        );
+        assert_eq!(
+            share_token::next_nonce(&mut oracle, BOB),
+            Err(VaultError::StorageFailure)
+        );
+    }
+    h.assert_storage_parity(&oracle);
+}
+
+#[test]
+fn share_token_cold_vs_warm_gas_metrics() {
+    let slice = build_lowered_share_token_slice();
+
+    let seed = |view: &mut NamespacedKvView| {
+        share_token::initialize(view, "Morpho Vault", "mvV2", 18, U256::from_u64(1_000_000))
+            .unwrap();
+        share_token::create_shares(view, ALICE, U256::from_u64(500_000)).unwrap();
+        share_token::create_shares(view, BOB, U256::from_u64(200_000)).unwrap();
+        share_token::approve(view, ALICE, SPENDER, U256::from_u64(100_000)).unwrap();
+        share_token::next_nonce(view, ALICE).unwrap();
+    };
+
+    let init_cold = {
+        let h = Harness::new(build_lowered_share_token_slice());
+        let mut host = h.host(false);
+        exec_mutating_on_host(
+            &h.slice.bytecode,
+            &mut host,
+            FN_INITIALIZE,
+            &enc_initialize(b"Morpho Vault", b"mvV2", 18, U256::from_u64(1_000_000)),
+            VM_GAS_BUDGET,
+        )
+        .expect("cold initialize")
+        .1
+    };
+
+    let measure_view = |entry_fn: u32, payload: &[u8]| -> (Gas, Gas) {
+        let h = Harness::new(build_lowered_share_token_slice());
+        let mut view = NamespacedKvView {
+            kv: h.kv.clone(),
+            program_id: h.slice.program_id,
+        };
+        seed(&mut view);
+        let mut host = h.host(true);
+        let (_, cold) = run_vm(
+            &h.slice.bytecode,
+            &mut host,
+            entry_fn,
+            payload,
+            VM_GAS_BUDGET,
+        )
+        .expect("cold view");
+        let (_, warm) = run_vm(
+            &h.slice.bytecode,
+            &mut host,
+            entry_fn,
+            payload,
+            VM_GAS_BUDGET,
+        )
+        .expect("warm view");
+        (cold, warm)
+    };
+
+    let measure_mut = |entry_fn: u32, payload: &[u8], prewarm: &[(u32, Vec<u8>)]| -> (Gas, Gas) {
+        let cold_h = Harness::new(build_lowered_share_token_slice());
+        let mut cold_v = NamespacedKvView {
+            kv: cold_h.kv.clone(),
+            program_id: cold_h.slice.program_id,
+        };
+        seed(&mut cold_v);
+        let mut ch = cold_h.host(false);
+        let (cb, cold) = exec_mutating_on_host(
+            &cold_h.slice.bytecode,
+            &mut ch,
+            entry_fn,
+            payload,
+            VM_GAS_BUDGET,
+        )
+        .expect("cold mut");
+        assert_eq!(cb[0], STATUS_OK);
+
+        let warm_h = Harness::new(build_lowered_share_token_slice());
+        let mut warm_v = NamespacedKvView {
+            kv: warm_h.kv.clone(),
+            program_id: warm_h.slice.program_id,
+        };
+        seed(&mut warm_v);
+        let mut wh = warm_h.host(false);
+        for (vf, vi) in prewarm {
+            run_vm(&warm_h.slice.bytecode, &mut wh, *vf, vi, VM_GAS_BUDGET).expect("prewarm");
+        }
+        let (wb, warm) = exec_mutating_on_host(
+            &warm_h.slice.bytecode,
+            &mut wh,
+            entry_fn,
+            payload,
+            VM_GAS_BUDGET,
+        )
+        .expect("warm mut");
+        assert_eq!(wb, cb);
+        assert_eq!(cold_v.snapshot_morpho(), warm_v.snapshot_morpho());
+        (cold, warm)
+    };
+
+    let (ts_cold, ts_warm) = measure_view(FN_TOTAL_SUPPLY, &[]);
+    let (bal_cold, bal_warm) = measure_view(FN_BALANCE_OF, &ALICE);
+    let (allow_cold, allow_warm) = measure_view(FN_ALLOWANCE, &enc_pair(ALICE, SPENDER));
+    let (nonce_cold, nonce_warm) = measure_view(FN_NONCE, &ALICE);
+
+    let (xfer_cold, xfer_warm) = measure_mut(
+        FN_TRANSFER,
+        &enc_pair_u256(ALICE, BOB, U256::from_u64(1_000)),
+        &[
+            (FN_BALANCE_OF, ALICE.to_vec()),
+            (FN_BALANCE_OF, BOB.to_vec()),
+        ],
+    );
+    let (xf_cold, xf_warm) = measure_mut(
+        FN_TRANSFER_FROM,
+        &enc_transfer_from(SPENDER, ALICE, BOB, U256::from_u64(1_000)),
+        &[
+            (FN_ALLOWANCE, enc_pair(ALICE, SPENDER)),
+            (FN_BALANCE_OF, ALICE.to_vec()),
+            (FN_BALANCE_OF, BOB.to_vec()),
+        ],
+    );
+    let (mint_cold, mint_warm) = measure_mut(
+        FN_CREATE_SHARES,
+        &enc_addr_u256(ALICE, U256::from_u64(500)),
+        &[
+            (FN_BALANCE_OF, ALICE.to_vec()),
+            (FN_TOTAL_SUPPLY, Vec::new()),
+        ],
+    );
+    let (burn_cold, burn_warm) = measure_mut(
+        FN_DELETE_SHARES,
+        &enc_addr_u256(ALICE, U256::from_u64(500)),
+        &[
+            (FN_BALANCE_OF, ALICE.to_vec()),
+            (FN_TOTAL_SUPPLY, Vec::new()),
+        ],
+    );
+    let (nn_cold, nn_warm) = measure_mut(FN_NEXT_NONCE, &ALICE, &[(FN_NONCE, ALICE.to_vec())]);
+    let (cn_cold, cn_warm) = measure_mut(FN_CONSUME_NONCE, &ALICE, &[(FN_NONCE, ALICE.to_vec())]);
+
+    assert_eq!(
+        ts_cold - ts_warm,
+        expected_read_delta(&[slice.total_supply_klen])
+    );
+    assert_eq!(
+        bal_cold - bal_warm,
+        expected_read_delta(&[slice.balance_klen])
+    );
+    assert_eq!(
+        allow_cold - allow_warm,
+        expected_read_delta(&[slice.allowance_klen])
+    );
+    assert_eq!(
+        nonce_cold - nonce_warm,
+        expected_read_delta(&[slice.nonce_klen])
+    );
+    assert_eq!(
+        xfer_cold - xfer_warm,
+        expected_read_delta(&[slice.balance_klen, slice.balance_klen])
+    );
+    assert_eq!(
+        xf_cold - xf_warm,
+        expected_read_delta(&[slice.allowance_klen, slice.balance_klen, slice.balance_klen])
+    );
+    assert_eq!(
+        mint_cold - mint_warm,
+        expected_read_delta(&[slice.balance_klen, slice.total_supply_klen])
+    );
+    assert_eq!(
+        burn_cold - burn_warm,
+        expected_read_delta(&[slice.balance_klen, slice.total_supply_klen])
+    );
+    assert_eq!(nn_cold - nn_warm, expected_read_delta(&[slice.nonce_klen]));
+    assert_eq!(cn_cold - cn_warm, expected_read_delta(&[slice.nonce_klen]));
+
+    println!(
+        "[morpho_share_token_u256] rvm_bytes={} code_bytes={} fns={} exports={} statics={} \
+         initialize(cold={}) total_supply(cold={},warm={}) balance_of(cold={},warm={}) \
+         allowance(cold={},warm={}) nonce(cold={},warm={}) transfer(cold={},warm={}) \
+         transfer_from(cold={},warm={}) create_shares(cold={},warm={}) \
+         delete_shares(cold={},warm={}) next_nonce(cold={},warm={}) consume_nonce(cold={},warm={})",
+        slice.bytecode.len(),
+        slice.code_bytes,
+        slice.function_count,
+        slice.export_count,
+        slice.static_count,
+        init_cold,
+        ts_cold,
+        ts_warm,
+        bal_cold,
+        bal_warm,
+        allow_cold,
+        allow_warm,
+        nonce_cold,
+        nonce_warm,
+        xfer_cold,
+        xfer_warm,
+        xf_cold,
+        xf_warm,
+        mint_cold,
+        mint_warm,
+        burn_cold,
+        burn_warm,
+        nn_cold,
+        nn_warm,
+        cn_cold,
+        cn_warm,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Router vertical slice 1: canonical selector dispatch + ABI-encoded output
+// (maxDeposit(address) -> 0).  No storage/logs; multicall/rollback/reset are
+// deliberately left to the next slice.
+// ---------------------------------------------------------------------------
+const ST_ROUTER_SEL: u64 = 900;
+const TY_ROUTER_SEL: u64 = 880;
+
+struct RouterSlice {
+    bytecode: Vec<u8>,
+    selector: u32,
+}
+
+fn build_router_max_deposit_root() -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let [bad, eq] = b.locals(Ty::Bool);
+    let [in_ref, sel_p] = b.locals(Ty::RawPointer);
+    let [p64, desc] = b.locals(U64);
+    let idx = b.local(U32);
+    let done = b.local(Ty::Bool);
+    let mut body = require_len(1, 36, bad);
+    body.push(raw_ptr(in_ref, 0));
+    body.push(Statement::Assign(
+        sel_p,
+        Rvalue::StaticPointer(ST_ROUTER_SEL),
+    ));
+    body.push(call(eq, H_BYTES_EQ, vec![cp(in_ref), cp(sel_p), c32(4)]));
+    body.push(cond(
+        eq,
+        Vec::new(),
+        vec![Statement::Abort(AbortKind::UserAbort)],
+    ));
+    body.extend(loop_u32(
+        idx,
+        done,
+        c32(32),
+        vec![Statement::Store(u8_at(in_ref, cp(idx)), c8(0))],
+    ));
+    body.extend(pack_desc(0, 32, p64, desc));
+    b.build(1, "c_router_max_deposit", U64, body)
+}
+
+fn build_router_slice(sel: [u8; 4]) -> RouterSlice {
+    let (ty, st) = bytes_static_decls(TY_ROUTER_SEL, ST_ROUTER_SEL, "router_sel", &sel);
+    let declarations = vec![ty, st];
+    let functions = vec![build_router_max_deposit_root(), build_bytes_eq_helper()];
+    let prog = MirProgram {
+        functions,
+        declarations,
+        roots: vec![1],
+        target: TargetProfile::RATTLE_VM_V1,
+    };
+    let mut lowered = lower(&prog).expect("router maxDeposit slice lowers");
+    let selector = u32::from_be_bytes(sel);
+    lowered.image.exports = vec![ExportEntry {
+        selector_id: selector,
+        func_idx: 0,
+        flags: EXPORT_FLAG_VIEW_V1,
+    }];
+    let bytecode = lowered.encode();
+    let valid = vm_interp::validate_bytecode(&bytecode).expect("router slice validates");
+    let resolved = resolve_export_selector(valid.exports(), selector, true)
+        .expect("selector resolves in view mode");
+    assert_eq!(resolved.func_idx, 0);
+    assert_eq!(
+        resolve_export_selector(valid.exports(), selector, false),
+        Err(HostCode::BadSelector)
+    );
+    assert_eq!(
+        resolve_export_selector(valid.exports(), 0x7FFF_FFFF, true),
+        Err(HostCode::BadSelector)
+    );
+    RouterSlice { bytecode, selector }
+}
+
+#[test]
+fn router_first_slice_max_deposit_selector_dispatch_and_encoded_output() {
+    let hash = rattle_morpho_v2::crypto::keccak256(b"maxDeposit(address)");
+    let sel: [u8; 4] = hash[..4].try_into().expect("selector");
+    let slice = build_router_slice(sel);
+
+    let mut input = vec![0u8; 36];
+    input[..4].copy_from_slice(&sel);
+    input[4..].fill(0x11);
+    let kv = Rc::new(RefCell::new(KvState::default()));
+    let mut host = NearHost::new(
+        TestNearBackend {
+            kv: kv.clone(),
+        },
+        [0u8; 32],
+        false,
+    );
+    let (out, gas) = run_vm(
+        &slice.bytecode,
+        &mut host,
+        0,
+        &input,
+        VM_GAS_BUDGET,
+    )
+    .expect("maxDeposit dispatch succeeds");
+    assert_eq!(out, vec![0u8; 32], "encoded ABI uint256 zero");
+    assert!(gas > 0);
+    assert!(host.take_change_set(&out).logs.is_empty());
+
+    // Hostile: wrong canonical selector must abort before output.
+    let bad_sel = rattle_morpho_v2::crypto::keccak256(b"maxWithdraw(address)");
+    let mut bad_input = input.clone();
+    bad_input[..4].copy_from_slice(&bad_sel[..4]);
+    let mut host_bad = NearHost::new(
+        TestNearBackend {
+            kv: kv.clone(),
+        },
+        [0u8; 32],
+        false,
+    );
+    let err = run_vm(&slice.bytecode, &mut host_bad, 0, &bad_input, VM_GAS_BUDGET)
+        .expect_err("wrong selector aborts");
+    assert_eq!(err.0, ErrorCode::UserAbort);
+
+    // Hostile: non-canonical calldata length aborts.
+    let mut host_len = NearHost::new(
+        TestNearBackend {
+            kv: kv.clone(),
+        },
+        [0u8; 32],
+        false,
+    );
+    let err = run_vm(&slice.bytecode, &mut host_len, 0, &input[..20], VM_GAS_BUDGET)
+        .expect_err("short calldata aborts");
+    assert_eq!(err.0, ErrorCode::UserAbort);
+}
