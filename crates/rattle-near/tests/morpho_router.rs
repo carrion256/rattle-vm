@@ -3749,3 +3749,150 @@ fn router_first_slice_rejects_noncanonical_address_padding_and_accepts_canonical
         assert!(cs.returned.is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Router parity slice: sibling maxMint(address) selector, canonical address
+// padding, and native ABI-zero oracle comparison.
+// ---------------------------------------------------------------------------
+const TY_ROUTER_DEP_SEL2: u64 = 941;
+const ST_ROUTER_DEP_SEL2: u64 = 981;
+const TY_ROUTER_MINT_SEL: u64 = 942;
+const ST_ROUTER_MINT_SEL: u64 = 982;
+const TY_ROUTER_ZERO12B: u64 = 943;
+const ST_ROUTER_ZERO12B: u64 = 983;
+
+fn build_router_deposit_mint_root() -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let [ok_dep, ok_mint, eq, bad] = b.locals(Ty::Bool);
+    let [in_ref, p_dep, p_mint, addr_p, zero_p] = b.locals(Ty::RawPointer);
+    let [p64, desc] = b.locals(U64);
+    let idx = b.local(U32);
+    let done = b.local(Ty::Bool);
+
+    let mut body = require_len(1, 36, bad);
+    body.push(raw_ptr(in_ref, 0));
+    body.push(Statement::Assign(p_dep, Rvalue::StaticPointer(ST_ROUTER_DEP_SEL2)));
+    body.push(Statement::Assign(p_mint, Rvalue::StaticPointer(ST_ROUTER_MINT_SEL)));
+    body.push(call(ok_dep, H_BYTES_EQ, vec![cp(in_ref), cp(p_dep), c32(4)]));
+    body.push(call(ok_mint, H_BYTES_EQ, vec![cp(in_ref), cp(p_mint), c32(4)]));
+    body.push(cond(
+        ok_dep,
+        Vec::new(),
+        vec![cond(
+            ok_mint,
+            Vec::new(),
+            vec![Statement::Abort(AbortKind::UserAbort)],
+        )],
+    ));
+    body.push(ptr_off(addr_p, in_ref, 4));
+    body.push(Statement::Assign(zero_p, Rvalue::StaticPointer(ST_ROUTER_ZERO12B)));
+    body.push(call(eq, H_BYTES_EQ, vec![cp(addr_p), cp(zero_p), c32(12)]));
+    body.push(cond(eq, Vec::new(), vec![Statement::Abort(AbortKind::UserAbort)]));
+    body.extend(loop_u32(
+        idx,
+        done,
+        c32(32),
+        vec![Statement::Store(u8_at(in_ref, cp(idx)), c8(0))],
+    ));
+    body.extend(pack_desc(0, 32, p64, desc));
+    b.build(1, "c_router_deposit_mint", U64, body)
+}
+
+fn build_router_deposit_mint_slice(dep_sel: [u8; 4], mint_sel: [u8; 4]) -> RouterSlice {
+    let mut declarations = Vec::new();
+    for (tid, sid, name, bytes) in [
+        (TY_ROUTER_DEP_SEL2, ST_ROUTER_DEP_SEL2, "dep_sel2", &dep_sel[..]),
+        (TY_ROUTER_MINT_SEL, ST_ROUTER_MINT_SEL, "mint_sel", &mint_sel[..]),
+        (TY_ROUTER_ZERO12B, ST_ROUTER_ZERO12B, "zero12b", &[0u8; 12][..]),
+    ] {
+        let (a, c) = bytes_static_decls(tid, sid, name, bytes);
+        declarations.push(a);
+        declarations.push(c);
+    }
+    let functions = vec![build_router_deposit_mint_root(), build_bytes_eq_helper()];
+    let prog = MirProgram {
+        functions,
+        declarations,
+        roots: vec![1],
+        target: TargetProfile::RATTLE_VM_V1,
+    };
+    let mut lowered = lower(&prog).expect("router deposit/mint slice lowers");
+    let selector = u32::from_be_bytes(mint_sel);
+    lowered.image.exports = vec![ExportEntry {
+        selector_id: selector,
+        func_idx: 0,
+        flags: EXPORT_FLAG_VIEW_V1,
+    }];
+    let bytecode = lowered.encode();
+    let valid = vm_interp::validate_bytecode(&bytecode).expect("deposit/mint slice validates");
+    assert_eq!(
+        resolve_export_selector(valid.exports(), selector, true)
+            .expect("selector resolves")
+            .func_idx,
+        0
+    );
+    RouterSlice { bytecode, selector }
+}
+
+#[test]
+fn router_max_mint_sibling_dispatches_canonically_and_rejects_bad_padding() {
+    use rattle_morpho_v2::abi::{encode_arguments, encode_call, AbiArg};
+    use rattle_morpho_v2::erc4626;
+    let dep_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxDeposit(address)")[..4]
+        .try_into()
+        .expect("maxDeposit selector");
+    let mint_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxMint(address)")[..4]
+        .try_into()
+        .expect("maxMint selector");
+    let slice = build_router_deposit_mint_slice(dep_sel, mint_sel);
+    let addr = [0x22u8; 20];
+
+    let native_mint = encode_arguments(&[AbiArg::Uint(erc4626::max_mint(addr))])
+        .expect("native maxMint output");
+    assert_eq!(native_mint, vec![0u8; 32]);
+
+    let mint_call = encode_call("maxMint(address)", &[AbiArg::Address(addr)]).expect("maxMint calldata");
+    assert_eq!(mint_call.len(), 36);
+    assert_eq!(&mint_call[4..16], &[0u8; 12]);
+    let kv = Rc::new(RefCell::new(KvState::default()));
+    let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0u8; 32], false);
+    let (out, gas) = run_vm(&slice.bytecode, &mut host, 0, &mint_call, VM_GAS_BUDGET)
+        .expect("canonical maxMint dispatches");
+    assert_eq!(out, native_mint, "matches native maxMint ABI zero output");
+    assert!(gas > 0);
+    assert!(kv.borrow().entries.is_empty());
+    assert!(kv.borrow().logs.is_empty());
+    assert!(kv.borrow().returned.is_none());
+
+    // Existing sibling maxDeposit still dispatches through the same lowered program.
+    let dep_call = encode_call("maxDeposit(address)", &[AbiArg::Address(addr)]).expect("maxDeposit calldata");
+    let kv_dep = Rc::new(RefCell::new(KvState::default()));
+    let mut host_dep = NearHost::new(TestNearBackend { kv: kv_dep.clone() }, [0u8; 32], false);
+    let (out_dep, gas_dep) = run_vm(&slice.bytecode, &mut host_dep, 0, &dep_call, VM_GAS_BUDGET)
+        .expect("canonical maxDeposit dispatches");
+    assert_eq!(out_dep, vec![0u8; 32]);
+    assert!(gas_dep > 0);
+
+    // Hostile: nonzero high padding bytes reject both selectors cleanly.
+    for (label, base) in [("maxMint", mint_call), ("maxDeposit", dep_call)] {
+        for offset in [4usize, 9, 15] {
+            let mut bad = base.clone();
+            bad[offset] = 0x01;
+            let kv_bad = Rc::new(RefCell::new(KvState::default()));
+            let before = kv_bad.borrow().clone();
+            let mut host_bad =
+                NearHost::new(TestNearBackend { kv: kv_bad.clone() }, [0u8; 32], false);
+            let err = run_vm(&slice.bytecode, &mut host_bad, 0, &bad, VM_GAS_BUDGET)
+                .expect_err("noncanonical address padding must abort");
+            assert_eq!(err.0, ErrorCode::UserAbort, "{label} offset {offset}");
+            host_bad.finish_vm_failure(err.0);
+            assert_eq!(kv_bad.borrow().entries, before.entries);
+            assert_eq!(kv_bad.borrow().logs, before.logs);
+            assert_eq!(kv_bad.borrow().returned, before.returned);
+            let cs = host_bad.take_change_set(&[]);
+            assert!(cs.storage_changes.is_empty());
+            assert!(cs.logs.is_empty());
+            assert!(cs.returned.is_empty());
+        }
+    }
+}
