@@ -41,7 +41,7 @@ use rattle_morpho_v2::share_token;
 use rattle_morpho_v2::storage_codec::{
     map_key, pair_map_key, scalar_key, MemoryStorage, VaultStorage,
 };
-use rattle_morpho_v2::types::{Address, VaultError, VaultResult, MAX_ACTION_BYTES};
+use rattle_morpho_v2::types::{Address, Bytes32, VaultError, VaultResult, MAX_ACTION_BYTES};
 use rattle_morpho_v2::u256::U256;
 use rattle_near::abi_wire::{
     canonical_bytecode_hash, copy_return_bytes_from_guest, resolve_export_selector,
@@ -242,6 +242,16 @@ impl NearHostBackend for TestNearBackend {
             storage_usage: 0,
             account_balance: 0,
         })
+    }
+
+    fn mul_div_u256(
+        &mut self,
+        a: &Bytes32,
+        y: &Bytes32,
+        d: &Bytes32,
+        round_up: bool,
+    ) -> Result<(Bytes32, u8), HostCode> {
+        rattle_near::near_host::compute_mul_div_u256(a, y, d, round_up)
     }
 
     fn log_utf8(&mut self, bytes: &[u8]) {
@@ -4102,5 +4112,218 @@ fn router_max_withdraw_and_redeem_dispatch_with_hostile_rejection() {
         assert!(cs.storage_changes.is_empty());
         assert!(cs.logs.is_empty());
         assert!(cs.returned.is_empty());
+    }
+}
+
+// Router preview slice: a latched, 18-decimal vault has no pending fees
+// and one virtual share. Read both totals from the same snapshot as native.
+const PREVIEW_DEPOSIT: &str = "previewDeposit(uint256)";
+const PREVIEW_MINT: &str = "previewMint(uint256)";
+
+fn build_preview_router() -> Vec<u8> {
+    use rattle_morpho_v2::{abi::selector, fees};
+    const SCRATCH: u64 = 950;
+    const DEPOSIT: u64 = 990;
+    const MINT: u64 = 991;
+    const ASSETS: u64 = 992;
+    const SUPPLY: u64 = 993;
+
+    let deposit = selector(PREVIEW_DEPOSIT);
+    let mint = selector(PREVIEW_MINT);
+    let assets = scalar_key(fees::MODULE, "total_assets");
+    let supply = scalar_key(share_token::MODULE, "total_supply");
+    let mut declarations = vec![word_buf_decl(SCRATCH, "muldiv_input", 12)];
+    for (id, name, bytes) in [
+        (DEPOSIT, "deposit", deposit.as_slice()),
+        (MINT, "mint", mint.as_slice()),
+        (ASSETS, "assets", assets.as_slice()),
+        (SUPPLY, "supply", supply.as_slice()),
+    ] {
+        let (ty, st) = bytes_static_decls(id + 10, id, name, bytes);
+        declarations.extend([ty, st]);
+    }
+
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(SCRATCH, vec![])]);
+    let [input, ptr, buf, shares_p, assets_p] = b.locals(Ty::RawPointer);
+    let [bad, ok, is_deposit] = b.locals(Ty::Bool);
+    let round_up = b.local(U32);
+    let unit = b.local(Ty::Unit);
+    let status = b.local(U8);
+    let [rc, desc] = b.locals(U64);
+    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+    let mut body = require_len(1, 36, bad);
+    body.extend([
+        raw_ptr(input, 0),
+        Statement::Assign(ptr, Rvalue::StaticPointer(DEPOSIT)),
+        call(is_deposit, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+        cond(
+            is_deposit,
+            vec![set(round_up, c32(0))],
+            vec![
+                Statement::Assign(ptr, Rvalue::StaticPointer(MINT)),
+                call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+                cond(ok, vec![], abort.clone()),
+                set(round_up, c32(1)),
+            ],
+        ),
+    ]);
+
+    // MULDIV256 consumes amount || multiplier || divisor, all big-endian.
+    let mut inner = vec![
+        ptr_off(ptr, input, 4),
+        call(unit, H_COPY, vec![cp(ptr), cp(buf), c32(32)]),
+        cond(
+            is_deposit,
+            vec![ptr_off(shares_p, buf, 32), ptr_off(assets_p, buf, 64)],
+            vec![ptr_off(assets_p, buf, 32), ptr_off(shares_p, buf, 64)],
+        ),
+    ];
+    for (key, len, dst) in [
+        (SUPPLY, supply.len(), shares_p),
+        (ASSETS, assets.len(), assets_p),
+    ] {
+        inner.extend([
+            Statement::Assign(ptr, Rvalue::StaticPointer(key)),
+            call(
+                status,
+                H_READ_U256_CHECKED,
+                vec![cp(ptr), c32(len as u64), cp(dst)],
+            ),
+            bin(bad, BinaryOp::Ne, U8, cp(status), c8(0)),
+            cond(bad, abort.clone(), vec![]),
+            call(ok, H_U256_INC, vec![cp(dst), cp(dst)]),
+            cond(ok, vec![], abort.clone()),
+        ]);
+    }
+    inner.extend([
+        sys(
+            rc,
+            b"rattle_muldiv256",
+            vec![cp(buf), c32(96), cp(input), cp(round_up)],
+        ),
+        bin(bad, BinaryOp::Ne, U64, cp(rc), c64(0)),
+        cond(bad, abort, vec![]),
+    ]);
+    body.push(Statement::WithStorage(buf, Ty::Term(0), inner));
+    body.extend(pack_desc(0, 32, rc, desc));
+    let mut lowered = lower(&MirProgram {
+        functions: vec![
+            b.build(1, "c_preview", U64, body),
+            build_bytes_eq_helper(),
+            build_copy_bytes_helper(),
+            build_read_u256_checked_helper(),
+            build_u256_checked_inc_helper(),
+            build_zero_bytes_helper(),
+        ],
+        declarations,
+        roots: vec![1],
+        target: TargetProfile::RATTLE_VM_V1,
+    })
+    .expect("lower preview router");
+    lowered.image.exports = [deposit, mint]
+        .map(|s| ExportEntry {
+            selector_id: u32::from_be_bytes(s),
+            func_idx: 0,
+            flags: EXPORT_FLAG_VIEW_V1,
+        })
+        .to_vec();
+    lowered.image.exports.sort_by_key(|e| e.selector_id);
+    lowered.encode()
+}
+
+#[test]
+fn router_preview_deposit_and_mint_match_native_without_effects() {
+    use rattle_morpho_v2::{
+        abi::{encode_call, selector, AbiArg},
+        caps, erc4626, fees,
+        gates::AllowAllPredicate,
+        mock_adapter::MockAdapterPort,
+        ports::MemoryAssetPort,
+    };
+
+    let code = build_preview_router();
+    let valid = vm_interp::validate_bytecode(&code).expect("validate preview router");
+    let mut asset = MemoryAssetPort::new(18);
+    let adapters = MockAdapterPort::new();
+    for (assets, supply) in [(4, 2), (255, 511)] {
+        let mut store = MemoryStorage::new();
+        let total = U256::from_u64(assets);
+        fees::set_total_assets(&mut store, total).unwrap();
+        caps::set_first_total_assets_if_unset(&mut store, total).unwrap();
+        share_token::create_shares(&mut store, ALICE, U256::from_u64(supply)).unwrap();
+        let snapshot = KvState {
+            entries: store
+                .iter()
+                .map(|(k, v)| (guest_storage_key(&[0; 32], k), v.clone()))
+                .collect(),
+            ..KvState::default()
+        };
+        for signature in [PREVIEW_DEPOSIT, PREVIEW_MINT] {
+            let id = u32::from_be_bytes(selector(signature));
+            let entry = resolve_export_selector(valid.exports(), id, true).unwrap();
+            assert_eq!(entry.func_idx, 0);
+            let run = |data: &[u8]| {
+                let kv = Rc::new(RefCell::new(snapshot.clone()));
+                let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0; 32], true);
+                let result = run_vm(&code, &mut host, entry.func_idx, data, VM_GAS_BUDGET);
+                // Inspect pending effects before failure cleanup can discard them.
+                let changes = host.take_change_set(&[]);
+                assert!(changes.storage_changes.is_empty());
+                assert!(changes.logs.is_empty());
+                assert!(changes.returned.is_empty());
+                assert_eq!(*kv.borrow(), snapshot);
+                result
+            };
+            for amount in [
+                U256::ZERO,
+                U256::ONE,
+                U256::from_u64(5),
+                u256_limbs(7, 0, 0, 1),
+            ] {
+                let expected = if signature == PREVIEW_DEPOSIT {
+                    erc4626::preview_deposit(
+                        &store,
+                        &mut asset,
+                        &adapters,
+                        &AllowAllPredicate,
+                        ALICE,
+                        0,
+                        amount,
+                    )
+                } else {
+                    erc4626::preview_mint(
+                        &store,
+                        &mut asset,
+                        &adapters,
+                        &AllowAllPredicate,
+                        ALICE,
+                        0,
+                        amount,
+                    )
+                }
+                .expect("native preview");
+                let data = encode_call(signature, &[AbiArg::Uint(amount)]).unwrap();
+                let (out, gas) = run(&data).expect("dispatch preview");
+                assert_eq!(out, expected.to_be_bytes(), "{signature}({amount:?})");
+                assert!(gas > 0);
+            }
+
+            let canonical = encode_call(signature, &[AbiArg::Uint(U256::ONE)]).unwrap();
+            let mut unknown = canonical.clone();
+            unknown[..4].copy_from_slice(&selector("previewRedeem(uint256)"));
+            let mut extra = canonical.clone();
+            extra.push(0);
+            for data in [
+                &canonical[..0],
+                &canonical[..3],
+                &canonical[..4],
+                &canonical[..35],
+                &extra,
+                &unknown,
+            ] {
+                let (code, _) = run(data).expect_err("invalid calldata must not return a word");
+                assert_eq!(code, ErrorCode::UserAbort, "{signature}: {data:?}");
+            }
+        }
     }
 }
