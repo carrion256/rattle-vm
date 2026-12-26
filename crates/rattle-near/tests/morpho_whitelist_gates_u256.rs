@@ -533,11 +533,7 @@ fn sys(d: u32, name: &[u8], args: &[Operand]) -> Statement {
     )
 }
 fn srd(d: u32, kp: u32, kl: Operand, op: u32, ol: u64) -> Statement {
-    sys(
-        d,
-        b"rattle_storage_read",
-        &[cp(kp), kl, cp(op), k(U32, ol)],
-    )
+    sys(d, b"rattle_storage_read", &[cp(kp), kl, cp(op), k(U32, ol)])
 }
 fn swr(d: u32, kp: u32, kl: Operand, vp: u32, vl: u64) -> Statement {
     sys(
@@ -952,7 +948,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         cond(eq, Vec::new(), vec![ret8(ERR_UNAUTHORIZED)]),
         ret8(STATUS_OK),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_REQ_ROLE_SETTER, "h_req_role_setter", U8, body));
 
     // h_get_map_bool(kind: u8, ftag: u8, account: ptr, out_flag: ptr) -> u8
@@ -965,7 +964,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         call(st, H_READ_BOOL, &[cp(ws), cp(klen), cp(3)]),
         Statement::Return(cp(st)),
     ];
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_GET_MAP_BOOL, "h_get_map_bool", U8, body));
 
     // h_req_whitelister(kind: u8, caller: ptr) -> u8
@@ -985,7 +987,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         bail(is_f, ERR_UNAUTHORIZED),
         ret8(STATUS_OK),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_REQ_WHITELISTER, "h_req_whitelister", U8, body));
 
     // h_initialize(kind: u8, role_setter: ptr) -> u8
@@ -1032,7 +1037,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         swr(w, sp_i, cp(li), p_init, 1),
         ret8(STATUS_OK),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_INITIALIZE, "h_initialize", U8, body));
 
     // h_set_role_setter(kind: u8, caller: ptr, new_rs: ptr) -> u8
@@ -1076,7 +1084,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         swr(w, ws, cp(klen), 3, 1),
         ret8(STATUS_OK),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_SET_IS_WHITELISTER, "h_set_is_whitelister", U8, body));
 
     // h_set_is_whitelisted(kind: u8, whitelister: ptr, account: ptr, flag_ptr: ptr) -> u8
@@ -1093,7 +1104,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         swr(w, ws, cp(klen), 3, 1),
         ret8(STATUS_OK),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_SET_IS_WHITELISTED, "h_set_is_whitelisted", U8, body));
 
     // h_set_is_intermediary(whitelister: ptr, intermediary: ptr, flag_ptr: ptr) -> u8
@@ -1110,7 +1124,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         swr(w, ws, cp(klen), 2, 1),
         ret8(STATUS_OK),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_SET_IS_INTERMEDIARY, "h_set_is_intermediary", U8, body));
 
     // h_get_nonce(kind: u8, whitelister: ptr, account: ptr, out32: ptr) -> u8
@@ -1123,18 +1140,18 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         call(st, H_READ_CHK, &[cp(ws), cp(klen), cp(3), k(U32, 32)]),
         Statement::Return(cp(st)),
     ];
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_GET_NONCE, "h_get_nonce", U8, body));
 
     // h_set_with_sig(kind: u8, inp: ptr) -> u8
     // inp[222]: contract[0..20] | chain_id[20..52] | whitelister[52..72] | account[72..92]
     //           | flag[92] | deadline[93..125] | v[125] | r[126..158] | s[158..190] | now[190..222]
     let mut b = FnB::new(vec![U8, PTR], Some(TY_WS_SIG));
-    let [
-        ws, p_chain, p_wlr, p_acct, p_flag, p_dl, p_r, p_s, p_now,
-        p_nk, p_cur, p_nxt, p_senc, p_denc, p_eip, p_ecin, p_ecout, p_key, p_wf,
-        p_tmp, p_sp, p_rec,
-    ] = b.ls(PTR);
+    let [ws, p_chain, p_wlr, p_acct, p_flag, p_dl, p_r, p_s, p_now, p_nk, p_cur, p_nxt, p_senc, p_denc, p_eip, p_ecin, p_ecout, p_key, p_wf, p_tmp, p_sp, p_rec] =
+        b.ls(PTR);
     let [nklen, mklen] = b.ls(U32);
     let [expired, ne, add_ok, rec_z, rec_eq, ec_fail, not_wlr] = b.ls(Ty::Bool);
     let [st, bv, bf, wf_v] = b.ls(U8);
@@ -1165,8 +1182,16 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         call(expired, H_U256_LT, &[cp(p_dl), cp(p_now)]),
         bail(expired, ERR_DEADLINE_EXPIRED),
         // 2. Read current nonce & check next_nonce = current_nonce + 1
-        call(nklen, H_BUILD_NONCE_KEY, &[cp(0), cp(p_wlr), cp(p_acct), cp(p_nk)]),
-        call(st, H_READ_CHK, &[cp(p_nk), cp(nklen), cp(p_cur), k(U32, 32)]),
+        call(
+            nklen,
+            H_BUILD_NONCE_KEY,
+            &[cp(0), cp(p_wlr), cp(p_acct), cp(p_nk)],
+        ),
+        call(
+            st,
+            H_READ_CHK,
+            &[cp(p_nk), cp(nklen), cp(p_cur), k(U32, 32)],
+        ),
     ];
     ret_err(&mut inn, st, ne);
     inn.extend([
@@ -1229,11 +1254,18 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         bail(not_wlr, ERR_INVALID_SIGNER),
         // 5. Commit incremented nonce (32B BE) and isWhitelisted[account] (1B)
         swr(w, p_nk, cp(nklen), p_nxt, 32),
-        call(mklen, H_BUILD_MAP_KEY, &[cp(0), k(U8, 1), cp(p_acct), cp(p_key)]),
+        call(
+            mklen,
+            H_BUILD_MAP_KEY,
+            &[cp(0), k(U8, 1), cp(p_acct), cp(p_key)],
+        ),
         swr(w, p_key, cp(mklen), p_flag, 1),
         ret8(STATUS_OK),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_SET_WITH_SIG, "h_set_with_sig", U8, body));
 
     // h_can_send_assets(account: ptr, out_flag: ptr) -> u8
@@ -1277,7 +1309,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         cond(is_int, int_arm, dir_arm),
         ret8(STATUS_OK),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_CAN_SEND_ASSETS, "h_can_send_assets", U8, body));
 
     // h_gate_can_rs(account: ptr, out_flag: ptr) -> u8
@@ -1305,7 +1340,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         call(st, H_GET_MAP_BOOL, &[k(U8, 0), k(U8, 1), cp(0), cp(1)]),
         Statement::Return(cp(st)),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_GATE_CAN_RS, "h_gate_can_rs", U8, body));
 
     // h_gate_can_sa(account: ptr, out_flag: ptr) -> u8
@@ -1333,7 +1371,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         call(st, H_CAN_SEND_ASSETS, &[cp(0), cp(1)]),
         Statement::Return(cp(st)),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_GATE_CAN_SA, "h_gate_can_sa", U8, body));
 
     // h_gate_enter_alloc(inp: ptr) -> u8
@@ -1389,7 +1430,10 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
         ld8(pst, p_resp, k(U32, 0)),
         Statement::Return(cp(pst)),
     ]);
-    let body = vec![Statement::WithStorage(ws, Ty::Term(0), inn), ret8(STATUS_OK)];
+    let body = vec![
+        Statement::WithStorage(ws, Ty::Term(0), inn),
+        ret8(STATUS_OK),
+    ];
     fns.push(b.build(H_GATE_ENTER_ALLOC, "h_gate_enter_alloc", U8, body));
 
     fns
@@ -1449,10 +1493,7 @@ where
         st8(in_r, k(U32, 0), k(U8, u64::from(STATUS_OK))),
     ]);
     if ok_payload_len > 0 {
-        inn.extend([
-            poff(in_p1, in_r, 1),
-            copy(u, in_p1, ws, ok_payload_len),
-        ]);
+        inn.extend([poff(in_p1, in_r, 1), copy(u, in_p1, ws, ok_payload_len)]);
     }
     let out_len = 1 + ok_payload_len;
     inn.extend([
@@ -1747,7 +1788,11 @@ fn build_roots(kl: &[u64]) -> Vec<Function> {
             0,
             Some(92),
             move |_, in_r, _, st| {
-                vec![call(st, H_SET_WITH_SIG, &[k(U8, u64::from(kind)), cp(in_r)])]
+                vec![call(
+                    st,
+                    H_SET_WITH_SIG,
+                    &[k(U8, u64::from(kind)), cp(in_r)],
+                )]
             },
         ));
 
@@ -1814,7 +1859,6 @@ struct LoweredSlice {
     bytecode: Vec<u8>,
     program_id: [u8; 32],
     code_bytes: usize,
-    code: Vec<u8>,
 }
 
 fn contains_syscall(code: &[u8], target_id: u16) -> bool {
@@ -1962,7 +2006,6 @@ fn build_lowered_slice() -> LoweredSlice {
     LoweredSlice {
         program_id: canonical_bytecode_hash(&bytecode).expect("canonical hash"),
         code_bytes: code.len(),
-        code,
         bytecode,
     }
 }
@@ -2126,7 +2169,11 @@ impl<'s> Harness<'s> {
         Self::with_shared_kv(sl, sl.program_id, Rc::new(RefCell::new(KvState::default())))
     }
 
-    fn with_shared_kv(sl: &'s LoweredSlice, program_id: [u8; 32], kv: Rc<RefCell<KvState>>) -> Self {
+    fn with_shared_kv(
+        sl: &'s LoweredSlice,
+        program_id: [u8; 32],
+        kv: Rc<RefCell<KvState>>,
+    ) -> Self {
         Self {
             sl,
             program_id,
@@ -2163,7 +2210,11 @@ impl<'s> Harness<'s> {
     fn assert_oracle_parity(&self) {
         let vm = self.snap();
         let or = oracle_map(&self.oracle);
-        assert_eq!(storage_root(&vm), storage_root(&or), "storage_root mismatch");
+        assert_eq!(
+            storage_root(&vm),
+            storage_root(&or),
+            "storage_root mismatch"
+        );
         assert_eq!(vm, or, "storage map mismatch");
     }
 
@@ -2200,7 +2251,11 @@ impl<'s> Harness<'s> {
             host.commit_storage_changes(&mut cs).expect("commit");
             host.finish_change_set(&cs);
         } else {
-            assert_eq!(self.root(), root_before, "error must leave storage_root unchanged");
+            assert_eq!(
+                self.root(),
+                root_before,
+                "error must leave storage_root unchanged"
+            );
         }
         (ret, gas)
     }
@@ -2216,149 +2271,2374 @@ impl<'s> Harness<'s> {
         let mut host = self.host(intermediaries, adapters, true);
         let (ret, gas) =
             run_vm(&self.sl.bytecode, &mut host, entry, input, VM_GAS_BUDGET).expect("vm view");
-        assert_eq!(self.root(), root_before, "view must leave storage_root unchanged");
+        assert_eq!(
+            self.root(),
+            root_before,
+            "view must leave storage_root unchanged"
+        );
         (ret, gas)
     }
 }
 
+// ============================================================================
+// End-to-end Morpho whitelist gates integration test suite
+// ============================================================================
+
 #[test]
-fn morpho_whitelist_gates_u256_lowering_smoke() {
+fn noop_send_receive_policy_and_max_u256_baseline() {
+    let sl = build_lowered_slice();
+    let inter = MemoryIntermediaryPort::new();
+    let adp = RefCell::new(MockAdapterPort::new());
+    adp.borrow_mut()
+        .configure_adapter(ADAPTER_ADDR, vec![], U256::ZERO, I256::ZERO)
+        .unwrap();
+    let mut h = Harness::new(&sl);
+
+    // 1. ERC-4626 max_* baseline: canonical 32-byte BE zero words for any account.
+    for acct in [ZERO_ADDR, ALICE, MAX_ADDR] {
+        let (ret, _) = h.call_view(FN_ERC4626_MAX_BOUNDS, &acct, &inter, &adp);
+        assert_eq!(ret.len(), 129);
+        assert_eq!(&ret[1..33], &U256::ZERO.to_be_bytes());
+        assert_eq!(&ret[33..65], &U256::ZERO.to_be_bytes());
+        assert_eq!(&ret[65..97], &U256::ZERO.to_be_bytes());
+        assert_eq!(&ret[97..129], &U256::ZERO.to_be_bytes());
+        let bounds = dec_max_bounds(&ret).unwrap();
+        assert_eq!(
+            bounds,
+            [
+                erc4626::max_deposit(acct),
+                erc4626::max_mint(acct),
+                erc4626::max_withdraw(acct),
+                erc4626::max_redeem(acct),
+            ]
+        );
+    }
+
+    // 2. Default no-op send/receive policy (gate addresses unset == ZERO_ADDR -> UNCONDITIONAL).
+    let combined_oracle = WhitelistGatesPort::new(&h.oracle, &inter);
+    for acct in [ZERO_ADDR, STRANGER, MAX_ADDR] {
+        let (rs, _) = h.call_view(FN_GATE_CAN_RECEIVE_SHARES, &acct, &inter, &adp);
+        let (sa, _) = h.call_view(FN_GATE_CAN_SEND_ASSETS, &acct, &inter, &adp);
+        assert_eq!(dec_bool(&rs), Ok(true));
+        assert_eq!(dec_bool(&sa), Ok(true));
+        assert_eq!(
+            gates::can_receive_shares(&h.oracle, &combined_oracle, acct),
+            Ok(true)
+        );
+        assert_eq!(
+            gates::can_send_assets(&h.oracle, &combined_oracle, acct),
+            Ok(true)
+        );
+        assert_eq!(
+            gates::can_receive_shares(&h.oracle, &AllowAllPredicate, acct),
+            Ok(true)
+        );
+        assert_eq!(
+            gates::can_send_assets(&h.oracle, &AllowAllPredicate, acct),
+            Ok(true)
+        );
+    }
+    assert_eq!(h.kv.borrow().intermediary_calls, 0);
+
+    // 3. Max-U256 share/asset baseline flows through the executed UNCONDITIONAL policy
+    //    into the adapter protocol in canonical 32-byte big-endian without truncation.
+    let sel = erc4626::deposit_selector();
+    let max_inp = enc_enter_alloc(STRANGER, MAX_ADDR, U256::MAX, U256::MAX, ADAPTER_ADDR, sel);
+    let (ret, _) = h.call_mut(FN_GATE_ENTER_CHECK_AND_ALLOCATE, &max_inp, &inter, &adp);
+    assert_eq!(ret.len(), 65);
+    assert_eq!(&ret[1..33], &U256::MAX.to_be_bytes());
+    assert_eq!(&ret[33..65], &U256::MAX.to_be_bytes());
+    assert_eq!(dec_pair_u256(&ret), Ok((U256::MAX, U256::MAX)));
+    assert_eq!(h.kv.borrow().adapter_allocate_calls, 1);
+    assert_eq!(
+        h.kv.borrow().last_adapter_call,
+        Some((ADAPTER_ADDR, U256::MAX, sel, STRANGER))
+    );
+
+    // 4. Enabling a gate switches off no-op; clearing back to ZERO_ADDR restores UNCONDITIONAL.
+    let (r, _) = h.call_mut(FN_GATE_SET_RECEIVE_SHARES_GATE, &GATE_RS_ADDR, &inter, &adp);
+    assert_eq!(dec_unit(&r), Ok(()));
+    gates::set_receive_shares_gate(&mut h.oracle, GATE_RS_ADDR).unwrap();
+    h.assert_oracle_parity();
+
+    let (denied, _) = h.call_view(FN_GATE_CAN_RECEIVE_SHARES, &STRANGER, &inter, &adp);
+    assert_eq!(dec_bool(&denied), Ok(false));
+
+    let (r, _) = h.call_mut(FN_GATE_SET_RECEIVE_SHARES_GATE, &ZERO_ADDR, &inter, &adp);
+    assert_eq!(dec_unit(&r), Ok(()));
+    gates::set_receive_shares_gate(&mut h.oracle, ZERO_ADDR).unwrap();
+    h.assert_oracle_parity();
+
+    let (restored, _) = h.call_view(FN_GATE_CAN_RECEIVE_SHARES, &STRANGER, &inter, &adp);
+    assert_eq!(dec_bool(&restored), Ok(true));
+}
+
+#[test]
+fn role_setter_whitelister_boundaries_and_direct_authorization() {
+    let sl = build_lowered_slice();
+    let inter = MemoryIntermediaryPort::new();
+    let adp = RefCell::new(MockAdapterPort::new());
+
+    let w1 = address_for_privkey(U256::from_u64(0xA11CE));
+    let w2 = address_for_privkey(U256::from_u64(0xB0B));
+
+    // Part A: Full role lifecycle on both ReceiveShares and SendAssets namespaces.
+    for (kind, f_init, f_rs, f_set_rs, f_is_wlr, f_set_wlr, f_is_wld, f_set_wld, f_nonce) in [
+        (
+            WhitelistGateKind::ReceiveShares,
+            FN_RS_INITIALIZE,
+            FN_RS_ROLE_SETTER,
+            FN_RS_SET_ROLE_SETTER,
+            FN_RS_IS_WHITELISTER,
+            FN_RS_SET_IS_WHITELISTER,
+            FN_RS_IS_WHITELISTED,
+            FN_RS_SET_IS_WHITELISTED,
+            FN_RS_NONCE,
+        ),
+        (
+            WhitelistGateKind::SendAssets,
+            FN_SA_INITIALIZE,
+            FN_SA_ROLE_SETTER,
+            FN_SA_SET_ROLE_SETTER,
+            FN_SA_IS_WHITELISTER,
+            FN_SA_SET_IS_WHITELISTER,
+            FN_SA_IS_WHITELISTED,
+            FN_SA_SET_IS_WHITELISTED,
+            FN_SA_NONCE,
+        ),
+    ] {
+        let mut h = Harness::new(&sl);
+
+        // Uninitialized defaults fail closed.
+        assert_eq!(
+            dec_addr(&h.call_view(f_rs, &[], &inter, &adp).0),
+            whitelist_gates::role_setter(&h.oracle, kind)
+        );
+        assert_eq!(
+            dec_bool(&h.call_view(f_is_wlr, &ROLE_SETTER, &inter, &adp).0),
+            Ok(false)
+        );
+        assert_eq!(
+            dec_bool(&h.call_view(f_is_wld, &ALICE, &inter, &adp).0),
+            Ok(false)
+        );
+        assert_eq!(
+            dec_u256(
+                &h.call_view(f_nonce, &enc_addr2(ROLE_SETTER, ALICE), &inter, &adp)
+                    .0
+            ),
+            Ok(U256::ZERO)
+        );
+
+        // ZERO_ADDR caller rejected before init.
+        let r0 = h.root();
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(f_set_rs, &enc_addr2(ZERO_ADDR, STRANGER), &inter, &adp)
+                    .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    f_set_wlr,
+                    &enc_addr2_bool(ZERO_ADDR, STRANGER, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+        assert_eq!(h.root(), r0);
+
+        // One-shot initialize sets roleSetter without granting isWhitelister.
+        assert_eq!(
+            dec_unit(&h.call_mut(f_init, &ROLE_SETTER, &inter, &adp).0),
+            Ok(())
+        );
+        whitelist_gates::initialize(&mut h.oracle, kind, ROLE_SETTER).unwrap();
+        h.assert_oracle_parity();
+        assert_eq!(
+            dec_addr(&h.call_view(f_rs, &[], &inter, &adp).0),
+            Ok(ROLE_SETTER)
+        );
+        assert_eq!(
+            dec_bool(&h.call_view(f_is_wlr, &ROLE_SETTER, &inter, &adp).0),
+            Ok(false)
+        );
+
+        // Re-initialization always fails without mutating storage_root.
+        let r_init = h.root();
+        for addr in [ROLE_SETTER_2, ROLE_SETTER, ZERO_ADDR] {
+            assert_eq!(
+                dec_unit(&h.call_mut(f_init, &addr, &inter, &adp).0),
+                Err(VaultError::Unauthorized)
+            );
+            assert_eq!(
+                whitelist_gates::initialize(&mut h.oracle, kind, addr),
+                Err(VaultError::Unauthorized)
+            );
+            assert_eq!(h.root(), r_init);
+        }
+
+        // Stranger cannot appoint whitelisters; roleSetter cannot directly whitelist.
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(f_set_wlr, &enc_addr2_bool(STRANGER, w1, true), &inter, &adp)
+                    .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    f_set_wld,
+                    &enc_addr2_bool(ROLE_SETTER, ALICE, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+
+        // roleSetter grants w1; w1 cannot manage whitelisters or rotate roleSetter.
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    f_set_wlr,
+                    &enc_addr2_bool(ROLE_SETTER, w1, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Ok(())
+        );
+        whitelist_gates::set_is_whitelister(&mut h.oracle, kind, ROLE_SETTER, w1, true).unwrap();
+        h.assert_oracle_parity();
+
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(f_set_wlr, &enc_addr2_bool(w1, w2, true), &inter, &adp)
+                    .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+        assert_eq!(
+            dec_unit(&h.call_mut(f_set_rs, &enc_addr2(w1, w1), &inter, &adp).0),
+            Err(VaultError::Unauthorized)
+        );
+
+        // No-op write and zero target mirror Solidity; ZERO_ADDR as caller still rejected.
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    f_set_wlr,
+                    &enc_addr2_bool(ROLE_SETTER, w1, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Ok(())
+        );
+        whitelist_gates::set_is_whitelister(&mut h.oracle, kind, ROLE_SETTER, w1, true).unwrap();
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    f_set_wlr,
+                    &enc_addr2_bool(ROLE_SETTER, ZERO_ADDR, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Ok(())
+        );
+        whitelist_gates::set_is_whitelister(&mut h.oracle, kind, ROLE_SETTER, ZERO_ADDR, true)
+            .unwrap();
+        h.assert_oracle_parity();
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    f_set_wld,
+                    &enc_addr2_bool(ZERO_ADDR, ALICE, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+
+        // Rotate roleSetter -> ROLE_SETTER_2; old roleSetter loses authority.
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    f_set_rs,
+                    &enc_addr2(ROLE_SETTER, ROLE_SETTER_2),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Ok(())
+        );
+        whitelist_gates::set_role_setter(&mut h.oracle, kind, ROLE_SETTER, ROLE_SETTER_2).unwrap();
+        h.assert_oracle_parity();
+
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    f_set_wlr,
+                    &enc_addr2_bool(ROLE_SETTER, w2, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    f_set_wlr,
+                    &enc_addr2_bool(ROLE_SETTER_2, w2, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Ok(())
+        );
+        whitelist_gates::set_is_whitelister(&mut h.oracle, kind, ROLE_SETTER_2, w2, true).unwrap();
+        h.assert_oracle_parity();
+
+        // Direct whitelist mutations (including no-op & zero target) and revocation.
+        for (caller, target, val) in [
+            (w1, ALICE, true),
+            (w1, ALICE, true), // no-op
+            (w2, BOB, true),
+            (w1, ZERO_ADDR, true),
+        ] {
+            assert_eq!(
+                dec_unit(
+                    &h.call_mut(
+                        f_set_wld,
+                        &enc_addr2_bool(caller, target, val),
+                        &inter,
+                        &adp
+                    )
+                    .0
+                ),
+                Ok(())
+            );
+            whitelist_gates::set_is_whitelisted(&mut h.oracle, kind, caller, target, val).unwrap();
+            h.assert_oracle_parity();
+        }
+        assert_eq!(
+            dec_bool(&h.call_view(f_is_wld, &ALICE, &inter, &adp).0),
+            Ok(true)
+        );
+        assert_eq!(
+            dec_bool(&h.call_view(f_is_wld, &ZERO_ADDR, &inter, &adp).0),
+            Ok(true)
+        );
+
+        // Revoking w1 blocks w1 while w2 still mutates.
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    f_set_wlr,
+                    &enc_addr2_bool(ROLE_SETTER_2, w1, false),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Ok(())
+        );
+        whitelist_gates::set_is_whitelister(&mut h.oracle, kind, ROLE_SETTER_2, w1, false).unwrap();
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(f_set_wld, &enc_addr2_bool(w1, ALICE, false), &inter, &adp)
+                    .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(f_set_wld, &enc_addr2_bool(w2, ALICE, false), &inter, &adp)
+                    .0
+            ),
+            Ok(())
+        );
+        whitelist_gates::set_is_whitelisted(&mut h.oracle, kind, w2, ALICE, false).unwrap();
+        h.assert_oracle_parity();
+
+        // Renouncing roleSetter to ZERO_ADDR locks admin setters and blocks re-init.
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(f_set_rs, &enc_addr2(ROLE_SETTER_2, ZERO_ADDR), &inter, &adp)
+                    .0
+            ),
+            Ok(())
+        );
+        whitelist_gates::set_role_setter(&mut h.oracle, kind, ROLE_SETTER_2, ZERO_ADDR).unwrap();
+        h.assert_oracle_parity();
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(f_set_rs, &enc_addr2(ZERO_ADDR, ROLE_SETTER), &inter, &adp)
+                    .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+        assert_eq!(
+            dec_unit(&h.call_mut(f_init, &ROLE_SETTER, &inter, &adp).0),
+            Err(VaultError::Unauthorized)
+        );
+
+        // Fresh gate initialized with ZERO_ADDR matches constructor(address(0)): permanently locked.
+        let mut hz = Harness::new(&sl);
+        assert_eq!(
+            dec_unit(&hz.call_mut(f_init, &ZERO_ADDR, &inter, &adp).0),
+            Ok(())
+        );
+        whitelist_gates::initialize(&mut hz.oracle, kind, ZERO_ADDR).unwrap();
+        hz.assert_oracle_parity();
+        assert_eq!(
+            dec_unit(&hz.call_mut(f_init, &ROLE_SETTER, &inter, &adp).0),
+            Err(VaultError::Unauthorized)
+        );
+        assert_eq!(
+            dec_unit(
+                &hz.call_mut(f_set_rs, &enc_addr2(ZERO_ADDR, ROLE_SETTER), &inter, &adp)
+                    .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+    }
+
+    // Part B: Cross-namespace isolation in a shared VM store (checked via module_subroot).
+    let mut h = Harness::new(&sl);
+    assert_eq!(
+        dec_unit(&h.call_mut(FN_RS_INITIALIZE, &ROLE_SETTER, &inter, &adp).0),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::initialize(&mut h.oracle, ROLE_SETTER).unwrap();
+    let sa_sub_before = module_subroot(&h.snap(), MODULE_SEND_ASSETS);
+
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTER,
+                &enc_addr2_bool(ROLE_SETTER, w1, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelister(&mut h.oracle, ROLE_SETTER, w1, true)
+        .unwrap();
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTED,
+                &enc_addr2_bool(w1, ALICE, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelisted(&mut h.oracle, w1, ALICE, true).unwrap();
+    assert_eq!(
+        module_subroot(&h.snap(), MODULE_SEND_ASSETS),
+        sa_sub_before,
+        "receive_shares mutations must not touch send_assets namespace"
+    );
+
+    // w1 (receive_shares whitelister only) cannot mutate send_assets.
+    assert_eq!(
+        dec_unit(&h.call_mut(FN_SA_INITIALIZE, &ROLE_SETTER_2, &inter, &adp).0),
+        Ok(())
+    );
+    whitelist_gates::send_assets::initialize(&mut h.oracle, ROLE_SETTER_2).unwrap();
+    let rs_sub_before = module_subroot(&h.snap(), MODULE_RECEIVE_SHARES);
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_SA_SET_IS_WHITELISTED,
+                &enc_addr2_bool(w1, ALICE, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Err(VaultError::Unauthorized)
+    );
+    assert_eq!(
+        dec_bool(&h.call_view(FN_SA_IS_WHITELISTED, &ALICE, &inter, &adp).0),
+        Ok(false)
+    );
+    assert_eq!(
+        dec_bool(
+            &h.call_view(FN_RS_CAN_RECEIVE_SHARES, &ALICE, &inter, &adp)
+                .0
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        module_subroot(&h.snap(), MODULE_RECEIVE_SHARES),
+        rs_sub_before,
+        "send_assets operations must not touch receive_shares namespace"
+    );
+    h.assert_oracle_parity();
+}
+
+#[test]
+fn eip712_signature_lifecycle_replay_deadline_and_domain_failures() {
+    let sl = build_lowered_slice();
+    let inter = MemoryIntermediaryPort::new();
+    let adp = RefCell::new(MockAdapterPort::new());
+
+    // Verify independent Ethereum vector with our pure-Rust secp256k1 signer.
+    let w1_priv = U256::from_be_bytes([
+        0x4c, 0x08, 0x83, 0xa6, 0x91, 0x02, 0x93, 0x7d, 0x62, 0x31, 0x47, 0x1b, 0x5d, 0xbb, 0x62,
+        0x04, 0xfe, 0x51, 0x29, 0x61, 0x70, 0x82, 0x79, 0x2a, 0xe4, 0x68, 0xd0, 0x1a, 0x3f, 0x36,
+        0x23, 0x18,
+    ]);
+    let w1 = address_for_privkey(w1_priv);
+    assert_eq!(
+        w1,
+        [
+            0x2c, 0x75, 0x36, 0xe3, 0x60, 0x5d, 0x9c, 0x16, 0xa7, 0xa3, 0xd7, 0xb1, 0x89, 0x8e,
+            0x52, 0x93, 0x96, 0xa6, 0x5c, 0x23,
+        ]
+    );
+    let w2_priv = U256::from_u64(0xB0B_CAFE);
+    let w2 = address_for_privkey(w2_priv);
+    let rogue_priv = U256::from_u64(0xDEAD_BEEF);
+    let rogue = address_for_privkey(rogue_priv);
+
+    let chain_id = U256::from_u64(1);
+    let now = U256::from_u64(1_700_000_000);
+    let deadline = U256::from_u64(1_700_086_400);
+
+    // Part A: Success, nonce increment, replay rejection, malleable twin, independent whitelister
+    // for BOTH ReceiveShares and SendAssets.
+    for (kind, contract_addr, f_init, f_set_wlr, f_sig, f_is_wld, f_nonce) in [
+        (
+            WhitelistGateKind::ReceiveShares,
+            GATE_RS_ADDR,
+            FN_RS_INITIALIZE,
+            FN_RS_SET_IS_WHITELISTER,
+            FN_RS_SET_IS_WHITELISTED_WITH_SIG,
+            FN_RS_IS_WHITELISTED,
+            FN_RS_NONCE,
+        ),
+        (
+            WhitelistGateKind::SendAssets,
+            GATE_SA_ADDR,
+            FN_SA_INITIALIZE,
+            FN_SA_SET_IS_WHITELISTER,
+            FN_SA_SET_IS_WHITELISTED_WITH_SIG,
+            FN_SA_IS_WHITELISTED,
+            FN_SA_NONCE,
+        ),
+    ] {
+        let mut h = Harness::new(&sl);
+        assert_eq!(
+            dec_unit(&h.call_mut(f_init, &ROLE_SETTER, &inter, &adp).0),
+            Ok(())
+        );
+        whitelist_gates::initialize(&mut h.oracle, kind, ROLE_SETTER).unwrap();
+        for w in [w1, w2] {
+            assert_eq!(
+                dec_unit(
+                    &h.call_mut(
+                        f_set_wlr,
+                        &enc_addr2_bool(ROLE_SETTER, w, true),
+                        &inter,
+                        &adp
+                    )
+                    .0
+                ),
+                Ok(())
+            );
+            whitelist_gates::set_is_whitelister(&mut h.oracle, kind, ROLE_SETTER, w, true).unwrap();
+        }
+        h.assert_oracle_parity();
+
+        // Nonce 0 -> succeeds, increments nonce to 1, invokes exact 5 KECCAK256 + 1 ECRECOVER.
+        let (v0, r0, s0) = sign_set_is_whitelisted(
+            w1_priv,
+            contract_addr,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            U256::ZERO,
+            deadline,
+        );
+        let k0 = h.kv.borrow().keccak_calls;
+        let e0 = h.kv.borrow().ecrecover_calls;
+        let inp0 = enc_with_sig(
+            contract_addr,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline,
+            v0,
+            r0,
+            s0,
+            now,
+        );
+        assert_eq!(dec_unit(&h.call_mut(f_sig, &inp0, &inter, &adp).0), Ok(()));
+        assert_eq!(h.kv.borrow().keccak_calls - k0, 5);
+        assert_eq!(h.kv.borrow().ecrecover_calls - e0, 1);
+        whitelist_gates::set_is_whitelisted_with_sig(
+            &mut h.oracle,
+            kind,
+            contract_addr,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline,
+            v0,
+            r0,
+            s0,
+            now,
+        )
+        .unwrap();
+        h.assert_oracle_parity();
+        assert_eq!(
+            dec_bool(&h.call_view(f_is_wld, &ALICE, &inter, &adp).0),
+            Ok(true)
+        );
+        assert_eq!(
+            dec_u256(&h.call_view(f_nonce, &enc_addr2(w1, ALICE), &inter, &adp).0),
+            Ok(U256::ONE)
+        );
+        assert_eq!(
+            dec_u256(&h.call_view(f_nonce, &enc_addr2(w2, ALICE), &inter, &adp).0),
+            Ok(U256::ZERO)
+        );
+
+        // Exact replay fails with InvalidSigner and leaves storage_root unchanged.
+        let r_after0 = h.root();
+        assert_eq!(
+            dec_unit(&h.call_mut(f_sig, &inp0, &inter, &adp).0),
+            Err(VaultError::InvalidSigner)
+        );
+        assert_eq!(h.root(), r_after0);
+
+        // Malleable twin (v=28, n-s) of spent nonce-0 also rejected.
+        let (tv0, tr0, ts0) = malleable_twin(v0, r0, s0);
+        let inp0_twin = enc_with_sig(
+            contract_addr,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline,
+            tv0,
+            tr0,
+            ts0,
+            now,
+        );
+        assert_eq!(
+            dec_unit(&h.call_mut(f_sig, &inp0_twin, &inter, &adp).0),
+            Err(VaultError::InvalidSigner)
+        );
+        assert_eq!(h.root(), r_after0);
+
+        // Independent whitelister w2 signs at nonce 0 with boundary deadline == now.
+        let (vw2, rw2, sw2) = sign_set_is_whitelisted(
+            w2_priv,
+            contract_addr,
+            chain_id,
+            w2,
+            ALICE,
+            false,
+            U256::ZERO,
+            now,
+        );
+        let inp_w2 = enc_with_sig(
+            contract_addr,
+            chain_id,
+            w2,
+            ALICE,
+            false,
+            now,
+            vw2,
+            rw2,
+            sw2,
+            now,
+        );
+        assert_eq!(
+            dec_unit(&h.call_mut(f_sig, &inp_w2, &inter, &adp).0),
+            Ok(())
+        );
+        whitelist_gates::set_is_whitelisted_with_sig(
+            &mut h.oracle,
+            kind,
+            contract_addr,
+            chain_id,
+            w2,
+            ALICE,
+            false,
+            now,
+            vw2,
+            rw2,
+            sw2,
+            now,
+        )
+        .unwrap();
+        h.assert_oracle_parity();
+
+        // w1 signs at nonce 1 using malleable twin (v=28): accepted per Solidity ecrecover,
+        // advances nonce to 2, and blocks the original v=27 twin.
+        let (v1, r1, s1) = sign_set_is_whitelisted(
+            w1_priv,
+            contract_addr,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            U256::ONE,
+            U256::MAX,
+        );
+        let (tv1, tr1, ts1) = malleable_twin(v1, r1, s1);
+        let inp1_twin = enc_with_sig(
+            contract_addr,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            U256::MAX,
+            tv1,
+            tr1,
+            ts1,
+            U256::MAX,
+        );
+        assert_eq!(
+            dec_unit(&h.call_mut(f_sig, &inp1_twin, &inter, &adp).0),
+            Ok(())
+        );
+        whitelist_gates::set_is_whitelisted_with_sig(
+            &mut h.oracle,
+            kind,
+            contract_addr,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            U256::MAX,
+            tv1,
+            tr1,
+            ts1,
+            U256::MAX,
+        )
+        .unwrap();
+        h.assert_oracle_parity();
+        let inp1_orig = enc_with_sig(
+            contract_addr,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            U256::MAX,
+            v1,
+            r1,
+            s1,
+            U256::MAX,
+        );
+        assert_eq!(
+            dec_unit(&h.call_mut(f_sig, &inp1_orig, &inter, &adp).0),
+            Err(VaultError::InvalidSigner)
+        );
+    }
+
+    // Part B: Comprehensive failure matrix (deadline, tampering, domain, malformed ECDSA,
+    // rogue/revoked/zero signer, and U256::MAX nonce overflow).
+    let mut h = Harness::new(&sl);
+    assert_eq!(
+        dec_unit(&h.call_mut(FN_RS_INITIALIZE, &ROLE_SETTER, &inter, &adp).0),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::initialize(&mut h.oracle, ROLE_SETTER).unwrap();
+    for w in [w1, w2] {
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    FN_RS_SET_IS_WHITELISTER,
+                    &enc_addr2_bool(ROLE_SETTER, w, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Ok(())
+        );
+        whitelist_gates::receive_shares::set_is_whitelister(&mut h.oracle, ROLE_SETTER, w, true)
+            .unwrap();
+    }
+    let clean_root = h.root();
+
+    let (v, r, s) = sign_set_is_whitelisted(
+        w1_priv,
+        GATE_RS_ADDR,
+        chain_id,
+        w1,
+        ALICE,
+        true,
+        U256::ZERO,
+        deadline,
+    );
+
+    // 1. Expired deadline (fails BEFORE keccak/ecrecover).
+    let k_before = h.kv.borrow().keccak_calls;
+    let e_before = h.kv.borrow().ecrecover_calls;
+    let exp_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_id,
+        w1,
+        ALICE,
+        true,
+        deadline,
+        v,
+        r,
+        s,
+        deadline.checked_add(U256::ONE).unwrap(),
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &exp_inp, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::PermitDeadlineExpired)
+    );
+    assert_eq!(h.kv.borrow().keccak_calls, k_before);
+    assert_eq!(h.kv.borrow().ecrecover_calls, e_before);
+    assert_eq!(h.root(), clean_root);
+
+    // 2..8. Tampered fields, domain mismatches, and malformed ECDSA params.
+    let invalid_cases = [
+        enc_with_sig(
+            GATE_RS_ADDR,
+            chain_id,
+            w1,
+            BOB,
+            true,
+            deadline,
+            v,
+            r,
+            s,
+            now,
+        ), // wrong account
+        enc_with_sig(
+            GATE_RS_ADDR,
+            chain_id,
+            w1,
+            ALICE,
+            false,
+            deadline,
+            v,
+            r,
+            s,
+            now,
+        ), // wrong flag
+        enc_with_sig(
+            GATE_RS_ADDR,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline.checked_add(U256::ONE).unwrap(),
+            v,
+            r,
+            s,
+            now,
+        ), // wrong deadline
+        enc_with_sig(
+            GATE_RS_ADDR,
+            chain_id,
+            w2,
+            ALICE,
+            true,
+            deadline,
+            v,
+            r,
+            s,
+            now,
+        ), // wrong whitelister
+        enc_with_sig(
+            GATE_RS_ADDR,
+            U256::from_u64(8453),
+            w1,
+            ALICE,
+            true,
+            deadline,
+            v,
+            r,
+            s,
+            now,
+        ), // wrong chain_id
+        enc_with_sig(
+            GATE_SA_ADDR,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline,
+            v,
+            r,
+            s,
+            now,
+        ), // wrong verifyingContract
+        enc_with_sig(
+            GATE_RS_ADDR,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline,
+            26,
+            r,
+            s,
+            now,
+        ), // bad v=26
+        enc_with_sig(
+            GATE_RS_ADDR,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline,
+            29,
+            r,
+            s,
+            now,
+        ), // bad v=29
+        enc_with_sig(
+            GATE_RS_ADDR,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline,
+            0,
+            r,
+            s,
+            now,
+        ), // bad v=0
+        enc_with_sig(
+            GATE_RS_ADDR,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline,
+            v,
+            [0u8; 32],
+            s,
+            now,
+        ), // r=0
+        enc_with_sig(
+            GATE_RS_ADDR,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline,
+            v,
+            r,
+            [0u8; 32],
+            now,
+        ), // s=0
+    ];
+    for case in invalid_cases {
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &case, &inter, &adp)
+                    .0
+            ),
+            Err(VaultError::InvalidSigner)
+        );
+        assert_eq!(h.root(), clean_root);
+    }
+
+    // 9. Valid signature from non-whitelister rogue key.
+    let (vr, rr, sr) = sign_set_is_whitelisted(
+        rogue_priv,
+        GATE_RS_ADDR,
+        chain_id,
+        rogue,
+        ALICE,
+        true,
+        U256::ZERO,
+        deadline,
+    );
+    let rogue_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_id,
+        rogue,
+        ALICE,
+        true,
+        deadline,
+        vr,
+        rr,
+        sr,
+        now,
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &rogue_inp, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::InvalidSigner)
+    );
+    assert_eq!(h.root(), clean_root);
+
+    // 10. Revoked whitelister signature rejected.
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTER,
+                &enc_addr2_bool(ROLE_SETTER, w1, false),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelister(&mut h.oracle, ROLE_SETTER, w1, false)
+        .unwrap();
+    let revoked_root = h.root();
+    let w1_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_id,
+        w1,
+        ALICE,
+        true,
+        deadline,
+        v,
+        r,
+        s,
+        now,
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &w1_inp, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::InvalidSigner)
+    );
+    assert_eq!(h.root(), revoked_root);
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTER,
+                &enc_addr2_bool(ROLE_SETTER, w1, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelister(&mut h.oracle, ROLE_SETTER, w1, true)
+        .unwrap();
+
+    // 11. Zero whitelister rejected even if isWhitelister[0] == true AND ecrecover returns 0.
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTER,
+                &enc_addr2_bool(ROLE_SETTER, ZERO_ADDR, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelister(
+        &mut h.oracle,
+        ROLE_SETTER,
+        ZERO_ADDR,
+        true,
+    )
+    .unwrap();
+    let zero_root = h.root();
+    h.kv.borrow_mut().force_zero_ecrecover = true;
+    let zero_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_id,
+        ZERO_ADDR,
+        ALICE,
+        true,
+        deadline,
+        v,
+        r,
+        s,
+        now,
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &zero_inp, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::InvalidSigner)
+    );
+    h.kv.borrow_mut().force_zero_ecrecover = false;
+    assert_eq!(h.root(), zero_root);
+
+    // 12. Nonce == U256::MAX overflows cleanly BEFORE precompiles without mutating storage_root.
+    let nk = pair_map_key(MODULE_RECEIVE_SHARES, "nonces", &w1, &ALICE);
+    put_bytes32(&mut h.oracle, &nk, U256::MAX.to_be_bytes()).unwrap();
+    h.sync_from_oracle();
+    let max_root = h.root();
+    let (vm, rm, sm) = sign_set_is_whitelisted(
+        w1_priv,
+        GATE_RS_ADDR,
+        chain_id,
+        w1,
+        ALICE,
+        true,
+        U256::MAX,
+        deadline,
+    );
+    let k_before = h.kv.borrow().keccak_calls;
+    let max_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_id,
+        w1,
+        ALICE,
+        true,
+        deadline,
+        vm,
+        rm,
+        sm,
+        now,
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &max_inp, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::ArithmeticOverflow)
+    );
+    assert_eq!(
+        whitelist_gates::receive_shares::set_is_whitelisted_with_sig(
+            &mut h.oracle,
+            GATE_RS_ADDR,
+            chain_id,
+            w1,
+            ALICE,
+            true,
+            deadline,
+            vm,
+            rm,
+            sm,
+            now,
+        ),
+        Err(VaultError::ArithmeticOverflow)
+    );
+    assert_eq!(h.kv.borrow().keccak_calls, k_before);
+    assert_eq!(h.root(), max_root);
+    h.assert_oracle_parity();
+}
+
+#[test]
+fn send_assets_intermediary_indirection_and_policy_before_adapter() {
+    let sl = build_lowered_slice();
+    let mut inter = MemoryIntermediaryPort::new();
+    let adp = RefCell::new(MockAdapterPort::new());
+    adp.borrow_mut()
+        .configure_adapter(ADAPTER_ADDR, vec![], U256::ZERO, I256::ZERO)
+        .unwrap();
+    let mut h = Harness::new(&sl);
+
+    let w_rs = address_for_privkey(U256::from_u64(0x501));
+    let w_sa = address_for_privkey(U256::from_u64(0x502));
+
+    // Initialize both gates and appoint distinct whitelisters.
+    assert_eq!(
+        dec_unit(&h.call_mut(FN_RS_INITIALIZE, &ROLE_SETTER, &inter, &adp).0),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::initialize(&mut h.oracle, ROLE_SETTER).unwrap();
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTER,
+                &enc_addr2_bool(ROLE_SETTER, w_rs, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelister(&mut h.oracle, ROLE_SETTER, w_rs, true)
+        .unwrap();
+
+    assert_eq!(
+        dec_unit(&h.call_mut(FN_SA_INITIALIZE, &ROLE_SETTER, &inter, &adp).0),
+        Ok(())
+    );
+    whitelist_gates::send_assets::initialize(&mut h.oracle, ROLE_SETTER).unwrap();
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_SA_SET_IS_WHITELISTER,
+                &enc_addr2_bool(ROLE_SETTER, w_sa, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::send_assets::set_is_whitelister(&mut h.oracle, ROLE_SETTER, w_sa, true)
+        .unwrap();
+
+    // Only send_assets whitelister may call set_is_intermediary.
+    for unauthorized in [ROLE_SETTER, STRANGER, ZERO_ADDR, w_rs] {
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    FN_SA_SET_IS_INTERMEDIARY,
+                    &enc_addr2_bool(unauthorized, INTERMEDIARY, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Err(VaultError::Unauthorized)
+        );
+    }
+
+    // Direct account check NEVER invokes IntermediaryPort.
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_SA_SET_IS_WHITELISTED,
+                &enc_addr2_bool(w_sa, ALICE, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::send_assets::set_is_whitelisted(&mut h.oracle, w_sa, ALICE, true).unwrap();
+    assert_eq!(
+        dec_bool(&h.call_view(FN_SA_CAN_SEND_ASSETS, &ALICE, &inter, &adp).0),
+        Ok(true)
+    );
+    assert_eq!(
+        dec_bool(&h.call_view(FN_SA_CAN_SEND_ASSETS, &BOB, &inter, &adp).0),
+        Ok(false)
+    );
+    assert_eq!(
+        whitelist_gates::send_assets::can_send_assets(&h.oracle, &NoIntermediaries, ALICE),
+        Ok(true)
+    );
+    assert_eq!(h.kv.borrow().intermediary_calls, 0);
+
+    // Register INTERMEDIARY with initiator ALICE -> allowed via ALICE's whitelist.
+    inter.set_initiator(INTERMEDIARY, ALICE);
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_SA_SET_IS_INTERMEDIARY,
+                &enc_addr2_bool(w_sa, INTERMEDIARY, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::send_assets::set_is_intermediary(&mut h.oracle, w_sa, INTERMEDIARY, true)
+        .unwrap();
+    assert_eq!(
+        dec_bool(
+            &h.call_view(FN_SA_IS_INTERMEDIARY, &INTERMEDIARY, &inter, &adp)
+                .0
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        dec_bool(
+            &h.call_view(FN_SA_CAN_SEND_ASSETS, &INTERMEDIARY, &inter, &adp)
+                .0
+        ),
+        Ok(true)
+    );
+    assert_eq!(h.kv.borrow().intermediary_calls, 1);
+
+    // Whitelisting INTERMEDIARY itself is ignored while is_intermediary == true and initiator == BOB.
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_SA_SET_IS_WHITELISTED,
+                &enc_addr2_bool(w_sa, INTERMEDIARY, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::send_assets::set_is_whitelisted(&mut h.oracle, w_sa, INTERMEDIARY, true)
+        .unwrap();
+    inter.set_initiator(INTERMEDIARY, BOB);
+    assert_eq!(
+        dec_bool(
+            &h.call_view(FN_SA_CAN_SEND_ASSETS, &INTERMEDIARY, &inter, &adp)
+                .0
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        whitelist_gates::send_assets::can_send_assets(&h.oracle, &inter, INTERMEDIARY),
+        Ok(false)
+    );
+
+    // Disabling is_intermediary falls back to INTERMEDIARY's own whitelist (zero port calls).
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_SA_SET_IS_INTERMEDIARY,
+                &enc_addr2_bool(w_sa, INTERMEDIARY, false),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::send_assets::set_is_intermediary(&mut h.oracle, w_sa, INTERMEDIARY, false)
+        .unwrap();
+    let ic_before = h.kv.borrow().intermediary_calls;
+    assert_eq!(
+        dec_bool(
+            &h.call_view(FN_SA_CAN_SEND_ASSETS, &INTERMEDIARY, &inter, &adp)
+                .0
+        ),
+        Ok(true)
+    );
+    assert_eq!(h.kv.borrow().intermediary_calls, ic_before);
+
+    // Single-hop rule: INTERMEDIARY -> INTERMEDIARY_2 -> ALICE checks INTERMEDIARY_2 directly
+    // (exactly 1 IntermediaryPort call, never recurses to ALICE).
+    for target in [INTERMEDIARY, INTERMEDIARY_2] {
+        assert_eq!(
+            dec_unit(
+                &h.call_mut(
+                    FN_SA_SET_IS_INTERMEDIARY,
+                    &enc_addr2_bool(w_sa, target, true),
+                    &inter,
+                    &adp
+                )
+                .0
+            ),
+            Ok(())
+        );
+        whitelist_gates::send_assets::set_is_intermediary(&mut h.oracle, w_sa, target, true)
+            .unwrap();
+    }
+    inter.set_initiator(INTERMEDIARY, INTERMEDIARY_2);
+    inter.set_initiator(INTERMEDIARY_2, ALICE);
+    let ic_before = h.kv.borrow().intermediary_calls;
+    assert_eq!(
+        dec_bool(
+            &h.call_view(FN_SA_CAN_SEND_ASSETS, &INTERMEDIARY, &inter, &adp)
+                .0
+        ),
+        Ok(false)
+    );
+    assert_eq!(h.kv.borrow().intermediary_calls, ic_before + 1);
+    assert_eq!(
+        whitelist_gates::send_assets::can_send_assets(&h.oracle, &inter, INTERMEDIARY),
+        Ok(false)
+    );
+
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_SA_SET_IS_WHITELISTED,
+                &enc_addr2_bool(w_sa, INTERMEDIARY_2, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::send_assets::set_is_whitelisted(&mut h.oracle, w_sa, INTERMEDIARY_2, true)
+        .unwrap();
+    assert_eq!(
+        dec_bool(
+            &h.call_view(FN_SA_CAN_SEND_ASSETS, &INTERMEDIARY, &inter, &adp)
+                .0
+        ),
+        Ok(true)
+    );
+
+    // Reverting intermediary propagates AdapterFailure.
+    inter.set_reverting(INTERMEDIARY, VaultError::AdapterFailure);
+    assert_eq!(
+        dec_bool(
+            &h.call_view(FN_SA_CAN_SEND_ASSETS, &INTERMEDIARY, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::AdapterFailure)
+    );
+    assert_eq!(
+        whitelist_gates::send_assets::can_send_assets(&h.oracle, &inter, INTERMEDIARY),
+        Err(VaultError::AdapterFailure)
+    );
+
+    // Composition: enable both gates and prove policy rejection strictly BEFORE adapter execution.
+    inter.set_initiator(INTERMEDIARY, ALICE);
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(FN_GATE_SET_RECEIVE_SHARES_GATE, &GATE_RS_ADDR, &inter, &adp)
+                .0
+        ),
+        Ok(())
+    );
+    gates::set_receive_shares_gate(&mut h.oracle, GATE_RS_ADDR).unwrap();
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(FN_GATE_SET_SEND_ASSETS_GATE, &GATE_SA_ADDR, &inter, &adp)
+                .0
+        ),
+        Ok(())
+    );
+    gates::set_send_assets_gate(&mut h.oracle, GATE_SA_ADDR).unwrap();
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTED,
+                &enc_addr2_bool(w_rs, BOB, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelisted(&mut h.oracle, w_rs, BOB, true).unwrap();
+    h.assert_oracle_parity();
+
+    // Oracle check across all 3 Whitelist*Port adapters.
+    let rs_port = WhitelistReceiveSharesPort::new(&h.oracle);
+    let sa_port = WhitelistSendAssetsPort::new(&h.oracle, &inter);
+    let combined = WhitelistGatesPort::new(&h.oracle, &inter);
+    assert_eq!(
+        gates::can_receive_shares(&h.oracle, &rs_port, BOB),
+        Ok(true)
+    );
+    assert_eq!(
+        gates::can_receive_shares(&h.oracle, &rs_port, ALICE),
+        Ok(false)
+    );
+    assert_eq!(
+        gates::can_send_assets(&h.oracle, &sa_port, INTERMEDIARY),
+        Ok(true)
+    );
+    assert_eq!(
+        gates::require_can_receive_shares(&h.oracle, &combined, ALICE),
+        Err(VaultError::CannotReceiveShares)
+    );
+    assert_eq!(
+        gates::require_can_send_assets(&h.oracle, &combined, BOB),
+        Err(VaultError::CannotSendAssets)
+    );
+
+    let sel = erc4626::deposit_selector();
+    let amt = limbs([0, 0x1111, 0x2222, 0x3333]);
+    let sh = limbs([0, 0x4444, 0x5555, 0x6666]);
+
+    // Case 1: receive_shares denies ALICE -> CannotReceiveShares BEFORE intermediary & adapter.
+    let ic0 = h.kv.borrow().intermediary_calls;
+    let ac0 = h.kv.borrow().adapter_allocate_calls;
+    let deny_rs = enc_enter_alloc(INTERMEDIARY, ALICE, amt, sh, ADAPTER_ADDR, sel);
+    assert_eq!(
+        dec_pair_u256(
+            &h.call_mut(FN_GATE_ENTER_CHECK_AND_ALLOCATE, &deny_rs, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::CannotReceiveShares)
+    );
+    assert_eq!(h.kv.borrow().intermediary_calls, ic0);
+    assert_eq!(h.kv.borrow().adapter_allocate_calls, ac0);
+
+    // Case 2: receive_shares allows BOB, send_assets denies STRANGER -> CannotSendAssets BEFORE adapter.
+    let deny_sa = enc_enter_alloc(STRANGER, BOB, amt, sh, ADAPTER_ADDR, sel);
+    assert_eq!(
+        dec_pair_u256(
+            &h.call_mut(FN_GATE_ENTER_CHECK_AND_ALLOCATE, &deny_sa, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::CannotSendAssets)
+    );
+    assert_eq!(h.kv.borrow().adapter_allocate_calls, ac0);
+
+    // Case 3: Both policies pass via intermediary indirection -> adapter executes with exact U256 args.
+    let allow_ind = enc_enter_alloc(INTERMEDIARY, BOB, amt, sh, ADAPTER_ADDR, sel);
+    assert_eq!(
+        dec_pair_u256(
+            &h.call_mut(FN_GATE_ENTER_CHECK_AND_ALLOCATE, &allow_ind, &inter, &adp)
+                .0
+        ),
+        Ok((amt, sh))
+    );
+    assert_eq!(h.kv.borrow().adapter_allocate_calls, ac0 + 1);
+    assert_eq!(
+        h.kv.borrow().last_adapter_call,
+        Some((ADAPTER_ADDR, amt, sel, INTERMEDIARY))
+    );
+
+    // Case 4: Unconfigured adapter fails with AdapterFailure AFTER both policies pass.
+    let bad_adp = enc_enter_alloc(INTERMEDIARY, BOB, amt, sh, [0xEE; 20], sel);
+    assert_eq!(
+        dec_pair_u256(
+            &h.call_mut(FN_GATE_ENTER_CHECK_AND_ALLOCATE, &bad_adp, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::AdapterFailure)
+    );
+    assert_eq!(h.kv.borrow().adapter_allocate_calls, ac0 + 2);
+}
+
+#[test]
+fn u256_values_indistinguishable_by_u64_fixture() {
     let sl = build_lowered_slice();
     let inter = MemoryIntermediaryPort::new();
     let adp = RefCell::new(MockAdapterPort::new());
     let mut h = Harness::new(&sl);
 
-    // Verify pure-Rust secp256k1 signer against the independent Ethereum vector.
-    let known_priv = U256::from_be_bytes([
-        0x4c, 0x08, 0x83, 0xa6, 0x91, 0x02, 0x93, 0x7d, 0x62, 0x31, 0x47, 0x1b, 0x5d, 0xbb, 0x62,
-        0x04, 0xfe, 0x51, 0x29, 0x61, 0x70, 0x82, 0x79, 0x2a, 0xe4, 0x68, 0xd0, 0x1a, 0x3f, 0x36,
-        0x23, 0x18,
+    let w_priv = limbs([
+        0x1122_3344_5566_7788,
+        0x99AA_BBCC_DDEE_FF01,
+        0x0123_4567_89AB_CDEF,
+        0xFEDC_BA98_7654_3210,
     ]);
-    let known_addr: Address = [
-        0x2c, 0x75, 0x36, 0xe3, 0x60, 0x5d, 0x9c, 0x16, 0xa7, 0xa3, 0xd7, 0xb1, 0x89, 0x8e, 0x52,
-        0x93, 0x96, 0xa6, 0x5c, 0x23,
-    ];
-    assert_eq!(address_for_privkey(known_priv), known_addr);
+    let w = address_for_privkey(w_priv);
 
-    // Quick end-to-end smoke of init + whitelister + EIP-712 sig on VM vs oracle.
-    let (r, _) = h.call_mut(FN_RS_INITIALIZE, &ROLE_SETTER, &inter, &adp);
-    assert_eq!(dec_unit(&r), Ok(()));
-    whitelist_gates::receive_shares::initialize(&mut h.oracle, ROLE_SETTER).unwrap();
-    h.assert_oracle_parity();
-
-    let (r, _) = h.call_mut(
-        FN_RS_SET_IS_WHITELISTER,
-        &enc_addr2_bool(ROLE_SETTER, known_addr, true),
-        &inter,
-        &adp,
+    assert_eq!(
+        dec_unit(&h.call_mut(FN_RS_INITIALIZE, &ROLE_SETTER, &inter, &adp).0),
+        Ok(())
     );
-    assert_eq!(dec_unit(&r), Ok(()));
-    whitelist_gates::receive_shares::set_is_whitelister(&mut h.oracle, ROLE_SETTER, known_addr, true)
+    whitelist_gates::receive_shares::initialize(&mut h.oracle, ROLE_SETTER).unwrap();
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTER,
+                &enc_addr2_bool(ROLE_SETTER, w, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelister(&mut h.oracle, ROLE_SETTER, w, true)
         .unwrap();
-    h.assert_oracle_parity();
 
-    let chain_id = U256::from_u64(1);
-    let now = U256::from_u64(1_000);
-    let dl = U256::from_u64(2_000);
-    let (v, sig_r, sig_s) = sign_set_is_whitelisted(
-        known_priv,
+    // 1. Account distinction beyond 64 bits: identical low 8 bytes, differ only in byte 0.
+    let acct_a: Address = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE,
+        0xEF, 0xCA, 0xFE, 0xBA, 0xBE,
+    ];
+    let acct_b: Address = [
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE,
+        0xEF, 0xCA, 0xFE, 0xBA, 0xBE,
+    ];
+    assert_eq!(&acct_a[12..20], &acct_b[12..20]);
+
+    // 2. Chain ID distinction beyond 64 bits: identical low 64 bits (1), different upper 192 bits.
+    let chain_lo = limbs([0, 0, 0, 1]);
+    let chain_hi = limbs([
+        0xDEAD_BEEF_CAFE_BABE,
+        0x1122_3344_5566_7788,
+        0x99AA_BBCC_DDEE_FF00,
+        1,
+    ]);
+    assert_eq!(
+        &chain_lo.to_be_bytes()[24..32],
+        &chain_hi.to_be_bytes()[24..32]
+    );
+
+    // 3. Nonce with low 64 bits == 0, upper limb non-zero (indistinguishable from 0 under u64).
+    let nonce_zero_lo = limbs([0, 0, 1, 0]);
+    let nk_a = pair_map_key(MODULE_RECEIVE_SHARES, "nonces", &w, &acct_a);
+    put_bytes32(&mut h.oracle, &nk_a, nonce_zero_lo.to_be_bytes()).unwrap();
+    h.sync_from_oracle();
+
+    // Deadline & now with colliding low 64 bits.
+    let now_same_lo = limbs([0xCAFE, 0, 0, 500]);
+    let dl_hi = limbs([0xCAFE, 0, 1, 500]);
+
+    // 3a. Signature signed for nonce=0 MUST fail against nonce_zero_lo.
+    let (vz, rz, sz) = sign_set_is_whitelisted(
+        w_priv,
         GATE_RS_ADDR,
-        chain_id,
-        known_addr,
-        ALICE,
+        chain_hi,
+        w,
+        acct_a,
         true,
         U256::ZERO,
-        dl,
+        dl_hi,
     );
-    let inp = enc_with_sig(
+    let bad_nonce_inp = enc_with_sig(
         GATE_RS_ADDR,
-        chain_id,
-        known_addr,
-        ALICE,
+        chain_hi,
+        w,
+        acct_a,
         true,
-        dl,
-        v,
-        sig_r,
-        sig_s,
-        now,
+        dl_hi,
+        vz,
+        rz,
+        sz,
+        now_same_lo,
     );
-    let (r, _) = h.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &inp, &inter, &adp);
-    assert_eq!(dec_unit(&r), Ok(()));
+    let r_before = h.root();
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTED_WITH_SIG,
+                &bad_nonce_inp,
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Err(VaultError::InvalidSigner)
+    );
+    assert_eq!(h.root(), r_before);
+
+    // 3b. Valid signature for (chain_hi, acct_a, nonce_zero_lo, dl_hi).
+    let (v_ok, r_ok, s_ok) = sign_set_is_whitelisted(
+        w_priv,
+        GATE_RS_ADDR,
+        chain_hi,
+        w,
+        acct_a,
+        true,
+        nonce_zero_lo,
+        dl_hi,
+    );
+
+    // Must fail on chain_lo (same low 64 bits!) and on acct_b (same low 64 bits!).
+    let wrong_chain_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_lo,
+        w,
+        acct_a,
+        true,
+        dl_hi,
+        v_ok,
+        r_ok,
+        s_ok,
+        now_same_lo,
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTED_WITH_SIG,
+                &wrong_chain_inp,
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Err(VaultError::InvalidSigner)
+    );
+    let wrong_acct_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_hi,
+        w,
+        acct_b,
+        true,
+        dl_hi,
+        v_ok,
+        r_ok,
+        s_ok,
+        now_same_lo,
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTED_WITH_SIG,
+                &wrong_acct_inp,
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Err(VaultError::InvalidSigner)
+    );
+    assert_eq!(h.root(), r_before);
+
+    // 4. Deadline check beyond 64 bits: deadline_lo (low=2000) < now_hi (low=1000, limb0=1).
+    let now_hi = limbs([1, 0, 0, 1_000]);
+    let dl_lo = limbs([0, 0, 0, 2_000]);
+    let expired_u256_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_hi,
+        w,
+        acct_a,
+        true,
+        dl_lo,
+        v_ok,
+        r_ok,
+        s_ok,
+        now_hi,
+    );
+    let k_before = h.kv.borrow().keccak_calls;
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTED_WITH_SIG,
+                &expired_u256_inp,
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Err(VaultError::PermitDeadlineExpired)
+    );
+    assert_eq!(h.kv.borrow().keccak_calls, k_before);
+
+    // Now submit the valid full-width U256 call -> succeeds & stores canonical 32-byte BE nonce!
+    let ok_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_hi,
+        w,
+        acct_a,
+        true,
+        dl_hi,
+        v_ok,
+        r_ok,
+        s_ok,
+        now_same_lo,
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &ok_inp, &inter, &adp)
+                .0
+        ),
+        Ok(())
+    );
     whitelist_gates::receive_shares::set_is_whitelisted_with_sig(
         &mut h.oracle,
         GATE_RS_ADDR,
-        chain_id,
-        known_addr,
-        ALICE,
+        chain_hi,
+        w,
+        acct_a,
         true,
-        dl,
-        v,
-        sig_r,
-        sig_s,
-        now,
+        dl_hi,
+        v_ok,
+        r_ok,
+        s_ok,
+        now_same_lo,
     )
     .unwrap();
     h.assert_oracle_parity();
 
-    let (r, _) = h.call_view(FN_RS_CAN_RECEIVE_SHARES, &ALICE, &inter, &adp);
-    assert_eq!(dec_bool(&r), Ok(true));
-    let (r, _) = h.call_view(FN_RS_NONCE, &enc_addr2(known_addr, ALICE), &inter, &adp);
-    assert_eq!(dec_u256(&r), Ok(U256::ONE));
-    assert_eq!(h.kv.borrow().keccak_calls, 5);
-    assert_eq!(h.kv.borrow().ecrecover_calls, 1);
+    let expected_next = limbs([0, 0, 1, 1]);
+    assert_eq!(
+        h.snap().get(&nk_a).map(Vec::as_slice),
+        Some(expected_next.to_be_bytes().as_slice())
+    );
+    assert_eq!(
+        dec_bool(
+            &h.call_view(FN_RS_CAN_RECEIVE_SHARES, &acct_a, &inter, &adp)
+                .0
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        dec_bool(
+            &h.call_view(FN_RS_CAN_RECEIVE_SHARES, &acct_b, &inter, &adp)
+                .0
+        ),
+        Ok(false)
+    );
 
-    let _ = (
-        MAX_ADDR,
-        ROLE_SETTER_2,
-        BOB,
-        STRANGER,
-        INTERMEDIARY,
-        INTERMEDIARY_2,
+    // 5. Nonce carry across 64-bit limb boundary + deadline == now == U256::MAX vs U256::MAX - 1.
+    let nonce_carry = limbs([
+        0x0102_0304_0506_0708,
+        0x1112_1314_1516_1718,
+        0x2122_2324_2526_2728,
+        u64::MAX,
+    ]);
+    let nonce_after_carry = limbs([
+        0x0102_0304_0506_0708,
+        0x1112_1314_1516_1718,
+        0x2122_2324_2526_2729,
+        0,
+    ]);
+    put_bytes32(&mut h.oracle, &nk_a, nonce_carry.to_be_bytes()).unwrap();
+    h.sync_from_oracle();
+
+    // U256::MAX - 1 < U256::MAX -> PermitDeadlineExpired.
+    let max_m1 = U256::MAX.checked_sub(U256::ONE).unwrap();
+    let (vc, rc, sc) = sign_set_is_whitelisted(
+        w_priv,
+        GATE_RS_ADDR,
+        chain_hi,
+        w,
+        acct_a,
+        false,
+        nonce_carry,
+        U256::MAX,
+    );
+    let exp_max_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_hi,
+        w,
+        acct_a,
+        false,
+        max_m1,
+        vc,
+        rc,
+        sc,
+        U256::MAX,
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_RS_SET_IS_WHITELISTED_WITH_SIG,
+                &exp_max_inp,
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Err(VaultError::PermitDeadlineExpired)
+    );
+
+    let carry_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        chain_hi,
+        w,
+        acct_a,
+        false,
+        U256::MAX,
+        vc,
+        rc,
+        sc,
+        U256::MAX,
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &carry_inp, &inter, &adp)
+                .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelisted_with_sig(
+        &mut h.oracle,
+        GATE_RS_ADDR,
+        chain_hi,
+        w,
+        acct_a,
+        false,
+        U256::MAX,
+        vc,
+        rc,
+        sc,
+        U256::MAX,
+    )
+    .unwrap();
+    h.assert_oracle_parity();
+    assert_eq!(
+        h.snap().get(&nk_a).map(Vec::as_slice),
+        Some(nonce_after_carry.to_be_bytes().as_slice())
+    );
+    assert_eq!(
+        dec_u256(
+            &h.call_view(FN_RS_NONCE, &enc_addr2(w, acct_a), &inter, &adp)
+                .0
+        ),
+        Ok(nonce_after_carry)
+    );
+
+    // 6. Symmetric SendAssets full-width U256 check with colliding-low-64-bit intermediary/initiator.
+    assert_eq!(
+        dec_unit(&h.call_mut(FN_SA_INITIALIZE, &ROLE_SETTER, &inter, &adp).0),
+        Ok(())
+    );
+    whitelist_gates::send_assets::initialize(&mut h.oracle, ROLE_SETTER).unwrap();
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(
+                FN_SA_SET_IS_WHITELISTER,
+                &enc_addr2_bool(ROLE_SETTER, w, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::send_assets::set_is_whitelister(&mut h.oracle, ROLE_SETTER, w, true).unwrap();
+
+    let nk_sa = pair_map_key(MODULE_SEND_ASSETS, "nonces", &w, &acct_a);
+    put_bytes32(&mut h.oracle, &nk_sa, nonce_carry.to_be_bytes()).unwrap();
+    h.sync_from_oracle();
+    let (v_sa, r_sa, s_sa) = sign_set_is_whitelisted(
+        w_priv,
         GATE_SA_ADDR,
-        ADAPTER_ADDR,
-        erc4626::max_deposit,
-        AllowAllPredicate,
-        NoIntermediaries,
-        WhitelistGateKind::ReceiveShares,
-        WhitelistGatesPort::<MemoryStorage>::direct,
-        WhitelistReceiveSharesPort::<MemoryStorage>::new,
-        WhitelistSendAssetsPort::<MemoryStorage>::direct,
-        put_bytes32::<MemoryStorage>,
-        I256::ZERO,
-        words32(32),
-        GasSchedule::v1(),
-        malleable_twin,
-        limbs,
-        module_subroot,
-        dec_addr,
-        dec_pair_u256,
-        dec_max_bounds,
-        enc_enter_alloc,
-        FN_ERC4626_MAX_BOUNDS,
-        FN_GATE_CAN_RECEIVE_SHARES,
-        FN_GATE_CAN_SEND_ASSETS,
-        FN_GATE_ENTER_CHECK_AND_ALLOCATE,
-        FN_GATE_SET_RECEIVE_SHARES_GATE,
-        FN_GATE_SET_SEND_ASSETS_GATE,
-        FN_RS_IS_WHITELISTED,
-        FN_RS_IS_WHITELISTER,
-        FN_RS_ROLE_SETTER,
-        FN_RS_SET_IS_WHITELISTED,
-        FN_RS_SET_ROLE_SETTER,
-        FN_SA_CAN_SEND_ASSETS,
-        FN_SA_INITIALIZE,
-        FN_SA_IS_INTERMEDIARY,
-        FN_SA_IS_WHITELISTED,
-        FN_SA_IS_WHITELISTER,
-        FN_SA_NONCE,
-        FN_SA_ROLE_SETTER,
-        FN_SA_SET_IS_INTERMEDIARY,
-        FN_SA_SET_IS_WHITELISTED,
-        FN_SA_SET_IS_WHITELISTED_WITH_SIG,
-        FN_SA_SET_IS_WHITELISTER,
-        FN_SA_SET_ROLE_SETTER,
+        chain_hi,
+        w,
+        acct_a,
+        true,
+        nonce_carry,
+        dl_hi,
+    );
+    let sa_inp = enc_with_sig(
+        GATE_SA_ADDR,
+        chain_hi,
+        w,
+        acct_a,
+        true,
+        dl_hi,
+        v_sa,
+        r_sa,
+        s_sa,
+        now_same_lo,
+    );
+    assert_eq!(
+        dec_unit(
+            &h.call_mut(FN_SA_SET_IS_WHITELISTED_WITH_SIG, &sa_inp, &inter, &adp)
+                .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::send_assets::set_is_whitelisted_with_sig(
+        &mut h.oracle,
+        GATE_SA_ADDR,
+        chain_hi,
+        w,
+        acct_a,
+        true,
+        dl_hi,
+        v_sa,
+        r_sa,
+        s_sa,
+        now_same_lo,
+    )
+    .unwrap();
+    h.assert_oracle_parity();
+    assert_eq!(
+        h.snap().get(&nk_sa).map(Vec::as_slice),
+        Some(nonce_after_carry.to_be_bytes().as_slice())
+    );
+    assert_eq!(
+        dec_bool(&h.call_view(FN_SA_CAN_SEND_ASSETS, &acct_a, &inter, &adp).0),
+        Ok(true)
+    );
+    assert_eq!(
+        dec_bool(&h.call_view(FN_SA_CAN_SEND_ASSETS, &acct_b, &inter, &adp).0),
+        Ok(false)
+    );
+}
+
+#[test]
+fn isolated_execution_atomic_rollback_hostile_boundaries_and_gas() {
+    let sl = build_lowered_slice();
+    let inter = MemoryIntermediaryPort::new();
+    let adp = RefCell::new(MockAdapterPort::new());
+
+    // 1. Multi-program isolation on a single shared KvState (distinct program_ids).
+    let shared_kv = Rc::new(RefCell::new(KvState::default()));
+    let mut pid_b = sl.program_id;
+    pid_b[0] ^= 0xFF;
+    let mut ha = Harness::with_shared_kv(&sl, sl.program_id, shared_kv.clone());
+    let mut hb = Harness::with_shared_kv(&sl, pid_b, shared_kv);
+
+    let hb_root0 = hb.root();
+    assert_eq!(
+        dec_unit(&ha.call_mut(FN_RS_INITIALIZE, &ROLE_SETTER, &inter, &adp).0),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::initialize(&mut ha.oracle, ROLE_SETTER).unwrap();
+    ha.assert_oracle_parity();
+    assert_eq!(
+        hb.root(),
+        hb_root0,
+        "mutating program A must not alter program B storage_root"
+    );
+
+    let ha_root1 = ha.root();
+    assert_eq!(
+        dec_unit(
+            &hb.call_mut(FN_RS_INITIALIZE, &ROLE_SETTER_2, &inter, &adp)
+                .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::initialize(&mut hb.oracle, ROLE_SETTER_2).unwrap();
+    hb.assert_oracle_parity();
+    assert_eq!(
+        ha.root(),
+        ha_root1,
+        "mutating program B must not alter program A storage_root"
+    );
+    assert_ne!(ha.root(), hb.root());
+
+    // 2. Host savepoint / rollback_to leaves committed storage_root unchanged.
+    let w_priv = U256::from_u64(0x777);
+    let w = address_for_privkey(w_priv);
+    let root_before_sp = ha.root();
+    {
+        let mut host = ha.host(&inter, &adp, false);
+        let mark = host.savepoint();
+        let (ret, _) = run_vm(
+            &sl.bytecode,
+            &mut host,
+            FN_RS_SET_IS_WHITELISTER,
+            &enc_addr2_bool(ROLE_SETTER, w, true),
+            VM_GAS_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(dec_unit(&ret), Ok(()));
+        host.rollback_to(mark);
+        let mut cs = host.take_change_set(&ret);
+        assert!(cs.storage_changes.is_empty());
+        host.commit_storage_changes(&mut cs).unwrap();
+    }
+    assert_eq!(ha.root(), root_before_sp);
+
+    // 3. Corrupted storage fails closed without panicking (matches oracle).
+    let mut hc = Harness::new(&sl);
+    hc.oracle.put(
+        &scalar_key(MODULE_RECEIVE_SHARES, "role_setter"),
+        &[0xFF; 5],
+    );
+    hc.sync_from_oracle();
+    assert_eq!(
+        dec_addr(&hc.call_view(FN_RS_ROLE_SETTER, &[], &inter, &adp).0),
+        Err(VaultError::StorageFailure)
+    );
+    assert_eq!(
+        dec_unit(
+            &hc.call_mut(
+                FN_RS_SET_ROLE_SETTER,
+                &enc_addr2(ROLE_SETTER, ROLE_SETTER_2),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Err(VaultError::StorageFailure)
+    );
+
+    let mut hc2 = Harness::new(&sl);
+    whitelist_gates::receive_shares::initialize(&mut hc2.oracle, ROLE_SETTER).unwrap();
+    whitelist_gates::receive_shares::set_is_whitelister(&mut hc2.oracle, ROLE_SETTER, w, true)
+        .unwrap();
+    hc2.oracle.put(
+        &pair_map_key(MODULE_RECEIVE_SHARES, "nonces", &w, &ALICE),
+        &[0xAA; 7],
+    );
+    hc2.sync_from_oracle();
+    assert_eq!(
+        dec_u256(
+            &hc2.call_view(FN_RS_NONCE, &enc_addr2(w, ALICE), &inter, &adp)
+                .0
+        ),
+        Err(VaultError::StorageFailure)
+    );
+    let bad_n_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        U256::ONE,
+        w,
+        ALICE,
+        true,
+        U256::from_u64(100),
+        27,
+        [1u8; 32],
+        [1u8; 32],
+        U256::ZERO,
+    );
+    assert_eq!(
+        dec_unit(
+            &hc2.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &bad_n_inp, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::StorageFailure)
+    );
+
+    let mut hc3 = Harness::new(&sl);
+    hc3.oracle.put(
+        &map_key(MODULE_SEND_ASSETS, "is_intermediary", &INTERMEDIARY),
+        &[0x02],
+    );
+    hc3.sync_from_oracle();
+    assert_eq!(
+        dec_bool(
+            &hc3.call_view(FN_SA_IS_INTERMEDIARY, &INTERMEDIARY, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::StorageFailure)
+    );
+    assert_eq!(
+        dec_bool(
+            &hc3.call_view(FN_SA_CAN_SEND_ASSETS, &INTERMEDIARY, &inter, &adp)
+                .0
+        ),
+        Err(VaultError::StorageFailure)
+    );
+
+    // 4. Hostile VM/host boundaries: bad input len, non-canonical bool, ReadOnlyMode, OOG,
+    //    and commit_storage_changes StorageFault — every case preserves storage_root.
+    assert_eq!(
+        dec_unit(
+            &ha.call_mut(
+                FN_RS_SET_IS_WHITELISTER,
+                &enc_addr2_bool(ROLE_SETTER, w, true),
+                &inter,
+                &adp
+            )
+            .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelister(&mut ha.oracle, ROLE_SETTER, w, true)
+        .unwrap();
+    let stable_root = ha.root();
+
+    let (v, r, s) = sign_set_is_whitelisted(
+        w_priv,
+        GATE_RS_ADDR,
+        U256::ONE,
+        w,
+        ALICE,
+        true,
+        U256::ZERO,
+        U256::from_u64(9_000),
+    );
+    let sig_inp = enc_with_sig(
+        GATE_RS_ADDR,
+        U256::ONE,
+        w,
+        ALICE,
+        true,
+        U256::from_u64(9_000),
+        v,
+        r,
+        s,
+        U256::from_u64(1_000),
+    );
+
+    let mut vh = ha.host(&inter, &adp, true);
+    assert_eq!(
+        run_vm(
+            &sl.bytecode,
+            &mut vh,
+            FN_RS_INITIALIZE,
+            &[0u8; 19],
+            VM_GAS_BUDGET
+        )
+        .unwrap_err()
+        .0,
+        ErrorCode::UserAbort
+    );
+    assert_eq!(
+        run_vm(
+            &sl.bytecode,
+            &mut vh,
+            FN_RS_SET_IS_WHITELISTED_WITH_SIG,
+            &sig_inp[..221],
+            VM_GAS_BUDGET
+        )
+        .unwrap_err()
+        .0,
+        ErrorCode::UserAbort
+    );
+    let mut bad_bool = enc_addr2_bool(w, ALICE, true);
+    bad_bool[40] = 2;
+    assert_eq!(
+        run_vm(
+            &sl.bytecode,
+            &mut vh,
+            FN_RS_SET_IS_WHITELISTED,
+            &bad_bool,
+            VM_GAS_BUDGET
+        )
+        .unwrap_err()
+        .0,
+        ErrorCode::UserAbort
+    );
+    assert_eq!(
+        run_vm(
+            &sl.bytecode,
+            &mut vh,
+            FN_RS_SET_IS_WHITELISTED,
+            &enc_addr2_bool(w, ALICE, true),
+            VM_GAS_BUDGET
+        )
+        .unwrap_err()
+        .0,
+        ErrorCode::ReadOnlyMode
+    );
+
+    // OutOfGas mid-signature leaves storage_root untouched.
+    let mut oog_host = ha.host(&inter, &adp, false);
+    assert_eq!(
+        run_vm(
+            &sl.bytecode,
+            &mut oog_host,
+            FN_RS_SET_IS_WHITELISTED_WITH_SIG,
+            &sig_inp,
+            250_000
+        )
+        .unwrap_err()
+        .0,
+        ErrorCode::OutOfGas
+    );
+    assert_eq!(ha.root(), stable_root);
+
+    // Storage commit fault rolls back cleanly without mutating storage_root.
+    ha.kv.borrow_mut().fail_writes = true;
+    let mut fh = ha.host(&inter, &adp, false);
+    let (ret, sig_gas) = run_vm(
+        &sl.bytecode,
+        &mut fh,
+        FN_RS_SET_IS_WHITELISTED_WITH_SIG,
+        &sig_inp,
+        VM_GAS_BUDGET,
+    )
+    .unwrap();
+    assert_eq!(dec_unit(&ret), Ok(()));
+    let mut cs = fh.take_change_set(&ret);
+    assert_eq!(
+        fh.commit_storage_changes(&mut cs),
+        Err(ErrorCode::StorageFault)
+    );
+    ha.kv.borrow_mut().fail_writes = false;
+    assert_eq!(ha.root(), stable_root);
+
+    // Commit sig_inp cleanly so both `nonces[w][ALICE]` (32B BE) and `is_whitelisted[ALICE]` (1B)
+    // are present in VM storage for cold-vs-warm GasMeter verification.
+    assert_eq!(
+        dec_unit(
+            &ha.call_mut(FN_RS_SET_IS_WHITELISTED_WITH_SIG, &sig_inp, &inter, &adp)
+                .0
+        ),
+        Ok(())
+    );
+    whitelist_gates::receive_shares::set_is_whitelisted_with_sig(
+        &mut ha.oracle,
+        GATE_RS_ADDR,
+        U256::ONE,
+        w,
+        ALICE,
+        true,
+        U256::from_u64(9_000),
+        v,
+        r,
+        s,
+        U256::from_u64(1_000),
+    )
+    .unwrap();
+    ha.assert_oracle_parity();
+
+    // 5. Cold vs warm GasMeter measurement + exact precompile gas-v1 accounting.
+    let mut sv = ha.host(&inter, &adp, true);
+    let (cb, cold_v) = run_vm(
+        &sl.bytecode,
+        &mut sv,
+        FN_RS_NONCE,
+        &enc_addr2(w, ALICE),
+        VM_GAS_BUDGET,
+    )
+    .unwrap();
+    let (wb, warm_v) = run_vm(
+        &sl.bytecode,
+        &mut sv,
+        FN_RS_NONCE,
+        &enc_addr2(w, ALICE),
+        VM_GAS_BUDGET,
+    )
+    .unwrap();
+    assert_eq!(dec_u256(&cb), Ok(U256::ONE));
+    assert_eq!(dec_u256(&wb), Ok(U256::ONE));
+    assert!(warm_v < cold_v, "warm ({warm_v}) must be < cold ({cold_v})");
+
+    let (cb2, cold_b) = run_vm(
+        &sl.bytecode,
+        &mut sv,
+        FN_RS_CAN_RECEIVE_SHARES,
+        &ALICE,
+        VM_GAS_BUDGET,
+    )
+    .unwrap();
+    let (wb2, warm_b) = run_vm(
+        &sl.bytecode,
+        &mut sv,
+        FN_RS_CAN_RECEIVE_SHARES,
+        &ALICE,
+        VM_GAS_BUDGET,
+    )
+    .unwrap();
+    assert_eq!(dec_bool(&cb2), Ok(true));
+    assert_eq!(dec_bool(&wb2), Ok(true));
+    assert!(warm_b < cold_b, "warm ({warm_b}) must be < cold ({cold_b})");
+
+    let sched = GasSchedule::v1();
+    let k_entry = sched.syscall(v1::KECCAK256).expect("keccak256 schedule");
+    let e_entry = sched.syscall(v1::ECRECOVER).expect("ecrecover schedule");
+    let expected_precompile_gas = {
+        let k_cost = |in_len: u64| {
+            sched.syscall_dispatch_base()
+                + k_entry.base
+                + k_entry.per_32b_input * words32(in_len)
+                + k_entry.per_32b_output * words32(32)
+        };
+        let e_cost = sched.syscall_dispatch_base()
+            + e_entry.base
+            + e_entry.per_32b_input * words32(128)
+            + e_entry.per_32b_output * words32(32);
+        k_cost(SET_IS_WHITELISTED_TYPEHASH_PREIMAGE.len() as u64)
+            + k_cost(192)
+            + k_cost(DOMAIN_TYPEHASH_PREIMAGE.len() as u64)
+            + k_cost(96)
+            + k_cost(66)
+            + e_cost
+    };
+    assert!(
+        sig_gas > expected_precompile_gas,
+        "sig_gas ({sig_gas}) must exceed precompile floor ({expected_precompile_gas})"
+    );
+    println!(
+        "[morpho_whitelist_gates_u256] rvm_bytes={} code_bytes={} nonce_gas: cold={} warm={} delta={} sig_gas={} precompile_floor={}",
+        sl.bytecode.len(),
         sl.code_bytes,
-        sl.code.len(),
-        h.sync_from_oracle(),
+        cold_v,
+        warm_v,
+        cold_v - warm_v,
+        sig_gas,
+        expected_precompile_gas,
     );
 }
