@@ -4414,18 +4414,53 @@ fn build_vault_mutation(
 const ASSET_CALL: &str = "asset()";
 const TOTAL_ASSETS_CALL: &str = "totalAssets()";
 const VIRTUAL_SHARES_CALL: &str = "virtualShares()";
+const OWNER_CALL: &str = "owner()";
+const CURATOR_CALL: &str = "curator()";
+const AUTHORITY_VIEWS: [&str; 2] = [OWNER_CALL, CURATOR_CALL];
+
+fn address_view(b: &mut FnBuilder, input: u32, id: u64, len: u64) -> Vec<Statement> {
+    let [ptr, dst] = b.locals(Ty::RawPointer);
+    let rc = b.local(U64);
+    let bad = b.local(Ty::Bool);
+    let unit = b.local(Ty::Unit);
+    vec![
+        Statement::Assign(ptr, Rvalue::StaticPointer(id)),
+        ptr_off(dst, input, 12),
+        sys(
+            rc,
+            b"rattle_storage_read",
+            vec![cp(ptr), c32(len), cp(dst), c32(20)],
+        ),
+        bin(bad, BinaryOp::Ne, U64, cp(rc), c64((1u64 << 63) | 20)),
+        // Native address views return zero for absent keys.
+        cond(
+            bad,
+            vec![call(unit, H_ZERO, vec![cp(dst), c32(20)])],
+            vec![],
+        ),
+        call(unit, H_ZERO, vec![cp(input), c32(12)]),
+    ]
+}
 
 fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Function {
-    use rattle_morpho_v2::{abi::selector, erc4626};
+    use rattle_morpho_v2::{abi::selector, authority, erc4626};
     const ASSET: u64 = 1040;
     const TOTAL: u64 = 1041;
     const ADDRESS: u64 = 1042;
     const VIRTUAL: u64 = 1043;
     const SHARES_KEY: u64 = 1044;
+    const OWNER: u64 = 1045;
+    const CURATOR: u64 = 1046;
+    const OWNER_KEY: u64 = 1047;
+    const CURATOR_KEY: u64 = 1048;
+    let owner = scalar_key(authority::MODULE, "owner");
+    let curator = scalar_key(authority::MODULE, "curator");
     let shares_key = scalar_key(erc4626::MODULE, "virtual_shares");
     let key = scalar_key(erc4626::MODULE, "asset");
     for (id, name, bytes) in [
         (ADDRESS, "asset_address", key.as_slice()),
+        (OWNER_KEY, "owner", owner.as_slice()),
+        (CURATOR_KEY, "curator", curator.as_slice()),
         (SHARES_KEY, "virtual_shares", shares_key.as_slice()),
     ] {
         let (ty, st) = bytes_static_decls(id + 50, id, name, bytes);
@@ -4433,29 +4468,16 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
     }
 
     let mut b = FnBuilder::new(vec![U32, U32], vec![]);
-    let [input, ptr, dst] = b.locals(Ty::RawPointer);
+    let [input, ptr] = b.locals(Ty::RawPointer);
     let [bad, matched] = b.locals(Ty::Bool);
     let [rc, desc] = b.locals(U64);
     let status = b.local(U8);
     let unit = b.local(Ty::Unit);
     let abort = vec![Statement::Abort(AbortKind::UserAbort)];
-    let mut body = require_len(1, 4, bad);
-    let address = vec![
-        Statement::Assign(ptr, Rvalue::StaticPointer(ADDRESS)),
-        ptr_off(dst, input, 12),
-        sys(
-            rc,
-            b"rattle_storage_read",
-            vec![cp(ptr), c32(key.len() as u64), cp(dst), c32(20)],
-        ),
-        bin(bad, BinaryOp::Ne, U64, cp(rc), c64((1u64 << 63) | 20)),
-        // Native asset() defaults to the zero address for an absent key.
-        cond(
-            bad,
-            vec![call(unit, H_ZERO, vec![cp(dst), c32(20)])],
-            vec![],
-        ),
-        call(unit, H_ZERO, vec![cp(input), c32(12)]),
+    let low_bits = b.local(U32);
+    let mut body = vec![
+        bin(bad, BinaryOp::Lt, U32, cp(1), c32(4)),
+        cond(bad, abort.clone(), vec![]),
     ];
     // shortcut: latched vault or empty state; add live accrual for adapter fixtures.
     let total = vec![
@@ -4477,17 +4499,30 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
         ),
     ];
     let mut dispatch = abort;
+    let mut address = |id, len| address_view(&mut b, input, id, len);
     for (id, signature, handler) in [
         (TOTAL, TOTAL_ASSETS_CALL, total),
         (VIRTUAL, VIRTUAL_SHARES_CALL, virtual_shares),
-        (ASSET, ASSET_CALL, address),
+        (ASSET, ASSET_CALL, address(ADDRESS, key.len() as u64)),
+        (OWNER, OWNER_CALL, address(OWNER_KEY, owner.len() as u64)),
+        (
+            CURATOR,
+            CURATOR_CALL,
+            address(CURATOR_KEY, curator.len() as u64),
+        ),
     ] {
         let (ty, st) = bytes_static_decls(id + 50, id, signature, &selector(signature));
         declarations.extend([ty, st]);
+        let mut branch = if AUTHORITY_VIEWS.contains(&signature) {
+            abi_view_length(signature, bad, low_bits)
+        } else {
+            require_len(1, 4, bad)
+        };
+        branch.extend(handler);
         dispatch = vec![
             Statement::Assign(ptr, Rvalue::StaticPointer(id)),
             call(matched, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
-            cond(matched, handler, dispatch),
+            cond(matched, branch, dispatch),
         ];
     }
     body.push(raw_ptr(input, 0));
@@ -4756,11 +4791,11 @@ const SHARE_VIEWS: [&str; 8] = [
 ];
 
 // AbiReader permits unused whole words, but never truncated or unaligned arguments.
-fn permit_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
+fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL => 68,
         NONCES_CALL => 36,
-        DOMAIN_CALL => 4,
+        DOMAIN_CALL | OWNER_CALL | CURATOR_CALL => 4,
         _ => unreachable!(),
     };
     let abort = vec![Statement::Abort(AbortKind::UserAbort)];
@@ -4945,7 +4980,7 @@ fn build_share_views(declarations: &mut Vec<Declaration>, supply_len: u64) -> Fu
         let id = 1061 + i as u64;
         add(id, signature, &selector(signature));
         let mut branch = if PERMIT_VIEWS.contains(&signature) {
-            permit_view_length(signature, bad, low_bits)
+            abi_view_length(signature, bad, low_bits)
         } else {
             require_len(1, if signature == BALANCE_CALL { 36 } else { 4 }, bad)
         };
@@ -5127,16 +5162,16 @@ fn build_preview_router() -> Vec<u8> {
             flags: 0,
         });
     }
-    lowered
-        .image
-        .exports
-        .extend(
-            [ASSET_CALL, TOTAL_ASSETS_CALL, VIRTUAL_SHARES_CALL].map(|signature| ExportEntry {
+    lowered.image.exports.extend(
+        [ASSET_CALL, TOTAL_ASSETS_CALL, VIRTUAL_SHARES_CALL]
+            .into_iter()
+            .chain(AUTHORITY_VIEWS)
+            .map(|signature| ExportEntry {
                 selector_id: u32::from_be_bytes(selector(signature)),
                 func_idx: lowered.entry_points[3],
                 flags: EXPORT_FLAG_VIEW_V1,
             }),
-        );
+    );
     for (func_idx, signatures) in [
         (1, [DEPOSIT_CALL, MINT_CALL]),
         (2, [WITHDRAW_CALL, REDEEM_CALL]),
@@ -5856,6 +5891,21 @@ mod vault_entry {
         check_asset_views(&code, store, MemoryAssetPort::new(18), &PERMIT_VIEWS);
     }
 
+    #[test]
+    fn router_owner_and_curator_match_native_without_effects() {
+        use rattle_morpho_v2::authority;
+
+        let code = build_preview_router();
+        let tokens = MemoryAssetPort::new(18);
+        let mut store = MemoryStorage::new();
+        check_asset_views(&code, store.clone(), tokens.clone(), &AUTHORITY_VIEWS);
+
+        let owner = std::array::from_fn(|i| (i + 1) as u8);
+        let curator = std::array::from_fn(|i| 0xff - i as u8);
+        authority::initialize(&mut store, owner, curator).unwrap();
+        check_asset_views(&code, store, tokens, &AUTHORITY_VIEWS);
+    }
+
     fn view_calldata(signature: &str) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         let mut calls = match signature {
             ALLOWANCE_CALL => [
@@ -5899,7 +5949,7 @@ mod vault_entry {
             malformed.push(data[..start].to_vec());
             malformed.push(data[..start + 31].to_vec());
         }
-        if PERMIT_VIEWS.contains(&signature) {
+        if PERMIT_VIEWS.contains(&signature) || AUTHORITY_VIEWS.contains(&signature) {
             let mut trailing = data.clone();
             trailing.extend([0xff; 32]);
             calls.push(trailing);
@@ -5956,8 +6006,9 @@ mod vault_entry {
             for malformed in &malformed {
                 assert!(native_dispatch(&mut store, &mut tokens, malformed).is_err());
                 assert_eq!(run(malformed).unwrap_err().0, ErrorCode::UserAbort);
+                assert_eq!(store, before.0);
             }
-            if !PERMIT_VIEWS.contains(&signature) {
+            if !PERMIT_VIEWS.contains(&signature) && !AUTHORITY_VIEWS.contains(&signature) {
                 // Older fixture routes require the exact canonical size.
                 let mut extra = calls[0].clone();
                 extra.resize(extra.len() + 32, 0);
