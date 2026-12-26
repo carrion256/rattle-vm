@@ -671,7 +671,7 @@ fn static_decls(tid: u64, sid: u64, name: &str, bytes: &[u8]) -> [Declaration; 2
 // MIR helpers (`h_*`) implementing full whitelist_gates + gates semantics
 // ============================================================================
 
-fn build_helpers(kl: &[u64]) -> Vec<Function> {
+fn build_word_helpers() -> Vec<Function> {
     let mut fns = Vec::new();
     let ur = || Statement::Return(k(Ty::Unit, 0));
 
@@ -785,6 +785,11 @@ fn build_helpers(kl: &[u64]) -> Vec<Function> {
     ];
     fns.push(b.build(H_READ_CHK, "h_read_chk", U8, body));
 
+    fns
+}
+
+fn build_helpers(kl: &[u64]) -> Vec<Function> {
+    let mut fns = build_word_helpers();
     // h_read_bool(kp, kl, out) -> u8
     let mut b = FnB::new(vec![PTR, U32, PTR], None);
     let [st, bv] = b.ls(U8);
@@ -2025,19 +2030,7 @@ const HP_BEQ: u64 = 701;
 const HP_BGE: u64 = 702;
 
 fn build_permit_helpers() -> Vec<Function> {
-    let mut fns = Vec::new();
-    // hp_copy(dst: Ptr, src: Ptr, len: U32) -> Unit
-    let mut b = FnB::new(vec![PTR, PTR, U32], None);
-    let (i, d, v) = (b.l(U32), b.l(Ty::Bool), b.l(U8));
-    let mut body = loop_u(
-        i,
-        d,
-        U32,
-        cp(2),
-        vec![ld8(v, 1, cp(i)), st8(0, cp(i), cp(v))],
-    );
-    body.push(Statement::Return(k(Ty::Unit, 0)));
-    fns.push(b.build(HP_COPY, "hp_copy", Ty::Unit, body));
+    let mut fns = build_word_helpers();
 
     // hp_beq(a: Ptr, b: Ptr, len: U32) -> U8 (0/1)
     let mut b = FnB::new(vec![PTR, PTR, U32], None);
@@ -2073,7 +2066,11 @@ fn build_permit_helpers() -> Vec<Function> {
 }
 
 fn build_permit_root() -> Function {
-    build_root(1, "a_permit", 384, 20, None, |b, in_r, ws, st| {
+    build_root(1, "a_permit", 384, 20, None, permit_checks())
+}
+
+fn permit_checks() -> impl FnOnce(&mut FnB, u32, u32, u32) -> Vec<Statement> {
+    |b, in_r, ws, st| {
         let p = b.ls::<10>(PTR);
         let (p_dom, p_struct, p_domh, p_strh, p_dig, p_digo, p_ecr, p_out, pa, pb) =
             (p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]);
@@ -2207,15 +2204,28 @@ fn build_permit_root() -> Function {
             ),
         ]);
         s
-    })
+    }
 }
 
 struct PermitSlice {
     bytes: Vec<u8>,
 }
 
-fn build_permit_slice() -> PermitSlice {
-    let mut declarations = vec![buf_decl(TY_WS_OUT, "WsOut", 768)];
+fn build_permit_slice(now: u64) -> PermitSlice {
+    // Use word fields for 1,216 scratch bytes within the MIR field limit.
+    let mut declarations = vec![Declaration {
+        id: TY_WS_OUT,
+        name: "WsOut".into(),
+        kind: DeclarationKind::Type(TypeDefinition {
+            generics: Generics {
+                parameter_count: 0,
+                terms: vec![],
+            },
+            variants: vec![vec![U64; 152]],
+            repr: Repr::default(),
+            hides_niche: false,
+        }),
+    }];
     declarations.extend(static_decls(
         900,
         ST_BASE,
@@ -2229,11 +2239,12 @@ fn build_permit_slice() -> PermitSlice {
         &rattle_morpho_v2::permit::PERMIT_TYPEHASH,
     ));
     let mut functions = vec![build_permit_root()];
+    fork_parity::extend(&mut functions, &mut declarations, now);
     functions.extend(build_permit_helpers());
     let mut lowered = rattle_mir_lower::lower(&MirProgram {
         functions,
         declarations,
-        roots: vec![1],
+        roots: (1..=5).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower permit program");
@@ -2242,10 +2253,353 @@ fn build_permit_slice() -> PermitSlice {
         func_idx: 0,
         flags: 0,
     }];
+    for ((signature, _, _), &func_idx) in fork_parity::ROUTES.iter().zip(&lowered.entry_points[1..])
+    {
+        lowered.image.exports.push(ExportEntry {
+            selector_id: u32::from_be_bytes(rattle_morpho_v2::abi::selector(signature)),
+            func_idx,
+            flags: if *signature == fork_parity::PERMIT {
+                0
+            } else {
+                EXPORT_FLAG_VIEW_V1
+            },
+        });
+    }
+    lowered.image.exports.sort_by_key(|e| e.selector_id);
     let bytecode = lowered.encode();
     vm_interp::validate_bytecode(&bytecode).expect("validate permit rvm");
     vm_interp::validate_bytecode_manifest_free(&bytecode).expect("validate permit manifest-free");
     PermitSlice { bytes: bytecode }
+}
+
+// Local Anvil 1.7.1 fork of block 1, chain 31337, solc 0.8.28 via IR.
+// morpho-org/vault-v2@dabb6ed26ba0f9d51e72f7fd8ddf683e3aae3a1e src/VaultV2.sol.
+// First deployment, 18-decimal asset; pin calldata and returns, not local signatures.
+mod fork_parity {
+    use super::*;
+    use rattle_morpho_v2::{
+        abi::selector,
+        mock_adapter::MockAdapterRegistry,
+        ports::MemoryAssetPort,
+        router::{dispatch, RouterContextV1},
+        share_token as shares,
+    };
+
+    const ID_PERMIT_DRIVER: u64 = 2;
+    pub(super) const PERMIT: &str = "permit(address,address,uint256,uint256,uint8,bytes32,bytes32)";
+    const NONCES: &str = "nonces(address)";
+    const DOMAIN: &str = "DOMAIN_SEPARATOR()";
+    const ALLOWANCE: &str = "allowance(address,address)";
+    pub(super) const ROUTES: [(&str, u64, &str); 4] = [
+        (PERMIT, ID_PERMIT_DRIVER, "b_driver"),
+        (NONCES, 3, "c_nonce"),
+        (DOMAIN, 4, "d_domain"),
+        (ALLOWANCE, 5, "e_allowance"),
+    ];
+    const VAULT: &str = "5FbDB2315678afecb367f032d93F642f64180aa3";
+    const RAW: &str = concat!(
+        "d505accf",
+        "0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+        "0000000000000000000000002222222222222222222222222222222222222222",
+        "00000000000000000000000000000000000000000000000000000000000bde31",
+        "000000000000000000000000000000000000000000000000000000006b49d200",
+        "000000000000000000000000000000000000000000000000000000000000001c",
+        "5a6ffc3f0046b7b71d2f195fbc9098af2cdceceea99e8be51d9f0c9becd8ab91",
+        "78947f05c18993ad022b50814e6ec43793f7216cdd7031e7734bbea97ba340c3",
+    );
+    const NONCE_CALL: &str =
+        "7ecebe000000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf";
+    const DOMAIN_CALL: &str = "3644e515";
+    const ALLOW_CALL: &str = concat!(
+        "dd62ed3e0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+        "0000000000000000000000002222222222222222222222222222222222222222"
+    );
+    const SEPARATOR: &str = "fe0c2a6bde911dc91bbb4830c55642356a387000f9d41859b5a820081ecc44c8";
+    const DEADLINE: u64 = 1_800_000_000;
+
+    fn hex(s: &str) -> Vec<u8> {
+        assert_eq!(s.len() % 2, 0);
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    pub(super) fn extend(
+        functions: &mut Vec<Function>,
+        declarations: &mut Vec<Declaration>,
+        now: u64,
+    ) {
+        let nonce = map_key(shares::MODULE, "nonces", &ZERO_ADDR);
+        let allowance = pair_map_key(shares::MODULE, "allowance", &ZERO_ADDR, &ZERO_ADDR);
+        assert!(nonce.len() <= 96 && allowance.len() <= 96);
+        let vault = hex(VAULT).try_into().unwrap();
+        let context = [
+            U256::from_u64(now).to_be_bytes(),
+            U256::from_u64(31337).to_be_bytes(),
+            word_addr(vault),
+        ]
+        .concat();
+        for (id, name, bytes) in [
+            (2, "context", context.as_slice()),
+            (3, "nonce", nonce.as_slice()),
+            (4, "allowance", allowance.as_slice()),
+            (5, "one", &U256::ONE.to_be_bytes()),
+        ] {
+            declarations.extend(static_decls(900 + id, ST_BASE + id, name, bytes));
+        }
+        for (sig, id, name) in ROUTES {
+            declarations.extend(static_decls(
+                910 + id,
+                ST_BASE + 10 + id,
+                sig,
+                &selector(sig),
+            ));
+            let len = match sig {
+                PERMIT => 228,
+                NONCES => 36,
+                DOMAIN => 4,
+                ALLOWANCE => 68,
+                _ => unreachable!(),
+            };
+            let output = if sig == PERMIT { 0 } else { 32 };
+            functions.push(build_root(
+                id,
+                name,
+                len,
+                output,
+                None,
+                |b, input, ws, st| {
+                    let [ptr, src, owner, spender, nk, ak, nonce_ptr, words] = b.ls(PTR);
+                    let unit = b.l(Ty::Unit);
+                    let res = b.l(U64);
+                    let ok = b.l(Ty::Bool);
+                    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+                    let mut body = vec![
+                        sptr(ptr, 10 + id),
+                        call(ok, H_BYTES_EQ, &[cp(ptr), cp(input), k(U32, 4)]),
+                        cond(ok, vec![], abort.clone()),
+                        Statement::Assign(st, Rvalue::Operand(k(U8, 0))),
+                    ];
+                    if sig == DOMAIN {
+                        body.extend([
+                            sptr(ptr, 0),
+                            copy(unit, ws, ptr, 32),
+                            sptr(ptr, 2),
+                            poff(src, ptr, 32),
+                            poff(ptr, ws, 32),
+                            copy(unit, ptr, src, 64),
+                            poff(ptr, ws, 96),
+                            kecc(res, ws, 96, ptr),
+                            copy(unit, ws, ptr, 32),
+                        ]);
+                        return body;
+                    }
+                    // Kernel scratch [0,610), twelve input words [610,994), then two key buffers.
+                    body.extend([
+                        poff(words, ws, 610),
+                        poff(nk, ws, 1000),
+                        poff(ak, ws, 1096),
+                        poff(owner, input, 16),
+                    ]);
+                    let nl = nonce.len() as u64;
+                    let al = allowance.len() as u64;
+                    for (key, offset, len, addr) in [(nk, 3, nl, 20), (ak, 4, al, 44)] {
+                        body.extend([
+                            sptr(src, offset),
+                            copy(unit, key, src, len),
+                            poff(ptr, key, len - addr),
+                            copy(unit, ptr, owner, 20),
+                        ]);
+                    }
+                    if sig != NONCES {
+                        body.extend([
+                            poff(spender, input, 48),
+                            poff(ptr, ak, al - 20),
+                            copy(unit, ptr, spender, 20),
+                        ]);
+                    }
+                    if sig != PERMIT {
+                        let (key, len) = if sig == NONCES { (nk, nl) } else { (ak, al) };
+                        body.push(call(
+                            st,
+                            H_READ_CHK,
+                            &[cp(key), k(U32, len), cp(ws), k(U32, 32)],
+                        ));
+                        return body;
+                    }
+                    // The caller supplies no nonce. Hash the current stored word, including on replay.
+                    body.extend([
+                        poff(src, input, 4),
+                        copy(unit, words, src, 96),
+                        poff(nonce_ptr, words, 96),
+                        call(
+                            st,
+                            H_READ_CHK,
+                            &[cp(nk), k(U32, nl), cp(nonce_ptr), k(U32, 32)],
+                        ),
+                        bin(ok, BinaryOp::Eq, U8, cp(st), k(U8, 0)),
+                        cond(ok, vec![], abort),
+                        poff(ptr, words, 352),
+                        copy(unit, ptr, nonce_ptr, 32),
+                        poff(src, input, 100),
+                        poff(ptr, words, 128),
+                        copy(unit, ptr, src, 32),
+                        sptr(src, 2),
+                        poff(ptr, words, 160),
+                        copy(unit, ptr, src, 96),
+                        poff(src, input, 132),
+                        poff(ptr, words, 256),
+                        copy(unit, ptr, src, 96),
+                    ]);
+                    body.extend(permit_checks()(b, words, ws, st));
+                    // VaultV2 checks deadline first, even when replay also invalidates the signature.
+                    let ge = b.l(U8);
+                    body.extend([
+                        poff(ptr, words, 128),
+                        poff(src, words, 160),
+                        call(ge, HP_BGE, &[cp(ptr), cp(src), k(U32, 32)]),
+                        bin(ok, BinaryOp::Eq, U8, cp(ge), k(U8, 1)),
+                        cond(
+                            ok,
+                            vec![],
+                            vec![Statement::Assign(st, Rvalue::Operand(k(U8, 2)))],
+                        ),
+                        bin(ok, BinaryOp::Eq, U8, cp(st), k(U8, 0)),
+                        cond(
+                            ok,
+                            vec![
+                                sptr(ptr, 5),
+                                call(ok, H_U256_ADD, &[cp(nonce_ptr), cp(ptr), cp(nonce_ptr)]),
+                                cond(
+                                    ok,
+                                    vec![
+                                        swr(res, nk, k(U32, nl), nonce_ptr, 32),
+                                        poff(ptr, words, 64),
+                                        swr(res, ak, k(U32, al), ptr, 32),
+                                    ],
+                                    vec![Statement::Assign(st, Rvalue::Operand(k(U8, 6)))],
+                                ),
+                            ],
+                            vec![],
+                        ),
+                    ]);
+                    body
+                },
+            ));
+        }
+    }
+
+    const PROGRAM: [u8; 32] = [0x64; 32];
+
+    #[derive(Default)]
+    struct Replay {
+        oracle: MemoryStorage,
+        kv: Rc<RefCell<KvState>>,
+    }
+
+    impl Replay {
+        fn check(&mut self, code: &[u8], now: u64, input: &[u8], expected: VaultResult<Vec<u8>>) {
+            let before = self.oracle.clone();
+            let context = RouterContextV1::new(
+                hex(VAULT).try_into().unwrap(),
+                [0x55; 20],
+                U256::from_u64(31337),
+                now,
+            );
+            let native = dispatch(
+                &mut self.oracle,
+                &mut MemoryAssetPort::new(18),
+                &mut MockAdapterPort::new(),
+                &MockAdapterRegistry::new(),
+                &AllowAllPredicate,
+                &mut SoftwarePrecompile,
+                &context,
+                input,
+            );
+            assert_eq!(native, expected);
+            let id = u32::from_be_bytes(input[..4].try_into().unwrap());
+            let view = input[..4] != selector(PERMIT);
+            let valid = vm_interp::validate_bytecode(code).unwrap();
+            let entry = resolve_export_selector(valid.exports(), id, view).unwrap();
+            assert_eq!(entry.flags, if view { EXPORT_FLAG_VIEW_V1 } else { 0 });
+            let inter = MemoryIntermediaryPort::new();
+            let adapters = RefCell::new(MockAdapterPort::new());
+            let mut host = NearHost::new(
+                TestNearBackend {
+                    kv: self.kv.clone(),
+                    intermediaries: &inter,
+                    adapters: &adapters,
+                },
+                PROGRAM,
+                view,
+            );
+            let (out, _) = run_vm(code, &mut host, entry.func_idx, input, VM_GAS_BUDGET).unwrap();
+            let guest = match out.as_slice() {
+                [0, payload @ ..] => Ok(payload.to_vec()),
+                [2] => Err(VaultError::PermitDeadlineExpired),
+                [4] | [5] => Err(VaultError::InvalidSigner),
+                [6] => Err(VaultError::ArithmeticOverflow),
+                _ => panic!("unexpected permit response: {out:?}"),
+            };
+            assert_eq!(guest, native);
+            let mut effects = host.take_change_set(&out);
+            if view || guest.is_err() {
+                assert_eq!(self.oracle, before);
+                assert!(effects.storage_changes.is_empty());
+            } else {
+                assert_eq!(effects.storage_changes.len(), 2);
+                host.commit_storage_changes(&mut effects).unwrap();
+            }
+            let all: BTreeMap<_, _> = self
+                .oracle
+                .iter()
+                .map(|(k, v)| (guest_storage_key(&PROGRAM, k), v.clone()))
+                .collect();
+            assert_eq!(self.kv.borrow().entries, all);
+        }
+
+        fn views(&mut self, code: &[u8], now: u64, nonce: u64, amount: u64) {
+            for (call, expected) in [
+                (DOMAIN_CALL, hex(SEPARATOR)),
+                (NONCE_CALL, U256::from_u64(nonce).to_be_bytes().to_vec()),
+                (ALLOW_CALL, U256::from_u64(amount).to_be_bytes().to_vec()),
+            ] {
+                self.check(code, now, &hex(call), Ok(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn raw_permit_fork_replay_matches_native_and_guest_after_every_call() {
+        let mut replay = Replay::default();
+        let now = 1_700_000_001;
+        let code = build_permit_slice(now).bytes;
+        let raw = hex(RAW);
+        let mut tamper = raw.clone();
+        *tamper.last_mut().unwrap() ^= 1;
+        assert_eq!(selector("InvalidSigner()"), [0x81, 0x5e, 0x1d, 0x64]);
+        assert_eq!(
+            selector("PermitDeadlineExpired()"),
+            [0x05, 0x78, 0x7b, 0xdf]
+        );
+        replay.views(&code, now, 0, 0);
+        replay.check(&code, now, &tamper, Err(VaultError::InvalidSigner));
+        replay.views(&code, now, 0, 0);
+        replay.check(&code, now, &raw, Ok(vec![]));
+        replay.views(&code, now, 1, 777_777);
+        replay.check(&code, now, &raw, Err(VaultError::InvalidSigner));
+        replay.views(&code, now, 1, 777_777);
+        let later = DEADLINE + 1;
+        let expired = build_permit_slice(later).bytes;
+        replay.check(
+            &expired,
+            later,
+            &raw,
+            Err(VaultError::PermitDeadlineExpired),
+        );
+        replay.views(&expired, later, 1, 777_777);
+    }
 }
 
 fn word_addr(addr: Address) -> [u8; 32] {
@@ -2306,7 +2660,7 @@ fn permit_digest_for(
 
 #[test]
 fn lowered_permit_matches_native_full_width_and_hostile_semantics() {
-    let slice = build_permit_slice();
+    let slice = build_permit_slice(15);
     assert!(slice.bytes.len() > 8_000);
     let kv = Rc::new(RefCell::new(KvState::default()));
     let inter = MemoryIntermediaryPort::new();
