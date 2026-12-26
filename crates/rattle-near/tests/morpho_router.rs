@@ -4731,6 +4731,170 @@ fn build_router_transfer(declarations: &mut Vec<Declaration>) -> [Function; 3] {
     })
 }
 
+const NAME_CALL: &str = "name()";
+const SYMBOL_CALL: &str = "symbol()";
+const DECIMALS_CALL: &str = "decimals()";
+const SUPPLY_CALL: &str = "totalSupply()";
+const BALANCE_CALL: &str = "balanceOf(address)";
+const SHARE_VIEWS: [&str; 5] = [
+    NAME_CALL,
+    SYMBOL_CALL,
+    DECIMALS_CALL,
+    SUPPLY_CALL,
+    BALANCE_CALL,
+];
+
+fn build_share_views(declarations: &mut Vec<Declaration>, supply_len: u64) -> Function {
+    use rattle_morpho_v2::{abi::selector, erc4626};
+    const VAULT_DECIMALS: u64 = 1060;
+    let mut add = |id, name: &str, bytes: &[u8]| {
+        let (ty, st) = bytes_static_decls(id + 50, id, name, bytes);
+        declarations.extend([ty, st]);
+        bytes.len() as u64
+    };
+    let name = add(
+        ST_K_NAME,
+        "name",
+        &scalar_key(native_shares::MODULE, "name"),
+    );
+    let symbol = add(
+        ST_K_SYMBOL,
+        "symbol",
+        &scalar_key(native_shares::MODULE, "symbol"),
+    );
+    let decimals = add(
+        ST_K_DECIMALS,
+        "decimals",
+        &scalar_key(native_shares::MODULE, "decimals"),
+    );
+    let vault_decimals = add(
+        VAULT_DECIMALS,
+        "vault_decimals",
+        &scalar_key(erc4626::MODULE, "decimals"),
+    );
+
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(TY_BUF_64, vec![])]);
+    let [input, ptr, dst, account, key] = b.locals(Ty::RawPointer);
+    let [bad, matched] = b.locals(Ty::Bool);
+    let [rc, desc, len, tmp] = b.locals(U64);
+    let [byte, precision] = b.locals(U8);
+    let unit = b.local(Ty::Unit);
+    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+
+    // ABI bytes: offset, length, then zero-padded data. MAX_META_LEN fits two bytes.
+    let metadata = |id, klen| {
+        vec![
+            call(unit, H_ZERO, vec![cp(input), c32(64 + MAX_META_LEN)]),
+            Statement::Store(u8_at(input, c32(31)), c8(32)),
+            Statement::Assign(ptr, Rvalue::StaticPointer(id)),
+            ptr_off(dst, input, 64),
+            sys(
+                rc,
+                b"rattle_storage_read",
+                vec![cp(ptr), c32(klen), cp(dst), c32(MAX_META_LEN)],
+            ),
+            bin(len, BinaryOp::BitAnd, U64, cp(rc), c64(0xffff_ffff)),
+            bin(tmp, BinaryOp::Shr(Mode::Strict), U64, cp(len), c64(8)),
+            cast(byte, U64, U8, cp(tmp)),
+            Statement::Store(u8_at(input, c32(62)), cp(byte)),
+            bin(tmp, BinaryOp::BitAnd, U64, cp(len), c64(255)),
+            cast(byte, U64, U8, cp(tmp)),
+            Statement::Store(u8_at(input, c32(63)), cp(byte)),
+            bin(tmp, BinaryOp::Add(Mode::Strict), U64, cp(len), c64(64 + 31)),
+            bin(tmp, BinaryOp::BitAnd, U64, cp(tmp), c64(!31)),
+            bin(desc, BinaryOp::Shl(Mode::Strict), U64, cp(tmp), c64(32)),
+            cast(tmp, U32, U64, cp(0)),
+            bin(desc, BinaryOp::BitOr, U64, cp(desc), cp(tmp)),
+            Statement::Return(cp(desc)),
+        ]
+    };
+    let read_decimal = |id, klen| {
+        vec![
+            Statement::Assign(ptr, Rvalue::StaticPointer(id)),
+            sys(
+                rc,
+                b"rattle_storage_read",
+                vec![cp(ptr), c32(klen), cp(dst), c32(1)],
+            ),
+            bin(bad, BinaryOp::Ne, U64, cp(rc), c64((1 << 63) | 1)),
+            cond(
+                bad,
+                vec![Statement::Store(u8_at(dst, c32(0)), c8(0))],
+                vec![],
+            ),
+        ]
+    };
+    let mut decimal_word = vec![
+        call(unit, H_ZERO, vec![cp(input), c32(32)]),
+        ptr_off(dst, input, 31),
+    ];
+    decimal_word.extend(read_decimal(VAULT_DECIMALS, vault_decimals));
+    decimal_word.extend([
+        Statement::Assign(precision, Rvalue::Load(u8_at(dst, c32(0)))),
+        bin(bad, BinaryOp::Eq, U8, cp(precision), c8(0)),
+        cond(bad, read_decimal(ST_K_DECIMALS, decimals), vec![]),
+    ]);
+    let supply = vec![
+        Statement::Assign(ptr, Rvalue::StaticPointer(ST_SUPPLY)),
+        call(
+            unit,
+            H_READ_U256_OR_ZERO,
+            vec![cp(ptr), c32(supply_len), cp(input)],
+        ),
+    ];
+    let klen = map_key(native_shares::MODULE, "balance_of", &ALICE).len() as u64;
+    let balance = vec![
+        ptr_off(ptr, input, 4),
+        call(matched, H_IS_ZERO, vec![cp(ptr), c32(12)]),
+        cond(matched, vec![], abort.clone()),
+        ptr_off(account, input, 16),
+        Statement::Assign(ptr, Rvalue::StaticPointer(ST_PFX_BALANCE)),
+        Statement::WithStorage(
+            key,
+            Ty::Term(0),
+            vec![
+                call(
+                    unit,
+                    H_BUILD_MAP_KEY,
+                    vec![cp(ptr), c32(klen - 20), cp(account), cp(key)],
+                ),
+                call(
+                    unit,
+                    H_READ_U256_OR_ZERO,
+                    vec![cp(key), c32(klen), cp(input)],
+                ),
+            ],
+        ),
+    ];
+    let handlers = [
+        metadata(ST_K_NAME, name),
+        metadata(ST_K_SYMBOL, symbol),
+        decimal_word,
+        supply,
+        balance,
+    ];
+    let mut dispatch = abort.clone();
+    for (i, (signature, handler)) in SHARE_VIEWS.into_iter().zip(handlers).enumerate() {
+        let id = 1061 + i as u64;
+        add(id, signature, &selector(signature));
+        let mut branch = require_len(1, if signature == BALANCE_CALL { 36 } else { 4 }, bad);
+        branch.extend(handler);
+        dispatch = vec![
+            Statement::Assign(ptr, Rvalue::StaticPointer(id)),
+            call(matched, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+            cond(matched, branch, dispatch),
+        ];
+    }
+    let mut body = vec![
+        bin(bad, BinaryOp::Lt, U32, cp(1), c32(4)),
+        cond(bad, abort, vec![]),
+        raw_ptr(input, 0),
+    ];
+    body.extend(dispatch);
+    body.extend(pack_desc(0, 32, rc, desc));
+    b.build(8, "c_y_share_views", U64, body)
+}
+
 fn build_preview_router() -> Vec<u8> {
     use rattle_morpho_v2::{abi::selector, fees};
     const SCRATCH: u64 = 950;
@@ -4830,6 +4994,7 @@ fn build_preview_router() -> Vec<u8> {
             transfer,
             approve,
             transfer_from,
+            build_share_views(&mut declarations, supply.len() as u64),
             build_share_move(
                 (map_key(native_shares::MODULE, "balance_of", &ALICE).len() - 20) as u64,
             ),
@@ -4860,7 +5025,7 @@ fn build_preview_router() -> Vec<u8> {
             build_zero_bytes_helper(),
         ],
         declarations,
-        roots: (1..=7).collect(),
+        roots: (1..=8).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -4871,10 +5036,18 @@ fn build_preview_router() -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(lowered.entry_points, [0, 1, 2, 3, 4, 5, 6, 7]);
+    lowered
+        .image
+        .exports
+        .extend(SHARE_VIEWS.map(|signature| ExportEntry {
+            selector_id: u32::from_be_bytes(selector(signature)),
+            func_idx: lowered.entry_points[7],
+            flags: EXPORT_FLAG_VIEW_V1,
+        }));
     for (signature, &func_idx) in [TRANSFER_CALL, APPROVE_CALL, TRANSFER_FROM_CALL]
         .into_iter()
-        .zip(&lowered.entry_points[4..])
+        .zip(&lowered.entry_points[4..7])
     {
         lowered.image.exports.push(ExportEntry {
             selector_id: u32::from_be_bytes(selector(signature)),
@@ -5536,6 +5709,72 @@ mod vault_entry {
         }
     }
 
+    #[test]
+    fn router_share_metadata_matches_native_without_effects() {
+        use rattle_morpho_v2::erc4626;
+
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        let tokens = MemoryAssetPort::new(18);
+        let signatures = &[NAME_CALL, SYMBOL_CALL, DECIMALS_CALL];
+        check_asset_views(&code, store.clone(), tokens.clone(), signatures);
+        native_shares::initialize(
+            &mut store,
+            "Morpho Vault – wrapped shares across two words",
+            "mvV2",
+            6,
+            U256::ZERO,
+        )
+        .unwrap();
+        check_asset_views(&code, store.clone(), tokens.clone(), signatures);
+
+        // A nonzero vault precision overrides the share-token fallback.
+        store.put(&scalar_key(erc4626::MODULE, "decimals"), &[18]);
+        native_shares::set_name(&mut store, &"a".repeat(MAX_ACTION_BYTES)).unwrap();
+        native_shares::set_symbol(&mut store, &"b".repeat(32)).unwrap();
+        check_asset_views(&code, store, tokens, signatures);
+    }
+
+    #[test]
+    fn router_share_supply_and_balances_match_native_without_effects() {
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        let tokens = MemoryAssetPort::new(18);
+        let signatures = &[SUPPLY_CALL, BALANCE_CALL];
+        check_asset_views(&code, store.clone(), tokens.clone(), signatures);
+        native_shares::create_shares(&mut store, ALICE, u256_limbs(1, 2, 3, 4)).unwrap();
+        native_shares::create_shares(&mut store, BOB, U256::from_u64(37)).unwrap();
+        check_asset_views(&code, store, tokens, signatures);
+    }
+
+    fn view_calldata(signature: &str) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let calls = if signature == BALANCE_CALL {
+            [ALICE, BOB, CAROL, ZERO_ADDR]
+                .map(|account| encode_call(signature, &[AbiArg::Address(account)]).unwrap())
+                .to_vec()
+        } else {
+            let data = encode_call(signature, &[]).unwrap();
+            assert_eq!(data, selector(signature));
+            vec![data]
+        };
+        let data = &calls[0];
+        let mut extra = data.clone();
+        extra.push(0);
+        let mut malformed = vec![
+            vec![],
+            data[..3].to_vec(),
+            extra,
+            selector("unknownView()").to_vec(),
+        ];
+        if signature == BALANCE_CALL {
+            let mut dirty = data.clone();
+            dirty[15] = 1;
+            malformed.push(dirty);
+            malformed.push(data[..35].to_vec());
+        }
+        (calls, malformed)
+    }
+
     fn check_asset_views(
         code: &[u8],
         mut store: MemoryStorage,
@@ -5552,8 +5791,6 @@ mod vault_entry {
         };
         let before = (store.clone(), tokens.clone());
         for &signature in signatures {
-            let data = encode_call(signature, &[]).unwrap();
-            assert_eq!(data, selector(signature));
             let id = u32::from_be_bytes(selector(signature));
             let entry = resolve_export_selector(valid.exports(), id, true).unwrap();
             assert_eq!(entry.flags, EXPORT_FLAG_VIEW_V1);
@@ -5572,22 +5809,24 @@ mod vault_entry {
                 assert_eq!(*kv.borrow(), snapshot);
                 result
             };
-            let expected = native_dispatch(&mut store, &mut tokens, &data).unwrap();
-            assert!(expected.events.is_empty());
-            let (out, gas) = run(&data).unwrap();
-            assert_eq!(out.len(), 32);
-            assert_eq!(out, expected.output, "{signature}");
-            assert!(gas > 0);
-
-            let mut extra = data.clone();
-            extra.push(0);
-            let unknown = selector("unknownView()");
-            for malformed in [&data[..0], &data[..3], &extra, &unknown] {
+            let (calls, malformed) = view_calldata(signature);
+            for data in &calls {
+                let expected = native_dispatch(&mut store, &mut tokens, data).unwrap();
+                assert!(expected.events.is_empty());
+                let (out, gas) = run(data).unwrap();
+                if !matches!(signature, NAME_CALL | SYMBOL_CALL) {
+                    assert_eq!(out.len(), 32);
+                }
+                assert_eq!(out, expected.output, "{signature}");
+                assert!(gas > 0);
+            }
+            for malformed in &malformed {
                 assert!(native_dispatch(&mut store, &mut tokens, malformed).is_err());
                 assert_eq!(run(malformed).unwrap_err().0, ErrorCode::UserAbort);
             }
-            // Reject even a whole trailing ABI word on the zero-argument route.
-            extra.resize(36, 0);
+            // Reject even a whole trailing ABI word.
+            let mut extra = calls[0].clone();
+            extra.resize(extra.len() + 32, 0);
             assert_eq!(run(&extra).unwrap_err().0, ErrorCode::UserAbort);
         }
         assert_eq!((store, tokens), before);
