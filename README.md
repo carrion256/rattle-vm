@@ -135,6 +135,27 @@ OpenRattle development header `rattle a557fe8609490d52 bodies`, so baseline
 `3237c149` compatibility remains an open Q6 item (`docs/research/phase0-results.md`,
 `docs/open-questions.md` Q6).
 
+#### Smoke test
+
+With the dev shell active (`rattle` on `PATH`, `RATTLE_BIN` set), a minimal
+build/interpret smoke against a small MIR fixture uses the pinned source
+exposed by the flake:
+
+```sh
+src=$(nix eval --raw .#packages.x86_64-linux.openrattle.src)
+work=$(mktemp -d)
+echo 'fn main() -> u8 { 42 }' > "$work/app.rt"
+rattle interface --crate-name core --library-crates core --output "$work/core.rti" "$src/rattle/library/core/src/lib.rt"
+rattle codegen-interface --crate-name core --library-crates core --output "$work/core.rtc" "$src/rattle/library/core/src/lib.rt"
+rattle mir --crate-name app --library-crates core --output "$work/app.rtm" --interface "$work/core.rti" --codegen-interface "$work/core.rtc" "$work/app.rt"
+rattle mir --crate-name core --library-crates core --output "$work/core.rtm" "$src/rattle/library/core/src/lib.rt"
+rattle interpret --crate-name app --output "$work/app.result" "$work/core.rtm" "$work/app.rtm"
+cat "$work/app.result"   # returned 42
+```
+
+This checks OpenRattle’s MIR producer and interpreter. For a comparison against
+the VM, see `crates/vm-conformance/README.md`.
+
 ## Multi-agent development (Jujutsu)
 
 Parallel agent work uses Jujutsu (jj >= 0.46): the primary workspace stays

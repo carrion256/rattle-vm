@@ -161,9 +161,11 @@ the same change**. Unverified claims are a bug.
   `remotes.origin.auto-track-bookmarks=glob:*` and the optional
   `snapshot.max-new-file-size=1MiB` guard) and verify with `just jj-check`.
   Enter the flake dev shell with `direnv allow` or
-  `nix develop --no-pure-eval .#default`; it provides jj, just, Python, Git, and
-  a Rust stable toolchain with the wasm32 target. Flake and module live in
-  `flake.nix`/`devenv.nix`; workflow wrappers are in `justfile` and
+  `nix develop --no-pure-eval .#default`; it provides jj, just, Python, Git, a
+  Rust stable toolchain with the wasm32 target, and the pinned OpenRattle
+  compiler as `rattle` (with `RATTLE_BIN` set for differential tests). Flake
+  and module live in `flake.nix`/`devenv.nix` (`nix/openrattle.nix`);
+  workflow wrappers are in `justfile` and
   `scripts/jj_swarm.py`; agent procedure is `.agents/skills/jj-swarm/SKILL.md`.
 - **Agents are VCS-blind.** Spawned agent workspaces are non-colocated
   (`jj workspace add --no-colocate`), with no `.git` directory. Agents edit
