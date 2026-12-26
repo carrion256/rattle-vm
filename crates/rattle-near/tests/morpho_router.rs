@@ -3896,3 +3896,211 @@ fn router_max_mint_sibling_dispatches_canonically_and_rejects_bad_padding() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Router parity slice: maxWithdraw(address) and maxRedeem(address) beside
+// maxDeposit/maxMint, all exported from one lowered program with canonical
+// address padding and native zero-output oracle checks.
+// ---------------------------------------------------------------------------
+const TY_ROUTER_MAX4_DEP: u64 = 944;
+const ST_ROUTER_MAX4_DEP: u64 = 984;
+const TY_ROUTER_MAX4_MINT: u64 = 945;
+const ST_ROUTER_MAX4_MINT: u64 = 985;
+const TY_ROUTER_MAX4_WD: u64 = 946;
+const ST_ROUTER_MAX4_WD: u64 = 986;
+const TY_ROUTER_MAX4_RD: u64 = 947;
+const ST_ROUTER_MAX4_RD: u64 = 987;
+const TY_ROUTER_MAX4_ZERO12: u64 = 948;
+const ST_ROUTER_MAX4_ZERO12: u64 = 988;
+
+fn build_router_max4_root() -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let [ok_dep, ok_mint, ok_wd, ok_rd, eq, bad] = b.locals(Ty::Bool);
+    let [in_ref, p_dep, p_mint, p_wd, p_rd, addr_p, zero_p] =
+        b.locals(Ty::RawPointer);
+    let [p64, desc] = b.locals(U64);
+    let idx = b.local(U32);
+    let done = b.local(Ty::Bool);
+
+    let mut body = require_len(1, 36, bad);
+    body.push(raw_ptr(in_ref, 0));
+    for (p, sid) in [
+        (p_dep, ST_ROUTER_MAX4_DEP),
+        (p_mint, ST_ROUTER_MAX4_MINT),
+        (p_wd, ST_ROUTER_MAX4_WD),
+        (p_rd, ST_ROUTER_MAX4_RD),
+    ] {
+        body.push(Statement::Assign(p, Rvalue::StaticPointer(sid)));
+    }
+    for (ok, p) in [
+        (ok_dep, p_dep),
+        (ok_mint, p_mint),
+        (ok_wd, p_wd),
+        (ok_rd, p_rd),
+    ] {
+        body.push(call(ok, H_BYTES_EQ, vec![cp(in_ref), cp(p), c32(4)]));
+    }
+    body.push(cond(
+        ok_dep,
+        Vec::new(),
+        vec![cond(
+            ok_mint,
+            Vec::new(),
+            vec![cond(
+                ok_wd,
+                Vec::new(),
+                vec![cond(
+                    ok_rd,
+                    Vec::new(),
+                    vec![Statement::Abort(AbortKind::UserAbort)],
+                )],
+            )],
+        )],
+    ));
+    body.push(ptr_off(addr_p, in_ref, 4));
+    body.push(Statement::Assign(zero_p, Rvalue::StaticPointer(ST_ROUTER_MAX4_ZERO12)));
+    body.push(call(eq, H_BYTES_EQ, vec![cp(addr_p), cp(zero_p), c32(12)]));
+    body.push(cond(eq, Vec::new(), vec![Statement::Abort(AbortKind::UserAbort)]));
+    body.extend(loop_u32(
+        idx,
+        done,
+        c32(32),
+        vec![Statement::Store(u8_at(in_ref, cp(idx)), c8(0))],
+    ));
+    body.extend(pack_desc(0, 32, p64, desc));
+    b.build(1, "c_router_max4", U64, body)
+}
+
+fn build_router_max4_slice(
+    dep_sel: [u8; 4],
+    mint_sel: [u8; 4],
+    wd_sel: [u8; 4],
+    rd_sel: [u8; 4],
+) -> RouterSlice {
+    let mut declarations = Vec::new();
+    for (tid, sid, name, bytes) in [
+        (TY_ROUTER_MAX4_DEP, ST_ROUTER_MAX4_DEP, "max4_dep", &dep_sel[..]),
+        (TY_ROUTER_MAX4_MINT, ST_ROUTER_MAX4_MINT, "max4_mint", &mint_sel[..]),
+        (TY_ROUTER_MAX4_WD, ST_ROUTER_MAX4_WD, "max4_wd", &wd_sel[..]),
+        (TY_ROUTER_MAX4_RD, ST_ROUTER_MAX4_RD, "max4_rd", &rd_sel[..]),
+        (TY_ROUTER_MAX4_ZERO12, ST_ROUTER_MAX4_ZERO12, "max4_zero12", &[0u8; 12][..]),
+    ] {
+        let (a, c) = bytes_static_decls(tid, sid, name, bytes);
+        declarations.push(a);
+        declarations.push(c);
+    }
+    let functions = vec![build_router_max4_root(), build_bytes_eq_helper()];
+    let prog = MirProgram {
+        functions,
+        declarations,
+        roots: vec![1],
+        target: TargetProfile::RATTLE_VM_V1,
+    };
+    let mut lowered = lower(&prog).expect("router max4 slice lowers");
+    lowered.image.exports = [dep_sel, mint_sel, wd_sel, rd_sel]
+        .into_iter()
+        .map(|sel| ExportEntry {
+            selector_id: u32::from_be_bytes(sel),
+            func_idx: 0,
+            flags: EXPORT_FLAG_VIEW_V1,
+        })
+        .collect();
+    let bytecode = lowered.encode();
+    let valid = vm_interp::validate_bytecode(&bytecode).expect("max4 slice validates");
+    for sel in [dep_sel, mint_sel, wd_sel, rd_sel] {
+        assert_eq!(
+            resolve_export_selector(valid.exports(), u32::from_be_bytes(sel), true)
+                .expect("selector resolves")
+                .func_idx,
+            0
+        );
+    }
+    RouterSlice {
+        bytecode,
+        selector: u32::from_be_bytes(wd_sel),
+    }
+}
+
+#[test]
+fn router_max_withdraw_and_redeem_dispatch_with_hostile_rejection() {
+    use rattle_morpho_v2::abi::{encode_arguments, encode_call, AbiArg};
+    use rattle_morpho_v2::erc4626;
+    let dep_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxDeposit(address)")[..4]
+        .try_into()
+        .expect("maxDeposit selector");
+    let mint_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxMint(address)")[..4]
+        .try_into()
+        .expect("maxMint selector");
+    let wd_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxWithdraw(address)")[..4]
+        .try_into()
+        .expect("maxWithdraw selector");
+    let rd_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxRedeem(address)")[..4]
+        .try_into()
+        .expect("maxRedeem selector");
+    let slice = build_router_max4_slice(dep_sel, mint_sel, wd_sel, rd_sel);
+    let addr = [0x33u8; 20];
+
+    let native_wd = encode_arguments(&[AbiArg::Uint(erc4626::max_withdraw(addr))])
+        .expect("native maxWithdraw output");
+    let native_rd = encode_arguments(&[AbiArg::Uint(erc4626::max_redeem(addr))])
+        .expect("native maxRedeem output");
+    assert_eq!(native_wd, vec![0u8; 32]);
+    assert_eq!(native_rd, vec![0u8; 32]);
+
+    let wd_call = encode_call("maxWithdraw(address)", &[AbiArg::Address(addr)])
+        .expect("maxWithdraw calldata");
+    let rd_call = encode_call("maxRedeem(address)", &[AbiArg::Address(addr)])
+        .expect("maxRedeem calldata");
+    assert_eq!(wd_call.len(), 36);
+    assert_eq!(rd_call.len(), 36);
+
+    for (label, call, native) in [
+        ("maxWithdraw", wd_call.clone(), native_wd.clone()),
+        ("maxRedeem", rd_call.clone(), native_rd.clone()),
+    ] {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0u8; 32], false);
+        let (out, gas) = run_vm(&slice.bytecode, &mut host, 0, &call, VM_GAS_BUDGET)
+            .unwrap_or_else(|e| panic!("{label} canonical dispatch failed: {e:?}"));
+        assert_eq!(out, native, "{label}: native zero word output");
+        assert!(gas > 0);
+        assert!(kv.borrow().entries.is_empty());
+        assert!(kv.borrow().logs.is_empty());
+        assert!(kv.borrow().returned.is_none());
+    }
+
+    let hostile_cases = [
+        ("truncated", wd_call[..35].to_vec()),
+        ("bad_padding_first", {
+            let mut v = wd_call.clone();
+            v[4] = 0x01;
+            v
+        }),
+        ("bad_padding_last", {
+            let mut v = rd_call.clone();
+            v[15] = 0x01;
+            v
+        }),
+        ("wrong_selector", {
+            let mut v = wd_call.clone();
+            v[..4].copy_from_slice(&rattle_morpho_v2::crypto::keccak256(b"owner()")[..4]);
+            v
+        }),
+    ];
+    for (label, call) in hostile_cases {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let before = kv.borrow().clone();
+        let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0u8; 32], false);
+        let err = run_vm(&slice.bytecode, &mut host, 0, &call, VM_GAS_BUDGET)
+            .expect_err("hostile max input must abort");
+        assert_eq!(err.0, ErrorCode::UserAbort, "{label}");
+        host.finish_vm_failure(err.0);
+        assert_eq!(kv.borrow().entries, before.entries, "{label}: storage unchanged");
+        assert_eq!(kv.borrow().logs, before.logs, "{label}: logs unchanged");
+        assert_eq!(kv.borrow().returned, before.returned, "{label}: return unchanged");
+        let cs = host.take_change_set(&[]);
+        assert!(cs.storage_changes.is_empty());
+        assert!(cs.logs.is_empty());
+        assert!(cs.returned.is_empty());
+    }
+}
