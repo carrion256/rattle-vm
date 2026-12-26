@@ -4424,6 +4424,10 @@ const ACCOUNTING_VIEWS: [&str; 4] = [
     LAST_UPDATE_CALL,
     MAX_RATE_CALL,
 ];
+const AT_CALL: &str = "adapters(uint256)";
+const LEN_CALL: &str = "adaptersLength()";
+const MEMBER_CALL: &str = "isAdapter(address)";
+const ADAPTER_VIEWS: [&str; 3] = [AT_CALL, LEN_CALL, MEMBER_CALL];
 const REGISTRY_CALL: &str = "adapterRegistry()";
 const SENTINEL_CALL: &str = "isSentinel(address)";
 const ALLOCATOR_CALL: &str = "isAllocator(address)";
@@ -4474,6 +4478,15 @@ fn address_view(b: &mut FnBuilder, input: u32, id: u64, len: u64) -> Vec<Stateme
 
 fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Function {
     use rattle_morpho_v2::{abi::selector, authority, erc4626, gates};
+    use rattle_morpho_v2::{adapter, storage_codec::array_key};
+    const LENGTH: u64 = 1093;
+    const SLOT: u64 = 1094;
+    const MEMBER: u64 = 1095;
+    let length = scalar_key(adapter::MODULE, "adapters_len");
+    let slot = array_key(adapter::MODULE, "adapters", 0);
+    let member = map_key(adapter::MODULE, "is_adapter", &ZERO_ADDR);
+    let prefix_len = slot.len() as u64 - 8;
+    assert!(slot.len() <= 64);
     const ASSET: u64 = 1040;
     const TOTAL: u64 = 1041;
     const ADDRESS: u64 = 1042;
@@ -4518,6 +4531,9 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
         (FIRST_KEY, "first_total_assets", first.as_slice()),
         (UPDATE_KEY, "last_update", update.as_slice()),
         (RATE_KEY, "max_rate", rate.as_slice()),
+        (LENGTH, "length", length.as_slice()),
+        (SLOT, "slot", &slot[..slot.len() - 8]),
+        (MEMBER, "member", &member[..member.len() - 20]),
         (REGISTRY_KEY, "registry", registry.as_slice()),
         (SENTINEL_PREFIX, "sentinel", sentinel.as_slice()),
         (ALLOCATOR_PREFIX, "allocator", allocator.as_slice()),
@@ -4633,9 +4649,47 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
             ),
         ]
     };
+    // Compare all 256 bits before using the low eight bytes as the array suffix.
+    let length_word = u64_word(LENGTH, length.len() as u64);
+    let mut indexed = vec![
+        ptr_off(ptr, input, 4),
+        call(unit, H_COPY, vec![cp(ptr), cp(role_key), c32(32)]),
+    ];
+    indexed.extend(length_word.clone());
+    indexed.extend([
+        ptr_off(account, role_key, 32),
+        call(
+            matched,
+            H_U256_SUB,
+            vec![cp(role_key), cp(input), cp(account)],
+        ),
+        cond(matched, abort.clone(), vec![]),
+        // Stage the suffix outside the key: the forward copy would overlap.
+        ptr_off(ptr, role_key, 24),
+        call(unit, H_COPY, vec![cp(ptr), cp(input), c32(8)]),
+        set(ptr, cp(input)),
+        ptr_off(account, role_key, prefix_len),
+        call(unit, H_COPY, vec![cp(ptr), cp(account), c32(8)]),
+        Statement::Assign(ptr, Rvalue::StaticPointer(SLOT)),
+        call(unit, H_COPY, vec![cp(ptr), cp(role_key), c32(prefix_len)]),
+        call(unit, H_ZERO, vec![cp(input), c32(32)]),
+        ptr_off(ptr, input, 12),
+        sys(
+            rc,
+            b"rattle_storage_read",
+            vec![cp(role_key), c32(prefix_len + 8), cp(ptr), c32(20)],
+        ),
+    ]);
     let mut dispatch = abort;
     let mut address = |id, len| address_view(&mut b, input, id, len);
     for (id, signature, handler) in [
+        (1096, LEN_CALL, length_word),
+        (1097, MEMBER_CALL, role(MEMBER, member.len() as u64 - 20)),
+        (
+            1098,
+            AT_CALL,
+            vec![Statement::WithStorage(role_key, Ty::Term(0), indexed)],
+        ),
         (TOTAL, TOTAL_ASSETS_CALL, total),
         (
             VIRTUAL,
@@ -4979,7 +5033,8 @@ const SHARE_VIEWS: [&str; 8] = [
 fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL => 68,
-        NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => 36,
+        LEN_CALL => 4,
+        AT_CALL | MEMBER_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => 36,
         REGISTRY_CALL | FIRST_TOTAL_CALL | STORED_TOTAL_CALL | LAST_UPDATE_CALL | MAX_RATE_CALL => {
             4
         }
@@ -5358,6 +5413,7 @@ fn build_preview_router() -> Vec<u8> {
             .chain(SHARE_GATE_VIEWS)
             .chain(ASSET_GATE_VIEWS)
             .chain(REGISTRY_ROLE_VIEWS)
+            .chain(ADAPTER_VIEWS)
             .chain(ACCOUNTING_VIEWS)
             .map(|signature| ExportEntry {
                 selector_id: u32::from_be_bytes(selector(signature)),
@@ -6190,8 +6246,26 @@ mod vault_entry {
         }
     }
 
+    #[test]
+    fn router_adapter_views_follow_swap_removal_without_effects() {
+        use rattle_morpho_v2::adapter;
+        let code = build_preview_router();
+        let check = |s: &MemoryStorage| {
+            check_asset_views(&code, s.clone(), MemoryAssetPort::new(18), &ADAPTER_VIEWS);
+        };
+        let mut store = MemoryStorage::new();
+        check(&store);
+        for account in [ALICE, BOB, CAROL] {
+            adapter::add_adapter(&mut store, account).unwrap();
+        }
+        check(&store);
+        adapter::remove_adapter(&mut store, BOB).unwrap();
+        check(&store);
+    }
+
     fn accepts_trailing_words(signature: &str) -> bool {
-        ACCOUNTING_VIEWS.contains(&signature)
+        ADAPTER_VIEWS.contains(&signature)
+            || ACCOUNTING_VIEWS.contains(&signature)
             || PERMIT_VIEWS.contains(&signature)
             || AUTHORITY_VIEWS.contains(&signature)
             || SHARE_GATE_VIEWS.contains(&signature)
@@ -6217,7 +6291,8 @@ mod vault_entry {
                 .unwrap()
             })
             .to_vec(),
-            BALANCE_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => {
+            AT_CALL => vec![encode_call(signature, &[AbiArg::Uint(U256::ZERO)]).unwrap()],
+            MEMBER_CALL | BALANCE_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => {
                 [ALICE, BOB, CAROL, ZERO_ADDR]
                     .map(|account| encode_call(signature, &[AbiArg::Address(account)]).unwrap())
                     .to_vec()
@@ -6296,7 +6371,20 @@ mod vault_entry {
                 assert_eq!(*kv.borrow(), snapshot);
                 result
             };
-            let (calls, malformed) = view_calldata(signature);
+            let (mut calls, mut malformed) = view_calldata(signature);
+            if signature == AT_CALL {
+                let len = rattle_morpho_v2::adapter::adapters_len(&store);
+                let at = |n| encode_call(signature, &[AbiArg::Uint(n)]).unwrap();
+                if len == 0 {
+                    malformed.append(&mut calls);
+                }
+                calls.extend((1..len).map(|i| at(U256::from_u64(i))));
+                malformed.extend([
+                    at(U256::from_u64(len)),
+                    at(U256::MAX),
+                    at(U256::from_u128(1 << 64)),
+                ]);
+            }
             for data in &calls {
                 let expected = native_dispatch(&mut store, &mut tokens, data).unwrap();
                 assert!(expected.events.is_empty());
