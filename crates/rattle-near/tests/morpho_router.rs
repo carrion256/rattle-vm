@@ -3639,3 +3639,47 @@ fn router_depth_bound_nested_multicall_rejects_cleanly_and_control_dispatches() 
     assert!(kv2.borrow().logs.is_empty());
     assert!(kv2.borrow().returned.is_none());
 }
+
+#[test]
+fn router_first_slice_malformed_calldata_rejected_without_effects() {
+    let sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxDeposit(address)")[..4]
+        .try_into()
+        .expect("selector");
+    let slice = build_router_slice(sel);
+    let valid = rattle_morpho_v2::abi::encode_call(
+        "maxDeposit(address)",
+        &[rattle_morpho_v2::abi::AbiArg::Address([0x11; 20])],
+    )
+    .expect("canonical request");
+
+    let mut three = sel.to_vec();
+    three.truncate(3);
+    let unknown = vec![0xde, 0xad, 0xbe, 0xef];
+    let mut unaligned = valid;
+    unaligned.push(0x00);
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("empty", Vec::new()),
+        ("three_byte", three),
+        ("unknown_selector", unknown),
+        ("five_byte_unaligned", unaligned),
+    ];
+
+    let rejected = ErrorCode::UserAbort;
+    for (label, input) in cases {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let kv_before = kv.borrow().clone();
+        assert!(kv.borrow().entries.is_empty());
+        let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0u8; 32], false);
+        let err = run_vm(&slice.bytecode, &mut host, 0, &input, VM_GAS_BUDGET)
+            .expect_err("malformed calldata must be rejected");
+        assert_eq!(err.0, rejected, "{label}: expected clean UserAbort");
+        host.finish_vm_failure(err.0);
+        assert_eq!(kv.borrow().entries, kv_before.entries, "{label}: storage unchanged");
+        assert_eq!(kv.borrow().logs, kv_before.logs, "{label}: logs unchanged");
+        assert_eq!(kv.borrow().returned, kv_before.returned, "{label}: output unchanged");
+        let cs = host.take_change_set(&[]);
+        assert!(cs.storage_changes.is_empty(), "{label}: no pending storage effects");
+        assert!(cs.logs.is_empty(), "{label}: no pending logs");
+        assert!(cs.returned.is_empty(), "{label}: no partial output");
+    }
+}
