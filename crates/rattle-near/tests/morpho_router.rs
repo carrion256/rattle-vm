@@ -5052,7 +5052,11 @@ const ALLOWANCE_CALL: &str = "allowance(address,address)";
 const NONCES_CALL: &str = "nonces(address)";
 const DOMAIN_CALL: &str = "DOMAIN_SEPARATOR()";
 const PERMIT_VIEWS: [&str; 3] = [ALLOWANCE_CALL, NONCES_CALL, DOMAIN_CALL];
-const SHARE_VIEWS: [&str; 8] = [
+const PENALTY_CALL: &str = "forceDeallocatePenalty(address)";
+const LIQUIDITY_CALL: &str = "liquidityAdapter()";
+const DATA_CALL: &str = "liquidityData()";
+const LIQUIDITY_VIEWS: [&str; 3] = [PENALTY_CALL, LIQUIDITY_CALL, DATA_CALL];
+const SHARE_VIEWS: [&str; 11] = [
     NAME_CALL,
     SYMBOL_CALL,
     DECIMALS_CALL,
@@ -5061,13 +5065,17 @@ const SHARE_VIEWS: [&str; 8] = [
     ALLOWANCE_CALL,
     NONCES_CALL,
     DOMAIN_CALL,
+    PENALTY_CALL,
+    LIQUIDITY_CALL,
+    DATA_CALL,
 ];
 
 // AbiReader permits unused whole words, but never truncated or unaligned arguments.
 fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL => 68,
-        LEN_CALL => 4,
+        LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
+        PENALTY_CALL => 36,
         sig if CAP_VIEWS.contains(&sig) => 36,
         AT_CALL | MEMBER_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => 36,
         REGISTRY_CALL | FIRST_TOTAL_CALL | STORED_TOTAL_CALL | LAST_UPDATE_CALL | MAX_RATE_CALL => {
@@ -5096,8 +5104,12 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
 }
 
 fn build_share_views(declarations: &mut Vec<Declaration>, supply_len: u64) -> Function {
+    use rattle_morpho_v2::adapter;
     use rattle_morpho_v2::{abi::selector, erc4626};
     const VAULT_DECIMALS: u64 = 1060;
+    const PENALTY: u64 = 1311;
+    const LIQUIDITY: u64 = 1312;
+    const DATA: u64 = 1313;
     let mut add = |id, name: &str, bytes: &[u8]| {
         let (ty, st) = bytes_static_decls(id + 50, id, name, bytes);
         declarations.extend([ty, st]);
@@ -5124,6 +5136,18 @@ fn build_share_views(declarations: &mut Vec<Declaration>, supply_len: u64) -> Fu
         &scalar_key(erc4626::MODULE, "decimals"),
     );
 
+    let penalty = map_key(adapter::MODULE, "force_deallocate_penalty", &ZERO_ADDR);
+    let penalty_prefix = add(PENALTY, "penalty", &penalty[..penalty.len() - 20]);
+    let liquidity = add(
+        LIQUIDITY,
+        "liquidity_adapter",
+        &scalar_key(adapter::MODULE, "liquidity_adapter"),
+    );
+    let data = add(
+        DATA,
+        "liquidity_data",
+        &scalar_key(adapter::MODULE, "liquidity_data"),
+    );
     let nonce_key = map_key(native_shares::MODULE, "nonces", &ALICE);
     let nonce_prefix = add(ST_PFX_NONCES, "nonces", &nonce_key[..nonce_key.len() - 20]);
     let allowance_len = pair_map_key(native_shares::MODULE, "allowance", &ALICE, &BOB).len() as u64;
@@ -5253,16 +5277,20 @@ fn build_share_views(declarations: &mut Vec<Declaration>, supply_len: u64) -> Fu
             Statement::Assign(ptr, Rvalue::StaticPointer(DOMAIN_INPUT)),
             sys(rc, b"rattle_keccak256", vec![cp(ptr), c32(96), cp(input)]),
         ],
+        lookup(PENALTY, penalty_prefix, false),
+        address_view(&mut b, input, LIQUIDITY, liquidity),
+        metadata(DATA, data),
     ];
     let mut dispatch = abort.clone();
     for (i, (signature, handler)) in SHARE_VIEWS.into_iter().zip(handlers).enumerate() {
-        let id = 1061 + i as u64;
+        let id = 1300 + i as u64;
         add(id, signature, &selector(signature));
-        let mut branch = if PERMIT_VIEWS.contains(&signature) {
-            abi_view_length(signature, bad, low_bits)
-        } else {
-            require_len(1, if signature == BALANCE_CALL { 36 } else { 4 }, bad)
-        };
+        let mut branch =
+            if PERMIT_VIEWS.contains(&signature) || LIQUIDITY_VIEWS.contains(&signature) {
+                abi_view_length(signature, bad, low_bits)
+            } else {
+                require_len(1, if signature == BALANCE_CALL { 36 } else { 4 }, bad)
+            };
         branch.extend(handler);
         dispatch = vec![
             Statement::Assign(ptr, Rvalue::StaticPointer(id)),
@@ -6328,8 +6356,40 @@ mod vault_entry {
         );
     }
 
+    #[test]
+    fn router_liquidity_views_match_native_without_effects() {
+        use rattle_morpho_v2::adapter;
+
+        let code = build_preview_router();
+        let check = |store: &MemoryStorage| {
+            check_asset_views(
+                &code,
+                store.clone(),
+                MemoryAssetPort::new(18),
+                &LIQUIDITY_VIEWS,
+            );
+        };
+        let mut store = MemoryStorage::new();
+        check(&store);
+        adapter::set_force_deallocate_penalty(&mut store, ALICE, U256::from_u64(37)).unwrap();
+        adapter::set_force_deallocate_penalty(
+            &mut store,
+            ZERO_ADDR,
+            adapter::MAX_FORCE_DEALLOCATE_PENALTY,
+        )
+        .unwrap();
+        for len in [32, 33, MAX_ACTION_BYTES] {
+            let data: Vec<_> = (0..len).map(|i| i as u8).collect();
+            adapter::set_liquidity_adapter_and_data(&mut store, BOB, &data).unwrap();
+            check(&store);
+        }
+        adapter::set_liquidity_adapter_and_data(&mut store, ZERO_ADDR, &[]).unwrap();
+        check(&store);
+    }
+
     fn accepts_trailing_words(signature: &str) -> bool {
-        CAP_VIEWS.contains(&signature)
+        LIQUIDITY_VIEWS.contains(&signature)
+            || CAP_VIEWS.contains(&signature)
             || ADAPTER_VIEWS.contains(&signature)
             || ACCOUNTING_VIEWS.contains(&signature)
             || PERMIT_VIEWS.contains(&signature)
@@ -6361,11 +6421,10 @@ mod vault_entry {
                 .map(|id| encode_call(sig, &[AbiArg::Bytes32(id)]).unwrap())
                 .to_vec(),
             AT_CALL => vec![encode_call(signature, &[AbiArg::Uint(U256::ZERO)]).unwrap()],
-            MEMBER_CALL | BALANCE_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => {
-                [ALICE, BOB, CAROL, ZERO_ADDR]
-                    .map(|account| encode_call(signature, &[AbiArg::Address(account)]).unwrap())
-                    .to_vec()
-            }
+            PENALTY_CALL | MEMBER_CALL | BALANCE_CALL | NONCES_CALL | SENTINEL_CALL
+            | ALLOCATOR_CALL => [ALICE, BOB, CAROL, ZERO_ADDR]
+                .map(|account| encode_call(signature, &[AbiArg::Address(account)]).unwrap())
+                .to_vec(),
             _ => {
                 let data = encode_call(signature, &[]).unwrap();
                 assert_eq!(data, selector(signature));
@@ -6460,7 +6519,7 @@ mod vault_entry {
                 let expected = native_dispatch(&mut store, &mut tokens, data).unwrap();
                 assert!(expected.events.is_empty());
                 let (out, gas) = run(data).unwrap();
-                if !matches!(signature, NAME_CALL | SYMBOL_CALL) {
+                if !matches!(signature, NAME_CALL | SYMBOL_CALL | DATA_CALL) {
                     assert_eq!(out.len(), 32);
                 }
                 assert_eq!(out, expected.output, "{signature}");
