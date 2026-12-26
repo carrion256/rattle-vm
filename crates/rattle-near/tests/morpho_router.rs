@@ -4494,63 +4494,20 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
 
 const ST_CALLER: u64 = 1034;
 const TRANSFER_CALL: &str = "transfer(address,uint256)";
+const APPROVE_CALL: &str = "approve(address,uint256)";
+const TRANSFER_FROM_CALL: &str = "transferFrom(address,address,uint256)";
+const TRANSFER_EVENT: &str = "Transfer(address,address,uint256)";
+const APPROVAL_EVENT: &str = "Approval(address,address,uint256)";
+const SPEND_EVENT: &str = "AllowanceUpdatedByTransferFrom(address,address,uint256)";
 
-// Fixture predicate: a configured gate admits only its namesake account.
-fn build_router_transfer(declarations: &mut Vec<Declaration>) -> Function {
-    use rattle_morpho_v2::{abi::selector, crypto::keccak256, gates};
-    const SELECTOR: u64 = 1050;
-    const TOPICS: u64 = 1051;
-    const SEND: u64 = 1052;
-    const RECEIVE: u64 = 1053;
-    const WORK: u64 = 1054;
-    let send = scalar_key(gates::MODULE, "send_shares_gate");
-    let receive = scalar_key(gates::MODULE, "receive_shares_gate");
-    // Count, signature, caller, then the recipient word from calldata.
-    let mut topics = 3u32.to_le_bytes().to_vec();
-    topics.extend(32u32.to_le_bytes());
-    topics.extend(keccak256(b"Transfer(address,address,uint256)"));
-    topics.extend(32u32.to_le_bytes());
-    topics.extend([0; 12]);
-    topics.extend(ALICE);
-    topics.extend(32u32.to_le_bytes());
-    for (id, name, bytes) in [
-        (SELECTOR, TRANSFER_CALL, selector(TRANSFER_CALL).as_slice()),
-        (TOPICS, "transfer_topics", topics.as_slice()),
-        (SEND, "send_gate", send.as_slice()),
-        (RECEIVE, "receive_gate", receive.as_slice()),
-    ] {
-        let (ty, st) = bytes_static_decls(id + 50, id, name, bytes);
-        declarations.extend([ty, st]);
-    }
-    declarations.extend([
-        word_buf_decl(TY_BUF_32, "Buf32", 4),
-        word_buf_decl(TY_BUF_64, "Buf64", 8),
-        word_buf_decl(WORK, "TransferTopics", 14),
-    ]);
-    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(WORK, vec![])]);
-    let [input, ptr, word, to, amount, caller, buf] = b.locals(Ty::RawPointer);
-    let [ok, bad] = b.locals(Ty::Bool);
-    let [rc, desc] = b.locals(U64);
-    let unit = b.local(Ty::Unit);
-    let status = b.local(U8);
+fn share_gate_checks(b: &mut FnBuilder, buf: u32, gates: [(u64, usize, u32); 2]) -> Vec<Statement> {
+    let ptr = b.local(Ty::RawPointer);
+    let rc = b.local(U64);
+    let [bad, ok] = b.locals(Ty::Bool);
     let abort = vec![Statement::Abort(AbortKind::UserAbort)];
-    let mut body = require_len(1, 68, bad);
-    body.extend([
-        raw_ptr(input, 0),
-        Statement::Assign(ptr, Rvalue::StaticPointer(SELECTOR)),
-        call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
-        cond(ok, vec![], abort.clone()),
-        ptr_off(word, input, 4),
-        call(ok, H_IS_ZERO, vec![cp(word), c32(12)]),
-        cond(ok, vec![], abort.clone()),
-        ptr_off(to, input, 16),
-        call(bad, H_IS_ZERO, vec![cp(to), c32(20)]),
-        cond(bad, abort.clone(), vec![]),
-        ptr_off(amount, input, 36),
-        Statement::Assign(caller, Rvalue::StaticPointer(ST_CALLER)),
-    ]);
     let mut inner = Vec::new();
-    for (key, len, account) in [(SEND, send.len(), caller), (RECEIVE, receive.len(), to)] {
+    // A configured fixture gate admits only its namesake account.
+    for (key, len, account) in gates {
         inner.extend([
             Statement::Assign(ptr, Rvalue::StaticPointer(key)),
             sys(
@@ -4578,31 +4535,200 @@ fn build_router_transfer(declarations: &mut Vec<Declaration>) -> Function {
             ),
         ]);
     }
-    inner.extend([
-        call(
-            status,
-            H_TRANSFER_SHARES,
-            vec![cp(caller), cp(to), cp(amount)],
-        ),
-        bin(bad, BinaryOp::Ne, U8, cp(status), c8(u64::from(STATUS_OK))),
-        cond(bad, abort, vec![]),
-        Statement::Assign(ptr, Rvalue::StaticPointer(TOPICS)),
-        call(unit, H_COPY, vec![cp(ptr), cp(buf), c32(80)]),
-        ptr_off(ptr, buf, 80),
-        call(unit, H_COPY, vec![cp(word), cp(ptr), c32(32)]),
-        sys(
-            rc,
-            b"rattle_emit_log",
-            vec![cp(buf), c32(112), cp(amount), c32(32)],
-        ),
+
+    inner
+}
+
+fn build_router_transfer(declarations: &mut Vec<Declaration>) -> [Function; 3] {
+    use rattle_morpho_v2::{abi::selector, crypto::keccak256, gates};
+    const SELECTOR: u64 = 1050;
+    const TOPICS: u64 = 1051;
+    const SEND: u64 = 1052;
+    const RECEIVE: u64 = 1053;
+    const WORK: u64 = 1054;
+    const APPROVAL: u64 = 1055;
+    const SPEND: u64 = 1056;
+    let send = scalar_key(gates::MODULE, "send_shares_gate");
+    let receive = scalar_key(gates::MODULE, "receive_shares_gate");
+    let mut add = |id, name: &str, bytes: &[u8]| {
+        let (ty, st) = bytes_static_decls(id + 50, id, name, bytes);
+        declarations.extend([ty, st]);
+    };
+    add(SEND, "send_gate", &send);
+    add(RECEIVE, "receive_gate", &receive);
+    for (id, event) in [
+        (TOPICS, TRANSFER_EVENT),
+        (APPROVAL, APPROVAL_EVENT),
+        (SPEND, SPEND_EVENT),
+    ] {
+        let mut topics = 3u32.to_le_bytes().to_vec();
+        topics.extend(32u32.to_le_bytes());
+        topics.extend(keccak256(event.as_bytes()));
+        for _ in 0..2 {
+            topics.extend(32u32.to_le_bytes());
+            topics.extend([0; 32]);
+        }
+        add(id, event, &topics);
+    }
+    let routes = [
+        (5, "c_xfer", SELECTOR, TRANSFER_CALL),
+        (6, "c_xfer_approve", 1057, APPROVE_CALL),
+        (7, "c_xfer_from", 1058, TRANSFER_FROM_CALL),
+    ];
+    for (_, _, id, signature) in routes {
+        add(id, signature, &selector(signature));
+    }
+    declarations.extend([
+        word_buf_decl(TY_BUF_32, "Buf32", 4),
+        word_buf_decl(TY_BUF_64, "Buf64", 8),
+        // Topics (112), allowance key (96), remaining allowance (32).
+        word_buf_decl(WORK, "ShareWork", 30),
     ]);
-    body.extend([
-        Statement::WithStorage(buf, Ty::Term(0), inner),
-        call(unit, H_ZERO, vec![cp(input), c32(31)]),
-        Statement::Store(u8_at(input, c32(31)), c8(1)),
-    ]);
-    body.extend(pack_desc(0, 32, rc, desc));
-    b.build(5, "c_xfer", U64, body)
+    let key_len = pair_map_key(native_shares::MODULE, "allowance", &BOB, &ALICE).len() as u64;
+    assert!(key_len <= 96);
+    routes.map(|(id, name, selector_id, signature)| {
+        let approve = signature == APPROVE_CALL;
+        let delegated = signature == TRANSFER_FROM_CALL;
+        let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(WORK, vec![])]);
+        let [input, ptr, word, to, amount, caller, buf, owner, key, remaining] =
+            b.locals(Ty::RawPointer);
+        let [ok, bad, update] = b.locals(Ty::Bool);
+        let [rc, desc] = b.locals(U64);
+        let unit = b.local(Ty::Unit);
+        let status = b.local(U8);
+        let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+        let end = if delegated { 100 } else { 68 };
+        let mut body = require_len(1, end, bad);
+        body.extend([
+            raw_ptr(input, 0),
+            Statement::Assign(ptr, Rvalue::StaticPointer(selector_id)),
+            call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+            cond(ok, vec![], abort.clone()),
+            ptr_off(amount, input, end - 32),
+            Statement::Assign(caller, Rvalue::StaticPointer(ST_CALLER)),
+            set(owner, cp(caller)),
+        ]);
+        for (offset, account) in [(4, owner), (end - 64, to)] {
+            if account == owner && !delegated {
+                continue;
+            }
+            body.extend([
+                ptr_off(word, input, offset),
+                call(ok, H_IS_ZERO, vec![cp(word), c32(12)]),
+                cond(ok, vec![], abort.clone()),
+                ptr_off(account, input, offset + 12),
+            ]);
+            // Native approve permits a zero spender, unlike transfer endpoints.
+            if !approve {
+                body.extend([
+                    call(bad, H_IS_ZERO, vec![cp(account), c32(20)]),
+                    cond(bad, abort.clone(), vec![]),
+                ]);
+            }
+        }
+        let mut inner = Vec::new();
+        if !approve {
+            inner.extend(share_gate_checks(
+                &mut b,
+                buf,
+                [(SEND, send.len(), owner), (RECEIVE, receive.len(), to)],
+            ));
+        }
+        let emit = |event, second, value| {
+            vec![
+                Statement::Assign(ptr, Rvalue::StaticPointer(event)),
+                call(unit, H_COPY, vec![cp(ptr), cp(buf), c32(112)]),
+                ptr_off(ptr, buf, 56),
+                call(unit, H_COPY, vec![cp(owner), cp(ptr), c32(20)]),
+                ptr_off(ptr, buf, 92),
+                call(unit, H_COPY, vec![cp(second), cp(ptr), c32(20)]),
+                sys(
+                    rc,
+                    b"rattle_emit_log",
+                    vec![cp(buf), c32(112), cp(value), c32(32)],
+                ),
+            ]
+        };
+        let allowance_key = |spender| {
+            vec![
+                ptr_off(key, buf, 112),
+                Statement::Assign(ptr, Rvalue::StaticPointer(ST_PFX_ALLOWANCE)),
+                call(
+                    unit,
+                    H_BUILD_PAIR_KEY,
+                    vec![cp(ptr), c32(key_len - 44), cp(owner), cp(spender), cp(key)],
+                ),
+            ]
+        };
+        let write = |value| {
+            call(
+                unit,
+                H_WRITE,
+                vec![cp(key), c32(key_len), cp(value), c32(32)],
+            )
+        };
+        if approve {
+            inner.extend(allowance_key(to));
+            inner.push(write(amount));
+            inner.extend(emit(APPROVAL, to, amount));
+        } else {
+            if delegated {
+                let mut check = allowance_key(caller);
+                check.extend([
+                    ptr_off(remaining, buf, 208),
+                    call(
+                        status,
+                        H_READ_U256_CHECKED,
+                        vec![cp(key), c32(key_len), cp(remaining)],
+                    ),
+                    bin(bad, BinaryOp::Ne, U8, cp(status), c8(u64::from(STATUS_OK))),
+                    cond(bad, abort.clone(), vec![]),
+                    call(ok, H_U256_IS_MAX, vec![cp(remaining)]),
+                    cond(
+                        ok,
+                        vec![],
+                        vec![
+                            call(
+                                ok,
+                                H_U256_SUB,
+                                vec![cp(remaining), cp(amount), cp(remaining)],
+                            ),
+                            cond(ok, vec![], abort.clone()),
+                            set(update, Operand::Constant(Ty::Bool, 1)),
+                        ],
+                    ),
+                ]);
+                inner.extend([
+                    set(update, Operand::Constant(Ty::Bool, 0)),
+                    call(ok, H_BYTES_EQ, vec![cp(owner), cp(caller), c32(20)]),
+                    cond(ok, vec![], check),
+                ]);
+            }
+            inner.extend([
+                call(
+                    status,
+                    H_TRANSFER_SHARES,
+                    vec![cp(owner), cp(to), cp(amount)],
+                ),
+                bin(bad, BinaryOp::Ne, U8, cp(status), c8(u64::from(STATUS_OK))),
+                cond(bad, abort, vec![]),
+            ]);
+            // Defer the debit and its event until both balance checks pass.
+            if delegated {
+                let mut spend = vec![write(remaining)];
+                spend.extend(emit(SPEND, caller, remaining));
+                inner.push(cond(update, spend, vec![]));
+            }
+            inner.extend(emit(TOPICS, to, amount));
+        }
+        body.extend([
+            Statement::WithStorage(buf, Ty::Term(0), inner),
+            call(unit, H_ZERO, vec![cp(input), c32(31)]),
+            Statement::Store(u8_at(input, c32(31)), c8(1)),
+        ]);
+        body.extend(pack_desc(0, 32, rc, desc));
+        b.build(id, name, U64, body)
+    })
 }
 
 fn build_preview_router() -> Vec<u8> {
@@ -4696,11 +4822,14 @@ fn build_preview_router() -> Vec<u8> {
     ]);
     body.push(Statement::WithStorage(buf, Ty::Term(0), inner));
     body.extend(pack_desc(0, 32, rc, desc));
+    let [transfer, approve, transfer_from] = build_router_transfer(&mut declarations);
     let mut lowered = lower(&MirProgram {
         functions: vec![
             b.build(1, "c_preview", U64, body),
             build_asset_views(&mut declarations, assets.len() as u64),
-            build_router_transfer(&mut declarations),
+            transfer,
+            approve,
+            transfer_from,
             build_share_move(
                 (map_key(native_shares::MODULE, "balance_of", &ALICE).len() - 20) as u64,
             ),
@@ -4731,7 +4860,7 @@ fn build_preview_router() -> Vec<u8> {
             build_zero_bytes_helper(),
         ],
         declarations,
-        roots: vec![1, 2, 3, 4, 5],
+        roots: (1..=7).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -4742,12 +4871,17 @@ fn build_preview_router() -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, [0, 1, 2, 3, 4]);
-    lowered.image.exports.push(ExportEntry {
-        selector_id: u32::from_be_bytes(selector(TRANSFER_CALL)),
-        func_idx: lowered.entry_points[4],
-        flags: 0,
-    });
+    assert_eq!(lowered.entry_points, [0, 1, 2, 3, 4, 5, 6]);
+    for (signature, &func_idx) in [TRANSFER_CALL, APPROVE_CALL, TRANSFER_FROM_CALL]
+        .into_iter()
+        .zip(&lowered.entry_points[4..])
+    {
+        lowered.image.exports.push(ExportEntry {
+            selector_id: u32::from_be_bytes(selector(signature)),
+            func_idx,
+            flags: 0,
+        });
+    }
     lowered
         .image
         .exports
@@ -4893,8 +5027,10 @@ mod share_transfer {
     };
     use rattle_near::near_host::encode_log_frame;
 
-    fn transfer_call(to: Address, amount: U256) -> Vec<u8> {
-        encode_call(TRANSFER_CALL, &[AbiArg::Address(to), AbiArg::Uint(amount)]).unwrap()
+    fn share_call(signature: &str, accounts: &[Address], amount: U256) -> Vec<u8> {
+        let mut args: Vec<_> = accounts.iter().copied().map(AbiArg::Address).collect();
+        args.push(AbiArg::Uint(amount));
+        encode_call(signature, &args).unwrap()
     }
 
     fn transfer_host(store: &MemoryStorage) -> (NamespacedKvView, NearHost<TestNearBackend>) {
@@ -4915,59 +5051,328 @@ mod share_transfer {
         (view, host)
     }
 
-    #[test]
-    fn router_transfer_matches_native_balances_and_events() {
-        let code = build_preview_router();
-        let valid = vm_interp::validate_bytecode(&code).unwrap();
-        let id = u32::from_be_bytes(selector(TRANSFER_CALL));
+    fn entry_for(code: &[u8], signature: &str) -> u32 {
+        let valid = vm_interp::validate_bytecode(code).unwrap();
+        let id = u32::from_be_bytes(selector(signature));
         let entry = resolve_export_selector(valid.exports(), id, false).unwrap();
         assert_eq!(entry.flags, 0);
         assert_eq!(
             resolve_export_selector(valid.exports(), id, true),
             Err(HostCode::BadSelector)
         );
-        let mut store = MemoryStorage::new();
-        let mut tokens = MemoryAssetPort::new(18);
-        let wide = u256_limbs(1, 2, 3, 4);
-        native_shares::create_shares(&mut store, ALICE, wide).unwrap();
-        native_shares::create_shares(&mut store, BOB, U256::from_u64(7)).unwrap();
-        let total_before = native_shares::total_supply(&store);
-        for (to, amount) in [(ALICE, U256::ONE), (CAROL, U256::ZERO), (BOB, wide)] {
-            if to == BOB {
-                gates::set_send_shares_gate(&mut store, ALICE).unwrap();
-                gates::set_receive_shares_gate(&mut store, BOB).unwrap();
-            }
-            let data = transfer_call(to, amount);
-            let (view, mut host) = transfer_host(&store);
-            let expected = native_dispatch(&mut store, &mut tokens, &data).unwrap();
-            let (out, _) = run_vm(&code, &mut host, entry.func_idx, &data, VM_GAS_BUDGET).unwrap();
-            assert_eq!(out, U256::ONE.to_be_bytes());
-            assert_eq!(out, expected.output);
-            let mut changes = host.take_change_set(&out);
+        entry.func_idx
+    }
+
+    fn check_call(
+        code: &[u8],
+        store: &mut MemoryStorage,
+        signature: &str,
+        data: &[u8],
+        writes: usize,
+        events: &[&str],
+    ) {
+        let entry = entry_for(code, signature);
+        let (view, mut host) = transfer_host(store);
+        let total_before = native_shares::total_supply(store);
+        let expected = native_dispatch(store, &mut MemoryAssetPort::new(18), data).unwrap();
+        let (out, _) = run_vm(code, &mut host, entry, data, VM_GAS_BUDGET).unwrap();
+        assert_eq!(out, U256::ONE.to_be_bytes());
+        assert_eq!(out, expected.output);
+        let mut changes = host.take_change_set(&out);
+        assert_eq!(changes.storage_changes.len(), writes);
+        assert_eq!(expected.events.len(), events.len());
+        assert_eq!(changes.logs.len(), events.len());
+        let mut frames = vec![];
+        for ((event, signature), log) in expected.events.iter().zip(events).zip(&changes.logs) {
             assert_eq!(
-                changes.storage_changes.len(),
-                if to == ALICE { 0 } else { 2 }
+                event.topic0,
+                rattle_morpho_v2::crypto::keccak256(signature.as_bytes())
             );
-            assert_eq!(expected.events.len(), 1);
-            let event = &expected.events[0];
             assert_eq!(event.topics.len(), 2);
             let mut topics = 3u32.to_le_bytes().to_vec();
             for topic in std::iter::once(&event.topic0).chain(&event.topics) {
                 topics.extend(32u32.to_le_bytes());
                 topics.extend(topic);
             }
-            assert_eq!(changes.logs.len(), 1);
-            assert_eq!(changes.logs[0].topics, topics);
-            assert_eq!(changes.logs[0].data, event.data);
-            host.commit_storage_changes(&mut changes).unwrap();
-            host.finish_change_set(&changes);
-            assert_eq!(view.snapshot_morpho(), oracle_map(&store));
-            assert_eq!(native_shares::total_supply(&view), total_before);
-            assert_eq!(
-                view.kv.borrow().logs,
-                [encode_log_frame(&topics, &event.data)]
+            assert_eq!(log.topics, topics);
+            assert_eq!(log.data, event.data);
+            frames.push(encode_log_frame(&topics, &event.data));
+        }
+        host.commit_storage_changes(&mut changes).unwrap();
+        host.finish_change_set(&changes);
+        assert_eq!(view.snapshot_morpho(), oracle_map(store));
+        assert_eq!(native_shares::total_supply(&view), total_before);
+        assert_eq!(view.kv.borrow().logs, frames);
+        assert_eq!(view.kv.borrow().returned.as_ref(), Some(&out));
+    }
+
+    #[test]
+    fn router_approve_overwrites_revokes_and_allows_zero_spender() {
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        // Share movement gates do not restrict approval.
+        gates::set_send_shares_gate(&mut store, CAROL).unwrap();
+        gates::set_receive_shares_gate(&mut store, CAROL).unwrap();
+        for (spender, value) in [
+            (BOB, U256::MAX),
+            (BOB, u256_limbs(4, 3, 2, 1)),
+            (BOB, U256::ZERO),
+            (ZERO_ADDR, U256::ONE),
+        ] {
+            check_call(
+                &code,
+                &mut store,
+                APPROVE_CALL,
+                &share_call(APPROVE_CALL, &[spender], value),
+                1,
+                &[APPROVAL_EVENT],
             );
-            assert_eq!(view.kv.borrow().returned.as_ref(), Some(&out));
+            assert_eq!(native_shares::allowance(&store, ALICE, spender), value);
+        }
+    }
+
+    #[test]
+    fn router_transfer_from_spends_finite_only_and_orders_events() {
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        let wide = u256_limbs(0, 1, 2, 3);
+        native_shares::create_shares(&mut store, BOB, wide).unwrap();
+        native_shares::approve(&mut store, BOB, ALICE, wide).unwrap();
+        gates::set_send_shares_gate(&mut store, BOB).unwrap();
+        gates::set_receive_shares_gate(&mut store, BOB).unwrap();
+        let both = [SPEND_EVENT, TRANSFER_EVENT];
+        // A same-address move still consumes delegated allowance.
+        check_call(
+            &code,
+            &mut store,
+            TRANSFER_FROM_CALL,
+            &share_call(TRANSFER_FROM_CALL, &[BOB, BOB], U256::ONE),
+            1,
+            &both,
+        );
+        let rest = wide.checked_sub(U256::ONE).unwrap();
+        assert_eq!(native_shares::allowance(&store, BOB, ALICE), rest);
+        gates::set_receive_shares_gate(&mut store, CAROL).unwrap();
+        check_call(
+            &code,
+            &mut store,
+            TRANSFER_FROM_CALL,
+            &share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], rest),
+            3,
+            &both,
+        );
+        assert_eq!(native_shares::allowance(&store, BOB, ALICE), U256::ZERO);
+        native_shares::approve(&mut store, BOB, ALICE, U256::MAX).unwrap();
+        check_call(
+            &code,
+            &mut store,
+            TRANSFER_FROM_CALL,
+            &share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], U256::ONE),
+            2,
+            &[TRANSFER_EVENT],
+        );
+        assert_eq!(native_shares::allowance(&store, BOB, ALICE), U256::MAX);
+        gates::set_send_shares_gate(&mut store, ALICE).unwrap();
+        native_shares::create_shares(&mut store, ALICE, U256::from_u64(2)).unwrap();
+        native_shares::approve(&mut store, ALICE, ALICE, U256::ONE).unwrap();
+        check_call(
+            &code,
+            &mut store,
+            TRANSFER_FROM_CALL,
+            &share_call(TRANSFER_FROM_CALL, &[ALICE, CAROL], U256::from_u64(2)),
+            2,
+            &[TRANSFER_EVENT],
+        );
+        assert_eq!(native_shares::allowance(&store, ALICE, ALICE), U256::ONE);
+    }
+
+    fn check_rejection(
+        code: &[u8],
+        entry: u32,
+        store: &MemoryStorage,
+        data: &[u8],
+        reason: Option<VaultError>,
+    ) {
+        let mut native = store.clone();
+        let err = native_dispatch(&mut native, &mut MemoryAssetPort::new(18), data).unwrap_err();
+        if let Some(reason) = reason {
+            assert_eq!(err, reason);
+        }
+        assert_eq!(&native, store);
+        let (view, mut host) = transfer_host(store);
+        let before = view.kv.borrow().clone();
+        let (trap, _) = run_vm(code, &mut host, entry, data, VM_GAS_BUDGET).unwrap_err();
+        assert_eq!(trap, ErrorCode::UserAbort);
+        let pending = host.take_change_set(&[]);
+        assert!(pending.storage_changes.is_empty());
+        assert!(pending.logs.is_empty());
+        assert!(pending.returned.is_empty());
+        assert_eq!(*view.kv.borrow(), before);
+    }
+
+    #[test]
+    fn router_allowance_calls_reject_malformed_calldata_without_effects() {
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        native_shares::create_shares(&mut store, BOB, U256::ONE).unwrap();
+        native_shares::approve(&mut store, BOB, ALICE, U256::ONE).unwrap();
+        for (signature, data) in [
+            (APPROVE_CALL, share_call(APPROVE_CALL, &[BOB], U256::ONE)),
+            (
+                TRANSFER_FROM_CALL,
+                share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], U256::ONE),
+            ),
+        ] {
+            let entry = entry_for(&code, signature);
+            let mut extra = data.clone();
+            extra.push(0);
+            let mut wrong = data.clone();
+            wrong[..4].copy_from_slice(&selector("unsupported()"));
+            for bad in [&data[..3], &data[..data.len() - 1], &extra, &wrong] {
+                check_rejection(&code, entry, &store, bad, None);
+            }
+            for offset in (4..data.len() - 32).step_by(32) {
+                let mut bad = data.clone();
+                bad[offset + 11] = 1;
+                check_rejection(&code, entry, &store, &bad, Some(VaultError::InvalidInput));
+            }
+        }
+    }
+
+    #[test]
+    fn router_transfer_from_denials_leave_allowance_balances_and_logs_untouched() {
+        let code = build_preview_router();
+        let entry = entry_for(&code, TRANSFER_FROM_CALL);
+        let reject = |store: &MemoryStorage, from, to, amount, reason| {
+            check_rejection(
+                &code,
+                entry,
+                store,
+                &share_call(TRANSFER_FROM_CALL, &[from, to], amount),
+                Some(reason),
+            );
+        };
+        let mut store = MemoryStorage::new();
+        native_shares::create_shares(&mut store, BOB, U256::ONE).unwrap();
+        for (from, to) in [(ZERO_ADDR, CAROL), (BOB, ZERO_ADDR)] {
+            reject(&store, from, to, U256::ONE, VaultError::ZeroAddress);
+        }
+        reject(
+            &store,
+            BOB,
+            CAROL,
+            U256::ONE,
+            VaultError::InsufficientAllowance,
+        );
+        let two = U256::from_u64(2);
+        native_shares::approve(&mut store, BOB, ALICE, two).unwrap();
+        reject(&store, BOB, CAROL, two, VaultError::InsufficientBalance);
+        gates::set_send_shares_gate(&mut store, ALICE).unwrap();
+        reject(&store, BOB, CAROL, U256::ONE, VaultError::CannotSendShares);
+        gates::set_send_shares_gate(&mut store, BOB).unwrap();
+        gates::set_receive_shares_gate(&mut store, ALICE).unwrap();
+        reject(
+            &store,
+            BOB,
+            CAROL,
+            U256::ONE,
+            VaultError::CannotReceiveShares,
+        );
+        gates::set_receive_shares_gate(&mut store, CAROL).unwrap();
+        store.put(
+            &map_key(native_shares::MODULE, "balance_of", &CAROL),
+            &U256::MAX.to_be_bytes(),
+        );
+        reject(
+            &store,
+            BOB,
+            CAROL,
+            U256::ONE,
+            VaultError::ArithmeticOverflow,
+        );
+    }
+
+    fn check_late_failure(
+        code: &[u8],
+        entry: u32,
+        store: &MemoryStorage,
+        data: &[u8],
+        writes: usize,
+        logs: usize,
+    ) {
+        let (_, mut control) = transfer_host(store);
+        let (_, cost) = run_vm(code, &mut control, entry, data, VM_GAS_BUDGET).unwrap();
+        // Inspect a separate run: take_change_set drains the pending effects.
+        let fail = |host: &mut NearHost<TestNearBackend>| {
+            let (trap, _) = run_vm(code, host, entry, data, cost - 1).unwrap_err();
+            assert_eq!(trap, ErrorCode::OutOfGas);
+            trap
+        };
+        let (_, mut probe) = transfer_host(store);
+        fail(&mut probe);
+        let staged = probe.take_change_set(&[]);
+        assert_eq!(staged.storage_changes.len(), writes);
+        assert_eq!(staged.logs.len(), logs);
+
+        let (view, mut host) = transfer_host(store);
+        let trap = fail(&mut host);
+        host.finish_vm_failure(trap);
+        let pending = host.take_change_set(&[]);
+        assert!(pending.storage_changes.is_empty());
+        assert!(pending.logs.is_empty());
+        assert!(pending.returned.is_empty());
+        assert_eq!(view.snapshot_morpho(), oracle_map(store));
+        let state = view.kv.borrow();
+        assert_eq!(state.storage_write_calls, 0);
+        assert!(state.logs.is_empty());
+        assert!(state.returned.is_none());
+    }
+
+    #[test]
+    fn router_allowance_calls_discard_staged_writes_and_events_on_late_failure() {
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        native_shares::create_shares(&mut store, BOB, U256::ONE).unwrap();
+        native_shares::approve(&mut store, BOB, ALICE, U256::ONE).unwrap();
+        check_late_failure(
+            &code,
+            entry_for(&code, APPROVE_CALL),
+            &store,
+            &share_call(APPROVE_CALL, &[BOB], U256::MAX),
+            1,
+            1,
+        );
+        check_late_failure(
+            &code,
+            entry_for(&code, TRANSFER_FROM_CALL),
+            &store,
+            &share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], U256::ONE),
+            3,
+            2,
+        );
+    }
+
+    #[test]
+    fn router_transfer_matches_native_balances_and_events() {
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        let wide = u256_limbs(1, 2, 3, 4);
+        native_shares::create_shares(&mut store, ALICE, wide).unwrap();
+        native_shares::create_shares(&mut store, BOB, U256::from_u64(7)).unwrap();
+        for (to, amount) in [(ALICE, U256::ONE), (CAROL, U256::ZERO), (BOB, wide)] {
+            if to == BOB {
+                gates::set_send_shares_gate(&mut store, ALICE).unwrap();
+                gates::set_receive_shares_gate(&mut store, BOB).unwrap();
+            }
+            let data = share_call(TRANSFER_CALL, &[to], amount);
+            check_call(
+                &code,
+                &mut store,
+                TRANSFER_CALL,
+                &data,
+                if to == ALICE { 0 } else { 2 },
+                &[TRANSFER_EVENT],
+            );
         }
     }
 
@@ -4979,26 +5384,10 @@ mod share_transfer {
         let entry = resolve_export_selector(valid.exports(), id, false).unwrap();
         let mut store = MemoryStorage::new();
         native_shares::create_shares(&mut store, ALICE, U256::ONE).unwrap();
-        let reject = |store: &MemoryStorage, data: &[u8], reason: Option<VaultError>| {
-            let mut native = store.clone();
-            let err =
-                native_dispatch(&mut native, &mut MemoryAssetPort::new(18), data).unwrap_err();
-            if let Some(reason) = reason {
-                assert_eq!(err, reason);
-            }
-            assert_eq!(&native, store);
-            let (view, mut host) = transfer_host(store);
-            let before = view.kv.borrow().clone();
-            let (trap, _) =
-                run_vm(&code, &mut host, entry.func_idx, data, VM_GAS_BUDGET).unwrap_err();
-            assert_eq!(trap, ErrorCode::UserAbort);
-            let pending = host.take_change_set(&[]);
-            assert!(pending.storage_changes.is_empty());
-            assert!(pending.logs.is_empty());
-            assert!(pending.returned.is_empty());
-            assert_eq!(*view.kv.borrow(), before);
+        let reject = |store: &MemoryStorage, data: &[u8], reason| {
+            check_rejection(&code, entry.func_idx, store, data, reason)
         };
-        let good = transfer_call(BOB, U256::ONE);
+        let good = share_call(TRANSFER_CALL, &[BOB], U256::ONE);
         let mut wrong = good.clone();
         wrong[..4].copy_from_slice(&selector("unsupported(address,uint256)"));
         let mut extra = good.clone();
@@ -5020,13 +5409,13 @@ mod share_transfer {
         }
         reject(
             &store,
-            &transfer_call(ZERO_ADDR, U256::ONE),
+            &share_call(TRANSFER_CALL, &[ZERO_ADDR], U256::ONE),
             Some(VaultError::ZeroAddress),
         );
         for to in [BOB, ALICE] {
             reject(
                 &store,
-                &transfer_call(to, U256::MAX),
+                &share_call(TRANSFER_CALL, &[to], U256::MAX),
                 Some(VaultError::InsufficientBalance),
             );
         }
@@ -5047,35 +5436,10 @@ mod share_transfer {
         let valid = vm_interp::validate_bytecode(&code).unwrap();
         let id = u32::from_be_bytes(selector(TRANSFER_CALL));
         let entry = resolve_export_selector(valid.exports(), id, false).unwrap();
-        let data = transfer_call(BOB, U256::ONE);
+        let data = share_call(TRANSFER_CALL, &[BOB], U256::ONE);
         let mut store = MemoryStorage::new();
         native_shares::create_shares(&mut store, ALICE, U256::ONE).unwrap();
-        let (_, mut control) = transfer_host(&store);
-        let (_, cost) = run_vm(&code, &mut control, entry.func_idx, &data, VM_GAS_BUDGET).unwrap();
-        // Inspect a separate run: take_change_set drains the pending effects.
-        let fail = |host: &mut NearHost<TestNearBackend>| {
-            let (trap, _) = run_vm(&code, host, entry.func_idx, &data, cost - 1).unwrap_err();
-            assert_eq!(trap, ErrorCode::OutOfGas);
-            trap
-        };
-        let (_, mut probe) = transfer_host(&store);
-        fail(&mut probe);
-        let staged = probe.take_change_set(&[]);
-        assert_eq!(staged.storage_changes.len(), 2);
-        assert_eq!(staged.logs.len(), 1);
-
-        let (view, mut host) = transfer_host(&store);
-        let trap = fail(&mut host);
-        host.finish_vm_failure(trap);
-        let pending = host.take_change_set(&[]);
-        assert!(pending.storage_changes.is_empty());
-        assert!(pending.logs.is_empty());
-        assert!(pending.returned.is_empty());
-        assert_eq!(view.snapshot_morpho(), oracle_map(&store));
-        let state = view.kv.borrow();
-        assert_eq!(state.storage_write_calls, 0);
-        assert!(state.logs.is_empty());
-        assert!(state.returned.is_none());
+        check_late_failure(&code, entry.func_idx, &store, &data, 2, 1);
     }
 }
 
