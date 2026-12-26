@@ -3079,3 +3079,196 @@ fn router_first_slice_max_deposit_selector_dispatch_and_encoded_output() {
         .expect_err("short calldata aborts");
     assert_eq!(err.0, ErrorCode::UserAbort);
 }
+
+// ---------------------------------------------------------------------------
+// Router vertical slice 2: canonical multicall(bytes[]) request encoding.
+// Supports empty bytes[] (no-op returning empty output) and one nested
+// maxDeposit(address) call; wrong nested selector aborts. Multicall depth and
+// rollback/reset remain intentionally out of scope.
+// ---------------------------------------------------------------------------
+const H_CHECK_WORD: u64 = 34;
+const ST_MC_SEL: u64 = 910;
+const ST_MAX_SEL: u64 = 911;
+const TY_MC_SEL: u64 = 890;
+
+fn build_check_word_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer, U8], Vec::new());
+    let idx = b.local(U32);
+    let done = b.local(Ty::Bool);
+    let v = b.local(U8);
+    let ok = b.local(Ty::Bool);
+    let mut inn = vec![];
+    inn.push(Statement::Assign(v, Rvalue::Load(u8_at(0, cp(idx)))));
+    inn.push(bin(ok, BinaryOp::Ne, U8, cp(v), c8(0)));
+    inn.push(cond(ok, vec![Statement::Return(Operand::Constant(Ty::Bool, 0))], vec![]));
+    let mut body = loop_u32(idx, done, c32(31), inn);
+    body.push(Statement::Assign(v, Rvalue::Load(u8_at(0, c32(31)))));
+    body.push(bin(ok, BinaryOp::Eq, U8, cp(v), cp(1)));
+    body.push(Statement::Return(cp(ok)));
+    b.build(H_CHECK_WORD, "h_check_word", Ty::Bool, body)
+}
+
+fn build_router_multicall_root() -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let [eq_sel, ok, eq68, eq196] = b.locals(Ty::Bool);
+    let [in_ref, p_mc, p_max, p_word, p_sel] = b.locals(Ty::RawPointer);
+    let [p64, desc] = b.locals(U64);
+    let idx = b.local(U32);
+    let done = b.local(Ty::Bool);
+
+    let mut body = vec![];
+    body.push(raw_ptr(in_ref, 0));
+    body.push(Statement::Assign(p_mc, Rvalue::StaticPointer(ST_MC_SEL)));
+    body.push(Statement::Assign(p_max, Rvalue::StaticPointer(ST_MAX_SEL)));
+    body.push(call(eq_sel, H_BYTES_EQ, vec![cp(in_ref), cp(p_mc), c32(4)]));
+    body.push(cond(eq_sel, vec![], vec![Statement::Abort(AbortKind::UserAbort)]));
+    body.push(bin(eq68, BinaryOp::Eq, U32, cp(1), c32(68)));
+    body.push(bin(eq196, BinaryOp::Eq, U32, cp(1), c32(196)));
+
+    let mut empty = vec![];
+    empty.push(ptr_off(p_word, in_ref, 4));
+    empty.push(call(ok, H_CHECK_WORD, vec![cp(p_word), c8(32)]));
+    empty.push(cond(ok, vec![], vec![Statement::Abort(AbortKind::UserAbort)]));
+    empty.push(ptr_off(p_word, in_ref, 36));
+    empty.push(call(ok, H_CHECK_WORD, vec![cp(p_word), c8(0)]));
+    empty.push(cond(ok, vec![], vec![Statement::Abort(AbortKind::UserAbort)]));
+    empty.extend(pack_desc(0, 0, p64, desc));
+    empty.push(Statement::Return(cp(desc)));
+
+    let mut one = vec![];
+    one.push(ptr_off(p_word, in_ref, 4));
+    one.push(call(ok, H_CHECK_WORD, vec![cp(p_word), c8(32)]));
+    one.push(cond(ok, vec![], vec![Statement::Abort(AbortKind::UserAbort)]));
+    one.push(ptr_off(p_word, in_ref, 36));
+    one.push(call(ok, H_CHECK_WORD, vec![cp(p_word), c8(1)]));
+    one.push(cond(ok, vec![], vec![Statement::Abort(AbortKind::UserAbort)]));
+    one.push(ptr_off(p_word, in_ref, 68));
+    one.push(call(ok, H_CHECK_WORD, vec![cp(p_word), c8(64)]));
+    one.push(cond(ok, vec![], vec![Statement::Abort(AbortKind::UserAbort)]));
+    one.push(ptr_off(p_word, in_ref, 100));
+    one.push(call(ok, H_CHECK_WORD, vec![cp(p_word), c8(36)]));
+    one.push(cond(ok, vec![], vec![Statement::Abort(AbortKind::UserAbort)]));
+    one.push(ptr_off(p_sel, in_ref, 132));
+    one.push(call(ok, H_BYTES_EQ, vec![cp(p_sel), cp(p_max), c32(4)]));
+    one.push(cond(ok, vec![], vec![Statement::Abort(AbortKind::UserAbort)]));
+    one.extend(loop_u32(
+        idx,
+        done,
+        c32(32),
+        vec![Statement::Store(u8_at(in_ref, cp(idx)), c8(0))],
+    ));
+    one.extend(pack_desc(0, 32, p64, desc));
+    one.push(Statement::Return(cp(desc)));
+
+    body.push(cond(
+        eq68,
+        empty,
+        vec![cond(eq196, one, vec![Statement::Abort(AbortKind::UserAbort)])],
+    ));
+    b.build(1, "c_router_multicall", U64, body)
+}
+
+fn build_router_multicall_slice(mc_sel: [u8; 4], max_sel: [u8; 4]) -> RouterSlice {
+    let (ty1, st1) = bytes_static_decls(TY_MC_SEL, ST_MC_SEL, "mc_sel", &mc_sel);
+    let (ty2, st2) = bytes_static_decls(TY_MC_SEL + 1, ST_MAX_SEL, "max_sel", &max_sel);
+    let declarations = vec![ty1, st1, ty2, st2];
+    let functions = vec![
+        build_router_multicall_root(),
+        build_bytes_eq_helper(),
+        build_check_word_helper(),
+    ];
+    let prog = MirProgram {
+        functions,
+        declarations,
+        roots: vec![1],
+        target: TargetProfile::RATTLE_VM_V1,
+    };
+    let mut lowered = lower(&prog).expect("router multicall slice lowers");
+    let selector = u32::from_be_bytes(mc_sel);
+    lowered.image.exports = vec![ExportEntry {
+        selector_id: selector,
+        func_idx: 0,
+        flags: 0,
+    }];
+    let bytecode = lowered.encode();
+    let valid = vm_interp::validate_bytecode(&bytecode).expect("multicall slice validates");
+    assert_eq!(
+        resolve_export_selector(valid.exports(), selector, false)
+            .expect("multicall selector resolves")
+            .func_idx,
+        0
+    );
+    assert_eq!(
+        resolve_export_selector(valid.exports(), selector, true),
+        Err(HostCode::BadSelector)
+    );
+    RouterSlice { bytecode, selector }
+}
+
+fn put_word(input: &mut [u8], off: usize, last: u8) {
+    input[off..off + 31].fill(0);
+    input[off + 31] = last;
+}
+
+#[test]
+fn router_second_slice_canonical_multicall_empty_and_one_nested_max_deposit() {
+    let mc_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"multicall(bytes[])")[..4]
+        .try_into()
+        .expect("multicall selector");
+    let max_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxDeposit(address)")[..4]
+        .try_into()
+        .expect("maxDeposit selector");
+    let slice = build_router_multicall_slice(mc_sel, max_sel);
+
+    // Empty bytes[] canonical encoding: selector + offset(32) + length(0).
+    let mut empty = vec![0u8; 68];
+    empty[..4].copy_from_slice(&mc_sel);
+    put_word(&mut empty, 4, 32);
+    put_word(&mut empty, 36, 0);
+    let kv = Rc::new(RefCell::new(KvState::default()));
+    let mut host = NearHost::new(
+        TestNearBackend { kv: kv.clone() },
+        [0u8; 32],
+        false,
+    );
+    let (out, gas) = run_vm(&slice.bytecode, &mut host, 0, &empty, VM_GAS_BUDGET)
+        .expect("empty multicall succeeds");
+    assert_eq!(out, Vec::<u8>::new(), "empty no-op returns empty bytes");
+    assert!(gas > 0);
+    assert!(host.take_change_set(&out).logs.is_empty());
+
+    // One nested maxDeposit(address): canonical bytes[] encoding.
+    let mut one = vec![0u8; 196];
+    one[..4].copy_from_slice(&mc_sel);
+    put_word(&mut one, 4, 32);
+    put_word(&mut one, 36, 1);
+    put_word(&mut one, 68, 64);
+    put_word(&mut one, 100, 36);
+    one[132..136].copy_from_slice(&max_sel);
+    one[136..168].fill(0x22);
+    let mut host_one = NearHost::new(
+        TestNearBackend { kv: kv.clone() },
+        [0u8; 32],
+        false,
+    );
+    let (out_one, gas_one) = run_vm(&slice.bytecode, &mut host_one, 0, &one, VM_GAS_BUDGET)
+        .expect("one nested maxDeposit succeeds");
+    assert_eq!(out_one, vec![0u8; 32], "nested output encoded zero");
+    assert!(gas_one > 0);
+    assert!(host_one.take_change_set(&out_one).logs.is_empty());
+
+    // Wrong nested selector aborts the multicall.
+    let ow_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxWithdraw(address)")[..4]
+        .try_into()
+        .expect("maxWithdraw selector");
+    let mut bad = one.clone();
+    bad[132..136].copy_from_slice(&ow_sel);
+    let mut host_bad = NearHost::new(
+        TestNearBackend { kv: kv.clone() },
+        [0u8; 32],
+        false,
+    );
+    let err = run_vm(&slice.bytecode, &mut host_bad, 0, &bad, VM_GAS_BUDGET)
+        .expect_err("wrong nested selector aborts");
+    assert_eq!(err.0, ErrorCode::UserAbort);
+}
