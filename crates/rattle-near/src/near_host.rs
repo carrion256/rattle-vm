@@ -15,6 +15,7 @@
 //! the canonical `RVM-ERR` / `RVM-HOST-ERR` / `RVM-FAIL` message
 //! (`docs/design/abi-and-lifecycle.md` §3.1).
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use vm_gas::{GasMeter, GasSchedule};
@@ -502,7 +503,7 @@ pub struct NearHost<B: NearHostBackend> {
     static_mode: bool,
     kernel_scopes: Vec<HostKernelScopeV1>,
     dispatch: KernelDispatch,
-    warm_keys: Vec<Vec<u8>>,
+    warm_keys: BTreeSet<Vec<u8>>,
     log_budget: CumulativeLogBudget,
     storage_io_budget: CumulativeStorageIoBudget,
     storage_stake: Option<ProgramStakeRecordV1>,
@@ -524,7 +525,7 @@ impl<B: NearHostBackend> NearHost<B> {
             static_mode: false,
             kernel_scopes: Vec::new(),
             dispatch: KernelDispatch::Disabled,
-            warm_keys: Vec::new(),
+            warm_keys: BTreeSet::new(),
             log_budget: CumulativeLogBudget::new(),
             storage_io_budget: CumulativeStorageIoBudget::new(),
             storage_stake: None,
@@ -1036,14 +1037,11 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                     .checked_add(limits.max_storage_value_bytes)
                     .ok_or(ErrorCode::BadSyscallArgument)?;
                 self.storage_io_budget.check_io(io)?;
-                let warm = self
-                    .warm_keys
-                    .iter()
-                    .any(|seen| seen.as_slice() == key.as_slice());
+                let prefixed = guest_storage_key(&self.current_program_id(), &key);
+                let warm = self.warm_keys.contains(&prefixed);
                 charge_syscall_cost(gas, schedule, schedule.storage_read(warm), key_len, output)?;
                 self.storage_io_budget.commit_io(io)?;
                 mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
-                let prefixed = guest_storage_key(&self.current_program_id(), &key);
                 let value = match self.overlay_lookup(&prefixed) {
                     Some(value) => value,
                     None => self
@@ -1058,12 +1056,8 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                         if bytes.len() as u64 <= out_len {
                             write_guest_bytes(memory, out_ptr, out_len, &bytes)?;
                         }
-                        if !self
-                            .warm_keys
-                            .iter()
-                            .any(|seen| seen.as_slice() == key.as_slice())
-                        {
-                            self.warm_keys.push(key);
+                        if !warm {
+                            self.warm_keys.insert(prefixed);
                         }
                         Ok(storage_read_result(true, actual_len))
                     }
@@ -1083,14 +1077,8 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
                 mark_guest_read_pages(memory, val_ptr as u32, val_len as usize)?;
                 let prefixed = guest_storage_key(&self.current_program_id(), &key);
-                self.upsert_pending_write(prefixed, value)?;
-                if !self
-                    .warm_keys
-                    .iter()
-                    .any(|seen| seen.as_slice() == key.as_slice())
-                {
-                    self.warm_keys.push(key);
-                }
+                self.upsert_pending_write(prefixed.clone(), value)?;
+                self.warm_keys.insert(prefixed);
                 Ok(0)
             }
             v1::STORAGE_REMOVE => {
@@ -1106,9 +1094,8 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 self.storage_io_budget.commit_io(io)?;
                 mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
                 let prefixed = guest_storage_key(&self.current_program_id(), &key);
+                self.warm_keys.remove(&prefixed);
                 self.upsert_pending_remove(prefixed);
-                self.warm_keys
-                    .retain(|seen| seen.as_slice() != key.as_slice());
                 Ok(0)
             }
             v1::EMIT_LOG => {
@@ -1455,6 +1442,57 @@ mod tests {
     }
 
     #[test]
+    fn storage_warmth_tracks_kernel_namespace() {
+        let mut host = make_host(false);
+        let mut memory = mem();
+        let mut gas = GasMeter::new(1_000_000);
+        let schedule = GasSchedule::v1();
+        memory.copy_into(0, b"k").expect("key");
+        host.backend_mut()
+            .storage_write(&guest_storage_key(&[2; 32], b"k"), b"x")
+            .expect("seed");
+        host.ecall(
+            v1::STORAGE_WRITE,
+            &[0, 1, 0, 1],
+            &mut memory,
+            &mut gas,
+            schedule,
+        )
+        .expect("parent write");
+
+        let read = |host: &mut NearHost<MockBackend>,
+                    gas: &mut GasMeter,
+                    memory: &mut LinearMemory,
+                    warm| {
+            let mut expected = GasMeter::new(gas.remaining());
+            let output =
+                storage_read_charge_bytes(1, &vm_spec::limits::ResourceLimits::default_limits())
+                    .expect("charge");
+            charge_syscall_cost(
+                &mut expected,
+                schedule,
+                schedule.storage_read(warm),
+                1,
+                output,
+            )
+            .expect("gas");
+            assert_eq!(
+                host.ecall(v1::STORAGE_READ, &[0, 1, 8, 1], memory, gas, schedule),
+                Ok(storage_read_result(true, 1))
+            );
+            assert_eq!(gas.remaining(), expected.remaining());
+        };
+        host.push_kernel_scope([2; 32], KernelCapabilitiesV1::ALL, false);
+        read(&mut host, &mut gas, &mut memory, false);
+        read(&mut host, &mut gas, &mut memory, true);
+        host.ecall(v1::STORAGE_REMOVE, &[0, 1], &mut memory, &mut gas, schedule)
+            .expect("child remove");
+        assert!(host.pop_kernel_scope());
+        read(&mut host, &mut gas, &mut memory, true);
+        assert_eq!(memory.slice(8, 1).expect("parent value"), b"k");
+    }
+
+    #[test]
     fn storage_is_program_namespaced_warm_and_reads_descriptors() {
         let mut h = make_host(false);
         let mut memory = mem();
@@ -1474,7 +1512,8 @@ mod tests {
             Ok(0)
         );
         assert!(h.backend().storage.is_empty());
-        assert!(h.warm_keys.iter().any(|k| k.as_slice() == b"key"));
+        let key = guest_storage_key(&h.current_program_id(), b"key");
+        assert!(h.warm_keys.contains(&key));
 
         let read_result = h
             .ecall(
@@ -1506,7 +1545,7 @@ mod tests {
             Ok(0)
         );
         assert!(h.backend().storage.is_empty());
-        assert!(!h.warm_keys.iter().any(|k| k.as_slice() == b"key"));
+        assert!(!h.warm_keys.contains(&key));
     }
 
     #[test]

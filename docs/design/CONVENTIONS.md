@@ -228,7 +228,8 @@ lower 1:1 to IDs 1..=11; `report` maps to `EMIT_LOG` with empty topics
 `(0, 0)`). Host-imposed 5xx/6xx limits are explicit `AllowedVmEscape` entries.
 No NEAR `call`/`static_call`/`return`/`promise` syscalls in v1; `KERNEL_CALL`
 requires the synchronous frame scheduler (otherwise 603), stays inside the
-VM and creates no receipt. Precompiles are
+VM and creates no receipt. Storage warmth follows the full namespaced key
+across frames (see `syscalls-v1.md` §§4.8, 6). Precompiles are
 **not** syscalls in v1 (post-v1; ashen has `keccak256`, `sha2_256`, `blake3`,
 `verify_sig`, …). The concrete host (NEAR) adapter maps `STORAGE_*` onto
 protocol-88 `storage_read`/`storage_write`/`storage_remove` under the mandatory

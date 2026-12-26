@@ -595,7 +595,9 @@ production NEAR logging adapters are still unimplemented, and
 ## 6. Determinism notes
 
 - **Warm/cold** is decided by the handler from **access history within the
-  current interpreter call**: the warm set starts empty. A key with a present
+  current interpreter call**: the warm set starts empty. Frames share this set
+  by full storage key (`0x01 || program_id || guest_key`), so a child cannot
+  warm or evict a different namespace’s key. A key with a present
   value touched by `STORAGE_READ` or `STORAGE_WRITE` becomes warm (if a future
   scan is implemented, its returned present entries also warm); the first touch
   is cold. **Absent reads never insert** into the warm set, so repeated absent

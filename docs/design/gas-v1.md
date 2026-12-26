@@ -212,7 +212,8 @@ total = syscall_dispatch_base()                    // 30
   declared capacity). `write_guest_bytes` marks those actual output pages
   warm+dirty and `mark_guest_read_pages` marks input pages warm after the
   charge; a failed charge or 501 flips no bits.
-- Storage warm-set transitions (per call, starts empty): a successful
+- Storage warm-set transitions (per call, starts empty): identify each key by
+  its storage namespace and guest bytes, including across kernel frames. A successful
   `STORAGE_READ` of a **present** value warms its key (then first touch is
   cold and later touches warm); an absent read **never inserts** into the warm
   set so repeated absent-key reads stay cold and cannot flood the host warm
