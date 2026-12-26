@@ -88,15 +88,18 @@ use rattle_morpho_v2::share_token;
 use rattle_morpho_v2::storage_codec::{map_key, scalar_key, MemoryStorage, VaultStorage};
 use rattle_morpho_v2::types::{Address, VaultError};
 use rattle_morpho_v2::u256::U256;
-use rattle_near::abi_wire::{canonical_bytecode_hash, copy_return_bytes_from_guest};
+use rattle_near::abi_wire::{
+    canonical_bytecode_hash, copy_return_bytes_from_guest, resolve_export_selector, ReturnCopyError,
+};
 use rattle_near::near_host::{compute_mul_div_u256, encode_log_frame, NearHost, NearHostBackend};
+use rattle_near::policy::ProgramStakeRecordV1;
 use rattle_near::storage_keys::guest_storage_key;
 use vm_exec_core::ExitReason;
 use vm_gas::{words32, GasSchedule};
 use vm_interp::abi::HostCode;
 use vm_interp::{Interpreter, RunError, DEFAULT_MEMORY_SIZE_BYTES_V1};
 use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
-use vm_spec::limits::ResourceLimits;
+use vm_spec::limits::{ResourceLimits, MAX_CALL_ARGS_BYTES_V1, MAX_RETURN_BYTES_V1};
 use vm_spec::opcodes::Opcode;
 use vm_spec::syscalls::v1;
 use vm_spec::ErrorCode;
@@ -3158,8 +3161,11 @@ fn failing_u256_paths_trap_and_roll_back_storage_and_asset_port() {
             VM_GAS_BUDGET,
         )
         .expect_err("short entry input must abort");
+        host.finish_vm_failure(err);
         assert_eq!(err, ErrorCode::UserAbort);
         assert_eq!(kv.borrow().entries, initial_entries);
+        assert_eq!(port, initial_port);
+        assert!(kv.borrow().logs.is_empty());
     }
 
     // Case 7: MULDIV256 status 2 (quotient >= 2^256 overflow) -> guest aborts
@@ -3476,4 +3482,1858 @@ fn muldiv256_mir_helper_aborts_on_status_1_divzero_and_status_2_overflow() {
     assert_eq!(err_ovf, ErrorCode::UserAbort);
 
     assert_eq!(kv.borrow().muldiv_calls, 3);
+}
+
+#[test]
+fn zero_amount_and_dust_rounding_match_reference_oracle_and_rollback_hostile_dust_withdraw() {
+    let slice = build_lowered_morpho_u256_slice();
+
+    // 1. Zero-amount deposit and withdraw against seeded full-width state:
+    //    both succeed as exact no-ops on balances/supply/allowance and match `erc4626`.
+    {
+        let mut ref_storage = MemoryStorage::new();
+        let mut ref_asset = seed_vault_state_u256(&mut ref_storage);
+        let mut ref_adapters = MockAdapterPort::new();
+        let ref_registry = MockAdapterRegistry::default();
+        let ref_gates = AllowAllPredicate;
+        let ctx = VaultContextV1::new(VAULT_ADDR, INITIAL_NOW);
+
+        let ref_dep_zero = erc4626::deposit(
+            &mut ref_storage,
+            &mut ref_asset,
+            &mut ref_adapters,
+            &ref_registry,
+            &ref_gates,
+            &ctx,
+            &DepositRequestV1 {
+                caller: ALICE_ADDR,
+                on_behalf: ALICE_ADDR,
+                assets: U256::ZERO,
+            },
+        )
+        .expect("reference zero deposit");
+        erc4626::clear_first_total_assets(&mut ref_storage);
+        assert_eq!(ref_dep_zero, U256::ZERO);
+
+        let ref_wd_zero = erc4626::withdraw(
+            &mut ref_storage,
+            &mut ref_asset,
+            &mut ref_adapters,
+            &ref_registry,
+            &ref_gates,
+            &ctx,
+            &WithdrawRequestV1 {
+                caller: ALICE_ADDR,
+                receiver: ALICE_ADDR,
+                owner: ALICE_ADDR,
+                assets: U256::ZERO,
+            },
+        )
+        .expect("reference zero withdraw");
+        erc4626::clear_first_total_assets(&mut ref_storage);
+        assert_eq!(ref_wd_zero, U256::ZERO);
+
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = seed_vault_state_u256(&mut view);
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+
+        let (vm_dep_zero, _, _) = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            U256::ZERO,
+            VM_GAS_BUDGET,
+        )
+        .expect("VM zero deposit");
+        assert_eq!(vm_dep_zero, U256::ZERO);
+        assert_eq!(kv.borrow().muldiv_calls, 1);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+
+        let (vm_wd_zero, _, _) = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            U256::ZERO,
+            VM_GAS_BUDGET,
+        )
+        .expect("VM zero withdraw");
+        assert_eq!(vm_wd_zero, U256::ZERO);
+        assert_eq!(kv.borrow().muldiv_calls, 2);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert_eq!(port, ref_asset);
+        assert_eq!(fees::total_assets(&view), fees::total_assets(&ref_storage));
+        assert_eq!(
+            share_token::total_supply(&view),
+            share_token::total_supply(&ref_storage)
+        );
+        assert_eq!(
+            share_token::balance_of(&view, ALICE_ADDR),
+            share_token::balance_of(&ref_storage, ALICE_ADDR)
+        );
+        assert_eq!(
+            kv.borrow().logs,
+            vec![
+                encode_u256_event_pair(U256::ZERO, U256::ZERO),
+                encode_u256_event_pair(U256::ZERO, U256::ZERO),
+            ]
+        );
+    }
+
+    // 2. Dust rounding asymmetry:
+    //    `total_assets = 10_000_000_000_000 (1e13)`, `total_supply = 0`,
+    //    `virtual_shares = 1_000_000_000_000 (1e12)`.
+    //    - Deposit `assets = 1`: floor(1 * 1e12 / (1e13 + 1)) == 0 shares (rounds down).
+    //    - Withdraw `assets = 1`: ceil(1 * 1e12 / (1e13 + 2)) == 1 share (rounds up),
+    //      so Alice with 0 shares aborts and rolls back VM storage + MemoryAssetPort,
+    //      while Alice with 1 share burns exactly 1 share and matches `erc4626::withdraw`.
+    {
+        let initial_dust_assets = U256::from_u64(10_000_000_000_000);
+        let seed_dust = |storage: &mut dyn VaultStorage| -> MemoryAssetPort {
+            let mut asset_port = MemoryAssetPort::new(ASSET_DECIMALS);
+            erc4626::initialize(
+                storage,
+                &asset_port,
+                ASSET_ADDR,
+                "Dust Vault",
+                "mvDUST",
+                INITIAL_NOW,
+            )
+            .expect("init dust vault");
+            fees::set_total_assets(storage, initial_dust_assets).expect("seed dust assets");
+            asset_port
+                .mint(VAULT_ADDR, initial_dust_assets)
+                .expect("mint vault dust");
+            asset_port
+                .mint(ALICE_ADDR, U256::from_u64(10))
+                .expect("mint alice dust");
+            asset_port.set_allowance(ALICE_ADDR, VAULT_ADDR, U256::from_u64(10));
+            asset_port
+        };
+
+        let mut ref_storage = MemoryStorage::new();
+        let mut ref_asset = seed_dust(&mut ref_storage);
+        let mut ref_adapters = MockAdapterPort::new();
+        let ref_registry = MockAdapterRegistry::default();
+        let ref_gates = AllowAllPredicate;
+        let ctx = VaultContextV1::new(VAULT_ADDR, INITIAL_NOW);
+
+        let ref_dust_minted = erc4626::deposit(
+            &mut ref_storage,
+            &mut ref_asset,
+            &mut ref_adapters,
+            &ref_registry,
+            &ref_gates,
+            &ctx,
+            &DepositRequestV1 {
+                caller: ALICE_ADDR,
+                on_behalf: ALICE_ADDR,
+                assets: U256::ONE,
+            },
+        )
+        .expect("reference dust deposit rounds down to 0 shares");
+        erc4626::clear_first_total_assets(&mut ref_storage);
+        assert_eq!(ref_dust_minted, U256::ZERO);
+
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = seed_dust(&mut view);
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+
+        let (vm_dust_minted, _, _) = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            U256::ONE,
+            VM_GAS_BUDGET,
+        )
+        .expect("VM dust deposit succeeds with 0 minted shares");
+        assert_eq!(vm_dust_minted, U256::ZERO);
+        assert_eq!(fees::total_assets(&view), fees::total_assets(&ref_storage));
+        assert_eq!(share_token::total_supply(&view), U256::ZERO);
+        assert_eq!(share_token::balance_of(&view, ALICE_ADDR), U256::ZERO);
+        assert_eq!(port, ref_asset);
+
+        // Hostile dust withdraw: Alice has 0 shares, ceil rounds up to 1 share -> must abort.
+        let ref_wd_err = erc4626::withdraw(
+            &mut ref_storage,
+            &mut ref_asset,
+            &mut ref_adapters,
+            &ref_registry,
+            &ref_gates,
+            &ctx,
+            &WithdrawRequestV1 {
+                caller: ALICE_ADDR,
+                receiver: ALICE_ADDR,
+                owner: ALICE_ADDR,
+                assets: U256::ONE,
+            },
+        )
+        .expect_err("reference dust withdraw with 0 shares must fail");
+        assert_eq!(ref_wd_err, VaultError::InsufficientBalance);
+
+        let post_dep_entries = kv.borrow().entries.clone();
+        let post_dep_port = port.clone();
+        let logs_before = kv.borrow().logs.len();
+        let calls_before = kv.borrow().muldiv_calls;
+        let vm_wd_err = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            U256::ONE,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("VM dust withdraw with 0 shares must abort");
+        assert_eq!(vm_wd_err, ErrorCode::UserAbort);
+        assert_eq!(kv.borrow().muldiv_calls, calls_before + 1);
+        assert_eq!(kv.borrow().entries, post_dep_entries);
+        assert_eq!(port, post_dep_port);
+        assert_eq!(kv.borrow().logs.len(), logs_before);
+
+        // Give Alice exactly 1 share -> dust withdraw of 1 asset succeeds and burns 1 share.
+        share_token::create_shares(&mut ref_storage, ALICE_ADDR, U256::ONE).expect("ref 1 share");
+        share_token::create_shares(&mut view, ALICE_ADDR, U256::ONE).expect("vm 1 share");
+        let ref_burned = erc4626::withdraw(
+            &mut ref_storage,
+            &mut ref_asset,
+            &mut ref_adapters,
+            &ref_registry,
+            &ref_gates,
+            &ctx,
+            &WithdrawRequestV1 {
+                caller: ALICE_ADDR,
+                receiver: ALICE_ADDR,
+                owner: ALICE_ADDR,
+                assets: U256::ONE,
+            },
+        )
+        .expect("reference dust withdraw with 1 share");
+        erc4626::clear_first_total_assets(&mut ref_storage);
+        assert_eq!(ref_burned, U256::ONE);
+
+        let (vm_burned, _, _) = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            U256::ONE,
+            VM_GAS_BUDGET,
+        )
+        .expect("VM dust withdraw with 1 share");
+        assert_eq!(vm_burned, U256::ONE);
+        assert_eq!(fees::total_assets(&view), fees::total_assets(&ref_storage));
+        assert_eq!(share_token::total_supply(&view), U256::ZERO);
+        assert_eq!(share_token::balance_of(&view, ALICE_ADDR), U256::ZERO);
+        assert_eq!(port, ref_asset);
+    }
+}
+
+#[test]
+fn insufficient_allowance_balance_supply_assets_and_u128_withdraw_cap_rollback() {
+    let slice = build_lowered_morpho_u256_slice();
+
+    // Subcase A: Deposit with insufficient asset allowance (balance >= assets, allowance < assets).
+    {
+        let mut ref_storage = MemoryStorage::new();
+        let mut ref_asset = seed_vault_state_u256(&mut ref_storage);
+        let short_allowance = DEPOSIT_ASSETS.checked_sub(U256::ONE).expect("dep - 1");
+        ref_asset.set_allowance(ALICE_ADDR, VAULT_ADDR, short_allowance);
+        let mut ref_adapters = MockAdapterPort::new();
+        let ref_registry = MockAdapterRegistry::default();
+        let ref_gates = AllowAllPredicate;
+        let ctx = VaultContextV1::new(VAULT_ADDR, INITIAL_NOW);
+        assert_eq!(
+            erc4626::deposit(
+                &mut ref_storage,
+                &mut ref_asset,
+                &mut ref_adapters,
+                &ref_registry,
+                &ref_gates,
+                &ctx,
+                &DepositRequestV1 {
+                    caller: ALICE_ADDR,
+                    on_behalf: ALICE_ADDR,
+                    assets: DEPOSIT_ASSETS,
+                },
+            ),
+            Err(VaultError::InsufficientAllowance)
+        );
+
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = seed_vault_state_u256(&mut view);
+        port.set_allowance(ALICE_ADDR, VAULT_ADDR, short_allowance);
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+
+        let err = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            DEPOSIT_ASSETS,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("insufficient allowance deposit must fail");
+        assert_eq!(err, ErrorCode::HostError);
+        assert_eq!(kv.borrow().muldiv_calls, 0);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // Subcase B: Deposit with insufficient asset balance (allowance >= assets, balance < assets).
+    {
+        let mut ref_storage = MemoryStorage::new();
+        let mut ref_asset = MemoryAssetPort::new(ASSET_DECIMALS);
+        erc4626::initialize(
+            &mut ref_storage,
+            &ref_asset,
+            ASSET_ADDR,
+            "LowBal Vault",
+            "mvLOW",
+            INITIAL_NOW,
+        )
+        .expect("init");
+        let short_balance = DEPOSIT_ASSETS.checked_sub(U256::ONE).expect("dep - 1");
+        ref_asset.mint(ALICE_ADDR, short_balance).expect("mint");
+        ref_asset.set_allowance(ALICE_ADDR, VAULT_ADDR, INITIAL_ALICE_ALLOWANCE);
+        let mut ref_adapters = MockAdapterPort::new();
+        let ref_registry = MockAdapterRegistry::default();
+        let ref_gates = AllowAllPredicate;
+        let ctx = VaultContextV1::new(VAULT_ADDR, INITIAL_NOW);
+        assert_eq!(
+            erc4626::deposit(
+                &mut ref_storage,
+                &mut ref_asset,
+                &mut ref_adapters,
+                &ref_registry,
+                &ref_gates,
+                &ctx,
+                &DepositRequestV1 {
+                    caller: ALICE_ADDR,
+                    on_behalf: ALICE_ADDR,
+                    assets: DEPOSIT_ASSETS,
+                },
+            ),
+            Err(VaultError::InsufficientBalance)
+        );
+
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = MemoryAssetPort::new(ASSET_DECIMALS);
+        erc4626::initialize(
+            &mut view,
+            &port,
+            ASSET_ADDR,
+            "LowBal Vault",
+            "mvLOW",
+            INITIAL_NOW,
+        )
+        .expect("init");
+        port.mint(ALICE_ADDR, short_balance).expect("mint");
+        port.set_allowance(ALICE_ADDR, VAULT_ADDR, INITIAL_ALICE_ALLOWANCE);
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+
+        let err = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            DEPOSIT_ASSETS,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("insufficient balance deposit must fail");
+        assert_eq!(err, ErrorCode::HostError);
+        assert_eq!(kv.borrow().muldiv_calls, 0);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // Subcase C: Withdraw reaching the `total_supply < burned_shares` guard
+    //            (desynced storage where `user_shares >= burned_shares` but `total_supply < burned_shares`).
+    {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = MemoryAssetPort::new(ASSET_DECIMALS);
+        erc4626::initialize(
+            &mut view,
+            &port,
+            ASSET_ADDR,
+            "SupplyGuard Vault",
+            "mvSUP",
+            INITIAL_NOW,
+        )
+        .expect("init");
+        fees::set_total_assets(&mut view, U256::from_u64(1_000)).expect("ta");
+        port.mint(VAULT_ADDR, U256::from_u64(1_000)).expect("mint");
+        // Write user_shares = 1e13 directly while total_supply = 100.
+        // Withdraw of assets = 1 => burned_shares = ceil(1 * (100 + 1e12) / 1001) > 100 and <= 1e13.
+        view.put(
+            &map_key(share_token::MODULE, "balance_of", &ALICE_ADDR),
+            &U256::from_u64(10_000_000_000_000).to_be_bytes(),
+        );
+        view.put(
+            &scalar_key(share_token::MODULE, "total_supply"),
+            &U256::from_u64(100).to_be_bytes(),
+        );
+        let expected_burned = U256::ONE
+            .mul_div_up(
+                U256::from_u64(100)
+                    .checked_add(erc4626::virtual_shares_for_decimals(ASSET_DECIMALS))
+                    .expect("sum"),
+                U256::from_u64(1_001),
+            )
+            .expect("burned");
+        assert!(expected_burned > U256::from_u64(100));
+        assert!(expected_burned <= U256::from_u64(10_000_000_000_000));
+        assert_eq!(
+            share_token::delete_shares(&mut view, ALICE_ADDR, expected_burned),
+            Err(VaultError::ArithmeticOverflow)
+        );
+
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let err = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            U256::ONE,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("withdraw exceeding total_supply must abort");
+        assert_eq!(err, ErrorCode::UserAbort);
+        assert_eq!(kv.borrow().muldiv_calls, 1);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // Subcase D: Withdraw reaching the `total_assets < assets` guard directly
+    //            (`virtual_shares == 0`, `user_shares == total_supply == burned_shares`,
+    //            so the first two guards pass and the third solvency guard fires).
+    {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = MemoryAssetPort::new(ASSET_DECIMALS);
+        erc4626::initialize(
+            &mut view,
+            &port,
+            ASSET_ADDR,
+            "AssetsGuard Vault",
+            "mvAST",
+            INITIAL_NOW,
+        )
+        .expect("init");
+        fees::set_total_assets(&mut view, U256::from_u64(1_000)).expect("ta");
+        share_token::create_shares(&mut view, ALICE_ADDR, U256::from_u64(2_000)).expect("shares");
+        // Zero virtual_shares so ceil(1001 * (2000 + 0) / (1000 + 1)) == 2000 == user_shares == total_supply.
+        view.put(
+            &scalar_key(erc4626::MODULE, "virtual_shares"),
+            &U256::ZERO.to_be_bytes(),
+        );
+        port.mint(VAULT_ADDR, U256::from_u64(2_000)).expect("mint");
+
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let err = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            U256::from_u64(1_001),
+            VM_GAS_BUDGET,
+        )
+        .expect_err("withdraw exceeding total_assets with sufficient shares must abort");
+        assert_eq!(err, ErrorCode::UserAbort);
+        assert_eq!(kv.borrow().muldiv_calls, 1);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // Subcase E: Withdraw with `assets > u128::MAX` hits `b_withdraw`'s `exceeds_u128` guard
+    //            (matching `erc4626::withdraw`'s `VaultError::CastOverflow`).
+    {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = MemoryAssetPort::new(ASSET_DECIMALS);
+        erc4626::initialize(
+            &mut view,
+            &port,
+            ASSET_ADDR,
+            "U128 Withdraw Vault",
+            "mvW128",
+            INITIAL_NOW,
+        )
+        .expect("init");
+        let u128_max = U256::from_u128(u128::MAX);
+        let over_u128 = u128_max.checked_add(U256::ONE).expect("u128::MAX + 1");
+        fees::set_total_assets(&mut view, u128_max).expect("ta");
+        share_token::create_shares(&mut view, ALICE_ADDR, u128_max).expect("shares");
+        port.mint(VAULT_ADDR, over_u128).expect("mint");
+
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let err = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            over_u128,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("withdraw with assets > u128::MAX must abort");
+        assert_eq!(err, ErrorCode::UserAbort);
+        assert_eq!(kv.borrow().muldiv_calls, 1);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+}
+
+#[test]
+fn malformed_entry_inputs_and_malformed_storage_values_trap_and_rollback() {
+    let slice = build_lowered_morpho_u256_slice();
+
+    // 1. Malformed entry input lengths (0B, 31B, 33B) across deposit, withdraw, and warmup_view.
+    {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = seed_vault_state_u256(&mut view);
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+
+        let bad_inputs: [&[u8]; 3] = [&[], &[0xAB; 31], &[0xCD; 33]];
+        for bad in bad_inputs {
+            // Deposit with pre-staged asset transfer rollback.
+            let asset_snapshot = port.clone();
+            port.transfer_from(VAULT_ADDR, ALICE_ADDR, VAULT_ADDR, DEPOSIT_ASSETS)
+                .expect("pre-stage transfer_from");
+            let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+            let err = run_vm_u256_entry(
+                &slice.bytecode,
+                &mut host,
+                FN_DEPOSIT_IDX,
+                bad,
+                VM_GAS_BUDGET,
+            )
+            .expect_err("malformed deposit input must abort");
+            port = asset_snapshot;
+            host.finish_vm_failure(err);
+            assert_eq!(err, ErrorCode::UserAbort);
+            assert_eq!(kv.borrow().muldiv_calls, 0);
+            assert_eq!(kv.borrow().entries, snap_entries);
+            assert_eq!(port, snap_port);
+            assert!(kv.borrow().logs.is_empty());
+
+            // Withdraw and warmup_view.
+            for entry_fn in [FN_WITHDRAW_IDX, FN_WARMUP_VIEW_IDX] {
+                let mut host =
+                    NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+                let err =
+                    run_vm_u256_entry(&slice.bytecode, &mut host, entry_fn, bad, VM_GAS_BUDGET)
+                        .expect_err("malformed entry input must abort");
+                host.finish_vm_failure(err);
+                assert_eq!(err, ErrorCode::UserAbort);
+                assert_eq!(kv.borrow().muldiv_calls, 0);
+                assert_eq!(kv.borrow().entries, snap_entries);
+                assert_eq!(port, snap_port);
+                assert!(kv.borrow().logs.is_empty());
+            }
+        }
+    }
+
+    // 2. Malformed storage values (0B, 16B, 31B, 33B) across each of the 4 Morpho storage keys.
+    let morpho_keys = [
+        scalar_key(fees::MODULE, "total_assets"),
+        scalar_key(share_token::MODULE, "total_supply"),
+        map_key(share_token::MODULE, "balance_of", &ALICE_ADDR),
+        scalar_key(erc4626::MODULE, "virtual_shares"),
+    ];
+    let bad_values: [&[u8]; 4] = [&[], &[0x11; 16], &[0x22; 31], &[0x33; 33]];
+
+    for (key_idx, key) in morpho_keys.iter().enumerate() {
+        for bad_val in bad_values {
+            let kv = Rc::new(RefCell::new(KvState::default()));
+            let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+            let mut port = seed_vault_state_u256(&mut view);
+            view.put(key, bad_val);
+            let snap_entries = kv.borrow().entries.clone();
+            let snap_port = port.clone();
+
+            // Deposit must abort inside h_read_u256 and roll back storage + pre-staged asset transfer.
+            let mut dep_host =
+                NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+            let dep_err = execute_staged_deposit_u256(
+                &slice.bytecode,
+                &mut dep_host,
+                &mut port,
+                ALICE_ADDR,
+                DEPOSIT_ASSETS,
+                VM_GAS_BUDGET,
+            )
+            .expect_err("malformed storage slot must abort deposit");
+            assert_eq!(
+                dep_err,
+                ErrorCode::UserAbort,
+                "key_idx={key_idx} len={}",
+                bad_val.len()
+            );
+            assert_eq!(kv.borrow().muldiv_calls, 0);
+            assert_eq!(kv.borrow().entries, snap_entries);
+            assert_eq!(port, snap_port);
+            assert!(kv.borrow().logs.is_empty());
+
+            // Withdraw must abort inside h_read_u256 and roll back storage + asset port.
+            let mut wd_host =
+                NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+            let wd_err = execute_staged_withdraw_u256(
+                &slice.bytecode,
+                &mut wd_host,
+                &mut port,
+                ALICE_ADDR,
+                WITHDRAW_ASSETS,
+                VM_GAS_BUDGET,
+            )
+            .expect_err("malformed storage slot must abort withdraw");
+            assert_eq!(wd_err, ErrorCode::UserAbort);
+            assert_eq!(kv.borrow().muldiv_calls, 0);
+            assert_eq!(kv.borrow().entries, snap_entries);
+            assert_eq!(port, snap_port);
+            assert!(kv.borrow().logs.is_empty());
+
+            // Warmup view must also abort on the corrupted slot.
+            let mut view_host =
+                NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, true);
+            let view_err = run_vm_u256_entry(
+                &slice.bytecode,
+                &mut view_host,
+                FN_WARMUP_VIEW_IDX,
+                &[0u8; 32],
+                VM_GAS_BUDGET,
+            )
+            .expect_err("malformed storage slot must abort warmup view");
+            assert_eq!(view_err, ErrorCode::UserAbort);
+            assert_eq!(kv.borrow().entries, snap_entries);
+            assert_eq!(port, snap_port);
+        }
+    }
+
+    // 3. Oversized storage value exceeding `max_storage_value_bytes` (32 KiB + 1) -> `StorageFault`.
+    {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = seed_vault_state_u256(&mut view);
+        let limits = ResourceLimits::default_limits();
+        let oversized = vec![0xDD; limits.max_storage_value_bytes as usize + 1];
+        view.put(&scalar_key(fees::MODULE, "total_assets"), &oversized);
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+
+        let mut dep_host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let dep_err = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut dep_host,
+            &mut port,
+            ALICE_ADDR,
+            DEPOSIT_ASSETS,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("oversized storage value must trap StorageFault on deposit");
+        assert_eq!(dep_err, ErrorCode::StorageFault);
+        assert_eq!(kv.borrow().muldiv_calls, 0);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+
+        let mut wd_host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let wd_err = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut wd_host,
+            &mut port,
+            ALICE_ADDR,
+            WITHDRAW_ASSETS,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("oversized storage value must trap StorageFault on withdraw");
+        assert_eq!(wd_err, ErrorCode::StorageFault);
+        assert_eq!(kv.borrow().muldiv_calls, 0);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+}
+
+#[test]
+fn u256_arithmetic_overflow_underflow_and_withdraw_muldiv_ceil_overflow_rollback() {
+    let slice = build_lowered_morpho_u256_slice();
+
+    // 1. Exact ceiling-only `MULDIV256` overflow boundary:
+    //    `y = (5 * U256::MAX + 3) / 6`, `a = 6`, `d = 5` (`total_assets = 4`).
+    //    - `mul_div_down(6, y, 5) == Ok(U256::MAX)` (deposit MULDIV256 returns status 0,
+    //      then `new_total_supply = total_supply + U256::MAX` traps `ErrorCode::Overflow` 207).
+    //    - `mul_div_up(6, y, 5) == Err(ArithmeticOverflow)` (withdraw MULDIV256 returns
+    //      status 2 -> `ErrorCode::UserAbort` 204).
+    {
+        let total_shares = u256_from_be_limbs([
+            0xD555_5555_5555_5555,
+            0x5555_5555_5555_5555,
+            0x5555_5555_5555_5555,
+            0x5555_5555_5555_5555,
+        ]);
+        let assets = U256::from_u64(6);
+        let denom = U256::from_u64(5);
+        assert_eq!(assets.mul_div_down(total_shares, denom), Ok(U256::MAX));
+        assert_eq!(
+            assets.mul_div_up(total_shares, denom),
+            Err(VaultError::ArithmeticOverflow)
+        );
+
+        let virt = erc4626::virtual_shares_for_decimals(ASSET_DECIMALS);
+        let supply = total_shares.checked_sub(virt).expect("y - virtual_shares");
+
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = MemoryAssetPort::new(ASSET_DECIMALS);
+        erc4626::initialize(
+            &mut view,
+            &port,
+            ASSET_ADDR,
+            "CeilOvf Vault",
+            "mvCEIL",
+            INITIAL_NOW,
+        )
+        .expect("init");
+        fees::set_total_assets(&mut view, U256::from_u64(4)).expect("ta = 4");
+        share_token::create_shares(&mut view, ALICE_ADDR, supply).expect("supply");
+        port.mint(VAULT_ADDR, U256::from_u64(4)).expect("vault");
+        port.mint(ALICE_ADDR, assets).expect("alice");
+        port.set_allowance(ALICE_ADDR, VAULT_ADDR, assets);
+
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+
+        // Deposit: MULDIV256 succeeds (status 0, minted = U256::MAX), then `new_total_supply` overflows.
+        let mut dep_host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let dep_err = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut dep_host,
+            &mut port,
+            ALICE_ADDR,
+            assets,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("deposit new_total_supply 256-bit overflow must trap Overflow");
+        assert_eq!(dep_err, ErrorCode::Overflow);
+        assert_eq!(kv.borrow().muldiv_calls, 1);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+
+        // Withdraw: MULDIV256 ceiling rounds U256::MAX + 1 -> status 2 -> UserAbort.
+        let mut wd_host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let wd_err = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut wd_host,
+            &mut port,
+            ALICE_ADDR,
+            assets,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("withdraw MULDIV256 ceiling overflow (status 2) must abort");
+        assert_eq!(wd_err, ErrorCode::UserAbort);
+        assert_eq!(kv.borrow().muldiv_calls, 2);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // 2. `denom = total_assets + 1` 256-bit add overflow (`total_assets == U256::MAX` in storage):
+    //    traps `ErrorCode::Overflow` (207) before `MULDIV256` on both deposit and withdraw.
+    {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = seed_vault_state_u256(&mut view);
+        view.put(
+            &scalar_key(fees::MODULE, "total_assets"),
+            &U256::MAX.to_be_bytes(),
+        );
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+
+        let mut dep_host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let dep_err = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut dep_host,
+            &mut port,
+            ALICE_ADDR,
+            U256::ONE,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("total_assets + 1 overflow must trap Overflow on deposit");
+        assert_eq!(dep_err, ErrorCode::Overflow);
+        assert_eq!(kv.borrow().muldiv_calls, 0);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+
+        let mut wd_host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let wd_err = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut wd_host,
+            &mut port,
+            ALICE_ADDR,
+            U256::ONE,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("total_assets + 1 overflow must trap Overflow on withdraw");
+        assert_eq!(wd_err, ErrorCode::Overflow);
+        assert_eq!(kv.borrow().muldiv_calls, 0);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // 3. `new_user_shares = user_shares + minted_shares` 256-bit add overflow
+    //    (when `total_supply + minted_shares` fits, isolating the user-balance add site).
+    {
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+        let mut port = MemoryAssetPort::new(ASSET_DECIMALS);
+        erc4626::initialize(
+            &mut view,
+            &port,
+            ASSET_ADDR,
+            "UserBalOvf Vault",
+            "mvUBAL",
+            INITIAL_NOW,
+        )
+        .expect("init");
+        // total_assets = 0, total_supply = 0, user_shares = U256::MAX => deposit 1 mints 1e12 shares,
+        // total_supply + 1e12 fits, then user_shares + 1e12 traps ErrorCode::Overflow.
+        view.put(
+            &map_key(share_token::MODULE, "balance_of", &ALICE_ADDR),
+            &U256::MAX.to_be_bytes(),
+        );
+        port.mint(ALICE_ADDR, U256::ONE).expect("mint");
+        port.set_allowance(ALICE_ADDR, VAULT_ADDR, U256::ONE);
+
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let err = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            U256::ONE,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("new_user_shares overflow must trap Overflow");
+        assert_eq!(err, ErrorCode::Overflow);
+        assert_eq!(kv.borrow().muldiv_calls, 1);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // 4. Direct `h_u256_sub_checked` underflow probe (cross-limb borrow-out -> `UserAbort`)
+    //    plus rollback verification of buffered storage write + staged `MemoryAssetPort`.
+    {
+        let mut body = vec![
+            Statement::Assign(
+                2,
+                Rvalue::Binary(
+                    BinaryOp::Ne,
+                    Ty::Int(IntTy::U32),
+                    Operand::Copy(1),
+                    Operand::Constant(Ty::Int(IntTy::U32), 64),
+                ),
+            ),
+            Statement::Cond(
+                Operand::Copy(2),
+                vec![Statement::Abort(AbortKind::UserAbort)],
+                Vec::new(),
+            ),
+            raw_ptr_from_u32_stmt(3, 0),
+            Statement::WithStorage(
+                4,
+                Ty::Term(0),
+                vec![Statement::WithStorage(
+                    5,
+                    Ty::Term(1),
+                    vec![
+                        Statement::Assign(6, Rvalue::AddressOf(place_field(3, 0, 0))),
+                        Statement::Assign(7, Rvalue::AddressOf(place_field(3, 0, 1))),
+                        Statement::Assign(8, Rvalue::AddressOf(place_field(4, 0, 0))),
+                        Statement::Assign(9, Rvalue::AddressOf(place_field(4, 0, 1))),
+                        Statement::Call(
+                            10,
+                            FunctionRef::Function(ID_FN_SWAP_U256, Vec::new()),
+                            vec![Operand::Copy(6), Operand::Copy(8)],
+                        ),
+                        Statement::Call(
+                            10,
+                            FunctionRef::Function(ID_FN_SWAP_U256, Vec::new()),
+                            vec![Operand::Copy(7), Operand::Copy(9)],
+                        ),
+                        // Buffer a storage write first so underflow proves host rollback.
+                        Statement::Assign(11, Rvalue::StaticPointer(ID_STATIC_KEY_ASSETS)),
+                        Statement::Call(
+                            10,
+                            FunctionRef::Function(ID_FN_WRITE_U256, Vec::new()),
+                            vec![
+                                Operand::Copy(11),
+                                Operand::Constant(Ty::Int(IntTy::U32), 4),
+                                Operand::Copy(8),
+                            ],
+                        ),
+                        Statement::Call(
+                            10,
+                            FunctionRef::Function(ID_FN_U256_SUB_CHECKED, Vec::new()),
+                            vec![Operand::Copy(8), Operand::Copy(9), Operand::Copy(5)],
+                        ),
+                        Statement::Call(
+                            10,
+                            FunctionRef::Function(ID_FN_SWAP_U256, Vec::new()),
+                            vec![Operand::Copy(5), Operand::Copy(3)],
+                        ),
+                    ],
+                )],
+            ),
+        ];
+        body.extend(pack_fixed_descriptor_stmts(0, 32, 12, 13));
+
+        let entry_fn = Function {
+            id: 1,
+            name: "a_sub_probe".to_string(),
+            generics: Generics {
+                parameter_count: 0,
+                terms: vec![
+                    Term::Named(ID_TYPE_EVENT_PAIR_U256, Vec::new()),
+                    Term::Named(ID_TYPE_U256_SLOT, Vec::new()),
+                ],
+            },
+            parameters: vec![Ty::Int(IntTy::U32), Ty::Int(IntTy::U32)],
+            result: Ty::Int(IntTy::U64),
+            variables: vec![
+                Ty::Bool,            // 2: bad_len
+                Ty::RawPointer,      // 3: input_ref
+                Ty::RawPointer,      // 4: native pair
+                Ty::RawPointer,      // 5: native out
+                Ty::RawPointer,      // 6: raw_a
+                Ty::RawPointer,      // 7: raw_b
+                Ty::RawPointer,      // 8: nat_a
+                Ty::RawPointer,      // 9: nat_b
+                Ty::Unit,            // 10: unit_tmp
+                Ty::RawPointer,      // 11: key_ptr
+                Ty::Int(IntTy::U64), // 12: ptr64
+                Ty::Int(IntTy::U64), // 13: descriptor
+            ],
+            entry: Entry::Start,
+            body,
+        };
+        let (ty_k, st_k) =
+            bytes_static_decls(ID_TYPE_KEY_ASSETS, ID_STATIC_KEY_ASSETS, "k_sub", b"sub!");
+        let mut decls = shared_u256_type_decls();
+        decls.extend([ty_k, st_k]);
+        let program = MirProgram {
+            functions: vec![
+                entry_fn,
+                build_u256_sub_checked_helper(),
+                build_swap_u256_helper(),
+                build_write_u256_helper(),
+            ],
+            declarations: decls,
+            roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
+        };
+        let bytecode = lower(&program).expect("sub probe lowers").encode();
+        vm_interp::validate_bytecode(&bytecode).expect("valid sub probe rvm");
+
+        let pack_64 = |a: U256, b: U256| -> [u8; 64] {
+            let mut buf = [0u8; 64];
+            buf[0..32].copy_from_slice(&a.to_be_bytes());
+            buf[32..64].copy_from_slice(&b.to_be_bytes());
+            buf
+        };
+
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut port = MemoryAssetPort::new(ASSET_DECIMALS);
+        port.mint(ALICE_ADDR, U256::from_u64(50)).expect("mint");
+        port.set_allowance(ALICE_ADDR, VAULT_ADDR, U256::from_u64(50));
+
+        // Valid cross-limb borrow: [1, 0, 0, 0] - [0, 0, 0, 1] == [0, MAX, MAX, MAX].
+        {
+            let mut host = NearHost::new(TestNearBackend::new(kv.clone()), [0x55; 32], false);
+            let (diff, _, _) = run_vm_u256_entry(
+                &bytecode,
+                &mut host,
+                0,
+                &pack_64(
+                    u256_from_be_limbs([1, 0, 0, 0]),
+                    u256_from_be_limbs([0, 0, 0, 1]),
+                ),
+                VM_GAS_BUDGET,
+            )
+            .expect("cross-limb borrow succeeds");
+            assert_eq!(diff, u256_from_be_limbs([0, u64::MAX, u64::MAX, u64::MAX]));
+            host.finish_vm_failure(ErrorCode::UserAbort); // discard probe write
+        }
+
+        // Underflow vectors (LSW borrow-out, cross-limb borrow-out, MSW underflow).
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+        for (a, b) in [
+            (
+                u256_from_be_limbs([0, 0, 0, 0]),
+                u256_from_be_limbs([0, 0, 0, 1]),
+            ),
+            (
+                u256_from_be_limbs([0, 1, 0, 0]),
+                u256_from_be_limbs([0, 1, 0, 1]),
+            ),
+            (
+                u256_from_be_limbs([0, u64::MAX, u64::MAX, u64::MAX]),
+                u256_from_be_limbs([1, 0, 0, 0]),
+            ),
+        ] {
+            let asset_snapshot = port.clone();
+            port.transfer_from(VAULT_ADDR, ALICE_ADDR, VAULT_ADDR, U256::from_u64(10))
+                .expect("stage transfer");
+            let mut host = NearHost::new(TestNearBackend::new(kv.clone()), [0x55; 32], false);
+            let err = run_vm_u256_entry(&bytecode, &mut host, 0, &pack_64(a, b), VM_GAS_BUDGET)
+                .expect_err("u256 sub underflow must abort");
+            port = asset_snapshot;
+            host.finish_vm_failure(err);
+            assert_eq!(err, ErrorCode::UserAbort);
+            assert_eq!(kv.borrow().entries, snap_entries);
+            assert_eq!(port, snap_port);
+        }
+    }
+
+    // 5. `MULDIV256` status 1 (division by zero) after buffering a `STORAGE_WRITE`
+    //    and pre-staging `MemoryAssetPort::transfer_from` -> aborts `UserAbort`
+    //    and rolls back both buffered VM storage and `MemoryAssetPort`.
+    {
+        let mut body = vec![
+            Statement::Assign(
+                2,
+                Rvalue::Binary(
+                    BinaryOp::Ne,
+                    Ty::Int(IntTy::U32),
+                    Operand::Copy(1),
+                    Operand::Constant(Ty::Int(IntTy::U32), 96),
+                ),
+            ),
+            Statement::Cond(
+                Operand::Copy(2),
+                vec![Statement::Abort(AbortKind::UserAbort)],
+                Vec::new(),
+            ),
+            raw_ptr_from_u32_stmt(3, 0),
+            Statement::WithStorage(
+                4,
+                Ty::Term(0),
+                vec![Statement::WithStorage(
+                    5,
+                    Ty::Term(1),
+                    vec![
+                        Statement::Assign(6, Rvalue::AddressOf(place_field(3, 0, 0))),
+                        Statement::Assign(7, Rvalue::AddressOf(place_field(3, 0, 1))),
+                        Statement::Assign(8, Rvalue::AddressOf(place_field(3, 0, 2))),
+                        Statement::Assign(9, Rvalue::AddressOf(place_field(4, 0, 0))),
+                        Statement::Assign(10, Rvalue::AddressOf(place_field(4, 0, 1))),
+                        Statement::Assign(11, Rvalue::AddressOf(place_field(4, 0, 2))),
+                        Statement::Call(
+                            12,
+                            FunctionRef::Function(ID_FN_SWAP_U256, Vec::new()),
+                            vec![Operand::Copy(6), Operand::Copy(9)],
+                        ),
+                        Statement::Call(
+                            12,
+                            FunctionRef::Function(ID_FN_SWAP_U256, Vec::new()),
+                            vec![Operand::Copy(7), Operand::Copy(10)],
+                        ),
+                        Statement::Call(
+                            12,
+                            FunctionRef::Function(ID_FN_SWAP_U256, Vec::new()),
+                            vec![Operand::Copy(8), Operand::Copy(11)],
+                        ),
+                        // Buffer a storage write before hitting MULDIV256 div-by-zero.
+                        Statement::Assign(13, Rvalue::StaticPointer(ID_STATIC_KEY_ASSETS)),
+                        Statement::Call(
+                            12,
+                            FunctionRef::Function(ID_FN_WRITE_U256, Vec::new()),
+                            vec![
+                                Operand::Copy(13),
+                                Operand::Constant(Ty::Int(IntTy::U32), 4),
+                                Operand::Copy(9),
+                            ],
+                        ),
+                        Statement::Call(
+                            12,
+                            FunctionRef::Function(ID_FN_MULDIV256, Vec::new()),
+                            vec![
+                                Operand::Copy(9),
+                                Operand::Copy(10),
+                                Operand::Copy(11),
+                                Operand::Copy(5),
+                                Operand::Constant(Ty::Int(IntTy::U32), 0),
+                            ],
+                        ),
+                        Statement::Call(
+                            12,
+                            FunctionRef::Function(ID_FN_SWAP_U256, Vec::new()),
+                            vec![Operand::Copy(5), Operand::Copy(3)],
+                        ),
+                    ],
+                )],
+            ),
+        ];
+        body.extend(pack_fixed_descriptor_stmts(0, 32, 14, 15));
+
+        let entry_fn = Function {
+            id: 1,
+            name: "a_muldiv_div0_rollback".to_string(),
+            generics: Generics {
+                parameter_count: 0,
+                terms: vec![
+                    Term::Named(ID_TYPE_MULDIV_INPUT, Vec::new()),
+                    Term::Named(ID_TYPE_U256_SLOT, Vec::new()),
+                ],
+            },
+            parameters: vec![Ty::Int(IntTy::U32), Ty::Int(IntTy::U32)],
+            result: Ty::Int(IntTy::U64),
+            variables: vec![
+                Ty::Bool,            // 2: bad_len
+                Ty::RawPointer,      // 3: input_ref
+                Ty::RawPointer,      // 4: ws_in
+                Ty::RawPointer,      // 5: ws_out
+                Ty::RawPointer,      // 6: raw_a
+                Ty::RawPointer,      // 7: raw_y
+                Ty::RawPointer,      // 8: raw_d
+                Ty::RawPointer,      // 9: nat_a
+                Ty::RawPointer,      // 10: nat_y
+                Ty::RawPointer,      // 11: nat_d
+                Ty::Unit,            // 12: unit_tmp
+                Ty::RawPointer,      // 13: key_ptr
+                Ty::Int(IntTy::U64), // 14: ptr64
+                Ty::Int(IntTy::U64), // 15: descriptor
+            ],
+            entry: Entry::Start,
+            body,
+        };
+        let (ty_k, st_k) =
+            bytes_static_decls(ID_TYPE_KEY_ASSETS, ID_STATIC_KEY_ASSETS, "k_div0", b"div0");
+        let mut decls = shared_u256_type_decls();
+        decls.extend([ty_k, st_k]);
+        let program = MirProgram {
+            functions: vec![
+                entry_fn,
+                build_muldiv256_helper(),
+                build_swap_u256_helper(),
+                build_write_u256_helper(),
+            ],
+            declarations: decls,
+            roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
+        };
+        let bytecode = lower(&program)
+            .expect("div0 rollback probe lowers")
+            .encode();
+        vm_interp::validate_bytecode(&bytecode).expect("valid div0 rollback probe rvm");
+
+        let mut buf = [0u8; 96];
+        buf[0..32].copy_from_slice(&U256::from_u64(42).to_be_bytes());
+        buf[32..64].copy_from_slice(&U256::from_u64(99).to_be_bytes());
+        buf[64..96].copy_from_slice(&U256::ZERO.to_be_bytes());
+
+        let kv = Rc::new(RefCell::new(KvState::default()));
+        let mut port = MemoryAssetPort::new(ASSET_DECIMALS);
+        port.mint(ALICE_ADDR, U256::from_u64(100)).expect("mint");
+        port.set_allowance(ALICE_ADDR, VAULT_ADDR, U256::from_u64(100));
+        let snap_entries = kv.borrow().entries.clone();
+        let snap_port = port.clone();
+
+        let asset_snapshot = port.clone();
+        port.transfer_from(VAULT_ADDR, ALICE_ADDR, VAULT_ADDR, U256::from_u64(42))
+            .expect("stage transfer");
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), [0x66; 32], false);
+        let err = run_vm_u256_entry(&bytecode, &mut host, 0, &buf, VM_GAS_BUDGET)
+            .expect_err("MULDIV256 status 1 div-by-zero must abort");
+        port = asset_snapshot;
+        host.finish_vm_failure(err);
+        assert_eq!(err, ErrorCode::UserAbort);
+        assert_eq!(kv.borrow().muldiv_calls, 1);
+        assert_eq!(kv.borrow().entries, snap_entries);
+        assert_eq!(port, snap_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+}
+
+#[test]
+fn late_tight_gas_oog_and_withdraw_storage_commit_failure_rollback() {
+    let slice = build_lowered_morpho_u256_slice();
+
+    let kv = Rc::new(RefCell::new(KvState::default()));
+    let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+    let mut port = seed_vault_state_u256(&mut view);
+    let initial_entries = kv.borrow().entries.clone();
+    let initial_port = port.clone();
+
+    // 1. Load-time OOG (`budget = 1`) on deposit before step 0 -> rolls back pre-staged transfer/allowance.
+    {
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let err = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            DEPOSIT_ASSETS,
+            1,
+        )
+        .expect_err("load-time OOG must trap OutOfGas");
+        assert_eq!(err, ErrorCode::OutOfGas);
+        assert_eq!(kv.borrow().muldiv_calls, 0);
+        assert_eq!(kv.borrow().entries, initial_entries);
+        assert_eq!(port, initial_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // 2. Late-stage tight-gas OOG on deposit (`PINNED_DEPOSIT_COLD_GAS - 1`):
+    //    executes MULDIV256, buffers all 3 STORAGE_WRITEs and EMIT_LOG, then traps OutOfGas
+    //    before RETURN -> buffered writes/logs are discarded and asset port rolls back.
+    {
+        let calls_before = kv.borrow().muldiv_calls;
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let err = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            DEPOSIT_ASSETS,
+            PINNED_DEPOSIT_COLD_GAS - 1,
+        )
+        .expect_err("exact -1 tight-gas deposit must trap OutOfGas");
+        assert_eq!(err, ErrorCode::OutOfGas);
+        assert_eq!(kv.borrow().muldiv_calls, calls_before + 1);
+        assert_eq!(kv.borrow().entries, initial_entries);
+        assert_eq!(port, initial_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // 3. Late-stage tight-gas OOG on withdraw (`PINNED_WITHDRAW_COLD_GAS - 1`):
+    //    executes MULDIV256, guards, and buffered STORAGE_WRITEs/EMIT_LOG, then traps OutOfGas.
+    {
+        let calls_before = kv.borrow().muldiv_calls;
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let err = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            WITHDRAW_ASSETS,
+            PINNED_WITHDRAW_COLD_GAS - 1,
+        )
+        .expect_err("exact -1 tight-gas withdraw must trap OutOfGas");
+        assert_eq!(err, ErrorCode::OutOfGas);
+        assert_eq!(kv.borrow().muldiv_calls, calls_before + 1);
+        assert_eq!(kv.borrow().entries, initial_entries);
+        assert_eq!(port, initial_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // 4. Storage commit failure on withdraw (`fail_storage_writes = true`):
+    //    VM succeeds, `asset_port.transfer` runs, then `commit_storage_changes` returns
+    //    `StorageFault` -> rolls back BOTH VM storage AND the `MemoryAssetPort` transfer.
+    {
+        let calls_before = kv.borrow().muldiv_calls;
+        kv.borrow_mut().fail_storage_writes = true;
+        let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        let err = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut host,
+            &mut port,
+            ALICE_ADDR,
+            WITHDRAW_ASSETS,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("storage commit failure on withdraw must roll back transfer and storage");
+        kv.borrow_mut().fail_storage_writes = false;
+        assert_eq!(err, ErrorCode::StorageFault);
+        assert_eq!(kv.borrow().muldiv_calls, calls_before + 1);
+        assert_eq!(kv.borrow().entries, initial_entries);
+        assert_eq!(port, initial_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+
+    // 5. Runtime per-program storage-stake limit (`covered_bytes = 0`):
+    //    both deposit and withdraw trap `StorageFault` (601) at `STORAGE_WRITE`
+    //    and roll back VM storage + `MemoryAssetPort` + logs.
+    {
+        let calls_before = kv.borrow().muldiv_calls;
+        let mut dep_host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        dep_host.set_storage_stake(ProgramStakeRecordV1 {
+            covered_bytes: 0,
+            used_bytes: 0,
+        });
+        let dep_err = execute_staged_deposit_u256(
+            &slice.bytecode,
+            &mut dep_host,
+            &mut port,
+            ALICE_ADDR,
+            DEPOSIT_ASSETS,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("zero storage stake must trap StorageFault on deposit");
+        assert_eq!(dep_err, ErrorCode::StorageFault);
+        assert_eq!(kv.borrow().muldiv_calls, calls_before + 1);
+        assert_eq!(kv.borrow().entries, initial_entries);
+        assert_eq!(port, initial_port);
+        assert!(kv.borrow().logs.is_empty());
+
+        let mut wd_host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+        wd_host.set_storage_stake(ProgramStakeRecordV1 {
+            covered_bytes: 0,
+            used_bytes: 0,
+        });
+        let wd_err = execute_staged_withdraw_u256(
+            &slice.bytecode,
+            &mut wd_host,
+            &mut port,
+            ALICE_ADDR,
+            WITHDRAW_ASSETS,
+            VM_GAS_BUDGET,
+        )
+        .expect_err("zero storage stake must trap StorageFault on withdraw");
+        assert_eq!(wd_err, ErrorCode::StorageFault);
+        assert_eq!(kv.borrow().muldiv_calls, calls_before + 2);
+        assert_eq!(kv.borrow().entries, initial_entries);
+        assert_eq!(port, initial_port);
+        assert!(kv.borrow().logs.is_empty());
+    }
+}
+
+#[test]
+fn hostile_entry_abi_selector_view_mode_and_output_capacity_bypass_attempts() {
+    let slice = build_lowered_morpho_u256_slice();
+
+    let kv = Rc::new(RefCell::new(KvState::default()));
+    let mut view = NamespacedKvView::new(kv.clone(), slice.program_id);
+    let mut port = seed_vault_state_u256(&mut view);
+    let initial_entries = kv.borrow().entries.clone();
+    let initial_port = port.clone();
+
+    // 1. Export selector / view-flag enforcement (`resolve_export_selector`):
+    //    mutating selectors cannot be dispatched in view mode, view selector cannot be
+    //    dispatched in call mode, and unknown/internal selectors are rejected.
+    {
+        let validated =
+            vm_interp::validate_bytecode(&slice.bytecode).expect("validated exports table");
+        let exports = validated.exports();
+        assert_eq!(
+            resolve_export_selector(exports, SEL_DEPOSIT, false)
+                .expect("deposit call")
+                .func_idx,
+            FN_DEPOSIT_IDX
+        );
+        assert_eq!(
+            resolve_export_selector(exports, SEL_WITHDRAW, false)
+                .expect("withdraw call")
+                .func_idx,
+            FN_WITHDRAW_IDX
+        );
+        assert_eq!(
+            resolve_export_selector(exports, SEL_WARMUP_VIEW, true)
+                .expect("warmup view")
+                .func_idx,
+            FN_WARMUP_VIEW_IDX
+        );
+        assert_eq!(
+            resolve_export_selector(exports, SEL_DEPOSIT, true),
+            Err(HostCode::BadSelector)
+        );
+        assert_eq!(
+            resolve_export_selector(exports, SEL_WITHDRAW, true),
+            Err(HostCode::BadSelector)
+        );
+        assert_eq!(
+            resolve_export_selector(exports, SEL_WARMUP_VIEW, false),
+            Err(HostCode::BadSelector)
+        );
+        assert_eq!(
+            resolve_export_selector(exports, 0xDEAD, false),
+            Err(HostCode::BadSelector)
+        );
+        assert_eq!(
+            resolve_export_selector(exports, 3, false),
+            Err(HostCode::BadSelector)
+        );
+    }
+
+    // 2. Direct view-mode and static-mode bypass attempts on mutating entries:
+    //    even if a caller bypasses selector filtering, `NearHost` rejects `STORAGE_WRITE`
+    //    with `ErrorCode::ReadOnlyMode` (503) and rolls back storage + `MemoryAssetPort`.
+    {
+        for use_static_mode in [false, true] {
+            let calls_before = kv.borrow().muldiv_calls;
+            let mut dep_host = NearHost::new(
+                TestNearBackend::new(kv.clone()),
+                slice.program_id,
+                !use_static_mode,
+            );
+            if use_static_mode {
+                dep_host.set_static_mode(true);
+            }
+            let dep_err = execute_staged_deposit_u256(
+                &slice.bytecode,
+                &mut dep_host,
+                &mut port,
+                ALICE_ADDR,
+                DEPOSIT_ASSETS,
+                VM_GAS_BUDGET,
+            )
+            .expect_err("mutating deposit in view/static mode must trap ReadOnlyMode");
+            assert_eq!(dep_err, ErrorCode::ReadOnlyMode);
+            assert_eq!(kv.borrow().muldiv_calls, calls_before + 1);
+            assert_eq!(kv.borrow().entries, initial_entries);
+            assert_eq!(port, initial_port);
+            assert!(kv.borrow().logs.is_empty());
+
+            let mut wd_host = NearHost::new(
+                TestNearBackend::new(kv.clone()),
+                slice.program_id,
+                !use_static_mode,
+            );
+            if use_static_mode {
+                wd_host.set_static_mode(true);
+            }
+            let wd_err = execute_staged_withdraw_u256(
+                &slice.bytecode,
+                &mut wd_host,
+                &mut port,
+                ALICE_ADDR,
+                WITHDRAW_ASSETS,
+                VM_GAS_BUDGET,
+            )
+            .expect_err("mutating withdraw in view/static mode must trap ReadOnlyMode");
+            assert_eq!(wd_err, ErrorCode::ReadOnlyMode);
+            assert_eq!(kv.borrow().muldiv_calls, calls_before + 2);
+            assert_eq!(kv.borrow().entries, initial_entries);
+            assert_eq!(port, initial_port);
+            assert!(kv.borrow().logs.is_empty());
+        }
+    }
+
+    // 3. Direct entry-ABI bypass attempts via `Interpreter::new_with_entry`:
+    //    - Out-of-range function index -> `BadFunctionTable`
+    //    - Internal helper with `param_count != 2` (e.g. `h_muldiv256`, `h_read_u256`) -> `InvalidOperand`
+    //    - Oversized raw entry input (`MAX_CALL_ARGS_BYTES_V1 + 1`) -> `InvalidOperand`
+    {
+        let err_oob_fn = Interpreter::new_with_entry(
+            &slice.bytecode,
+            DEFAULT_MEMORY_SIZE_BYTES_V1,
+            VM_GAS_BUDGET,
+            99,
+            &[0u8; 32],
+        )
+        .err()
+        .expect("out-of-range entry_fn must fail")
+        .code();
+        assert_eq!(err_oob_fn, ErrorCode::BadFunctionTable);
+
+        for helper_fn_idx in [3u32, 4u32] {
+            let err_arity = Interpreter::new_with_entry(
+                &slice.bytecode,
+                DEFAULT_MEMORY_SIZE_BYTES_V1,
+                VM_GAS_BUDGET,
+                helper_fn_idx,
+                &[0u8; 32],
+            )
+            .err()
+            .expect("internal helper with non-2 arity must fail entry ABI")
+            .code();
+            assert_eq!(err_arity, ErrorCode::InvalidOperand);
+        }
+
+        let oversized_args = vec![0u8; MAX_CALL_ARGS_BYTES_V1 as usize + 1];
+        let err_oversized = Interpreter::new_with_entry(
+            &slice.bytecode,
+            DEFAULT_MEMORY_SIZE_BYTES_V1,
+            VM_GAS_BUDGET,
+            FN_DEPOSIT_IDX,
+            &oversized_args,
+        )
+        .err()
+        .expect("oversized entry input must fail")
+        .code();
+        assert_eq!(err_oversized, ErrorCode::InvalidOperand);
+
+        assert_eq!(kv.borrow().entries, initial_entries);
+        assert_eq!(port, initial_port);
+    }
+
+    // 4. Hostile forged return descriptors exceeding output capacity or guest bounds:
+    //    a lowered MIR entry writes to storage and emits a log, then returns a forged
+    //    `(ptr | (len << 32))` descriptor; `copy_return_bytes_from_guest` rejects every
+    //    hostile descriptor and the host rolls back buffered storage, logs, and `MemoryAssetPort`.
+    {
+        let forged_pair_decl = Declaration {
+            id: 300,
+            name: "ForgedDescInput".to_string(),
+            kind: DeclarationKind::Type(TypeDefinition {
+                generics: Generics {
+                    parameter_count: 0,
+                    terms: Vec::new(),
+                },
+                variants: vec![vec![Ty::Int(IntTy::U32), Ty::Int(IntTy::U32)]],
+                repr: Repr::default(),
+                hides_niche: false,
+            }),
+        };
+        let (ty_k, st_k) = bytes_static_decls(
+            ID_TYPE_KEY_ASSETS,
+            ID_STATIC_KEY_ASSETS,
+            "k_forged",
+            b"frg!",
+        );
+        let forged_fn = Function {
+            id: 1,
+            name: "a_forged_return".to_string(),
+            generics: Generics {
+                parameter_count: 0,
+                terms: vec![Term::Named(300, Vec::new())],
+            },
+            parameters: vec![Ty::Int(IntTy::U32), Ty::Int(IntTy::U32)],
+            result: Ty::Int(IntTy::U64),
+            variables: vec![
+                Ty::RawPointer,      // 2: input_ref
+                Ty::RawPointer,      // 3: key_ptr
+                Ty::Int(IntTy::U64), // 4: syscall res
+                Ty::Int(IntTy::U32), // 5: forged_ptr
+                Ty::Int(IntTy::U32), // 6: forged_len
+                Ty::Int(IntTy::U64), // 7: ptr64
+                Ty::Int(IntTy::U64), // 8: len64
+                Ty::Int(IntTy::U64), // 9: len_shifted
+                Ty::Int(IntTy::U64), // 10: descriptor
+            ],
+            entry: Entry::Start,
+            body: vec![
+                raw_ptr_from_u32_stmt(2, 0),
+                Statement::Assign(3, Rvalue::StaticPointer(ID_STATIC_KEY_ASSETS)),
+                // Buffer a storage write and a log before returning the forged descriptor.
+                Statement::Assign(
+                    4,
+                    Rvalue::Intrinsic(
+                        Intrinsic::SystemCall(b"rattle_storage_write".to_vec()),
+                        vec![
+                            Operand::Copy(3),
+                            Operand::Constant(Ty::Int(IntTy::U32), 4),
+                            Operand::Copy(2),
+                            Operand::Constant(Ty::Int(IntTy::U32), 8),
+                        ],
+                    ),
+                ),
+                Statement::Assign(
+                    4,
+                    Rvalue::Intrinsic(
+                        Intrinsic::SystemCall(b"report".to_vec()),
+                        vec![Operand::Copy(2), Operand::Constant(Ty::Int(IntTy::U32), 8)],
+                    ),
+                ),
+                Statement::Assign(5, Rvalue::Load(place_field(2, 0, 0))),
+                Statement::Assign(6, Rvalue::Load(place_field(2, 0, 1))),
+                Statement::Assign(
+                    7,
+                    Rvalue::Cast(Ty::Int(IntTy::U32), Ty::Int(IntTy::U64), Operand::Copy(5)),
+                ),
+                Statement::Assign(
+                    8,
+                    Rvalue::Cast(Ty::Int(IntTy::U32), Ty::Int(IntTy::U64), Operand::Copy(6)),
+                ),
+                Statement::Assign(
+                    9,
+                    Rvalue::Binary(
+                        BinaryOp::Shl(Mode::Wrapping),
+                        Ty::Int(IntTy::U64),
+                        Operand::Copy(8),
+                        Operand::Constant(Ty::Int(IntTy::U64), 32),
+                    ),
+                ),
+                Statement::Assign(
+                    10,
+                    Rvalue::Binary(
+                        BinaryOp::BitOr,
+                        Ty::Int(IntTy::U64),
+                        Operand::Copy(7),
+                        Operand::Copy(9),
+                    ),
+                ),
+                Statement::Return(Operand::Copy(10)),
+            ],
+        };
+        let forged_program = MirProgram {
+            functions: vec![forged_fn],
+            declarations: vec![forged_pair_decl, ty_k, st_k],
+            roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
+        };
+        let forged_bytecode = lower(&forged_program)
+            .expect("forged probe lowers")
+            .encode();
+        vm_interp::validate_bytecode(&forged_bytecode).expect("valid forged probe rvm");
+
+        let probe_layout = Interpreter::new_with_entry(
+            &forged_bytecode,
+            DEFAULT_MEMORY_SIZE_BYTES_V1,
+            VM_GAS_BUDGET,
+            0,
+            &[0u8; 8],
+        )
+        .expect("probe forged layout")
+        .state
+        .layout;
+
+        let forged_cases: [(u32, u32, ReturnCopyError); 5] = [
+            // Exceeds MAX_RETURN_BYTES_V1 -> HostCode::ReturnTooLarge (708)
+            (
+                probe_layout.heap_base,
+                MAX_RETURN_BYTES_V1 as u32 + 1,
+                ReturnCopyError::Host(HostCode::ReturnTooLarge),
+            ),
+            // Null page [0, 65536) -> ErrorCode::OutOfRegion (300)
+            (0, 32, ReturnCopyError::Vm(ErrorCode::OutOfRegion)),
+            // Address-space overflow -> ErrorCode::BadAddress (302)
+            (0xFFFF_FFF0, 32, ReturnCopyError::Vm(ErrorCode::BadAddress)),
+            // Straddling Heap -> StorageStack region boundary -> ErrorCode::OutOfBounds (303)
+            (
+                probe_layout.heap_limit - 16,
+                32,
+                ReturnCopyError::Vm(ErrorCode::OutOfBounds),
+            ),
+            // Attempting to exfiltrate VM-internal Stack frame -> ErrorCode::AccessViolation (304)
+            (
+                probe_layout.stack_base,
+                32,
+                ReturnCopyError::Vm(ErrorCode::AccessViolation),
+            ),
+        ];
+
+        for (forged_ptr, forged_len, expected_err) in forged_cases {
+            let mut input = [0u8; 8];
+            input[0..4].copy_from_slice(&forged_ptr.to_le_bytes());
+            input[4..8].copy_from_slice(&forged_len.to_le_bytes());
+
+            let asset_snapshot = port.clone();
+            port.transfer_from(VAULT_ADDR, ALICE_ADDR, VAULT_ADDR, DEPOSIT_ASSETS)
+                .expect("pre-stage transfer_from");
+
+            let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+            let mut interp = Interpreter::new_with_entry(
+                &forged_bytecode,
+                DEFAULT_MEMORY_SIZE_BYTES_V1,
+                VM_GAS_BUDGET,
+                0,
+                &input,
+            )
+            .expect("load forged return probe");
+            let ExitReason::Return(descriptor) = interp
+                .run(&mut host, u64::MAX)
+                .expect("forged probe returns descriptor");
+            let copy_err = copy_return_bytes_from_guest(descriptor, &interp.memory)
+                .expect_err("hostile return descriptor must be rejected");
+            assert_eq!(copy_err, expected_err);
+
+            port = asset_snapshot;
+            match copy_err {
+                ReturnCopyError::Host(code) => {
+                    host.finish_host_failure(code);
+                }
+                ReturnCopyError::Vm(code) => {
+                    host.finish_vm_failure(code);
+                }
+            }
+            assert_eq!(kv.borrow().entries, initial_entries);
+            assert_eq!(port, initial_port);
+            assert!(kv.borrow().logs.is_empty());
+        }
+    }
+
+    // 5. Hostile `MULDIV256` syscall output-capacity & argument bypass attempts via
+    //    `build_raw_muldiv256_trampoline`:
+    //    - `out_ptr = 0` (Null page) -> `BadSyscallArgument`
+    //    - `out_ptr = ReadOnly static` (unwritable region) -> `BadSyscallArgument`
+    //    - `round_up = 2` (invalid rounding mode) -> `BadSyscallArgument`
+    //    - `in_len = 95` (wrong input length) -> `BadSyscallArgument`
+    {
+        let probe_cfg_decl = Declaration {
+            id: 301,
+            name: "MulDivHostileCfg".to_string(),
+            kind: DeclarationKind::Type(TypeDefinition {
+                generics: Generics {
+                    parameter_count: 0,
+                    terms: Vec::new(),
+                },
+                variants: vec![vec![
+                    Ty::Int(IntTy::U32), // in_len
+                    Ty::Int(IntTy::U32), // out_mode: 0=null, 1=readonly, 2=valid heap
+                    Ty::Int(IntTy::U32), // round_up
+                ]],
+                repr: Repr::default(),
+                hides_niche: false,
+            }),
+        };
+        let (ty_ro, st_ro) = bytes_static_decls(
+            ID_TYPE_KEY_ASSETS,
+            ID_STATIC_KEY_ASSETS,
+            "ro_muldiv_out",
+            &[0xAA; 32],
+        );
+        let probe_fn = Function {
+            id: 1,
+            name: "a_muldiv_hostile".to_string(),
+            generics: Generics {
+                parameter_count: 0,
+                terms: vec![
+                    Term::Named(301, Vec::new()),
+                    Term::Named(ID_TYPE_MULDIV_INPUT, Vec::new()),
+                    Term::Named(ID_TYPE_U256_SLOT, Vec::new()),
+                ],
+            },
+            parameters: vec![Ty::Int(IntTy::U32), Ty::Int(IntTy::U32)],
+            result: Ty::Int(IntTy::U64),
+            variables: vec![
+                Ty::RawPointer,      // 2: input_ref
+                Ty::Int(IntTy::U32), // 3: in_len
+                Ty::Int(IntTy::U32), // 4: out_mode
+                Ty::Int(IntTy::U32), // 5: round_up
+                Ty::RawPointer,      // 6: in_buf (96B valid StorageStack)
+                Ty::RawPointer,      // 7: valid_out (32B valid StorageStack)
+                Ty::RawPointer,      // 8: chosen_out
+                Ty::Bool,            // 9: cmp
+                Ty::Int(IntTy::U64), // 10: status
+            ],
+            entry: Entry::Start,
+            body: vec![
+                raw_ptr_from_u32_stmt(2, 0),
+                Statement::Assign(3, Rvalue::Load(place_field(2, 0, 0))),
+                Statement::Assign(4, Rvalue::Load(place_field(2, 0, 1))),
+                Statement::Assign(5, Rvalue::Load(place_field(2, 0, 2))),
+                Statement::WithStorage(
+                    6,
+                    Ty::Term(1),
+                    vec![Statement::WithStorage(
+                        7,
+                        Ty::Term(2),
+                        vec![
+                            Statement::Assign(8, Rvalue::Operand(Operand::Copy(7))),
+                            Statement::Assign(
+                                9,
+                                Rvalue::Binary(
+                                    BinaryOp::Eq,
+                                    Ty::Int(IntTy::U32),
+                                    Operand::Copy(4),
+                                    Operand::Constant(Ty::Int(IntTy::U32), 0),
+                                ),
+                            ),
+                            Statement::Cond(
+                                Operand::Copy(9),
+                                vec![Statement::Assign(
+                                    8,
+                                    Rvalue::Operand(Operand::Constant(Ty::RawPointer, 0)),
+                                )],
+                                Vec::new(),
+                            ),
+                            Statement::Assign(
+                                9,
+                                Rvalue::Binary(
+                                    BinaryOp::Eq,
+                                    Ty::Int(IntTy::U32),
+                                    Operand::Copy(4),
+                                    Operand::Constant(Ty::Int(IntTy::U32), 1),
+                                ),
+                            ),
+                            Statement::Cond(
+                                Operand::Copy(9),
+                                vec![Statement::Assign(
+                                    8,
+                                    Rvalue::StaticPointer(ID_STATIC_KEY_ASSETS),
+                                )],
+                                Vec::new(),
+                            ),
+                            Statement::Call(
+                                10,
+                                FunctionRef::Function(ID_FN_RAW_MULDIV256, Vec::new()),
+                                vec![
+                                    Operand::Copy(6),
+                                    Operand::Copy(3),
+                                    Operand::Copy(8),
+                                    Operand::Copy(5),
+                                ],
+                            ),
+                        ],
+                    )],
+                ),
+                Statement::Return(Operand::Copy(10)),
+            ],
+        };
+        let mut decls = shared_u256_type_decls();
+        decls.extend([probe_cfg_decl, ty_ro, st_ro]);
+        let probe_program = MirProgram {
+            functions: vec![probe_fn, build_raw_muldiv256_trampoline()],
+            declarations: decls,
+            roots: vec![1],
+            target: TargetProfile::RATTLE_VM_V1,
+        };
+        let probe_bytecode = lower(&probe_program)
+            .expect("muldiv hostile probe lowers")
+            .encode();
+        vm_interp::validate_bytecode(&probe_bytecode).expect("valid muldiv hostile probe rvm");
+
+        for (in_len, out_mode, round_up) in [
+            (96u32, 0u32, 0u32), // Null out_ptr
+            (96u32, 1u32, 0u32), // ReadOnly out_ptr
+            (96u32, 2u32, 2u32), // Invalid round_up
+            (95u32, 2u32, 0u32), // Wrong in_len
+        ] {
+            let mut input = [0u8; 12];
+            input[0..4].copy_from_slice(&in_len.to_le_bytes());
+            input[4..8].copy_from_slice(&out_mode.to_le_bytes());
+            input[8..12].copy_from_slice(&round_up.to_le_bytes());
+
+            let calls_before = kv.borrow().muldiv_calls;
+            let asset_snapshot = port.clone();
+            port.transfer_from(VAULT_ADDR, ALICE_ADDR, VAULT_ADDR, DEPOSIT_ASSETS)
+                .expect("pre-stage transfer_from");
+
+            let mut host = NearHost::new(TestNearBackend::new(kv.clone()), slice.program_id, false);
+            let err = run_vm_u256_entry(&probe_bytecode, &mut host, 0, &input, VM_GAS_BUDGET)
+                .expect_err("hostile MULDIV256 argument/output capacity must trap");
+            port = asset_snapshot;
+            host.finish_vm_failure(err);
+            assert_eq!(err, ErrorCode::BadSyscallArgument);
+            assert_eq!(kv.borrow().muldiv_calls, calls_before);
+            assert_eq!(kv.borrow().entries, initial_entries);
+            assert_eq!(port, initial_port);
+            assert!(kv.borrow().logs.is_empty());
+        }
+    }
 }
