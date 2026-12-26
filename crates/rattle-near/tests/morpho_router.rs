@@ -3435,3 +3435,207 @@ fn multicall_late_revert_rolls_back_first_nested_write_and_suppresses_output() {
     assert_eq!(kv.borrow().returned, returned_before, "no partial output survives");
     assert!(host.take_change_set(&[]).storage_changes.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Router vertical slice 4: deferred nested-multicall depth bound
+// ---------------------------------------------------------------------------
+const TY_DEPTH_MC: u64 = 930;
+const TY_DEPTH_LEAF: u64 = 931;
+const ST_DEPTH_MC: u64 = 970;
+const ST_DEPTH_LEAF: u64 = 971;
+const H_DEPTH_DISPATCH: u64 = 37;
+const H_LAST_WORD_U32: u64 = 38;
+
+fn build_router_last_word_u32_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer], Vec::new());
+    let [b0, b1, b2, b3] = b.locals(U8);
+    let [t0, t1, t2, t3] = b.locals(U32);
+    let body = vec![
+        Statement::Assign(b0, Rvalue::Load(u8_at(0, c32(28)))),
+        Statement::Assign(b1, Rvalue::Load(u8_at(0, c32(29)))),
+        Statement::Assign(b2, Rvalue::Load(u8_at(0, c32(30)))),
+        Statement::Assign(b3, Rvalue::Load(u8_at(0, c32(31)))),
+        cast(t0, U8, U32, cp(b0)),
+        cast(t1, U8, U32, cp(b1)),
+        cast(t2, U8, U32, cp(b2)),
+        cast(t3, U8, U32, cp(b3)),
+        bin(t0, BinaryOp::Shl(Mode::Strict), U32, cp(t0), c32(24)),
+        bin(t1, BinaryOp::Shl(Mode::Strict), U32, cp(t1), c32(16)),
+        bin(t2, BinaryOp::Shl(Mode::Strict), U32, cp(t2), c32(8)),
+        bin(t0, BinaryOp::BitOr, U32, cp(t0), cp(t1)),
+        bin(t2, BinaryOp::BitOr, U32, cp(t2), cp(t3)),
+        bin(t0, BinaryOp::BitOr, U32, cp(t0), cp(t2)),
+        Statement::Return(cp(t0)),
+    ];
+    b.build(H_LAST_WORD_U32, "h_router_last_word_u32", U32, body)
+}
+
+fn build_router_depth_dispatch_helper() -> Function {
+    let mut b = FnBuilder::new(vec![Ty::RawPointer, U32, U32], Vec::new());
+    let [ok, sel_mc_e, sel_leaf_e, bad] = b.locals(Ty::Bool);
+    let [p_word, p_child, p_mc_sel, p_leaf_sel] = b.locals(Ty::RawPointer);
+    let [inner_len, next_depth, child_status] = b.locals(U32);
+
+    let mut body = vec![
+        Statement::Assign(p_mc_sel, Rvalue::StaticPointer(ST_DEPTH_MC)),
+        Statement::Assign(p_leaf_sel, Rvalue::StaticPointer(ST_DEPTH_LEAF)),
+        call(
+            sel_mc_e,
+            H_BYTES_EQ,
+            vec![cp(0), cp(p_mc_sel), c32(4)],
+        ),
+        call(
+            sel_leaf_e,
+            H_BYTES_EQ,
+            vec![cp(0), cp(p_leaf_sel), c32(4)],
+        ),
+        // Leaf maxDeposit(address) expects exactly 36 bytes; status 0.
+        cond(
+            sel_leaf_e,
+            vec![
+                bin(bad, BinaryOp::Ne, U32, cp(1), c32(36)),
+                cond(
+                    bad,
+                    vec![Statement::Return(c32(2))],
+                    Vec::new(),
+                ),
+                Statement::Return(c32(0)),
+            ],
+            Vec::new(),
+        ),
+    ];
+
+    // Multicall: canonical one-element bytes[] layout; reject depth >= 8.
+    let mut mc = vec![
+        bin(bad, BinaryOp::Ge, U32, cp(2), c32(8)),
+        cond(bad, vec![Statement::Return(c32(1))], Vec::new()),
+    ];
+    for (off, last) in [(4u64, 32u8), (36, 1), (68, 32)] {
+        mc.push(ptr_off(p_word, 0, off));
+        mc.push(call(ok, H_CHECK_WORD, vec![cp(p_word), c8(last as u64)]));
+        mc.push(cond(
+            ok,
+            Vec::new(),
+            vec![Statement::Return(c32(2))],
+        ));
+    }
+    mc.extend([
+        ptr_off(p_word, 0, 100),
+        call(inner_len, H_LAST_WORD_U32, vec![cp(p_word)]),
+        ptr_off(p_child, 0, 132),
+        bin(next_depth, BinaryOp::Add(Mode::Strict), U32, cp(2), c32(1)),
+        call(
+            child_status,
+            H_DEPTH_DISPATCH,
+            vec![cp(p_child), cp(inner_len), cp(next_depth)],
+        ),
+        Statement::Return(cp(child_status)),
+    ]);
+    body.push(cond(sel_mc_e, mc, Vec::new()));
+    body.push(Statement::Return(c32(2)));
+    b.build(H_DEPTH_DISPATCH, "h_router_depth_dispatch", U32, body)
+}
+
+fn build_router_depth_root() -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let in_ref = b.local(Ty::RawPointer);
+    let [p64, desc] = b.locals(U64);
+    let status = b.local(U32);
+    let byte = b.local(U8);
+    let mut body = vec![
+        raw_ptr(in_ref, 0),
+        call(
+            status,
+            H_DEPTH_DISPATCH,
+            vec![cp(in_ref), cp(1), c32(0)],
+        ),
+        cast(byte, U32, U8, cp(status)),
+        Statement::Store(u8_at(in_ref, c32(0)), cp(byte)),
+    ];
+    body.extend(pack_desc(0, 1, p64, desc));
+    b.build(1, "c_router_depth_dispatch", U64, body)
+}
+
+fn build_router_depth_slice(mc_sel: [u8; 4], leaf_sel: [u8; 4]) -> RouterSlice {
+    let (ty1, st1) = bytes_static_decls(TY_DEPTH_MC, ST_DEPTH_MC, "depth_mc_sel", &mc_sel);
+    let (ty2, st2) = bytes_static_decls(TY_DEPTH_LEAF, ST_DEPTH_LEAF, "depth_leaf_sel", &leaf_sel);
+    let prog = MirProgram {
+        functions: vec![
+            build_router_depth_root(),
+            build_bytes_eq_helper(),
+            build_check_word_helper(),
+            build_router_last_word_u32_helper(),
+            build_router_depth_dispatch_helper(),
+        ],
+        declarations: vec![ty1, st1, ty2, st2],
+        roots: vec![1],
+        target: TargetProfile::RATTLE_VM_V1,
+    };
+    let mut lowered = lower(&prog).expect("router depth slice lowers");
+    let selector = u32::from_be_bytes(mc_sel);
+    lowered.image.exports = vec![ExportEntry {
+        selector_id: selector,
+        func_idx: 0,
+        flags: 0,
+    }];
+    let bytecode = lowered.encode();
+    let valid = vm_interp::validate_bytecode(&bytecode).expect("depth slice validates");
+    assert_eq!(
+        resolve_export_selector(valid.exports(), selector, false)
+            .expect("depth selector resolves")
+            .func_idx,
+        0
+    );
+    assert_eq!(
+        resolve_export_selector(valid.exports(), selector, true),
+        Err(HostCode::BadSelector)
+    );
+    RouterSlice { bytecode, selector }
+}
+
+#[test]
+fn router_depth_bound_nested_multicall_rejects_cleanly_and_control_dispatches() {
+    use rattle_morpho_v2::abi::{encode_call, AbiArg};
+    let mc_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"multicall(bytes[])")[..4]
+        .try_into()
+        .expect("mc selector");
+    let leaf_sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxDeposit(address)")[..4]
+        .try_into()
+        .expect("leaf selector");
+    let slice = build_router_depth_slice(mc_sel, leaf_sel);
+    let leaf = encode_call("maxDeposit(address)", &[AbiArg::Address([0x44; 20])])
+        .expect("leaf call");
+
+    let mut within = leaf.clone();
+    for _ in 0..rattle_morpho_v2::router::MAX_MULTICALL_DEPTH {
+        within = encode_call(
+            "multicall(bytes[])",
+            &[AbiArg::BytesArray(vec![within])],
+        )
+        .expect("nested within limit");
+    }
+    let kv = Rc::new(RefCell::new(KvState::default()));
+    let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0u8; 32], false);
+    let (out, gas) = run_vm(&slice.bytecode, &mut host, 0, &within, 5_000_000)
+        .expect("within-limit nesting dispatches");
+    assert_eq!(out, vec![0]);
+    assert!(gas > 0);
+
+    let mut too_deep = leaf;
+    for _ in 0..=rattle_morpho_v2::router::MAX_MULTICALL_DEPTH {
+        too_deep = encode_call(
+            "multicall(bytes[])",
+            &[AbiArg::BytesArray(vec![too_deep])],
+        )
+        .expect("nested over limit");
+    }
+    let kv2 = Rc::new(RefCell::new(KvState::default()));
+    let mut host2 = NearHost::new(TestNearBackend { kv: kv2.clone() }, [0u8; 32], false);
+    let (out2, gas2) = run_vm(&slice.bytecode, &mut host2, 0, &too_deep, 5_000_000)
+        .expect("depth rejection returns clean status");
+    assert_eq!(out2, vec![1]);
+    assert!(gas2 > 0);
+    assert!(kv2.borrow().entries.is_empty());
+    assert!(kv2.borrow().logs.is_empty());
+    assert!(kv2.borrow().returned.is_none());
+}
