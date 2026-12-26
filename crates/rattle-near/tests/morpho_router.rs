@@ -3272,3 +3272,166 @@ fn router_second_slice_canonical_multicall_empty_and_one_nested_max_deposit() {
         .expect_err("wrong nested selector aborts");
     assert_eq!(err.0, ErrorCode::UserAbort);
 }
+
+// ---------------------------------------------------------------------------
+// Rollback isolation: a multicall whose first nested call writes VM storage
+// and whose second nested call reverts. NearHost must keep the buffered write
+// invisible and leave no partial output behind.
+// ---------------------------------------------------------------------------
+
+const ROUTER_MC_SEL_TY: u64 = 9100;
+const ROUTER_MC_SEL_ST: u64 = 9200;
+const ROUTER_APPROVE_SEL_TY: u64 = 9101;
+const ROUTER_APPROVE_SEL_ST: u64 = 9201;
+const ROUTER_WRONG_SEL_TY: u64 = 9102;
+const ROUTER_WRONG_SEL_ST: u64 = 9202;
+const ROUTER_ROLLBACK_KEY_TY: u64 = 9103;
+const ROUTER_ROLLBACK_KEY_ST: u64 = 9203;
+const ROUTER_ROLLBACK_VAL_TY: u64 = 9104;
+const ROUTER_ROLLBACK_VAL_ST: u64 = 9204;
+fn build_router_multicall_rollback_root() -> Function {
+    let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
+    let [ok, bad] = b.locals(Ty::Bool);
+    let [in_ref, p_mc, p_approve, p_wrong, p_key, p_val, p_word, _p64, desc] =
+        b.locals(Ty::RawPointer);
+    let [wres] = b.locals(U64);
+
+    let mut body = vec![raw_ptr(in_ref, 0)];
+    body.push(Statement::Assign(p_mc, Rvalue::StaticPointer(ROUTER_MC_SEL_ST)));
+    body.push(Statement::Assign(p_approve, Rvalue::StaticPointer(ROUTER_APPROVE_SEL_ST)));
+    body.push(Statement::Assign(p_wrong, Rvalue::StaticPointer(ROUTER_WRONG_SEL_ST)));
+    body.push(Statement::Assign(p_key, Rvalue::StaticPointer(ROUTER_ROLLBACK_KEY_ST)));
+    body.push(Statement::Assign(p_val, Rvalue::StaticPointer(ROUTER_ROLLBACK_VAL_ST)));
+
+    body.push(call(ok, H_BYTES_EQ, vec![cp(in_ref), cp(p_mc), c32(4)]));
+    body.push(cond(ok, Vec::new(), vec![Statement::Abort(AbortKind::UserAbort)]));
+    body.push(bin(bad, BinaryOp::Ne, U32, cp(1), c32(356)));
+    body.push(cond(bad, vec![Statement::Abort(AbortKind::UserAbort)], Vec::new()));
+
+    for (off, last) in [
+        (4, 32),
+        (36, 2),
+        (68, 64),
+        (100, 192),
+        (132, 68),
+        (260, 36),
+    ] {
+        body.push(ptr_off(p_word, in_ref, off));
+        body.push(call(ok, H_CHECK_WORD, vec![cp(p_word), c8(last)]));
+        body.push(cond(ok, Vec::new(), vec![Statement::Abort(AbortKind::UserAbort)]));
+    }
+    body.push(ptr_off(p_word, in_ref, 164));
+    body.push(call(ok, H_BYTES_EQ, vec![cp(p_word), cp(p_approve), c32(4)]));
+    body.push(cond(ok, Vec::new(), vec![Statement::Abort(AbortKind::UserAbort)]));
+    body.push(ptr_off(p_word, in_ref, 292));
+    body.push(call(ok, H_BYTES_EQ, vec![cp(p_word), cp(p_wrong), c32(4)]));
+    body.push(cond(ok, Vec::new(), vec![Statement::Abort(AbortKind::UserAbort)]));
+
+    let key_len = scalar_key("share_token", "total_supply").len() as u64;
+    body.push(Statement::Assign(
+        wres,
+        Rvalue::Intrinsic(
+            Intrinsic::SystemCall(b"rattle_storage_write".to_vec()),
+            vec![cp(p_key), c32(key_len), cp(p_val), c32(32)],
+        ),
+    ));
+    body.push(bin(bad, BinaryOp::Ne, U64, cp(wres), c64(0)));
+    body.push(cond(bad, vec![Statement::Abort(AbortKind::UserAbort)], Vec::new()));
+    body.push(Statement::Abort(AbortKind::UserAbort));
+    body.push(Statement::Return(cp(desc)));
+    b.build(1, "c_router_multicall_rollback", U64, body)
+}
+
+fn build_router_multicall_rollback_slice(
+    mc_sel: [u8; 4],
+    approve_sel: [u8; 4],
+    wrong_sel: [u8; 4],
+) -> RouterSlice {
+    let key = scalar_key("share_token", "total_supply");
+    let val = U256::from_u64(0x1234).to_be_bytes();
+    let mut declarations = Vec::new();
+    for (tid, sid, name, bytes) in [
+        (ROUTER_MC_SEL_TY, ROUTER_MC_SEL_ST, "mc_sel", &mc_sel[..]),
+        (ROUTER_APPROVE_SEL_TY, ROUTER_APPROVE_SEL_ST, "approve_sel", &approve_sel[..]),
+        (ROUTER_WRONG_SEL_TY, ROUTER_WRONG_SEL_ST, "wrong_sel", &wrong_sel[..]),
+        (ROUTER_ROLLBACK_KEY_TY, ROUTER_ROLLBACK_KEY_ST, "rollback_key", &key[..]),
+        (ROUTER_ROLLBACK_VAL_TY, ROUTER_ROLLBACK_VAL_ST, "rollback_val", &val[..]),
+    ] {
+        let (a, c) = bytes_static_decls(tid, sid, name, bytes);
+        declarations.push(a);
+        declarations.push(c);
+    }
+    let functions = vec![
+        build_router_multicall_rollback_root(),
+        build_bytes_eq_helper(),
+        build_check_word_helper(),
+    ];
+    let prog = MirProgram {
+        functions,
+        declarations,
+        roots: vec![1],
+        target: TargetProfile::RATTLE_VM_V1,
+    };
+    let mut lowered = lower(&prog).expect("router rollback slice lowers");
+    let selector = u32::from_be_bytes(mc_sel);
+    lowered.image.exports = vec![ExportEntry {
+        selector_id: selector,
+        func_idx: 0,
+        flags: 0,
+    }];
+    let bytecode = lowered.encode();
+    let valid = vm_interp::validate_bytecode(&bytecode).expect("router rollback validates");
+    assert_eq!(
+        resolve_export_selector(valid.exports(), selector, false)
+            .expect("selector resolves")
+            .func_idx,
+        0
+    );
+    RouterSlice { bytecode, selector }
+}
+
+#[test]
+fn multicall_late_revert_rolls_back_first_nested_write_and_suppresses_output() {
+    use rattle_morpho_v2::abi::{encode_call, AbiArg};
+    let mc_hash = rattle_morpho_v2::crypto::keccak256(b"multicall(bytes[])");
+    let mc_sel: [u8; 4] = mc_hash[..4].try_into().expect("mc selector");
+    let ap_hash = rattle_morpho_v2::crypto::keccak256(b"approve(address,uint256)");
+    let ap_sel: [u8; 4] = ap_hash[..4].try_into().expect("approve selector");
+    let bad_hash = rattle_morpho_v2::crypto::keccak256(b"maxWithdraw(address)");
+    let bad_sel: [u8; 4] = bad_hash[..4].try_into().expect("wrong selector");
+    let slice = build_router_multicall_rollback_slice(mc_sel, ap_sel, bad_sel);
+
+    let first = encode_call(
+        "approve(address,uint256)",
+        &[
+            AbiArg::Address([0x22; 20]),
+            AbiArg::Uint(U256::from_u64(5)),
+        ],
+    )
+    .expect("approve call");
+    let second = encode_call("maxWithdraw(address)", &[AbiArg::Address([0x33; 20])])
+        .expect("wrong call");
+    let calldata = encode_call(
+        "multicall(bytes[])",
+        &[AbiArg::BytesArray(vec![first, second])],
+    )
+    .expect("multicall call");
+    assert_eq!(calldata.len(), 356);
+
+    let key = scalar_key("share_token", "total_supply");
+    let old_value = vec![0x55; 32];
+    let kv = Rc::new(RefCell::new(KvState::default()));
+    kv.borrow_mut().entries.insert(key.clone(), old_value.clone());
+    let snapshot = kv.borrow().entries.clone();
+    let logs_before = kv.borrow().logs.clone();
+    let returned_before = kv.borrow().returned.clone();
+    let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0u8; 32], false);
+    let err = run_vm(&slice.bytecode, &mut host, 0, &calldata, VM_GAS_BUDGET)
+        .expect_err("second nested call must revert");
+    assert_eq!(err.0, ErrorCode::UserAbort);
+    host.finish_vm_failure(err.0);
+    assert_eq!(kv.borrow().entries, snapshot, "no partial storage write survives");
+    assert_eq!(kv.borrow().logs, logs_before, "no logs survive");
+    assert_eq!(kv.borrow().returned, returned_before, "no partial output survives");
+    assert!(host.take_change_set(&[]).storage_changes.is_empty());
+}
