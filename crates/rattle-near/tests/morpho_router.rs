@@ -4121,6 +4121,8 @@ const PREVIEW_DEPOSIT: &str = "previewDeposit(uint256)";
 const PREVIEW_MINT: &str = "previewMint(uint256)";
 const PREVIEW_WITHDRAW: &str = "previewWithdraw(uint256)";
 const PREVIEW_REDEEM: &str = "previewRedeem(uint256)";
+const CONVERT_TO_SHARES: &str = "convertToShares(uint256)";
+const CONVERT_TO_ASSETS: &str = "convertToAssets(uint256)";
 
 fn build_preview_router() -> Vec<u8> {
     use rattle_morpho_v2::{abi::selector, fees};
@@ -4134,6 +4136,8 @@ fn build_preview_router() -> Vec<u8> {
         (PREVIEW_MINT, 991, false, true),
         (PREVIEW_WITHDRAW, 994, true, true),
         (PREVIEW_REDEEM, 995, false, false),
+        (CONVERT_TO_SHARES, 996, true, false),
+        (CONVERT_TO_ASSETS, 997, false, false),
     ];
     let assets = scalar_key(fees::MODULE, "total_assets");
     let supply = scalar_key(share_token::MODULE, "total_supply");
@@ -4248,6 +4252,11 @@ fn router_preview_withdraw_and_redeem_match_native_without_effects() {
     check_previews([PREVIEW_WITHDRAW, PREVIEW_REDEEM]);
 }
 
+#[test]
+fn router_convert_to_shares_and_assets_match_native_without_effects() {
+    check_previews([CONVERT_TO_SHARES, CONVERT_TO_ASSETS]);
+}
+
 fn check_previews(signatures: [&str; 2]) {
     use rattle_morpho_v2::{
         abi::{encode_call, selector, AbiArg},
@@ -4280,6 +4289,8 @@ fn check_previews(signatures: [&str; 2]) {
                 PREVIEW_MINT => erc4626::preview_mint,
                 PREVIEW_WITHDRAW => erc4626::preview_withdraw,
                 PREVIEW_REDEEM => erc4626::preview_redeem,
+                CONVERT_TO_SHARES => erc4626::convert_to_shares,
+                CONVERT_TO_ASSETS => erc4626::convert_to_assets,
                 _ => unreachable!("unknown preview"),
             };
             let id = u32::from_be_bytes(selector(signature));
