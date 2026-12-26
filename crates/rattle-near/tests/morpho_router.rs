@@ -4119,23 +4119,26 @@ fn router_max_withdraw_and_redeem_dispatch_with_hostile_rejection() {
 // and one virtual share. Read both totals from the same snapshot as native.
 const PREVIEW_DEPOSIT: &str = "previewDeposit(uint256)";
 const PREVIEW_MINT: &str = "previewMint(uint256)";
+const PREVIEW_WITHDRAW: &str = "previewWithdraw(uint256)";
+const PREVIEW_REDEEM: &str = "previewRedeem(uint256)";
 
 fn build_preview_router() -> Vec<u8> {
     use rattle_morpho_v2::{abi::selector, fees};
     const SCRATCH: u64 = 950;
-    const DEPOSIT: u64 = 990;
-    const MINT: u64 = 991;
     const ASSETS: u64 = 992;
     const SUPPLY: u64 = 993;
 
-    let deposit = selector(PREVIEW_DEPOSIT);
-    let mint = selector(PREVIEW_MINT);
+    // Selector, static ID, assets-to-shares direction, round up.
+    let routes = [
+        (PREVIEW_DEPOSIT, 990, true, false),
+        (PREVIEW_MINT, 991, false, true),
+        (PREVIEW_WITHDRAW, 994, true, true),
+        (PREVIEW_REDEEM, 995, false, false),
+    ];
     let assets = scalar_key(fees::MODULE, "total_assets");
     let supply = scalar_key(share_token::MODULE, "total_supply");
     let mut declarations = vec![word_buf_decl(SCRATCH, "muldiv_input", 12)];
     for (id, name, bytes) in [
-        (DEPOSIT, "deposit", deposit.as_slice()),
-        (MINT, "mint", mint.as_slice()),
         (ASSETS, "assets", assets.as_slice()),
         (SUPPLY, "supply", supply.as_slice()),
     ] {
@@ -4145,35 +4148,39 @@ fn build_preview_router() -> Vec<u8> {
 
     let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(SCRATCH, vec![])]);
     let [input, ptr, buf, shares_p, assets_p] = b.locals(Ty::RawPointer);
-    let [bad, ok, is_deposit] = b.locals(Ty::Bool);
+    let [bad, ok, to_shares] = b.locals(Ty::Bool);
     let round_up = b.local(U32);
     let unit = b.local(Ty::Unit);
     let status = b.local(U8);
     let [rc, desc] = b.locals(U64);
     let abort = vec![Statement::Abort(AbortKind::UserAbort)];
     let mut body = require_len(1, 36, bad);
-    body.extend([
-        raw_ptr(input, 0),
-        Statement::Assign(ptr, Rvalue::StaticPointer(DEPOSIT)),
-        call(is_deposit, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
-        cond(
-            is_deposit,
-            vec![set(round_up, c32(0))],
-            vec![
-                Statement::Assign(ptr, Rvalue::StaticPointer(MINT)),
-                call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
-                cond(ok, vec![], abort.clone()),
-                set(round_up, c32(1)),
-            ],
-        ),
-    ]);
+    body.push(raw_ptr(input, 0));
+    let mut dispatch = abort.clone();
+    for (signature, id, shares, ceil) in routes.into_iter().rev() {
+        let (ty, st) = bytes_static_decls(id + 10, id, signature, &selector(signature));
+        declarations.extend([ty, st]);
+        dispatch = vec![
+            Statement::Assign(ptr, Rvalue::StaticPointer(id)),
+            call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+            cond(
+                ok,
+                vec![
+                    set(to_shares, Operand::Constant(Ty::Bool, u64::from(shares))),
+                    set(round_up, c32(u64::from(ceil))),
+                ],
+                dispatch,
+            ),
+        ];
+    }
+    body.extend(dispatch);
 
     // MULDIV256 consumes amount || multiplier || divisor, all big-endian.
     let mut inner = vec![
         ptr_off(ptr, input, 4),
         call(unit, H_COPY, vec![cp(ptr), cp(buf), c32(32)]),
         cond(
-            is_deposit,
+            to_shares,
             vec![ptr_off(shares_p, buf, 32), ptr_off(assets_p, buf, 64)],
             vec![ptr_off(assets_p, buf, 32), ptr_off(shares_p, buf, 64)],
         ),
@@ -4220,9 +4227,9 @@ fn build_preview_router() -> Vec<u8> {
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
-    lowered.image.exports = [deposit, mint]
-        .map(|s| ExportEntry {
-            selector_id: u32::from_be_bytes(s),
+    lowered.image.exports = routes
+        .map(|(signature, ..)| ExportEntry {
+            selector_id: u32::from_be_bytes(selector(signature)),
             func_idx: 0,
             flags: EXPORT_FLAG_VIEW_V1,
         })
@@ -4233,6 +4240,15 @@ fn build_preview_router() -> Vec<u8> {
 
 #[test]
 fn router_preview_deposit_and_mint_match_native_without_effects() {
+    check_previews([PREVIEW_DEPOSIT, PREVIEW_MINT]);
+}
+
+#[test]
+fn router_preview_withdraw_and_redeem_match_native_without_effects() {
+    check_previews([PREVIEW_WITHDRAW, PREVIEW_REDEEM]);
+}
+
+fn check_previews(signatures: [&str; 2]) {
     use rattle_morpho_v2::{
         abi::{encode_call, selector, AbiArg},
         caps, erc4626, fees,
@@ -4258,7 +4274,14 @@ fn router_preview_deposit_and_mint_match_native_without_effects() {
                 .collect(),
             ..KvState::default()
         };
-        for signature in [PREVIEW_DEPOSIT, PREVIEW_MINT] {
+        for signature in signatures {
+            let preview = match signature {
+                PREVIEW_DEPOSIT => erc4626::preview_deposit,
+                PREVIEW_MINT => erc4626::preview_mint,
+                PREVIEW_WITHDRAW => erc4626::preview_withdraw,
+                PREVIEW_REDEEM => erc4626::preview_redeem,
+                _ => unreachable!("unknown preview"),
+            };
             let id = u32::from_be_bytes(selector(signature));
             let entry = resolve_export_selector(valid.exports(), id, true).unwrap();
             assert_eq!(entry.func_idx, 0);
@@ -4280,27 +4303,15 @@ fn router_preview_deposit_and_mint_match_native_without_effects() {
                 U256::from_u64(5),
                 u256_limbs(7, 0, 0, 1),
             ] {
-                let expected = if signature == PREVIEW_DEPOSIT {
-                    erc4626::preview_deposit(
-                        &store,
-                        &mut asset,
-                        &adapters,
-                        &AllowAllPredicate,
-                        ALICE,
-                        0,
-                        amount,
-                    )
-                } else {
-                    erc4626::preview_mint(
-                        &store,
-                        &mut asset,
-                        &adapters,
-                        &AllowAllPredicate,
-                        ALICE,
-                        0,
-                        amount,
-                    )
-                }
+                let expected = preview(
+                    &store,
+                    &mut asset,
+                    &adapters,
+                    &AllowAllPredicate,
+                    ALICE,
+                    0,
+                    amount,
+                )
                 .expect("native preview");
                 let data = encode_call(signature, &[AbiArg::Uint(amount)]).unwrap();
                 let (out, gas) = run(&data).expect("dispatch preview");
@@ -4310,7 +4321,7 @@ fn router_preview_deposit_and_mint_match_native_without_effects() {
 
             let canonical = encode_call(signature, &[AbiArg::Uint(U256::ONE)]).unwrap();
             let mut unknown = canonical.clone();
-            unknown[..4].copy_from_slice(&selector("previewRedeem(uint256)"));
+            unknown[..4].copy_from_slice(&selector("transfer(uint256)"));
             let mut extra = canonical.clone();
             extra.push(0);
             for data in [
