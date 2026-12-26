@@ -2965,6 +2965,7 @@ fn build_router_max_deposit_root() -> Function {
     let mut b = FnBuilder::new(vec![U32, U32], Vec::new());
     let [bad, eq] = b.locals(Ty::Bool);
     let [in_ref, sel_p] = b.locals(Ty::RawPointer);
+    let [addr_p, zero_p] = b.locals(Ty::RawPointer);
     let [p64, desc] = b.locals(U64);
     let idx = b.local(U32);
     let done = b.local(Ty::Bool);
@@ -2975,6 +2976,22 @@ fn build_router_max_deposit_root() -> Function {
         Rvalue::StaticPointer(ST_ROUTER_SEL),
     ));
     body.push(call(eq, H_BYTES_EQ, vec![cp(in_ref), cp(sel_p), c32(4)]));
+    body.push(cond(
+        eq,
+        Vec::new(),
+        vec![Statement::Abort(AbortKind::UserAbort)],
+    ));
+    // Canonical ABI address encoding: high 12 padding bytes must be zero.
+    body.push(ptr_off(addr_p, in_ref, 4));
+    body.push(Statement::Assign(
+        zero_p,
+        Rvalue::StaticPointer(980),
+    ));
+    body.push(call(
+        eq,
+        H_BYTES_EQ,
+        vec![cp(addr_p), cp(zero_p), c32(12)],
+    ));
     body.push(cond(
         eq,
         Vec::new(),
@@ -2992,7 +3009,8 @@ fn build_router_max_deposit_root() -> Function {
 
 fn build_router_slice(sel: [u8; 4]) -> RouterSlice {
     let (ty, st) = bytes_static_decls(TY_ROUTER_SEL, ST_ROUTER_SEL, "router_sel", &sel);
-    let declarations = vec![ty, st];
+    let (zty, zst) = bytes_static_decls(940, 980, "router_zero12", &[0u8; 12]);
+    let declarations = vec![ty, st, zty, zst];
     let functions = vec![build_router_max_deposit_root(), build_bytes_eq_helper()];
     let prog = MirProgram {
         functions,
@@ -3031,7 +3049,8 @@ fn router_first_slice_max_deposit_selector_dispatch_and_encoded_output() {
 
     let mut input = vec![0u8; 36];
     input[..4].copy_from_slice(&sel);
-    input[4..].fill(0x11);
+    input[4..16].fill(0);
+    input[16..].fill(0x11);
     let kv = Rc::new(RefCell::new(KvState::default()));
     let mut host = NearHost::new(
         TestNearBackend {
@@ -3681,5 +3700,52 @@ fn router_first_slice_malformed_calldata_rejected_without_effects() {
         assert!(cs.storage_changes.is_empty(), "{label}: no pending storage effects");
         assert!(cs.logs.is_empty(), "{label}: no pending logs");
         assert!(cs.returned.is_empty(), "{label}: no partial output");
+    }
+}
+
+#[test]
+fn router_first_slice_rejects_noncanonical_address_padding_and_accepts_canonical_control() {
+    let sel: [u8; 4] = rattle_morpho_v2::crypto::keccak256(b"maxDeposit(address)")[..4]
+        .try_into()
+        .expect("selector");
+    let slice = build_router_slice(sel);
+    let canonical = rattle_morpho_v2::abi::encode_call(
+        "maxDeposit(address)",
+        &[rattle_morpho_v2::abi::AbiArg::Address([0x11; 20])],
+    )
+    .expect("canonical control");
+    assert_eq!(canonical.len(), 36);
+    assert_eq!(&canonical[4..16], &[0u8; 12]);
+
+    // Control: canonical address returns ABI-encoded 32 zero bytes.
+    let kv = Rc::new(RefCell::new(KvState::default()));
+    let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0u8; 32], false);
+    let (out, gas) = run_vm(&slice.bytecode, &mut host, 0, &canonical, VM_GAS_BUDGET)
+        .expect("canonical address dispatches");
+    assert_eq!(out, vec![0u8; 32]);
+    assert_eq!(gas, 8494);
+    assert!(kv.borrow().entries.is_empty());
+    assert!(kv.borrow().logs.is_empty());
+    assert!(kv.borrow().returned.is_none());
+
+    // Hostile: each non-zero high padding byte rejects before output/state/log effects.
+    for offset in [4usize, 9, 15] {
+        let mut bad = canonical.clone();
+        bad[offset] = 0x01;
+        let kv_bad = Rc::new(RefCell::new(KvState::default()));
+        let before = kv_bad.borrow().clone();
+        let mut host_bad =
+            NearHost::new(TestNearBackend { kv: kv_bad.clone() }, [0u8; 32], false);
+        let err = run_vm(&slice.bytecode, &mut host_bad, 0, &bad, VM_GAS_BUDGET)
+            .expect_err("noncanonical address padding must abort");
+        assert_eq!(err.0, ErrorCode::UserAbort);
+        host_bad.finish_vm_failure(err.0);
+        assert_eq!(kv_bad.borrow().entries, before.entries);
+        assert_eq!(kv_bad.borrow().logs, before.logs);
+        assert_eq!(kv_bad.borrow().returned, before.returned);
+        let cs = host_bad.take_change_set(&[]);
+        assert!(cs.storage_changes.is_empty());
+        assert!(cs.logs.is_empty());
+        assert!(cs.returned.is_empty());
     }
 }
