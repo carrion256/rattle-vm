@@ -4126,53 +4126,85 @@ const CONVERT_TO_ASSETS: &str = "convertToAssets(uint256)";
 
 const DEPOSIT_CALL: &str = "deposit(uint256,address)";
 const MINT_CALL: &str = "mint(uint256,address)";
+const WITHDRAW_CALL: &str = "withdraw(uint256,address,address)";
+const REDEEM_CALL: &str = "redeem(uint256,address,address)";
+const ST_PREVIEW_WITHDRAW: u64 = 994;
+const ST_PREVIEW_REDEEM: u64 = 995;
 const ST_PREVIEW_DEPOSIT: u64 = 990;
 const ST_PREVIEW_MINT: u64 = 991;
 const ST_ASSETS: u64 = 992;
 const ST_SUPPLY: u64 = 993;
 
 // Same latched vault and timestamp as the previews, with ALICE as caller.
-fn build_vault_enter(
+fn build_vault_mutation(
+    exit: bool,
     declarations: &mut Vec<Declaration>,
     assets_len: u64,
     supply_len: u64,
 ) -> Function {
     use rattle_morpho_v2::{abi::selector, crypto::keccak256};
-    const DEPOSIT: u64 = 1020;
-    const MINT: u64 = 1021;
-    const TOPICS: u64 = 1022;
-    const WORK: u64 = 1023;
+    let (first, second, assets_call, shares_call, preview_assets, preview_shares, event) = if exit {
+        (
+            1030,
+            1031,
+            WITHDRAW_CALL,
+            REDEEM_CALL,
+            ST_PREVIEW_WITHDRAW,
+            ST_PREVIEW_REDEEM,
+            "Withdraw(address,address,address,uint256,uint256)",
+        )
+    } else {
+        (
+            1020,
+            1021,
+            DEPOSIT_CALL,
+            MINT_CALL,
+            ST_PREVIEW_DEPOSIT,
+            ST_PREVIEW_MINT,
+            "Deposit(address,address,uint256,uint256)",
+        )
+    };
+    let topics_id = first + 2;
+    let work = first + 3;
     let balance_key = map_key(share_token::MODULE, "balance_of", &ALICE);
     let prefix = &balance_key[..balance_key.len() - 20];
     assert!(balance_key.len() <= 64);
-    // Count and three length-prefixed ABI words; append the receiver from calldata.
-    let mut topics = 3u32.to_le_bytes().to_vec();
+    let mut topics = if exit { 4u32 } else { 3u32 }.to_le_bytes().to_vec();
     topics.extend(32u32.to_le_bytes());
-    topics.extend(keccak256(b"Deposit(address,address,uint256,uint256)"));
+    topics.extend(keccak256(event.as_bytes()));
     topics.extend(32u32.to_le_bytes());
     topics.extend([0; 12]);
     topics.extend(ALICE);
     topics.extend(32u32.to_le_bytes());
-    for (id, name, bytes) in [
-        (DEPOSIT, "deposit", selector(DEPOSIT_CALL).as_slice()),
-        (MINT, "mint", selector(MINT_CALL).as_slice()),
-        (TOPICS, "topics", topics.as_slice()),
-        (ST_PFX_BALANCE, "balance", prefix),
-    ] {
+    let mut add_static = |id, name: &str, bytes: &[u8]| {
         let (ty, st) = bytes_static_decls(id + 50, id, name, bytes);
         declarations.extend([ty, st]);
+    };
+    add_static(first, assets_call, &selector(assets_call));
+    add_static(second, shares_call, &selector(shares_call));
+    add_static(topics_id, event, &topics);
+    if !exit {
+        add_static(ST_PFX_BALANCE, "balance", prefix);
     }
-    // assets || shares || balance key (64) || accumulator || topics (112)
-    declarations.push(word_buf_decl(WORK, "EnterWorkspace", 34));
-    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(WORK, vec![])]);
+    // assets || shares || key (96) || accumulator || up to four framed topics
+    declarations.push(word_buf_decl(
+        work,
+        if exit {
+            "ExitWorkspace"
+        } else {
+            "EnterWorkspace"
+        },
+        43,
+    ));
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(work, vec![])]);
     let [input, ptr, receiver, word, buf, shares, key, acc, log, src, dst] =
         b.locals(Ty::RawPointer);
-    let [bad, ok, deposit] = b.locals(Ty::Bool);
+    let [bad, ok, by_assets] = b.locals(Ty::Bool);
     let unit = b.local(Ty::Unit);
     let status = b.local(U8);
     let [rc, desc] = b.locals(U64);
     let abort = vec![Statement::Abort(AbortKind::UserAbort)];
-    let mut body = require_len(1, 68, bad);
+    let mut body = require_len(1, if exit { 100 } else { 68 }, bad);
     body.extend([
         raw_ptr(input, 0),
         ptr_off(word, input, 36),
@@ -4181,27 +4213,43 @@ fn build_vault_enter(
         ptr_off(receiver, input, 48),
         call(bad, H_IS_ZERO, vec![cp(receiver), c32(20)]),
         cond(bad, abort.clone(), vec![]),
-        Statement::Assign(ptr, Rvalue::StaticPointer(DEPOSIT)),
-        call(deposit, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+    ]);
+    let owner = if exit {
+        let owner = b.local(Ty::RawPointer);
+        body.extend([
+            ptr_off(ptr, input, 68),
+            call(ok, H_IS_ZERO, vec![cp(ptr), c32(12)]),
+            cond(ok, vec![], abort.clone()),
+            ptr_off(owner, input, 80),
+            call(bad, H_IS_ZERO, vec![cp(owner), c32(20)]),
+            cond(bad, abort.clone(), vec![]),
+        ]);
+        owner
+    } else {
+        receiver
+    };
+    body.extend([
+        Statement::Assign(ptr, Rvalue::StaticPointer(first)),
+        call(by_assets, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
     ]);
     // Save the requested word before the preview overwrites the input with its result.
     let mut inner = vec![
         ptr_off(shares, buf, 32),
         ptr_off(key, buf, 64),
-        ptr_off(acc, buf, 128),
-        ptr_off(log, buf, 160),
+        ptr_off(acc, buf, 160),
+        ptr_off(log, buf, 192),
         cond(
-            deposit,
+            by_assets,
             vec![
-                Statement::Assign(ptr, Rvalue::StaticPointer(ST_PREVIEW_DEPOSIT)),
+                Statement::Assign(ptr, Rvalue::StaticPointer(preview_assets)),
                 set(src, cp(buf)),
                 set(dst, cp(shares)),
             ],
             vec![
-                Statement::Assign(ptr, Rvalue::StaticPointer(MINT)),
+                Statement::Assign(ptr, Rvalue::StaticPointer(second)),
                 call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
                 cond(ok, vec![], abort.clone()),
-                Statement::Assign(ptr, Rvalue::StaticPointer(ST_PREVIEW_MINT)),
+                Statement::Assign(ptr, Rvalue::StaticPointer(preview_shares)),
                 set(src, cp(shares)),
                 set(dst, cp(buf)),
             ],
@@ -4211,13 +4259,60 @@ fn build_vault_enter(
         call(unit, H_COPY, vec![cp(ptr), cp(src), c32(32)]),
         call(desc, 1, vec![cp(0), c32(36)]),
         call(unit, H_COPY, vec![cp(input), cp(dst), c32(32)]),
+    ];
+    if exit {
+        const CALLER: u64 = 1034;
+        let caller = b.local(Ty::RawPointer);
+        let allowance = pair_map_key(share_token::MODULE, "allowance", &BOB, &ALICE);
+        assert!(allowance.len() <= 96);
+        let prefix_len = allowance.len() - 44;
+        let len = c32(allowance.len() as u64);
+        for (id, name, bytes) in [
+            (CALLER, "caller", ALICE.as_slice()),
+            (ST_PFX_ALLOWANCE, "allowance", &allowance[..prefix_len]),
+        ] {
+            let (ty, st) = bytes_static_decls(id + 50, id, name, bytes);
+            declarations.extend([ty, st]);
+        }
+        let spend = vec![
+            call(ok, H_U256_SUB, vec![cp(acc), cp(shares), cp(acc)]),
+            cond(ok, vec![], abort.clone()),
+            call(unit, H_WRITE, vec![cp(key), len.clone(), cp(acc), c32(32)]),
+        ];
+        let delegated = vec![
+            Statement::Assign(ptr, Rvalue::StaticPointer(ST_PFX_ALLOWANCE)),
+            call(
+                unit,
+                H_BUILD_PAIR_KEY,
+                vec![
+                    cp(ptr),
+                    c32(prefix_len as u64),
+                    cp(owner),
+                    cp(caller),
+                    cp(key),
+                ],
+            ),
+            call(status, H_READ_U256_CHECKED, vec![cp(key), len, cp(acc)]),
+            bin(bad, BinaryOp::Ne, U8, cp(status), c8(0)),
+            cond(bad, abort.clone(), vec![]),
+            call(ok, H_U256_IS_MAX, vec![cp(acc)]),
+            cond(ok, vec![], spend),
+        ];
+        inner.extend([
+            Statement::Assign(caller, Rvalue::StaticPointer(CALLER)),
+            call(ok, H_BYTES_EQ, vec![cp(owner), cp(caller), c32(20)]),
+            cond(ok, vec![], delegated),
+        ]);
+    }
+    inner.extend([
         Statement::Assign(ptr, Rvalue::StaticPointer(ST_PFX_BALANCE)),
         call(
             unit,
             H_BUILD_MAP_KEY,
-            vec![cp(ptr), c32(prefix.len() as u64), cp(receiver), cp(key)],
+            vec![cp(ptr), c32(prefix.len() as u64), cp(owner), cp(key)],
         ),
-    ];
+    ]);
+    let delta_op = if exit { H_U256_SUB } else { H_U256_ADD };
     for (slot, len, delta) in [
         (None, balance_key.len() as u64, shares),
         (Some(ST_SUPPLY), supply_len, shares),
@@ -4234,7 +4329,7 @@ fn build_vault_enter(
             ),
             bin(bad, BinaryOp::Ne, U8, cp(status), c8(0)),
             cond(bad, abort.clone(), vec![]),
-            call(ok, H_U256_ADD, vec![cp(acc), cp(delta), cp(acc)]),
+            call(ok, delta_op, vec![cp(acc), cp(delta), cp(acc)]),
             cond(ok, vec![], abort.clone()),
         ]);
         if slot == Some(ST_ASSETS) {
@@ -4252,19 +4347,35 @@ fn build_vault_enter(
     }
     let prefix_len = topics.len() as u64;
     inner.extend([
-        Statement::Assign(ptr, Rvalue::StaticPointer(TOPICS)),
+        Statement::Assign(ptr, Rvalue::StaticPointer(topics_id)),
         call(unit, H_COPY, vec![cp(ptr), cp(log), c32(prefix_len)]),
         ptr_off(ptr, log, prefix_len),
         call(unit, H_COPY, vec![cp(word), cp(ptr), c32(32)]),
-        sys(
-            rc,
-            b"rattle_emit_log",
-            vec![cp(log), c32(prefix_len + 32), cp(buf), c32(64)],
-        ),
     ]);
+    let mut topics_len = prefix_len + 32;
+    if exit {
+        inner.extend([
+            ptr_off(ptr, log, topics_len),
+            call(unit, H_ZERO, vec![cp(ptr), c32(4)]),
+            Statement::Store(u8_at(ptr, c32(0)), c8(32)),
+            ptr_off(ptr, log, topics_len + 4),
+            ptr_off(src, input, 68),
+            call(unit, H_COPY, vec![cp(src), cp(ptr), c32(32)]),
+        ]);
+        topics_len += 36;
+    }
+    inner.push(sys(
+        rc,
+        b"rattle_emit_log",
+        vec![cp(log), c32(topics_len), cp(buf), c32(64)],
+    ));
     body.push(Statement::WithStorage(buf, Ty::Term(0), inner));
     body.push(Statement::Return(cp(desc)));
-    b.build(2, "c_vault_enter", U64, body)
+    if exit {
+        b.build(3, "c_vault_exit", U64, body)
+    } else {
+        b.build(2, "c_vault_enter", U64, body)
+    }
 }
 
 fn build_preview_router() -> Vec<u8> {
@@ -4275,8 +4386,8 @@ fn build_preview_router() -> Vec<u8> {
     let routes = [
         (PREVIEW_DEPOSIT, ST_PREVIEW_DEPOSIT, true, false),
         (PREVIEW_MINT, ST_PREVIEW_MINT, false, true),
-        (PREVIEW_WITHDRAW, 994, true, true),
-        (PREVIEW_REDEEM, 995, false, false),
+        (PREVIEW_WITHDRAW, ST_PREVIEW_WITHDRAW, true, true),
+        (PREVIEW_REDEEM, ST_PREVIEW_REDEEM, false, false),
         (CONVERT_TO_SHARES, 996, true, false),
         (CONVERT_TO_ASSETS, 997, false, false),
     ];
@@ -4361,7 +4472,21 @@ fn build_preview_router() -> Vec<u8> {
     let mut lowered = lower(&MirProgram {
         functions: vec![
             b.build(1, "c_preview", U64, body),
-            build_vault_enter(&mut declarations, assets.len() as u64, supply.len() as u64),
+            build_vault_mutation(
+                false,
+                &mut declarations,
+                assets.len() as u64,
+                supply.len() as u64,
+            ),
+            build_vault_mutation(
+                true,
+                &mut declarations,
+                assets.len() as u64,
+                supply.len() as u64,
+            ),
+            build_pair_map_key_helper(),
+            build_u256_is_max_helper(),
+            build_u256_checked_sub_helper(),
             build_map_key_helper(),
             build_u256_checked_add_helper(),
             build_write_bytes_helper(),
@@ -4373,7 +4498,7 @@ fn build_preview_router() -> Vec<u8> {
             build_zero_bytes_helper(),
         ],
         declarations,
-        roots: vec![1, 2],
+        roots: vec![1, 2, 3],
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -4384,15 +4509,20 @@ fn build_preview_router() -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, [0, 1]);
-    lowered
-        .image
-        .exports
-        .extend([DEPOSIT_CALL, MINT_CALL].map(|signature| ExportEntry {
-            selector_id: u32::from_be_bytes(selector(signature)),
-            func_idx: lowered.entry_points[1],
-            flags: 0,
-        }));
+    assert_eq!(lowered.entry_points, [0, 1, 2]);
+    for (func_idx, signatures) in [
+        (1, [DEPOSIT_CALL, MINT_CALL]),
+        (2, [WITHDRAW_CALL, REDEEM_CALL]),
+    ] {
+        lowered
+            .image
+            .exports
+            .extend(signatures.map(|signature| ExportEntry {
+                selector_id: u32::from_be_bytes(selector(signature)),
+                func_idx,
+                flags: 0,
+            }));
+    }
     lowered.image.exports.sort_by_key(|e| e.selector_id);
     lowered.encode()
 }
@@ -4519,7 +4649,7 @@ mod vault_entry {
     };
     use rattle_near::near_host::encode_log_frame;
 
-    fn native_enter(
+    fn native_dispatch(
         store: &mut MemoryStorage,
         tokens: &mut MemoryAssetPort,
         data: &[u8],
@@ -4577,7 +4707,7 @@ mod vault_entry {
             let id = u32::from_be_bytes(data[..4].try_into().unwrap());
             let entry = resolve_export_selector(valid.exports(), id, false).unwrap();
             assert!(resolve_export_selector(valid.exports(), id, true).is_err());
-            let expected = native_enter(&mut store, &mut native_tokens, &data).unwrap();
+            let expected = native_dispatch(&mut store, &mut native_tokens, &data).unwrap();
             let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0; 32], false);
             let (out, gas) =
                 run_vm(&code, &mut host, entry.func_idx, &data, VM_GAS_BUDGET).unwrap();
@@ -4668,7 +4798,8 @@ mod vault_entry {
                 let tokens = if denied { &asset } else { &approved };
                 let mut native_storage = store.clone();
                 let mut native_asset = tokens.clone();
-                let err = native_enter(&mut native_storage, &mut native_asset, &data).unwrap_err();
+                let err =
+                    native_dispatch(&mut native_storage, &mut native_asset, &data).unwrap_err();
                 assert_eq!(native_storage, store);
                 assert_eq!(&native_asset, tokens);
                 let kv = Rc::new(RefCell::new(snapshot.clone()));
@@ -4706,6 +4837,200 @@ mod vault_entry {
                 assert_eq!(state.storage_write_calls, 0);
                 assert_eq!(state.logs, snapshot.logs);
                 assert_eq!(state.returned, snapshot.returned);
+            }
+        }
+    }
+
+    fn exit_call(signature: &str, amount: u64, receiver: Address, owner: Address) -> Vec<u8> {
+        encode_call(
+            signature,
+            &[
+                AbiArg::Uint(U256::from_u64(amount)),
+                AbiArg::Address(receiver),
+                AbiArg::Address(owner),
+            ],
+        )
+        .unwrap()
+    }
+
+    // A non-integral exchange rate exercises both directions of rounding.
+    fn exit_snapshot(allowance: U256) -> (MemoryStorage, MemoryAssetPort, NamespacedKvView) {
+        let mut store = MemoryStorage::new();
+        let assets = U256::from_u64(100);
+        fees::set_total_assets(&mut store, assets).unwrap();
+        caps::set_first_total_assets_if_unset(&mut store, assets).unwrap();
+        fees::set_last_update(&mut store, 0).unwrap();
+        share_token::create_shares(&mut store, ALICE, U256::from_u64(40)).unwrap();
+        share_token::create_shares(&mut store, BOB, U256::from_u64(20)).unwrap();
+        share_token::set_allowance(&mut store, BOB, ALICE, allowance).unwrap();
+        let mut tokens = MemoryAssetPort::new(18);
+        tokens.mint(SPENDER, assets).unwrap();
+        let mut view = NamespacedKvView {
+            kv: Rc::new(RefCell::new(KvState::default())),
+            program_id: [0; 32],
+        };
+        for (k, v) in store.iter() {
+            view.put(k, v);
+        }
+        (store, tokens, view)
+    }
+
+    #[test]
+    fn router_withdraw_and_redeem_match_native_owner_allowance_and_events() {
+        let code = build_preview_router();
+        let valid = vm_interp::validate_bytecode(&code).unwrap();
+        // withdraw(7) burns ceil(7 * 61/101) = 5; redeem(7) pays floor(7 * 101/61) = 11.
+        for (signature, assets, shares) in [(WITHDRAW_CALL, 7, 5), (REDEEM_CALL, 11, 7)] {
+            for (owner, receiver, approval) in [
+                (ALICE, BOB, U256::ZERO),
+                (BOB, CAROL, U256::from_u64(shares)),
+                (BOB, ALICE, U256::MAX),
+            ] {
+                let (mut store, mut tokens, view) = exit_snapshot(approval);
+                let mut native_tokens = tokens.clone();
+                let data = exit_call(signature, 7, receiver, owner);
+                assert_eq!(data.len(), 100);
+                let id = u32::from_be_bytes(data[..4].try_into().unwrap());
+                let entry = resolve_export_selector(valid.exports(), id, false).unwrap();
+                assert!(resolve_export_selector(valid.exports(), id, true).is_err());
+                let expected = native_dispatch(&mut store, &mut native_tokens, &data).unwrap();
+                let mut host = NearHost::new(
+                    TestNearBackend {
+                        kv: view.kv.clone(),
+                    },
+                    view.program_id,
+                    false,
+                );
+                let (out, gas) =
+                    run_vm(&code, &mut host, entry.func_idx, &data, VM_GAS_BUDGET).unwrap();
+                assert!(gas > 0);
+                assert_eq!(out, expected.output);
+                let by_assets = signature == WITHDRAW_CALL;
+                let result = if by_assets { shares } else { assets };
+                assert_eq!(out, U256::from_u64(result).to_be_bytes());
+                let mut changes = host.take_change_set(&out);
+                let finite = owner != ALICE && approval != U256::MAX;
+                assert_eq!(changes.storage_changes.len(), 3 + usize::from(finite));
+                assert_eq!(changes.logs.len(), 1);
+                assert_eq!(expected.events.len(), 1);
+                let event = &expected.events[0];
+                assert_eq!(event.topics.len(), 3);
+                let mut topics = 4u32.to_le_bytes().to_vec();
+                for topic in std::iter::once(&event.topic0).chain(&event.topics) {
+                    topics.extend(32u32.to_le_bytes());
+                    topics.extend(topic);
+                }
+                assert_eq!(changes.logs[0].topics, topics);
+                assert_eq!(changes.logs[0].data, event.data);
+
+                // Drive the asset port from guest calldata/output, not the reference result.
+                let payout = if by_assets {
+                    decode_uint256(&data, 4)
+                } else {
+                    decode_uint256(&out, 0)
+                }
+                .unwrap();
+                tokens
+                    .transfer(SPENDER, data[48..68].try_into().unwrap(), payout)
+                    .unwrap();
+                host.commit_storage_changes(&mut changes).unwrap();
+                host.finish_change_set(&changes);
+                assert_eq!(tokens, native_tokens);
+                assert_eq!(tokens.raw_balance(receiver), U256::from_u64(assets));
+                assert_eq!(view.snapshot_morpho(), oracle_map(&store));
+                assert_eq!(fees::total_assets(&view), tokens.raw_balance(SPENDER));
+                assert_eq!(
+                    share_token::total_supply(&view),
+                    U256::from_u64(60 - shares)
+                );
+                assert_eq!(
+                    share_token::allowance(&view, BOB, ALICE),
+                    if finite { U256::ZERO } else { approval }
+                );
+                let state = view.kv.borrow();
+                assert_eq!(state.logs, vec![encode_log_frame(&topics, &event.data)]);
+                assert_eq!(state.returned.as_ref(), Some(&out));
+            }
+        }
+    }
+
+    #[test]
+    fn router_withdraw_and_redeem_reject_bad_calldata_and_rollback_debits() {
+        let code = build_preview_router();
+        let valid = vm_interp::validate_bytecode(&code).unwrap();
+        for signature in [WITHDRAW_CALL, REDEEM_CALL] {
+            let id = u32::from_be_bytes(selector(signature));
+            let entry = resolve_export_selector(valid.exports(), id, false).unwrap();
+            let good = exit_call(signature, 7, CAROL, BOB);
+            let mut wrong = good.clone();
+            wrong[..4].copy_from_slice(&selector("unsupported(uint256,address,address)"));
+            let mut extra = good.clone();
+            extra.push(0);
+            let mut malformed = vec![
+                vec![],
+                good[..3].to_vec(),
+                good[..68].to_vec(),
+                good[..99].to_vec(),
+                extra,
+                wrong,
+            ];
+            for offset in [36, 47, 68, 79] {
+                let mut bad = good.clone();
+                bad[offset] = 1;
+                malformed.push(bad);
+            }
+            let cases = malformed.into_iter().map(|data| (data, 100, None)).chain([
+                (
+                    exit_call(signature, 7, ZERO_ADDR, BOB),
+                    100,
+                    Some(VaultError::ZeroAddress),
+                ),
+                (exit_call(signature, 7, CAROL, ZERO_ADDR), 100, None),
+                (good.clone(), 0, Some(VaultError::InsufficientAllowance)),
+                (good.clone(), 4, Some(VaultError::InsufficientAllowance)),
+                // The receiver's approval cannot authorize burning the owner's shares.
+                (
+                    exit_call(signature, 7, BOB, CAROL),
+                    100,
+                    Some(VaultError::InsufficientAllowance),
+                ),
+                // A finite allowance debit precedes the failed burn of BOB's 20 shares.
+                (
+                    exit_call(signature, 40, CAROL, BOB),
+                    100,
+                    Some(VaultError::InsufficientBalance),
+                ),
+            ]);
+            for (data, allowance, expected) in cases {
+                let (store, tokens, view) = exit_snapshot(U256::from_u64(allowance));
+                let mut staged = store.clone();
+                let mut native_tokens = tokens.clone();
+                let err = native_dispatch(&mut staged, &mut native_tokens, &data).unwrap_err();
+                if let Some(reason) = expected {
+                    assert_eq!(err, reason);
+                }
+                assert_eq!(staged, store);
+                assert_eq!(native_tokens, tokens);
+                let mut host = NearHost::new(
+                    TestNearBackend {
+                        kv: view.kv.clone(),
+                    },
+                    view.program_id,
+                    false,
+                );
+                let (trap, _) =
+                    run_vm(&code, &mut host, entry.func_idx, &data, VM_GAS_BUDGET).unwrap_err();
+                assert_eq!(trap, ErrorCode::UserAbort, "{signature}: {data:?}");
+                host.finish_vm_failure(trap);
+                let pending = host.take_change_set(&[]);
+                assert!(pending.storage_changes.is_empty());
+                assert!(pending.logs.is_empty());
+                assert!(pending.returned.is_empty());
+                assert_eq!(view.snapshot_morpho(), oracle_map(&store));
+                let state = view.kv.borrow();
+                assert_eq!(state.storage_write_calls, 0);
+                assert!(state.logs.is_empty());
+                assert!(state.returned.is_none());
             }
         }
     }
