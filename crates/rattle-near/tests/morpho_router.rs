@@ -4414,6 +4414,10 @@ fn build_vault_mutation(
 const ASSET_CALL: &str = "asset()";
 const TOTAL_ASSETS_CALL: &str = "totalAssets()";
 const VIRTUAL_SHARES_CALL: &str = "virtualShares()";
+const REGISTRY_CALL: &str = "adapterRegistry()";
+const SENTINEL_CALL: &str = "isSentinel(address)";
+const ALLOCATOR_CALL: &str = "isAllocator(address)";
+const REGISTRY_ROLE_VIEWS: [&str; 3] = [REGISTRY_CALL, SENTINEL_CALL, ALLOCATOR_CALL];
 const OWNER_CALL: &str = "owner()";
 const CURATOR_CALL: &str = "curator()";
 const RECEIVE_GATE_CALL: &str = "receiveSharesGate()";
@@ -4475,6 +4479,17 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
     const SEND_ASSETS: u64 = 1074;
     const RECEIVE_ASSETS_KEY: u64 = 1075;
     const SEND_ASSETS_KEY: u64 = 1076;
+    const REGISTRY_KEY: u64 = 1080;
+    const SENTINEL_PREFIX: u64 = 1081;
+    const ALLOCATOR_PREFIX: u64 = 1082;
+    let registry = scalar_key(rattle_morpho_v2::adapter::MODULE, "adapter_registry");
+    let prefix = |field| {
+        let mut key = map_key(authority::MODULE, field, &ZERO_ADDR);
+        key.truncate(key.len() - 20);
+        key
+    };
+    let sentinel = prefix("is_sentinel");
+    let allocator = prefix("is_allocator");
     let receive_assets = scalar_key(gates::MODULE, "receive_assets_gate");
     let send_assets = scalar_key(gates::MODULE, "send_assets_gate");
     let [send, receive] = share_gate_keys();
@@ -4484,6 +4499,9 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
     let key = scalar_key(erc4626::MODULE, "asset");
     for (id, name, bytes) in [
         (ADDRESS, "asset_address", key.as_slice()),
+        (REGISTRY_KEY, "registry", registry.as_slice()),
+        (SENTINEL_PREFIX, "sentinel", sentinel.as_slice()),
+        (ALLOCATOR_PREFIX, "allocator", allocator.as_slice()),
         (OWNER_KEY, "owner", owner.as_slice()),
         (CURATOR_KEY, "curator", curator.as_slice()),
         (
@@ -4498,8 +4516,8 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
         declarations.extend([ty, st]);
     }
 
-    let mut b = FnBuilder::new(vec![U32, U32], vec![]);
-    let [input, ptr] = b.locals(Ty::RawPointer);
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(TY_BUF_64, vec![])]);
+    let [input, ptr, account, role_key] = b.locals(Ty::RawPointer);
     let [bad, matched] = b.locals(Ty::Bool);
     let [rc, desc] = b.locals(U64);
     let status = b.local(U8);
@@ -4529,12 +4547,65 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
             vec![cp(ptr), c32(shares_key.len() as u64), cp(input)],
         ),
     ];
+    let role = |id, len: u64| {
+        vec![
+            ptr_off(ptr, input, 4),
+            call(matched, H_IS_ZERO, vec![cp(ptr), c32(12)]),
+            cond(
+                matched,
+                vec![],
+                vec![Statement::Abort(AbortKind::UserAbort)],
+            ),
+            ptr_off(account, input, 16),
+            Statement::Assign(ptr, Rvalue::StaticPointer(id)),
+            Statement::WithStorage(
+                role_key,
+                Ty::Term(0),
+                vec![
+                    call(
+                        unit,
+                        H_BUILD_MAP_KEY,
+                        vec![cp(ptr), c32(len), cp(account), cp(role_key)],
+                    ),
+                    call(unit, H_ZERO, vec![cp(input), c32(32)]),
+                    ptr_off(ptr, input, 31),
+                    sys(
+                        rc,
+                        b"rattle_storage_read",
+                        vec![cp(role_key), c32(len + 20), cp(ptr), c32(1)],
+                    ),
+                    Statement::Assign(status, Rvalue::Load(u8_at(ptr, c32(0)))),
+                    bin(bad, BinaryOp::Ne, U8, cp(status), c8(1)),
+                    cond(
+                        bad,
+                        vec![Statement::Store(u8_at(ptr, c32(0)), c8(0))],
+                        vec![],
+                    ),
+                ],
+            ),
+        ]
+    };
     let mut dispatch = abort;
     let mut address = |id, len| address_view(&mut b, input, id, len);
     for (id, signature, handler) in [
         (TOTAL, TOTAL_ASSETS_CALL, total),
         (VIRTUAL, VIRTUAL_SHARES_CALL, virtual_shares),
         (ASSET, ASSET_CALL, address(ADDRESS, key.len() as u64)),
+        (
+            1083,
+            REGISTRY_CALL,
+            address(REGISTRY_KEY, registry.len() as u64),
+        ),
+        (
+            1084,
+            SENTINEL_CALL,
+            role(SENTINEL_PREFIX, sentinel.len() as u64),
+        ),
+        (
+            1085,
+            ALLOCATOR_CALL,
+            role(ALLOCATOR_PREFIX, allocator.len() as u64),
+        ),
         (OWNER, OWNER_CALL, address(OWNER_KEY, owner.len() as u64)),
         (
             CURATOR,
@@ -4848,7 +4919,8 @@ const SHARE_VIEWS: [&str; 8] = [
 fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL => 68,
-        NONCES_CALL => 36,
+        NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => 36,
+        REGISTRY_CALL => 4,
         DOMAIN_CALL | OWNER_CALL | CURATOR_CALL | RECEIVE_GATE_CALL | SEND_GATE_CALL
         | RECEIVE_ASSETS_CALL | SEND_ASSETS_CALL => 4,
         _ => unreachable!(),
@@ -5223,6 +5295,7 @@ fn build_preview_router() -> Vec<u8> {
             .chain(AUTHORITY_VIEWS)
             .chain(SHARE_GATE_VIEWS)
             .chain(ASSET_GATE_VIEWS)
+            .chain(REGISTRY_ROLE_VIEWS)
             .map(|signature| ExportEntry {
                 selector_id: u32::from_be_bytes(selector(signature)),
                 func_idx: lowered.entry_points[3],
@@ -6005,11 +6078,38 @@ mod vault_entry {
         check_asset_views(&code, store, tokens, &ASSET_GATE_VIEWS);
     }
 
+    #[test]
+    fn router_registry_and_roles_match_native_without_effects() {
+        use rattle_morpho_v2::{adapter, authority};
+
+        let code = build_preview_router();
+        let check = |store: &MemoryStorage| {
+            check_asset_views(
+                &code,
+                store.clone(),
+                MemoryAssetPort::new(18),
+                &REGISTRY_ROLE_VIEWS,
+            );
+        };
+        let mut store = MemoryStorage::new();
+        check(&store);
+        authority::initialize(&mut store, ALICE, BOB).unwrap();
+        adapter::set_adapter_registry(&mut store, std::array::from_fn(|i| 255 - i as u8)).unwrap();
+        authority::set_is_sentinel(&mut store, ALICE, CAROL, true).unwrap();
+        authority::set_is_allocator(&mut store, BOB, ZERO_ADDR, true).unwrap();
+        check(&store);
+        adapter::set_adapter_registry(&mut store, ZERO_ADDR).unwrap();
+        authority::set_is_sentinel(&mut store, ALICE, CAROL, false).unwrap();
+        authority::set_is_allocator(&mut store, BOB, ZERO_ADDR, false).unwrap();
+        check(&store);
+    }
+
     fn accepts_trailing_words(signature: &str) -> bool {
         PERMIT_VIEWS.contains(&signature)
             || AUTHORITY_VIEWS.contains(&signature)
             || SHARE_GATE_VIEWS.contains(&signature)
             || ASSET_GATE_VIEWS.contains(&signature)
+            || REGISTRY_ROLE_VIEWS.contains(&signature)
     }
 
     fn view_calldata(signature: &str) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
@@ -6030,9 +6130,11 @@ mod vault_entry {
                 .unwrap()
             })
             .to_vec(),
-            BALANCE_CALL | NONCES_CALL => [ALICE, BOB, CAROL, ZERO_ADDR]
-                .map(|account| encode_call(signature, &[AbiArg::Address(account)]).unwrap())
-                .to_vec(),
+            BALANCE_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => {
+                [ALICE, BOB, CAROL, ZERO_ADDR]
+                    .map(|account| encode_call(signature, &[AbiArg::Address(account)]).unwrap())
+                    .to_vec()
+            }
             _ => {
                 let data = encode_call(signature, &[]).unwrap();
                 assert_eq!(data, selector(signature));
