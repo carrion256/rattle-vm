@@ -436,7 +436,7 @@ pub fn execute_kernel_v1<B: NearHostBackend>(
     }
     let static_root = mode == KernelCallModeV1::Static;
     let entry = resolve_entry(record, selector, static_root)?;
-    let mut host = NearHost::new(backend, *code_hash, false);
+    let mut host = NearHost::new_scheduled(backend, *code_hash);
     host.push_kernel_scope(*code_hash, record.manifest.capabilities, static_root);
     let root_interp = Interpreter::new_with_entry(
         &record.bytecode,

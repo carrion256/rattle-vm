@@ -487,6 +487,12 @@ pub struct HostSavepointV1 {
     logs_len: usize,
 }
 
+enum KernelDispatch {
+    Disabled,
+    Ready,
+    Pending(PendingKernelCallV1),
+}
+
 /// `value_return` / log / error-path adapter policy for a v1 NEAR call.
 pub struct NearHost<B: NearHostBackend> {
     backend: B,
@@ -495,7 +501,7 @@ pub struct NearHost<B: NearHostBackend> {
     capabilities: KernelCapabilitiesV1,
     static_mode: bool,
     kernel_scopes: Vec<HostKernelScopeV1>,
-    pending_kernel_call: Option<PendingKernelCallV1>,
+    dispatch: KernelDispatch,
     warm_keys: Vec<Vec<u8>>,
     log_budget: CumulativeLogBudget,
     storage_io_budget: CumulativeStorageIoBudget,
@@ -517,7 +523,7 @@ impl<B: NearHostBackend> NearHost<B> {
             capabilities: KernelCapabilitiesV1::ALL,
             static_mode: false,
             kernel_scopes: Vec::new(),
-            pending_kernel_call: None,
+            dispatch: KernelDispatch::Disabled,
             warm_keys: Vec::new(),
             log_budget: CumulativeLogBudget::new(),
             storage_io_budget: CumulativeStorageIoBudget::new(),
@@ -526,6 +532,14 @@ impl<B: NearHostBackend> NearHost<B> {
             pending_changes: Vec::new(),
             pending_stake: None,
             logs: Vec::new(),
+        }
+    }
+
+    /// Only the synchronous frame loop consumes requests between guest steps.
+    pub(crate) fn new_scheduled(backend: B, program_id: [u8; 32]) -> Self {
+        Self {
+            dispatch: KernelDispatch::Ready,
+            ..Self::new(backend, program_id, false)
         }
     }
 
@@ -563,7 +577,13 @@ impl<B: NearHostBackend> NearHost<B> {
     /// Take one queued `KERNEL_CALL` request for the interpreter loop to
     /// dispatch synchronously.
     pub fn take_pending_kernel_call(&mut self) -> Option<PendingKernelCallV1> {
-        self.pending_kernel_call.take()
+        match core::mem::replace(&mut self.dispatch, KernelDispatch::Ready) {
+            KernelDispatch::Pending(request) => Some(request),
+            other => {
+                self.dispatch = other;
+                None
+            }
+        }
     }
 
     fn current_program_id(&self) -> [u8; 32] {
@@ -954,7 +974,9 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
         if args.len() != usize::from(arity) {
             return Err(ErrorCode::BadSyscallArgument);
         }
-        if id == v1::STORAGE_SCAN_RANGE {
+        if id == v1::STORAGE_SCAN_RANGE
+            || (id == v1::KERNEL_CALL && matches!(self.dispatch, KernelDispatch::Disabled))
+        {
             return Err(ErrorCode::UnsupportedHostOperation);
         }
         if self.current_static_mode()
@@ -1138,12 +1160,12 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                     return Err(ErrorCode::ReadOnlyMode);
                 }
                 validate_guest_output_capacity(memory, out_ptr, out_len)?;
-                if self.pending_kernel_call.is_some() {
+                if matches!(self.dispatch, KernelDispatch::Pending(_)) {
                     return Err(ErrorCode::InternalError);
                 }
                 charge_syscall(gas, schedule, v1::KERNEL_CALL, req_len, out_len)?;
                 mark_guest_read_pages(memory, req_ptr as u32, req_len as usize)?;
-                self.pending_kernel_call = Some(PendingKernelCallV1 {
+                self.dispatch = KernelDispatch::Pending(PendingKernelCallV1 {
                     kernel_hash,
                     selector,
                     static_call,
@@ -1401,6 +1423,35 @@ mod tests {
         let mut view = make_host(true);
         assert_eq!(view.prepaid_gas(), Err(HostCode::BudgetUnavailable));
         assert_eq!(view.backend().prepaid_calls, 0);
+    }
+
+    #[test]
+    fn kernel_call_requires_a_scheduler() {
+        let mut host = make_host(false);
+        let mut memory = mem();
+        let mut gas = GasMeter::new(1_000_000);
+        let header = v1::KERNEL_CALL_REQUEST_HEADER_BYTES_V1;
+        memory
+            .copy_into(0, &[0; v1::KERNEL_CALL_REQUEST_HEADER_BYTES_V1 as usize])
+            .expect("empty request");
+        for scoped in [false, true] {
+            if scoped {
+                host.push_kernel_scope([2; 32], KernelCapabilitiesV1::ALL, false);
+            }
+            assert_eq!(
+                host.ecall(
+                    v1::KERNEL_CALL,
+                    &[0, header, 64, 8],
+                    &mut memory,
+                    &mut gas,
+                    GasSchedule::v1()
+                ),
+                Err(ErrorCode::UnsupportedHostOperation)
+            );
+            assert!(host.take_pending_kernel_call().is_none());
+            assert_eq!(gas.remaining(), 1_000_000);
+            assert!(!memory.is_warm(0));
+        }
     }
 
     #[test]

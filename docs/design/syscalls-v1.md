@@ -460,6 +460,10 @@ production NEAR logging adapters are still unimplemented, and
 - Gas: `input_bytes = req_len`, `output_bytes = out_len`, plus the child's own
   VM gas. `kernel_call` base 500 covers request validation and frame
   bookkeeping; per-32B input/output rates are 4/4.
+- Only the synchronous frame scheduler enables this syscall. After arity
+  validation, ordinary hosts reject it with 603 before request access, syscall
+  charging or queueing, even under a kernel scope. The scheduler consumes each
+  pending request once before the parent resumes.
 - Errors: `501` bad request header/pointer/flags/size, unknown kernel/selector,
   or malformed entry ABI; `603` missing `KERNEL_CALL` capability; `503` static
   parent calling non-static, or static child attempting storage write/remove/
