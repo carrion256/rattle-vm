@@ -4378,6 +4378,77 @@ fn build_vault_mutation(
     }
 }
 
+const ASSET_CALL: &str = "asset()";
+const TOTAL_ASSETS_CALL: &str = "totalAssets()";
+
+fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Function {
+    use rattle_morpho_v2::{abi::selector, erc4626};
+    const ASSET: u64 = 1040;
+    const TOTAL: u64 = 1041;
+    const ADDRESS: u64 = 1042;
+    let key = scalar_key(erc4626::MODULE, "asset");
+    for (id, name, bytes) in [
+        (ASSET, ASSET_CALL, selector(ASSET_CALL).as_slice()),
+        (
+            TOTAL,
+            TOTAL_ASSETS_CALL,
+            selector(TOTAL_ASSETS_CALL).as_slice(),
+        ),
+        (ADDRESS, "asset_address", key.as_slice()),
+    ] {
+        let (ty, st) = bytes_static_decls(id + 50, id, name, bytes);
+        declarations.extend([ty, st]);
+    }
+
+    let mut b = FnBuilder::new(vec![U32, U32], vec![]);
+    let [input, ptr, dst] = b.locals(Ty::RawPointer);
+    let [bad, matched] = b.locals(Ty::Bool);
+    let [rc, desc] = b.locals(U64);
+    let status = b.local(U8);
+    let unit = b.local(Ty::Unit);
+    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+    let mut body = require_len(1, 4, bad);
+    let address = vec![
+        Statement::Assign(ptr, Rvalue::StaticPointer(ADDRESS)),
+        ptr_off(dst, input, 12),
+        sys(
+            rc,
+            b"rattle_storage_read",
+            vec![cp(ptr), c32(key.len() as u64), cp(dst), c32(20)],
+        ),
+        bin(bad, BinaryOp::Ne, U64, cp(rc), c64((1u64 << 63) | 20)),
+        // Native asset() defaults to the zero address for an absent key.
+        cond(
+            bad,
+            vec![call(unit, H_ZERO, vec![cp(dst), c32(20)])],
+            vec![],
+        ),
+        call(unit, H_ZERO, vec![cp(input), c32(12)]),
+    ];
+    // shortcut: latched vault or empty state; add live accrual for adapter fixtures.
+    let total = vec![
+        Statement::Assign(ptr, Rvalue::StaticPointer(TOTAL)),
+        call(matched, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+        cond(matched, vec![], abort.clone()),
+        Statement::Assign(ptr, Rvalue::StaticPointer(ST_ASSETS)),
+        call(
+            status,
+            H_READ_U256_CHECKED,
+            vec![cp(ptr), c32(total_len), cp(input)],
+        ),
+        bin(bad, BinaryOp::Ne, U8, cp(status), c8(0)),
+        cond(bad, abort, vec![]),
+    ];
+    body.extend([
+        raw_ptr(input, 0),
+        Statement::Assign(ptr, Rvalue::StaticPointer(ASSET)),
+        call(matched, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+        cond(matched, address, total),
+    ]);
+    body.extend(pack_desc(0, 32, rc, desc));
+    b.build(4, "c_vault_views", U64, body)
+}
+
 fn build_preview_router() -> Vec<u8> {
     use rattle_morpho_v2::{abi::selector, fees};
     const SCRATCH: u64 = 950;
@@ -4472,6 +4543,7 @@ fn build_preview_router() -> Vec<u8> {
     let mut lowered = lower(&MirProgram {
         functions: vec![
             b.build(1, "c_preview", U64, body),
+            build_asset_views(&mut declarations, assets.len() as u64),
             build_vault_mutation(
                 false,
                 &mut declarations,
@@ -4498,7 +4570,7 @@ fn build_preview_router() -> Vec<u8> {
             build_zero_bytes_helper(),
         ],
         declarations,
-        roots: vec![1, 2, 3],
+        roots: vec![1, 2, 3, 4],
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -4509,7 +4581,14 @@ fn build_preview_router() -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, [0, 1, 2]);
+    assert_eq!(lowered.entry_points, [0, 1, 2, 3]);
+    lowered.image.exports.extend(
+        [ASSET_CALL, TOTAL_ASSETS_CALL].map(|signature| ExportEntry {
+            selector_id: u32::from_be_bytes(selector(signature)),
+            func_idx: lowered.entry_points[3],
+            flags: EXPORT_FLAG_VIEW_V1,
+        }),
+    );
     for (func_idx, signatures) in [
         (1, [DEPOSIT_CALL, MINT_CALL]),
         (2, [WITHDRAW_CALL, REDEEM_CALL]),
@@ -4664,6 +4743,73 @@ mod vault_entry {
             &RouterContextV1::new(SPENDER, ALICE, U256::ONE, 0),
             data,
         )
+    }
+
+    #[test]
+    fn router_asset_and_total_assets_match_native_read_only_views() {
+        use rattle_morpho_v2::erc4626;
+
+        let code = build_preview_router();
+        let valid = vm_interp::validate_bytecode(&code).unwrap();
+        for initialized in [false, true] {
+            let mut store = MemoryStorage::new();
+            let mut tokens = MemoryAssetPort::new(18);
+            if initialized {
+                let asset = std::array::from_fn(|i| (i + 1) as u8);
+                erc4626::initialize(&mut store, &tokens, asset, "Vault", "VLT", 0).unwrap();
+                let total = U256::from_u128((1u128 << 100) + 37);
+                fees::set_total_assets(&mut store, total).unwrap();
+                caps::set_first_total_assets_if_unset(&mut store, total).unwrap();
+            }
+            let snapshot = KvState {
+                entries: store
+                    .iter()
+                    .map(|(k, v)| (guest_storage_key(&[0; 32], k), v.clone()))
+                    .collect(),
+                ..KvState::default()
+            };
+            let before = (store.clone(), tokens.clone());
+            for signature in [ASSET_CALL, TOTAL_ASSETS_CALL] {
+                let data = encode_call(signature, &[]).unwrap();
+                assert_eq!(data, selector(signature));
+                let id = u32::from_be_bytes(selector(signature));
+                let entry = resolve_export_selector(valid.exports(), id, true).unwrap();
+                assert_eq!(entry.flags, EXPORT_FLAG_VIEW_V1);
+                assert_eq!(
+                    resolve_export_selector(valid.exports(), id, false),
+                    Err(HostCode::BadSelector)
+                );
+                let run = |input: &[u8]| {
+                    let kv = Rc::new(RefCell::new(snapshot.clone()));
+                    let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0; 32], true);
+                    let result = run_vm(&code, &mut host, entry.func_idx, input, VM_GAS_BUDGET);
+                    let pending = host.take_change_set(&[]);
+                    assert!(pending.storage_changes.is_empty());
+                    assert!(pending.logs.is_empty());
+                    assert!(pending.returned.is_empty());
+                    assert_eq!(*kv.borrow(), snapshot);
+                    result
+                };
+                let expected = native_dispatch(&mut store, &mut tokens, &data).unwrap();
+                assert!(expected.events.is_empty());
+                let (out, gas) = run(&data).unwrap();
+                assert_eq!(out.len(), 32);
+                assert_eq!(out, expected.output, "{signature}");
+                assert!(gas > 0);
+
+                let mut extra = data.clone();
+                extra.push(0);
+                let unknown = selector("unknownView()");
+                for malformed in [&data[..0], &data[..3], &extra, &unknown] {
+                    assert!(native_dispatch(&mut store, &mut tokens, malformed).is_err());
+                    assert_eq!(run(malformed).unwrap_err().0, ErrorCode::UserAbort);
+                }
+                // Reject even a whole trailing ABI word on the zero-argument route.
+                extra.resize(36, 0);
+                assert_eq!(run(&extra).unwrap_err().0, ErrorCode::UserAbort);
+            }
+            assert_eq!((store, tokens), before);
+        }
     }
 
     #[test]
