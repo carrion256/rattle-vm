@@ -37,9 +37,7 @@ pub use vm_validate::{
     validate_with_limits as validate_bytecode_with_limits,
 };
 
-use vm_exec_core::{
-    step as core_step, ExitReason, MemoryLayout, Program, StepOutcome, VmError, VmState,
-};
+use vm_exec_core::{step as core_step, ExitReason, MemoryLayout, Program, VmError, VmState};
 use vm_gas::{words32, GasMeter, GasSchedule};
 use vm_memory::{LinearMemory, PageRegion};
 use vm_spec::limits::{
@@ -55,7 +53,7 @@ use vm_types::{Gas, GuestAddr};
 /// for interpreter Vecs, .rvm buffers and the wasm shadow stack).
 pub const DEFAULT_MEMORY_SIZE_BYTES_V1: GuestAddr = NEAR_INITIAL_MEMORY_BYTES_V1 as GuestAddr;
 
-/// Terminal failure of [`Interpreter::run`]: a VM trap/fault or the host step
+/// Failure of [`Interpreter::run`]: a VM trap/fault or the host step
 /// bound. The step bound is a harness safety stop, not a guest-visible
 /// `ErrorCode` (`docs/design/interpreter.md` §8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +75,7 @@ pub struct Interpreter {
     pub gas: GasMeter,
     /// The compiled-in `gas-v1` schedule (`GasSchedule::v1()`).
     pub schedule: &'static GasSchedule,
+    trap: Option<VmError>,
 }
 
 /// Round `value` up to a multiple of `page` (0 stays 0).
@@ -402,13 +401,17 @@ impl Interpreter {
             memory,
             gas,
             schedule: GasSchedule::v1(),
+            trap: None,
         })
     }
 
     /// Execute one VM instruction. `Ok(())` on `Continue` or on a clean halt
     /// (check `self.state.is_halted()` / use [`Interpreter::run`] to observe
-    /// the return value); traps return `Err(VmError)`.
+    /// the return value). After a trap, both entry points replay the first error.
     pub fn step<H: SyscallHandler>(&mut self, syscalls: &mut H) -> Result<(), VmError> {
+        if let Some(err) = self.trap {
+            return Err(err);
+        }
         match core_step(
             &mut self.state,
             &mut self.memory,
@@ -416,9 +419,9 @@ impl Interpreter {
             &mut self.gas,
             self.schedule,
         ) {
-            Ok(StepOutcome::Continue) => Ok(()),
-            Ok(StepOutcome::Halted(_)) => Ok(()),
+            Ok(_) => Ok(()),
             Err(err) => {
+                self.trap = Some(err);
                 self.state.unwind_trap();
                 Err(err)
             }
@@ -437,6 +440,9 @@ impl Interpreter {
         syscalls: &mut H,
         max_steps: u64,
     ) -> Result<ExitReason, RunError> {
+        if let Some(err) = self.trap {
+            return Err(RunError::Trap(err));
+        }
         let mut steps: u64 = 0;
         loop {
             if let Some(reason) = self.state.halted {
@@ -446,20 +452,7 @@ impl Interpreter {
                 return Err(RunError::StepLimit);
             }
             steps += 1;
-            match core_step(
-                &mut self.state,
-                &mut self.memory,
-                syscalls,
-                &mut self.gas,
-                self.schedule,
-            ) {
-                Ok(StepOutcome::Continue) => {}
-                Ok(StepOutcome::Halted(reason)) => return Ok(reason),
-                Err(err) => {
-                    self.state.unwind_trap();
-                    return Err(RunError::Trap(err));
-                }
-            }
+            self.step(syscalls).map_err(RunError::Trap)?;
         }
     }
 
@@ -849,6 +842,30 @@ mod tests {
     }
 
     #[test]
+    fn trap_stays_terminal_across_step_and_run() {
+        let bytes = build_container(1);
+        let mut syscalls = TestSyscallHandler::new();
+        for via_step in [true, false] {
+            let mut vm =
+                Interpreter::new(&bytes, 131_072, expected_load_cost(&bytes)).expect("load");
+            let trap = if via_step {
+                vm.step(&mut syscalls).expect_err("gas trap")
+            } else {
+                expect_trap(vm.run(&mut syscalls, 2).expect_err("gas trap"))
+            };
+            assert_eq!(trap.code(), ErrorCode::OutOfGas);
+            // A fresh meter must not revive a frame after arena unwind.
+            vm.gas = GasMeter::new(1_000_000);
+            let pc = vm.state.pc;
+            assert_eq!(vm.step(&mut syscalls), Err(trap));
+            assert_eq!(vm.run(&mut syscalls, 0), Err(RunError::Trap(trap)));
+            assert_eq!(vm.run(&mut syscalls, 2), Err(RunError::Trap(trap)));
+            assert_eq!(vm.state.pc, pc);
+            assert_eq!(vm.gas_remaining(), 1_000_000);
+        }
+    }
+
+    #[test]
     fn run_reports_step_budget_exhaustion() {
         let bytes = build_container(1);
         let mut interp = Interpreter::new(&bytes, 131_072, 1_000_000).expect("load");
@@ -856,6 +873,7 @@ mod tests {
         // Program needs 2 steps; budget 1 is exhausted before the RETURN step.
         let err = interp.run(&mut syscalls, 1).expect_err("step budget");
         assert_eq!(err, RunError::StepLimit);
+        assert_eq!(interp.run(&mut syscalls, 1), Ok(ExitReason::Return(1)));
     }
 
     #[test]

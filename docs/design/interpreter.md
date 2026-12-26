@@ -444,14 +444,18 @@ Halt conditions (`Interpreter::run`):
 - **Normal return**: entry `RETURN` with `frames` empty →
   `Ok(ExitReason::Return(value))`. The host adapter writes return bytes back to
   NEAR (aggregate return = guest address of the block).
-- **Traps/faults**: `Err(RunError::Trap(VmError))` (first error ends the run).
+- **Traps/faults**: the interpreter records the first trap and unwinds once.
+  Later `step` and `run` calls return the original `VmError` (wrapped in
+  `RunError::Trap` for `run`), even with a zero step budget. Neither executes
+  another instruction, charges gas, nor invokes the host.
 - **Out-of-gas**: `Err(RunError::Trap(VmError::Gas(OutOfGas)))`.
 - **Host step bound**: `run(syscalls, max_steps)` returns
   `Err(RunError::StepLimit)` if `max_steps` instructions executed without a
   halt. This is a host safety bound distinct from `ErrorCode::InternalError`
   (602), not VM gas; production hosts use `u64::MAX` (gas bounds real work),
   while conformance tests use finite bounds and map `StepLimit` to
-  `ExpectedExit::StepLimit`.
+  `ExpectedExit::StepLimit`. Unlike a trap, this stop permits resumption at
+  the next instruction with the remaining gas.
 
 ## 9. Parameters, `Program` metadata and syscalls
 
