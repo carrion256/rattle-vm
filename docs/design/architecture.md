@@ -341,8 +341,11 @@ reference-types, so zero-fills/copies and interpreter shadow-stack size are
 outer-gas and memory-budget concerns (`docs/design/memory-model.md` §2/§9,
 `docs/design/interpreter.md` §9)
 (`docs/research/near-constraints.md`; Nomicon
-`https://nomicon.io/RuntimeSpec/Preparation`, checked Dec 2026). Target: one
-memory, one table, no `unsafe`, lean wasm (budget < ~300 KB, §13/Q3).
+`https://nomicon.io/RuntimeSpec/Preparation`, checked Dec 2026). NEAR limits
+Wasm stack height to 256 KiB. Budget the Rust shadow stack separately
+(see `docs/design/memory-model.md` §9 for linker settings and measurement).
+Target: one memory, one table, no
+`unsafe`, lean wasm (budget < ~300 KB, §13/Q3).
 
 **Program storage, three adapter modes.**
 - *State mode* (default; supports many programs per deployed contract): bytecode
@@ -519,7 +522,7 @@ Every input to a run that can affect the result is pinned:
   `has_threads = false`, etc. No floats in v1, so no NaN/rounding questions;
   casts are the integer casts allowed by the subset.
 - **WithStorage and frames** are strict LIFO (`ShadowStackArena` + frame stack) and
-  every frame/block is re-zeroed on entry, so reused Stack/Heap bytes are never
+  every frame/block is re-zeroed on entry, so reused Stack/StorageStack bytes are never
   observable and stale padding cannot leak into storage/log traces.
 - **Gas schedule** is versioned: `GAS_SCHEDULE_ID_V1 = "gas-v1"`, compiled into
   `vm-gas`, with `docs/gas-schedules/gas-v1.json` as the canonical artifact and a

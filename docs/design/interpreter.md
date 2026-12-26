@@ -322,8 +322,9 @@ projections: PlaceProjections }`). Semantics follow bytecode-v1 §6.1–§6.3 an
 5. `STORE` (1→0): pops value first. Scalar/Unit writes the low `size` bytes of
    the slot (`Unit` writes nothing). Aggregate: popped slot is a source
    pointer; check the source block readable/bounds (no alignment requirement on
-   the source), check the destination (alignment/region/writable), copy
-   `size` bytes overlap-safely.
+   the source; internal aggregate-copy paths may read `Stack`), check the
+   destination alignment/guest region/writable, copy `size` bytes
+   overlap-safely.
 6. `VARIANT_AT` (0→1): final place type must be `Enum`; reads `tag_size` bytes
    LE at `addr + tag_offset` with alignment/region checks (the tag access is
    the accessed range for check 2) and pushes the discriminant zero-extended.
