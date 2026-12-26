@@ -4428,6 +4428,11 @@ const AT_CALL: &str = "adapters(uint256)";
 const LEN_CALL: &str = "adaptersLength()";
 const MEMBER_CALL: &str = "isAdapter(address)";
 const ADAPTER_VIEWS: [&str; 3] = [AT_CALL, LEN_CALL, MEMBER_CALL];
+const CAP_VIEWS: [&str; 3] = [
+    "allocation(bytes32)",
+    "absoluteCap(bytes32)",
+    "relativeCap(bytes32)",
+];
 const REGISTRY_CALL: &str = "adapterRegistry()";
 const SENTINEL_CALL: &str = "isSentinel(address)";
 const ALLOCATOR_CALL: &str = "isAllocator(address)";
@@ -4551,7 +4556,7 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
         declarations.extend([ty, st]);
     }
 
-    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(TY_BUF_64, vec![])]);
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(TY_BUF_96, vec![])]);
     let [input, ptr, account, role_key] = b.locals(Ty::RawPointer);
     let [bad, matched] = b.locals(Ty::Bool);
     let [rc, desc] = b.locals(U64);
@@ -4680,6 +4685,28 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
             vec![cp(role_key), c32(prefix_len + 8), cp(ptr), c32(20)],
         ),
     ]);
+    let cap_handlers = ["allocation", "absolute_cap", "relative_cap"].map(|field| {
+        let mut prefix = map_key(rattle_morpho_v2::caps::MODULE, field, &[0; 32]);
+        let len = prefix.len() as u64;
+        assert!(len <= 96);
+        prefix.truncate(prefix.len() - 32);
+        let id = 1200 + declarations.len() as u64;
+        let (ty, st) = bytes_static_decls(id + 1, id, field, &prefix);
+        declarations.extend([ty, st]);
+        let lookup = vec![
+            Statement::Assign(ptr, Rvalue::StaticPointer(id)),
+            call(unit, H_COPY, vec![cp(ptr), cp(role_key), c32(len - 32)]),
+            ptr_off(ptr, role_key, len - 32),
+            ptr_off(account, input, 4),
+            call(unit, H_COPY, vec![cp(account), cp(ptr), c32(32)]),
+            call(
+                unit,
+                H_READ_U256_OR_ZERO,
+                vec![cp(role_key), c32(len), cp(input)],
+            ),
+        ];
+        vec![Statement::WithStorage(role_key, Ty::Term(0), lookup)]
+    });
     let mut dispatch = abort;
     let mut address = |id, len| address_view(&mut b, input, id, len);
     for (id, signature, handler) in [
@@ -4746,7 +4773,14 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
             SEND_ASSETS_CALL,
             address(SEND_ASSETS_KEY, send_assets.len() as u64),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        (1200..)
+            .zip(CAP_VIEWS)
+            .zip(cap_handlers)
+            .map(|((id, sig), handler)| (id, sig, handler)),
+    ) {
         let (ty, st) = bytes_static_decls(id + 50, id, signature, &selector(signature));
         declarations.extend([ty, st]);
         let mut branch = if matches!(
@@ -5034,6 +5068,7 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL => 68,
         LEN_CALL => 4,
+        sig if CAP_VIEWS.contains(&sig) => 36,
         AT_CALL | MEMBER_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => 36,
         REGISTRY_CALL | FIRST_TOTAL_CALL | STORED_TOTAL_CALL | LAST_UPDATE_CALL | MAX_RATE_CALL => {
             4
@@ -5414,6 +5449,7 @@ fn build_preview_router() -> Vec<u8> {
             .chain(ASSET_GATE_VIEWS)
             .chain(REGISTRY_ROLE_VIEWS)
             .chain(ADAPTER_VIEWS)
+            .chain(CAP_VIEWS)
             .chain(ACCOUNTING_VIEWS)
             .map(|signature| ExportEntry {
                 selector_id: u32::from_be_bytes(selector(signature)),
@@ -6263,8 +6299,38 @@ mod vault_entry {
         check(&store);
     }
 
+    fn market_ids() -> [[u8; 32]; 3] {
+        let mut second = [0xa5; 32];
+        second[31] ^= 1;
+        [[0xa5; 32], second, [0; 32]]
+    }
+
+    #[test]
+    fn router_market_caps_match_native_without_effects() {
+        let mut store = MemoryStorage::new();
+        let [first, second, _unset] = market_ids();
+        for (id, values) in [(first, [17, 101, 300]), (second, [29, 203, 500])] {
+            for (field, value) in ["allocation", "absolute_cap", "relative_cap"]
+                .into_iter()
+                .zip(values)
+            {
+                store.put(
+                    &map_key(caps::MODULE, field, &id),
+                    &U256::from_u64(value).to_be_bytes(),
+                );
+            }
+        }
+        check_asset_views(
+            &build_preview_router(),
+            store,
+            MemoryAssetPort::new(18),
+            &CAP_VIEWS,
+        );
+    }
+
     fn accepts_trailing_words(signature: &str) -> bool {
-        ADAPTER_VIEWS.contains(&signature)
+        CAP_VIEWS.contains(&signature)
+            || ADAPTER_VIEWS.contains(&signature)
             || ACCOUNTING_VIEWS.contains(&signature)
             || PERMIT_VIEWS.contains(&signature)
             || AUTHORITY_VIEWS.contains(&signature)
@@ -6291,6 +6357,9 @@ mod vault_entry {
                 .unwrap()
             })
             .to_vec(),
+            sig if CAP_VIEWS.contains(&sig) => market_ids()
+                .map(|id| encode_call(sig, &[AbiArg::Bytes32(id)]).unwrap())
+                .to_vec(),
             AT_CALL => vec![encode_call(signature, &[AbiArg::Uint(U256::ZERO)]).unwrap()],
             MEMBER_CALL | BALANCE_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => {
                 [ALICE, BOB, CAROL, ZERO_ADDR]
@@ -6313,9 +6382,11 @@ mod vault_entry {
             selector("unknownView()").to_vec(),
         ];
         for start in (4..data.len()).step_by(32) {
-            let mut dirty = data.clone();
-            dirty[start + 11] = 1;
-            malformed.push(dirty);
+            if !CAP_VIEWS.contains(&signature) {
+                let mut dirty = data.clone();
+                dirty[start + 11] = 1;
+                malformed.push(dirty);
+            }
             malformed.push(data[..start].to_vec());
             malformed.push(data[..start + 31].to_vec());
         }
