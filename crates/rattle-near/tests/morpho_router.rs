@@ -4380,21 +4380,20 @@ fn build_vault_mutation(
 
 const ASSET_CALL: &str = "asset()";
 const TOTAL_ASSETS_CALL: &str = "totalAssets()";
+const VIRTUAL_SHARES_CALL: &str = "virtualShares()";
 
 fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Function {
     use rattle_morpho_v2::{abi::selector, erc4626};
     const ASSET: u64 = 1040;
     const TOTAL: u64 = 1041;
     const ADDRESS: u64 = 1042;
+    const VIRTUAL: u64 = 1043;
+    const SHARES_KEY: u64 = 1044;
+    let shares_key = scalar_key(erc4626::MODULE, "virtual_shares");
     let key = scalar_key(erc4626::MODULE, "asset");
     for (id, name, bytes) in [
-        (ASSET, ASSET_CALL, selector(ASSET_CALL).as_slice()),
-        (
-            TOTAL,
-            TOTAL_ASSETS_CALL,
-            selector(TOTAL_ASSETS_CALL).as_slice(),
-        ),
         (ADDRESS, "asset_address", key.as_slice()),
+        (SHARES_KEY, "virtual_shares", shares_key.as_slice()),
     ] {
         let (ty, st) = bytes_static_decls(id + 50, id, name, bytes);
         declarations.extend([ty, st]);
@@ -4427,9 +4426,6 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
     ];
     // shortcut: latched vault or empty state; add live accrual for adapter fixtures.
     let total = vec![
-        Statement::Assign(ptr, Rvalue::StaticPointer(TOTAL)),
-        call(matched, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
-        cond(matched, vec![], abort.clone()),
         Statement::Assign(ptr, Rvalue::StaticPointer(ST_ASSETS)),
         call(
             status,
@@ -4437,14 +4433,32 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
             vec![cp(ptr), c32(total_len), cp(input)],
         ),
         bin(bad, BinaryOp::Ne, U8, cp(status), c8(0)),
-        cond(bad, abort, vec![]),
+        cond(bad, abort.clone(), vec![]),
     ];
-    body.extend([
-        raw_ptr(input, 0),
-        Statement::Assign(ptr, Rvalue::StaticPointer(ASSET)),
-        call(matched, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
-        cond(matched, address, total),
-    ]);
+    let virtual_shares = vec![
+        Statement::Assign(ptr, Rvalue::StaticPointer(SHARES_KEY)),
+        call(
+            unit,
+            H_READ_U256_OR_ZERO,
+            vec![cp(ptr), c32(shares_key.len() as u64), cp(input)],
+        ),
+    ];
+    let mut dispatch = abort;
+    for (id, signature, handler) in [
+        (TOTAL, TOTAL_ASSETS_CALL, total),
+        (VIRTUAL, VIRTUAL_SHARES_CALL, virtual_shares),
+        (ASSET, ASSET_CALL, address),
+    ] {
+        let (ty, st) = bytes_static_decls(id + 50, id, signature, &selector(signature));
+        declarations.extend([ty, st]);
+        dispatch = vec![
+            Statement::Assign(ptr, Rvalue::StaticPointer(id)),
+            call(matched, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+            cond(matched, handler, dispatch),
+        ];
+    }
+    body.push(raw_ptr(input, 0));
+    body.extend(dispatch);
     body.extend(pack_desc(0, 32, rc, desc));
     b.build(4, "c_vault_views", U64, body)
 }
@@ -4565,6 +4579,7 @@ fn build_preview_router() -> Vec<u8> {
             build_bytes_is_zero_helper(),
             build_bytes_eq_helper(),
             build_copy_bytes_helper(),
+            build_read_u256_or_zero_helper(),
             build_read_u256_checked_helper(),
             build_u256_checked_inc_helper(),
             build_zero_bytes_helper(),
@@ -4583,7 +4598,7 @@ fn build_preview_router() -> Vec<u8> {
         .to_vec();
     assert_eq!(lowered.entry_points, [0, 1, 2, 3]);
     lowered.image.exports.extend(
-        [ASSET_CALL, TOTAL_ASSETS_CALL].map(|signature| ExportEntry {
+        [ASSET_CALL, TOTAL_ASSETS_CALL, VIRTUAL_SHARES_CALL].map(|signature| ExportEntry {
             selector_id: u32::from_be_bytes(selector(signature)),
             func_idx: lowered.entry_points[3],
             flags: EXPORT_FLAG_VIEW_V1,
@@ -4750,10 +4765,9 @@ mod vault_entry {
         use rattle_morpho_v2::erc4626;
 
         let code = build_preview_router();
-        let valid = vm_interp::validate_bytecode(&code).unwrap();
         for initialized in [false, true] {
             let mut store = MemoryStorage::new();
-            let mut tokens = MemoryAssetPort::new(18);
+            let tokens = MemoryAssetPort::new(18);
             if initialized {
                 let asset = std::array::from_fn(|i| (i + 1) as u8);
                 erc4626::initialize(&mut store, &tokens, asset, "Vault", "VLT", 0).unwrap();
@@ -4761,55 +4775,91 @@ mod vault_entry {
                 fees::set_total_assets(&mut store, total).unwrap();
                 caps::set_first_total_assets_if_unset(&mut store, total).unwrap();
             }
-            let snapshot = KvState {
-                entries: store
-                    .iter()
-                    .map(|(k, v)| (guest_storage_key(&[0; 32], k), v.clone()))
-                    .collect(),
-                ..KvState::default()
-            };
-            let before = (store.clone(), tokens.clone());
-            for signature in [ASSET_CALL, TOTAL_ASSETS_CALL] {
-                let data = encode_call(signature, &[]).unwrap();
-                assert_eq!(data, selector(signature));
-                let id = u32::from_be_bytes(selector(signature));
-                let entry = resolve_export_selector(valid.exports(), id, true).unwrap();
-                assert_eq!(entry.flags, EXPORT_FLAG_VIEW_V1);
-                assert_eq!(
-                    resolve_export_selector(valid.exports(), id, false),
-                    Err(HostCode::BadSelector)
-                );
-                let run = |input: &[u8]| {
-                    let kv = Rc::new(RefCell::new(snapshot.clone()));
-                    let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0; 32], true);
-                    let result = run_vm(&code, &mut host, entry.func_idx, input, VM_GAS_BUDGET);
-                    let pending = host.take_change_set(&[]);
-                    assert!(pending.storage_changes.is_empty());
-                    assert!(pending.logs.is_empty());
-                    assert!(pending.returned.is_empty());
-                    assert_eq!(*kv.borrow(), snapshot);
-                    result
-                };
-                let expected = native_dispatch(&mut store, &mut tokens, &data).unwrap();
-                assert!(expected.events.is_empty());
-                let (out, gas) = run(&data).unwrap();
-                assert_eq!(out.len(), 32);
-                assert_eq!(out, expected.output, "{signature}");
-                assert!(gas > 0);
-
-                let mut extra = data.clone();
-                extra.push(0);
-                let unknown = selector("unknownView()");
-                for malformed in [&data[..0], &data[..3], &extra, &unknown] {
-                    assert!(native_dispatch(&mut store, &mut tokens, malformed).is_err());
-                    assert_eq!(run(malformed).unwrap_err().0, ErrorCode::UserAbort);
-                }
-                // Reject even a whole trailing ABI word on the zero-argument route.
-                extra.resize(36, 0);
-                assert_eq!(run(&extra).unwrap_err().0, ErrorCode::UserAbort);
-            }
-            assert_eq!((store, tokens), before);
+            check_asset_views(&code, store, tokens, &[ASSET_CALL, TOTAL_ASSETS_CALL]);
         }
+    }
+
+    #[test]
+    fn router_virtual_shares_matches_native_read_only_view() {
+        use rattle_morpho_v2::{erc4626, storage_codec::put_bytes32};
+
+        let code = build_preview_router();
+        let signatures = &[VIRTUAL_SHARES_CALL];
+        let mut store = MemoryStorage::new();
+        let tokens = MemoryAssetPort::new(6);
+        check_asset_views(&code, store.clone(), tokens.clone(), signatures);
+
+        erc4626::initialize(&mut store, &tokens, BOB, "Vault", "VLT", 0).unwrap();
+        assert_eq!(
+            erc4626::virtual_shares(&store),
+            U256::from_u64(1_000_000_000_000)
+        );
+        check_asset_views(&code, store.clone(), tokens.clone(), signatures);
+
+        // Seed all four limbs to distinguish a storage read from recomputing the offset.
+        let key = scalar_key(erc4626::MODULE, "virtual_shares");
+        for word in [u256_limbs(1 << 63, 2, 3, 4), U256::MAX] {
+            put_bytes32(&mut store, &key, word.to_be_bytes()).unwrap();
+            assert_eq!(erc4626::virtual_shares(&store), word);
+            check_asset_views(&code, store.clone(), tokens.clone(), signatures);
+        }
+    }
+
+    fn check_asset_views(
+        code: &[u8],
+        mut store: MemoryStorage,
+        mut tokens: MemoryAssetPort,
+        signatures: &[&str],
+    ) {
+        let valid = vm_interp::validate_bytecode(code).unwrap();
+        let snapshot = KvState {
+            entries: store
+                .iter()
+                .map(|(k, v)| (guest_storage_key(&[0; 32], k), v.clone()))
+                .collect(),
+            ..KvState::default()
+        };
+        let before = (store.clone(), tokens.clone());
+        for &signature in signatures {
+            let data = encode_call(signature, &[]).unwrap();
+            assert_eq!(data, selector(signature));
+            let id = u32::from_be_bytes(selector(signature));
+            let entry = resolve_export_selector(valid.exports(), id, true).unwrap();
+            assert_eq!(entry.flags, EXPORT_FLAG_VIEW_V1);
+            assert_eq!(
+                resolve_export_selector(valid.exports(), id, false),
+                Err(HostCode::BadSelector)
+            );
+            let run = |input: &[u8]| {
+                let kv = Rc::new(RefCell::new(snapshot.clone()));
+                let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0; 32], true);
+                let result = run_vm(code, &mut host, entry.func_idx, input, VM_GAS_BUDGET);
+                let pending = host.take_change_set(&[]);
+                assert!(pending.storage_changes.is_empty());
+                assert!(pending.logs.is_empty());
+                assert!(pending.returned.is_empty());
+                assert_eq!(*kv.borrow(), snapshot);
+                result
+            };
+            let expected = native_dispatch(&mut store, &mut tokens, &data).unwrap();
+            assert!(expected.events.is_empty());
+            let (out, gas) = run(&data).unwrap();
+            assert_eq!(out.len(), 32);
+            assert_eq!(out, expected.output, "{signature}");
+            assert!(gas > 0);
+
+            let mut extra = data.clone();
+            extra.push(0);
+            let unknown = selector("unknownView()");
+            for malformed in [&data[..0], &data[..3], &extra, &unknown] {
+                assert!(native_dispatch(&mut store, &mut tokens, malformed).is_err());
+                assert_eq!(run(malformed).unwrap_err().0, ErrorCode::UserAbort);
+            }
+            // Reject even a whole trailing ABI word on the zero-argument route.
+            extra.resize(36, 0);
+            assert_eq!(run(&extra).unwrap_err().0, ErrorCode::UserAbort);
+        }
+        assert_eq!((store, tokens), before);
     }
 
     #[test]
