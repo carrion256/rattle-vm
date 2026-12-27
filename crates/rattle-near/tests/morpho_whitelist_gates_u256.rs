@@ -4642,3 +4642,11 @@ fn isolated_execution_atomic_rollback_hostile_boundaries_and_gas() {
         expected_precompile_gas,
     );
 }
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_slice().bytecode, 28);
+}

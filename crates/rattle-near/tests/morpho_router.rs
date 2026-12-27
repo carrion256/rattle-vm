@@ -8091,7 +8091,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
     let [set_name, set_symbol] = build_metadata_calls(&mut declarations);
     let config = build_config(&mut declarations, now);
     let [submit, revoke] = build_time_commands(&mut declarations);
-    let mut lowered = lower(&MirProgram {
+    let mut program = MirProgram {
         functions: vec![
             b.build(1, "c_preview", U64, body),
             asset_views,
@@ -8146,19 +8146,19 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(config)
         .collect(),
         declarations,
-        roots: (1..=16).chain(100..128).collect(),
+        roots: Vec::new(),
         target: TargetProfile::RATTLE_VM_V1,
-    })
-    .expect("lower preview router");
-    lowered.image.exports = routes
-        .map(|(signature, ..)| ExportEntry {
-            selector_id: u32::from_be_bytes(selector(signature)),
-            func_idx: 0,
-            flags: EXPORT_FLAG_VIEW_V1,
-        })
-        .to_vec();
-    assert_eq!(lowered.entry_points, (0..44).collect::<Vec<_>>());
-    for ((sig, _), &func_idx) in SETTERS
+    };
+
+    // Bind selectors to MIR item IDs, never to positions in the lowered function table.
+    let mut bindings = Vec::new();
+    let mut bind = |signature: &str, target: u64, view: bool| {
+        bindings.push((u32::from_be_bytes(selector(signature)), target, view));
+    };
+    for (signature, ..) in routes {
+        bind(signature, 1, true);
+    }
+    for ((sig, _), target) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
         .chain(TIME_COMMANDS)
@@ -8176,70 +8176,59 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             (FORCE_FX, "ForceDeallocate"),
             (BATCH_CALL, "Multicall"),
         ])
-        .zip(&lowered.entry_points[9..])
+        .zip((10..=16).chain(100..128))
     {
-        lowered.image.exports.push(ExportEntry {
-            selector_id: u32::from_be_bytes(selector(sig)),
-            func_idx,
-            flags: 0,
-        });
+        bind(sig, target, false);
     }
-    lowered.image.exports.push(ExportEntry {
-        selector_id: u32::from_be_bytes(selector(ACCRUE_VIEW)),
-        func_idx: lowered.entry_points[8],
-        flags: EXPORT_FLAG_VIEW_V1,
-    });
-    lowered
-        .image
-        .exports
-        .extend(SHARE_VIEWS.map(|signature| ExportEntry {
-            selector_id: u32::from_be_bytes(selector(signature)),
-            func_idx: lowered.entry_points[7],
-            flags: EXPORT_FLAG_VIEW_V1,
-        }));
-    for (signature, &func_idx) in [TRANSFER_CALL, APPROVE_CALL, TRANSFER_FROM_CALL]
+    bind(ACCRUE_VIEW, 9, true);
+    for signature in SHARE_VIEWS {
+        bind(signature, 8, true);
+    }
+    for (signature, target) in [TRANSFER_CALL, APPROVE_CALL, TRANSFER_FROM_CALL]
         .into_iter()
-        .zip(&lowered.entry_points[4..7])
+        .zip(5..=7)
     {
-        lowered.image.exports.push(ExportEntry {
-            selector_id: u32::from_be_bytes(selector(signature)),
-            func_idx,
-            flags: 0,
-        });
+        bind(signature, target, false);
     }
-    lowered.image.exports.extend(
-        [ASSET_CALL, TOTAL_ASSETS_CALL, VIRTUAL_SHARES_CALL]
-            .into_iter()
-            .chain(AUTHORITY_VIEWS)
-            .chain(SHARE_GATE_VIEWS)
-            .chain(ASSET_GATE_VIEWS)
-            .chain(REGISTRY_ROLE_VIEWS)
-            .chain(PREDICATES)
-            .chain(ADAPTER_VIEWS)
-            .chain(CAP_VIEWS)
-            .chain(TIME_VIEWS)
-            .chain(ACCOUNTING_VIEWS)
-            .map(|signature| ExportEntry {
-                selector_id: u32::from_be_bytes(selector(signature)),
-                func_idx: lowered.entry_points[3],
-                flags: EXPORT_FLAG_VIEW_V1,
-            }),
-    );
-    for (func_idx, signatures) in [
-        (1, [DEPOSIT_CALL, MINT_CALL]),
-        (2, [WITHDRAW_CALL, REDEEM_CALL]),
+    for signature in [ASSET_CALL, TOTAL_ASSETS_CALL, VIRTUAL_SHARES_CALL]
+        .into_iter()
+        .chain(AUTHORITY_VIEWS)
+        .chain(SHARE_GATE_VIEWS)
+        .chain(ASSET_GATE_VIEWS)
+        .chain(REGISTRY_ROLE_VIEWS)
+        .chain(PREDICATES)
+        .chain(ADAPTER_VIEWS)
+        .chain(CAP_VIEWS)
+        .chain(TIME_VIEWS)
+        .chain(ACCOUNTING_VIEWS)
+    {
+        bind(signature, 4, true);
+    }
+    for (target, signatures) in [
+        (2, [DEPOSIT_CALL, MINT_CALL]),
+        (3, [WITHDRAW_CALL, REDEEM_CALL]),
     ] {
-        lowered
-            .image
-            .exports
-            .extend(signatures.map(|signature| ExportEntry {
-                selector_id: u32::from_be_bytes(selector(signature)),
-                func_idx,
-                flags: 0,
-            }));
+        for signature in signatures {
+            bind(signature, target, false);
+        }
     }
-    lowered.image.exports.sort_by_key(|e| e.selector_id);
-    lowered.encode()
+
+    // Shared handlers need distinct exported roots: the manifest forbids aliases.
+    bindings.sort_by_key(|binding| binding.0);
+    let mut exports = Vec::new();
+    for (index, (selector, target, view)) in (0u32..).zip(bindings) {
+        let mut wrapper = FnBuilder::new(vec![U32, U32], vec![]);
+        let result = wrapper.local(U64);
+        let body = vec![
+            call(result, target, vec![cp(0), cp(1)]),
+            Statement::Return(cp(result)),
+        ];
+        let id = 10_000 + u64::from(index);
+        program.functions.push(wrapper.build(id, "route", U64, body));
+        program.roots.push(id);
+        exports.push((selector, index, view));
+    }
+    morpho_exports::lower(program, &exports).encode()
 }
 
 #[test]
@@ -8295,7 +8284,7 @@ fn check_previews(signatures: [&str; 2]) {
             };
             let id = u32::from_be_bytes(selector(signature));
             let entry = resolve_export_selector(valid.exports(), id, true).unwrap();
-            assert_eq!(entry.func_idx, 0);
+            assert_eq!(entry.flags, EXPORT_FLAG_VIEW_V1);
             let run = |data: &[u8]| {
                 let kv = Rc::new(RefCell::new(snapshot.clone()));
                 let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0; 32], true);
@@ -12758,4 +12747,14 @@ mod vault_entry {
             }
         }
     }
+}
+
+#[path = "support/morpho_exports.rs"]
+mod morpho_exports;
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_preview_router(), 93);
 }

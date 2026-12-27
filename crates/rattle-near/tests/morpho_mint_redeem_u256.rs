@@ -3873,3 +3873,11 @@ fn u256_checked_arith_and_muldiv256_helpers_handle_boundaries_and_trap() {
 
     assert_eq!(kv.borrow().muldiv_calls, 5);
 }
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_morpho_mint_redeem_slice().bytecode, 3);
+}

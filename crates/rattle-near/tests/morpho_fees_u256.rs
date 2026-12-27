@@ -15,7 +15,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rattle_mir_lower::lower;
+#[path = "support/morpho_exports.rs"]
+mod morpho_exports;
 use rattle_mir_lower::mir::{
     AbortKind, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function, FunctionRef,
     Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr, Rvalue,
@@ -34,7 +35,6 @@ use vm_exec_core::ExitReason;
 use vm_gas::{words32, GasMeter, GasSchedule};
 use vm_interp::abi::HostCode;
 use vm_interp::{Interpreter, RunError, DEFAULT_MEMORY_SIZE_BYTES_V1};
-use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
 use vm_spec::limits::ResourceLimits;
 use vm_spec::ErrorCode;
 use vm_types::{AccountIdV1, Gas, ReadContextV1, READ_CONTEXT_VERSION_V1};
@@ -56,22 +56,22 @@ const ERR_FEE_TOO_HIGH: u8 = 3;
 const ERR_FEE_INVARIANT_BROKEN: u8 = 4;
 const ERR_STORAGE_FAILURE: u8 = 5;
 
-// Alphabetically assigned root indices (`c_*` roots precede `h_*` helpers).
-const FN_LAST_UPDATE: u32 = 0;
-const FN_MANAGEMENT_FEE: u32 = 1;
-const FN_MANAGEMENT_FEE_RECIPIENT: u32 = 2;
+// Root indices follow selector order.
+const FN_VIRTUAL_SHARES: u32 = 0;
+const FN_TOTAL_ASSETS: u32 = 1;
+const FN_LAST_UPDATE: u32 = 2;
 const FN_MAX_RATE: u32 = 3;
 const FN_PERFORMANCE_FEE: u32 = 4;
 const FN_PERFORMANCE_FEE_RECIPIENT: u32 = 5;
-const FN_SET_LAST_UPDATE: u32 = 6;
-const FN_SET_MANAGEMENT_FEE: u32 = 7;
-const FN_SET_MANAGEMENT_FEE_RECIPIENT: u32 = 8;
-const FN_SET_MAX_RATE: u32 = 9;
-const FN_SET_PERFORMANCE_FEE: u32 = 10;
-const FN_SET_PERFORMANCE_FEE_RECIPIENT: u32 = 11;
-const FN_SET_TOTAL_ASSETS: u32 = 12;
-const FN_TOTAL_ASSETS: u32 = 13;
-const FN_VIRTUAL_SHARES: u32 = 14;
+const FN_MANAGEMENT_FEE: u32 = 6;
+const FN_MANAGEMENT_FEE_RECIPIENT: u32 = 7;
+const FN_SET_TOTAL_ASSETS: u32 = 8;
+const FN_SET_LAST_UPDATE: u32 = 9;
+const FN_SET_MAX_RATE: u32 = 10;
+const FN_SET_PERFORMANCE_FEE: u32 = 11;
+const FN_SET_PERFORMANCE_FEE_RECIPIENT: u32 = 12;
+const FN_SET_MANAGEMENT_FEE: u32 = 13;
+const FN_SET_MANAGEMENT_FEE_RECIPIENT: u32 = 14;
 
 // MIR helper function IDs (roots use 1..=15).
 const H_ZERO: u64 = 30;
@@ -858,8 +858,6 @@ fn build_lowered_fees_slice() -> LoweredFeesSlice {
         target: TargetProfile::RATTLE_VM_V1,
     };
 
-    let mut lowered = lower(&program).expect("Morpho fees Stage-1 MIR lowers");
-    assert_eq!(lowered.entry_points.len(), 15);
     let exports = [
         (0x8001, FN_VIRTUAL_SHARES, true),
         (0x8002, FN_TOTAL_ASSETS, true),
@@ -877,14 +875,8 @@ fn build_lowered_fees_slice() -> LoweredFeesSlice {
         (0x800E, FN_SET_MANAGEMENT_FEE, false),
         (0x800F, FN_SET_MANAGEMENT_FEE_RECIPIENT, false),
     ];
-    lowered.image.exports = exports
-        .iter()
-        .map(|&(selector_id, func_idx, is_view)| ExportEntry {
-            selector_id,
-            func_idx,
-            flags: if is_view { EXPORT_FLAG_VIEW_V1 } else { 0 },
-        })
-        .collect();
+    let lowered = morpho_exports::lower(program, &exports);
+    assert_eq!(lowered.entry_points.len(), 15);
 
     let bytecode = lowered.encode();
     let val = vm_interp::validate_bytecode(&bytecode).expect("validate_bytecode");
@@ -1190,4 +1182,12 @@ fn morpho_fees_stage1_virtual_shares_config_oracle_malformed_and_gas() {
             Err(VaultError::StorageFailure)
         );
     }
+}
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_fees_slice().bytecode, 15);
 }

@@ -5337,3 +5337,11 @@ fn hostile_entry_abi_selector_view_mode_and_output_capacity_bypass_attempts() {
         }
     }
 }
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_morpho_u256_slice().bytecode, 3);
+}

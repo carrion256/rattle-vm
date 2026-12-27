@@ -5132,3 +5132,11 @@ fn hostile_allocation_paths_trap_and_roll_back_storage_and_ports() {
         }
     }
 }
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_morpho_allocation_slice().bytecode, 3);
+}

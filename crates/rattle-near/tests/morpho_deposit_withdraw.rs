@@ -1739,3 +1739,11 @@ fn failing_vm_paths_roll_back_host_asset_port_and_leave_vm_storage_unchanged() {
         assert!(kv.borrow().logs.is_empty());
     }
 }
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_morpho_slice().bytecode, 3);
+}

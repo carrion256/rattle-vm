@@ -5360,3 +5360,11 @@ fn deterministic_cold_and_warm_gas_measurements_match_schedule() {
     assert_eq!(oog_kv.borrow().entries, oog_snap);
     assert_eq!(oog_ports, base_ports);
 }
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_adapter_config_slice().bytecode, 13);
+}

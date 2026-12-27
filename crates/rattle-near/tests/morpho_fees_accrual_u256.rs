@@ -15,7 +15,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use rattle_mir_lower::lower;
+#[path = "support/morpho_exports.rs"]
+mod morpho_exports;
 use rattle_mir_lower::mir::{
     AbortKind, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function, FunctionRef,
     Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr, Rvalue,
@@ -42,7 +43,6 @@ use vm_exec_core::ExitReason;
 use vm_gas::{GasMeter, GasSchedule};
 use vm_interp::abi::HostCode;
 use vm_interp::{Interpreter, RunError, DEFAULT_MEMORY_SIZE_BYTES_V1};
-use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
 use vm_spec::syscalls::v1;
 use vm_spec::ErrorCode;
 use vm_types::{Gas, ReadContextV1};
@@ -80,9 +80,9 @@ const ERR_MAP: &[(u8, VaultError)] = &[
     (7, VaultError::InvalidInput),
 ];
 
-// Alphabetical root indices (`c_accrue_interest` < `c_accrue_interest_view`).
-const FN_ACCRUE: u32 = 0;
-const FN_ACCRUE_VIEW: u32 = 1;
+// Root indices follow selector order.
+const FN_ACCRUE_VIEW: u32 = 0;
+const FN_ACCRUE: u32 = 1;
 
 // MIR helper IDs (roots: 1..=2) and static/type bases.
 const H_ZERO: u64 = 20;
@@ -1069,23 +1069,16 @@ fn build_lowered_slice() -> LoweredSlice {
     let prog = MirProgram {
         functions,
         declarations,
-        roots: vec![1, 2],
+        roots: vec![2, 1],
         target: TargetProfile::RATTLE_VM_V1,
     };
-    let mut lowered = lower(&prog).expect("Morpho accrual MIR lowers");
-    assert_eq!(lowered.entry_points.len(), 2);
     let exports = [
         (0x8101u32, FN_ACCRUE_VIEW, true),
         (0x8102u32, FN_ACCRUE, false),
     ];
-    lowered.image.exports = exports
-        .iter()
-        .map(|&(selector_id, func_idx, is_view)| ExportEntry {
-            selector_id,
-            func_idx,
-            flags: if is_view { EXPORT_FLAG_VIEW_V1 } else { 0 },
-        })
-        .collect();
+    let lowered = morpho_exports::lower(prog, &exports);
+    assert_eq!(lowered.entry_points.len(), 2);
+
     let bytecode = lowered.encode();
     let val = vm_interp::validate_bytecode(&bytecode).expect("validate_bytecode");
     vm_interp::validate_bytecode_manifest_free(&bytecode).expect("validate_manifest_free");
@@ -1587,4 +1580,12 @@ fn morpho_fees_accrual_u256_end_to_end_oracle_parity_and_gas() {
         sl.bytecode.len(), sl.code_bytes, cold_v, warm_v, cold_v - warm_v,
         cold_a, warm_a, cold_a - warm_a, md_gas, h7.kv.borrow().muldiv_calls,
     );
+}
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_slice().bytecode, 2);
 }

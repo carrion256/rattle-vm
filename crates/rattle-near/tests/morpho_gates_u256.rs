@@ -46,7 +46,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rattle_mir_lower::lower;
+#[path = "support/morpho_exports.rs"]
+mod morpho_exports;
 use rattle_mir_lower::mir::{
     AbortKind, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function, FunctionRef,
     Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr, Rvalue,
@@ -64,7 +65,6 @@ use vm_exec_core::ExitReason;
 use vm_gas::{words32, GasSchedule};
 use vm_interp::abi::HostCode;
 use vm_interp::{Interpreter, RunError, DEFAULT_MEMORY_SIZE_BYTES_V1};
-use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
 use vm_spec::limits::ResourceLimits;
 use vm_spec::opcodes::Opcode;
 use vm_spec::syscalls::v1;
@@ -113,25 +113,24 @@ const ERR_CANNOT_SEND_ASSETS: u8 = 4;
 const ERR_ADAPTER_FAILURE: u8 = 5;
 const ERR_STORAGE_FAILURE: u8 = 6;
 
-// Root function indices assigned alphabetically by `rattle_mir_lower::lower`
-// (`c_*` roots precede `h_*` helpers).
-const FN_CAN_RECEIVE_ASSETS_IDX: u32 = 0;
-const FN_CAN_RECEIVE_SHARES_IDX: u32 = 1;
-const FN_CAN_SEND_ASSETS_IDX: u32 = 2;
-const FN_CAN_SEND_SHARES_IDX: u32 = 3;
-const FN_EXIT_GATE_CHECK_IDX: u32 = 4;
-const FN_RECEIVE_ASSETS_GATE_IDX: u32 = 5;
-const FN_RECEIVE_SHARES_GATE_IDX: u32 = 6;
-const FN_REQUIRE_CAN_RECEIVE_ASSETS_IDX: u32 = 7;
-const FN_REQUIRE_CAN_RECEIVE_SHARES_IDX: u32 = 8;
-const FN_REQUIRE_CAN_SEND_ASSETS_IDX: u32 = 9;
-const FN_REQUIRE_CAN_SEND_SHARES_IDX: u32 = 10;
-const FN_SEND_ASSETS_GATE_IDX: u32 = 11;
-const FN_SEND_SHARES_GATE_IDX: u32 = 12;
-const FN_SET_RECEIVE_ASSETS_GATE_IDX: u32 = 13;
-const FN_SET_RECEIVE_SHARES_GATE_IDX: u32 = 14;
-const FN_SET_SEND_ASSETS_GATE_IDX: u32 = 15;
-const FN_SET_SEND_SHARES_GATE_IDX: u32 = 16;
+// Root indices follow selector order.
+const FN_RECEIVE_SHARES_GATE_IDX: u32 = 0;
+const FN_SEND_SHARES_GATE_IDX: u32 = 1;
+const FN_RECEIVE_ASSETS_GATE_IDX: u32 = 2;
+const FN_SEND_ASSETS_GATE_IDX: u32 = 3;
+const FN_SET_RECEIVE_SHARES_GATE_IDX: u32 = 4;
+const FN_SET_SEND_SHARES_GATE_IDX: u32 = 5;
+const FN_SET_RECEIVE_ASSETS_GATE_IDX: u32 = 6;
+const FN_SET_SEND_ASSETS_GATE_IDX: u32 = 7;
+const FN_CAN_RECEIVE_SHARES_IDX: u32 = 8;
+const FN_CAN_SEND_SHARES_IDX: u32 = 9;
+const FN_CAN_RECEIVE_ASSETS_IDX: u32 = 10;
+const FN_CAN_SEND_ASSETS_IDX: u32 = 11;
+const FN_REQUIRE_CAN_RECEIVE_SHARES_IDX: u32 = 12;
+const FN_REQUIRE_CAN_SEND_SHARES_IDX: u32 = 13;
+const FN_REQUIRE_CAN_RECEIVE_ASSETS_IDX: u32 = 14;
+const FN_REQUIRE_CAN_SEND_ASSETS_IDX: u32 = 15;
+const FN_EXIT_GATE_CHECK_IDX: u32 = 16;
 
 // Export selectors.
 const SEL_RECEIVE_SHARES_GATE: u32 = 0x7001;
@@ -1993,47 +1992,6 @@ fn build_lowered_gates_slice() -> LoweredGatesSlice {
         target: TargetProfile::RATTLE_VM_V1,
     };
 
-    let mut lowered = lower(&program).expect("Morpho gates MIR lowers");
-    assert_eq!(lowered.image.functions.len(), 26);
-    assert_eq!(
-        lowered.entry_points,
-        vec![
-            FN_CAN_RECEIVE_ASSETS_IDX,
-            FN_CAN_RECEIVE_SHARES_IDX,
-            FN_CAN_SEND_ASSETS_IDX,
-            FN_CAN_SEND_SHARES_IDX,
-            FN_EXIT_GATE_CHECK_IDX,
-            FN_RECEIVE_ASSETS_GATE_IDX,
-            FN_RECEIVE_SHARES_GATE_IDX,
-            FN_REQUIRE_CAN_RECEIVE_ASSETS_IDX,
-            FN_REQUIRE_CAN_RECEIVE_SHARES_IDX,
-            FN_REQUIRE_CAN_SEND_ASSETS_IDX,
-            FN_REQUIRE_CAN_SEND_SHARES_IDX,
-            FN_SEND_ASSETS_GATE_IDX,
-            FN_SEND_SHARES_GATE_IDX,
-            FN_SET_RECEIVE_ASSETS_GATE_IDX,
-            FN_SET_RECEIVE_SHARES_GATE_IDX,
-            FN_SET_SEND_ASSETS_GATE_IDX,
-            FN_SET_SEND_SHARES_GATE_IDX,
-        ]
-    );
-
-    assert!(contains_syscall(
-        &lowered.image.code,
-        v1::STORAGE_READ as u16
-    ));
-    assert!(contains_syscall(
-        &lowered.image.code,
-        v1::STORAGE_WRITE as u16
-    ));
-    assert!(!contains_syscall(&lowered.image.code, v1::EMIT_LOG as u16));
-    assert!(!contains_syscall(&lowered.image.code, v1::MULDIV256 as u16));
-    assert!(!contains_syscall(&lowered.image.code, v1::KECCAK256 as u16));
-    assert!(!contains_syscall(
-        &lowered.image.code,
-        v1::STORAGE_REMOVE as u16
-    ));
-
     let expected_exports = [
         (SEL_RECEIVE_SHARES_GATE, FN_RECEIVE_SHARES_GATE_IDX, true),
         (SEL_SEND_SHARES_GATE, FN_SEND_SHARES_GATE_IDX, true),
@@ -2077,15 +2035,24 @@ fn build_lowered_gates_slice() -> LoweredGatesSlice {
         ),
         (SEL_EXIT_GATE_CHECK, FN_EXIT_GATE_CHECK_IDX, true),
     ];
+    let lowered = morpho_exports::lower(program, &expected_exports);
+    assert_eq!(lowered.image.functions.len(), 26);
 
-    lowered.image.exports = expected_exports
-        .iter()
-        .map(|&(selector_id, func_idx, is_view)| ExportEntry {
-            selector_id,
-            func_idx,
-            flags: if is_view { EXPORT_FLAG_VIEW_V1 } else { 0 },
-        })
-        .collect();
+    assert!(contains_syscall(
+        &lowered.image.code,
+        v1::STORAGE_READ as u16
+    ));
+    assert!(contains_syscall(
+        &lowered.image.code,
+        v1::STORAGE_WRITE as u16
+    ));
+    assert!(!contains_syscall(&lowered.image.code, v1::EMIT_LOG as u16));
+    assert!(!contains_syscall(&lowered.image.code, v1::MULDIV256 as u16));
+    assert!(!contains_syscall(&lowered.image.code, v1::KECCAK256 as u16));
+    assert!(!contains_syscall(
+        &lowered.image.code,
+        v1::STORAGE_REMOVE as u16
+    ));
 
     let bytecode = lowered.encode();
     let validated = vm_interp::validate_bytecode(&bytecode)
@@ -3739,4 +3706,12 @@ fn cold_vs_warm_gas_measurements_and_exact_deltas() {
     assert!(can_rs_zero_cold < can_rs_cold);
     assert!(exit_fd_cold < exit_norm_cold);
     assert!(exit_fd_warm < exit_norm_warm);
+}
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_gates_slice().bytecode, 17);
 }

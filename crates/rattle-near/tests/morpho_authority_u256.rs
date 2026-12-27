@@ -41,7 +41,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rattle_mir_lower::lower;
+#[path = "support/morpho_exports.rs"]
+mod morpho_exports;
 use rattle_mir_lower::mir::{
     AbortKind, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function, FunctionRef,
     Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr, Rvalue,
@@ -61,7 +62,6 @@ use vm_exec_core::ExitReason;
 use vm_gas::{words32, GasSchedule};
 use vm_interp::abi::HostCode;
 use vm_interp::{Interpreter, RunError, DEFAULT_MEMORY_SIZE_BYTES_V1};
-use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
 use vm_spec::limits::ResourceLimits;
 use vm_spec::opcodes::Opcode;
 use vm_spec::syscalls::v1;
@@ -81,21 +81,20 @@ const ALLOCATOR: Address = [0x41; 20];
 const ALLOCATOR_2: Address = [0x42; 20];
 const STRANGER: Address = [0x99; 20];
 
-// Root function indices assigned alphabetically by `rattle_mir_lower::lower`
-// (`c_*` roots precede `h_*` helpers).
-const FN_CURATOR_IDX: u32 = 0;
-const FN_INITIALIZE_IDX: u32 = 1;
-const FN_IS_ALLOCATOR_IDX: u32 = 2;
-const FN_IS_SENTINEL_IDX: u32 = 3;
-const FN_OWNER_IDX: u32 = 4;
-const FN_REQUIRE_ALLOCATOR_OR_CURATOR_OR_OWNER_IDX: u32 = 5;
-const FN_REQUIRE_CURATOR_OR_OWNER_IDX: u32 = 6;
-const FN_REQUIRE_OWNER_IDX: u32 = 7;
-const FN_REQUIRE_SENTINEL_CURATOR_OR_OWNER_IDX: u32 = 8;
-const FN_SET_CURATOR_IDX: u32 = 9;
-const FN_SET_IS_ALLOCATOR_IDX: u32 = 10;
-const FN_SET_IS_SENTINEL_IDX: u32 = 11;
-const FN_SET_OWNER_IDX: u32 = 12;
+// Root indices follow selector order.
+const FN_OWNER_IDX: u32 = 0;
+const FN_CURATOR_IDX: u32 = 1;
+const FN_IS_SENTINEL_IDX: u32 = 2;
+const FN_IS_ALLOCATOR_IDX: u32 = 3;
+const FN_INITIALIZE_IDX: u32 = 4;
+const FN_SET_OWNER_IDX: u32 = 5;
+const FN_SET_CURATOR_IDX: u32 = 6;
+const FN_SET_IS_SENTINEL_IDX: u32 = 7;
+const FN_SET_IS_ALLOCATOR_IDX: u32 = 8;
+const FN_REQUIRE_OWNER_IDX: u32 = 9;
+const FN_REQUIRE_CURATOR_OR_OWNER_IDX: u32 = 10;
+const FN_REQUIRE_ALLOCATOR_OR_CURATOR_OR_OWNER_IDX: u32 = 11;
+const FN_REQUIRE_SENTINEL_CURATOR_OR_OWNER_IDX: u32 = 12;
 
 // Export selectors.
 const SEL_OWNER: u32 = 0x5001;
@@ -1906,113 +1905,6 @@ fn build_lowered_authority_slice() -> LoweredAuthoritySlice {
         target: TargetProfile::RATTLE_VM_V1,
     };
 
-    let mut lowered = lower(&program).expect("Morpho authority MIR lowers");
-    assert_eq!(lowered.image.functions.len(), 25);
-    assert_eq!(
-        lowered.entry_points,
-        vec![
-            FN_CURATOR_IDX,
-            FN_INITIALIZE_IDX,
-            FN_IS_ALLOCATOR_IDX,
-            FN_IS_SENTINEL_IDX,
-            FN_OWNER_IDX,
-            FN_REQUIRE_ALLOCATOR_OR_CURATOR_OR_OWNER_IDX,
-            FN_REQUIRE_CURATOR_OR_OWNER_IDX,
-            FN_REQUIRE_OWNER_IDX,
-            FN_REQUIRE_SENTINEL_CURATOR_OR_OWNER_IDX,
-            FN_SET_CURATOR_IDX,
-            FN_SET_IS_ALLOCATOR_IDX,
-            FN_SET_IS_SENTINEL_IDX,
-            FN_SET_OWNER_IDX,
-        ]
-    );
-
-    assert!(contains_syscall(
-        &lowered.image.code,
-        v1::STORAGE_READ as u16
-    ));
-    assert!(contains_syscall(
-        &lowered.image.code,
-        v1::STORAGE_WRITE as u16
-    ));
-    assert!(!contains_syscall(&lowered.image.code, v1::EMIT_LOG as u16));
-    assert!(!contains_syscall(&lowered.image.code, v1::MULDIV256 as u16));
-
-    lowered.image.exports = vec![
-        ExportEntry {
-            selector_id: SEL_OWNER,
-            func_idx: FN_OWNER_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_CURATOR,
-            func_idx: FN_CURATOR_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_IS_SENTINEL,
-            func_idx: FN_IS_SENTINEL_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_IS_ALLOCATOR,
-            func_idx: FN_IS_ALLOCATOR_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_INITIALIZE,
-            func_idx: FN_INITIALIZE_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_SET_OWNER,
-            func_idx: FN_SET_OWNER_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_SET_CURATOR,
-            func_idx: FN_SET_CURATOR_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_SET_IS_SENTINEL,
-            func_idx: FN_SET_IS_SENTINEL_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_SET_IS_ALLOCATOR,
-            func_idx: FN_SET_IS_ALLOCATOR_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_REQUIRE_OWNER,
-            func_idx: FN_REQUIRE_OWNER_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_REQUIRE_CURATOR_OR_OWNER,
-            func_idx: FN_REQUIRE_CURATOR_OR_OWNER_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_REQUIRE_ALLOCATOR_OR_CURATOR_OR_OWNER,
-            func_idx: FN_REQUIRE_ALLOCATOR_OR_CURATOR_OR_OWNER_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_REQUIRE_SENTINEL_CURATOR_OR_OWNER,
-            func_idx: FN_REQUIRE_SENTINEL_CURATOR_OR_OWNER_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-    ];
-
-    let bytecode = lowered.encode();
-    let validated = vm_interp::validate_bytecode(&bytecode)
-        .expect("lowered authority .rvm must pass vm_interp::validate_bytecode");
-    assert_eq!(validated.exports().len(), 13);
-    vm_interp::validate_bytecode_manifest_free(&bytecode)
-        .expect("lowered authority .rvm must pass vm_interp::validate_bytecode_manifest_free");
-
     let expected_exports = [
         (SEL_OWNER, FN_OWNER_IDX, true),
         (SEL_CURATOR, FN_CURATOR_IDX, true),
@@ -2040,6 +1932,27 @@ fn build_lowered_authority_slice() -> LoweredAuthoritySlice {
             true,
         ),
     ];
+    let lowered = morpho_exports::lower(program, &expected_exports);
+    assert_eq!(lowered.image.functions.len(), 25);
+
+    assert!(contains_syscall(
+        &lowered.image.code,
+        v1::STORAGE_READ as u16
+    ));
+    assert!(contains_syscall(
+        &lowered.image.code,
+        v1::STORAGE_WRITE as u16
+    ));
+    assert!(!contains_syscall(&lowered.image.code, v1::EMIT_LOG as u16));
+    assert!(!contains_syscall(&lowered.image.code, v1::MULDIV256 as u16));
+
+    let bytecode = lowered.encode();
+    let validated = vm_interp::validate_bytecode(&bytecode)
+        .expect("lowered authority .rvm must pass vm_interp::validate_bytecode");
+    assert_eq!(validated.exports().len(), 13);
+    vm_interp::validate_bytecode_manifest_free(&bytecode)
+        .expect("lowered authority .rvm must pass vm_interp::validate_bytecode_manifest_free");
+
     for (sel, expected_fn, is_view) in expected_exports {
         let resolved = resolve_export_selector(validated.exports(), sel, is_view)
             .expect("selector must resolve in EXPORTS");
@@ -3572,4 +3485,12 @@ fn cold_vs_warm_gas_measurements_and_exact_deltas() {
     assert!(req_alloc_cold > req_cur_own_cold);
     assert!(req_sent_cold > req_cur_own_cold);
     assert!(req_cur_own_cold > req_owner_cold);
+}
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_authority_slice().bytecode, 13);
 }

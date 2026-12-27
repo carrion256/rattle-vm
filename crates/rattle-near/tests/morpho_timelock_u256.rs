@@ -46,7 +46,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rattle_mir_lower::lower;
+#[path = "support/morpho_exports.rs"]
+mod morpho_exports;
 use rattle_mir_lower::mir::{
     AbortKind, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function, FunctionRef,
     Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr, Rvalue,
@@ -69,7 +70,6 @@ use vm_exec_core::ExitReason;
 use vm_gas::{words32, GasSchedule};
 use vm_interp::abi::HostCode;
 use vm_interp::{Interpreter, RunError, DEFAULT_MEMORY_SIZE_BYTES_V1};
-use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
 use vm_spec::limits::ResourceLimits;
 use vm_spec::opcodes::Opcode;
 use vm_spec::syscalls::v1;
@@ -82,20 +82,19 @@ const SEL_SET_ALLOCATOR: [u8; 4] = [0xb1, 0x92, 0xa8, 0x4a];
 const SEL_ADD_ADAPTER: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
 const SEL_REMOVE_ADAPTER: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
 
-// Root function indices assigned alphabetically by `rattle_mir_lower::lower`
-// (`c_*` roots precede `h_*` helpers).
-const FN_ABDICATE_IDX: u32 = 0;
-const FN_CONSUME_FOR_EXECUTION_IDX: u32 = 1;
-const FN_DECREASE_TIMELOCK_IDX: u32 = 2;
-const FN_EXECUTABLE_AT_IDX: u32 = 3;
-const FN_INCREASE_TIMELOCK_IDX: u32 = 4;
-const FN_IS_ABDICATED_IDX: u32 = 5;
-const FN_IS_PENDING_IDX: u32 = 6;
-const FN_IS_SELECTOR_TIMELOCKED_IDX: u32 = 7;
-const FN_REVOKE_IDX: u32 = 8;
-const FN_SET_TIMELOCK_IDX: u32 = 9;
-const FN_SUBMIT_IDX: u32 = 10;
-const FN_TIMELOCK_IDX: u32 = 11;
+// Root indices follow selector order.
+const FN_TIMELOCK_IDX: u32 = 0;
+const FN_IS_SELECTOR_TIMELOCKED_IDX: u32 = 1;
+const FN_EXECUTABLE_AT_IDX: u32 = 2;
+const FN_IS_PENDING_IDX: u32 = 3;
+const FN_IS_ABDICATED_IDX: u32 = 4;
+const FN_SET_TIMELOCK_IDX: u32 = 5;
+const FN_INCREASE_TIMELOCK_IDX: u32 = 6;
+const FN_DECREASE_TIMELOCK_IDX: u32 = 7;
+const FN_SUBMIT_IDX: u32 = 8;
+const FN_REVOKE_IDX: u32 = 9;
+const FN_CONSUME_FOR_EXECUTION_IDX: u32 = 10;
+const FN_ABDICATE_IDX: u32 = 11;
 
 // Export selectors.
 const SEL_TIMELOCK: u32 = 0x6001;
@@ -2529,113 +2528,6 @@ fn build_lowered_timelock_slice() -> LoweredTimelockSlice {
         target: TargetProfile::RATTLE_VM_V1,
     };
 
-    let mut lowered = lower(&program).expect("Morpho timelock MIR lowers");
-    assert_eq!(lowered.image.functions.len(), 25);
-    assert_eq!(
-        lowered.entry_points,
-        vec![
-            FN_ABDICATE_IDX,
-            FN_CONSUME_FOR_EXECUTION_IDX,
-            FN_DECREASE_TIMELOCK_IDX,
-            FN_EXECUTABLE_AT_IDX,
-            FN_INCREASE_TIMELOCK_IDX,
-            FN_IS_ABDICATED_IDX,
-            FN_IS_PENDING_IDX,
-            FN_IS_SELECTOR_TIMELOCKED_IDX,
-            FN_REVOKE_IDX,
-            FN_SET_TIMELOCK_IDX,
-            FN_SUBMIT_IDX,
-            FN_TIMELOCK_IDX,
-        ]
-    );
-
-    assert!(contains_syscall(
-        &lowered.image.code,
-        v1::STORAGE_READ as u16
-    ));
-    assert!(contains_syscall(
-        &lowered.image.code,
-        v1::STORAGE_WRITE as u16
-    ));
-    assert!(contains_syscall(
-        &lowered.image.code,
-        v1::STORAGE_REMOVE as u16
-    ));
-    assert!(contains_syscall(&lowered.image.code, v1::KECCAK256 as u16));
-    assert!(!contains_syscall(&lowered.image.code, v1::EMIT_LOG as u16));
-    assert!(!contains_syscall(&lowered.image.code, v1::MULDIV256 as u16));
-    assert!(!contains_syscall(&lowered.image.code, v1::ECRECOVER as u16));
-
-    lowered.image.exports = vec![
-        ExportEntry {
-            selector_id: SEL_TIMELOCK,
-            func_idx: FN_TIMELOCK_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_IS_SELECTOR_TIMELOCKED,
-            func_idx: FN_IS_SELECTOR_TIMELOCKED_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_EXECUTABLE_AT,
-            func_idx: FN_EXECUTABLE_AT_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_IS_PENDING,
-            func_idx: FN_IS_PENDING_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_IS_ABDICATED,
-            func_idx: FN_IS_ABDICATED_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_SET_TIMELOCK,
-            func_idx: FN_SET_TIMELOCK_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_INCREASE_TIMELOCK,
-            func_idx: FN_INCREASE_TIMELOCK_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_DECREASE_TIMELOCK,
-            func_idx: FN_DECREASE_TIMELOCK_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_SUBMIT,
-            func_idx: FN_SUBMIT_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_REVOKE,
-            func_idx: FN_REVOKE_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_CONSUME_FOR_EXECUTION,
-            func_idx: FN_CONSUME_FOR_EXECUTION_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_ABDICATE,
-            func_idx: FN_ABDICATE_IDX,
-            flags: 0,
-        },
-    ];
-
-    let bytecode = lowered.encode();
-    let validated = vm_interp::validate_bytecode(&bytecode)
-        .expect("lowered timelock .rvm must pass vm_interp::validate_bytecode");
-    assert_eq!(validated.exports().len(), 12);
-    vm_interp::validate_bytecode_manifest_free(&bytecode)
-        .expect("lowered timelock .rvm must pass vm_interp::validate_bytecode_manifest_free");
-
     let expected_exports = [
         (SEL_TIMELOCK, FN_TIMELOCK_IDX, true),
         (
@@ -2658,6 +2550,33 @@ fn build_lowered_timelock_slice() -> LoweredTimelockSlice {
         ),
         (SEL_ABDICATE, FN_ABDICATE_IDX, false),
     ];
+    let lowered = morpho_exports::lower(program, &expected_exports);
+    assert_eq!(lowered.image.functions.len(), 25);
+
+    assert!(contains_syscall(
+        &lowered.image.code,
+        v1::STORAGE_READ as u16
+    ));
+    assert!(contains_syscall(
+        &lowered.image.code,
+        v1::STORAGE_WRITE as u16
+    ));
+    assert!(contains_syscall(
+        &lowered.image.code,
+        v1::STORAGE_REMOVE as u16
+    ));
+    assert!(contains_syscall(&lowered.image.code, v1::KECCAK256 as u16));
+    assert!(!contains_syscall(&lowered.image.code, v1::EMIT_LOG as u16));
+    assert!(!contains_syscall(&lowered.image.code, v1::MULDIV256 as u16));
+    assert!(!contains_syscall(&lowered.image.code, v1::ECRECOVER as u16));
+
+    let bytecode = lowered.encode();
+    let validated = vm_interp::validate_bytecode(&bytecode)
+        .expect("lowered timelock .rvm must pass vm_interp::validate_bytecode");
+    assert_eq!(validated.exports().len(), 12);
+    vm_interp::validate_bytecode_manifest_free(&bytecode)
+        .expect("lowered timelock .rvm must pass vm_interp::validate_bytecode_manifest_free");
+
     for (sel, expected_fn, is_view) in expected_exports {
         let resolved = resolve_export_selector(validated.exports(), sel, is_view)
             .expect("selector must resolve in EXPORTS");
@@ -4226,4 +4145,12 @@ fn cold_vs_warm_gas_measurements_keccak_cost_and_exact_deltas() {
     assert!(sub_dec_cold > sub_cold);
     assert!(cons_cold > rev_cold);
     assert!(inc_cold > set_cold);
+}
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_timelock_slice().bytecode, 12);
 }

@@ -2174,32 +2174,27 @@ fn build_permit_slice(now: u64) -> PermitSlice {
     let mut functions = vec![build_permit_root()];
     fork_parity::extend(&mut functions, &mut declarations, now);
     functions.extend(build_permit_helpers());
-    let mut lowered = rattle_mir_lower::lower(&MirProgram {
+    let mut routes = vec![(0xE001, 1, false)];
+    for (signature, id, _) in fork_parity::ROUTES {
+        routes.push((
+            u32::from_be_bytes(rattle_morpho_v2::abi::selector(signature)),
+            id,
+            signature != fork_parity::PERMIT,
+        ));
+    }
+    routes.sort_by_key(|route| route.0);
+    assert_eq!(routes[0].0, 0xE001);
+    let program = MirProgram {
         functions,
         declarations,
-        roots: (1..=5).collect(),
+        roots: routes.iter().map(|route| route.1).collect(),
         target: TargetProfile::RATTLE_VM_V1,
-    })
-    .expect("lower permit program");
-    lowered.image.exports = vec![ExportEntry {
-        selector_id: 0xE001,
-        func_idx: 0,
-        flags: 0,
-    }];
-    for ((signature, _, _), &func_idx) in fork_parity::ROUTES.iter().zip(&lowered.entry_points[1..])
-    {
-        lowered.image.exports.push(ExportEntry {
-            selector_id: u32::from_be_bytes(rattle_morpho_v2::abi::selector(signature)),
-            func_idx,
-            flags: if *signature == fork_parity::PERMIT {
-                0
-            } else {
-                EXPORT_FLAG_VIEW_V1
-            },
-        });
-    }
-    lowered.image.exports.sort_by_key(|e| e.selector_id);
-    let bytecode = lowered.encode();
+    };
+    let exports: Vec<_> = (0u32..)
+        .zip(routes)
+        .map(|(index, (selector, _, view))| (selector, index, view))
+        .collect();
+    let bytecode = morpho_exports::lower(program, &exports).encode();
     vm_interp::validate_bytecode(&bytecode).expect("validate permit rvm");
     vm_interp::validate_bytecode_manifest_free(&bytecode).expect("validate permit manifest-free");
     PermitSlice { bytes: bytecode }
@@ -2690,4 +2685,14 @@ fn lowered_permit_matches_native_full_width_and_hostile_semantics() {
     );
     let (out, _) = run_vm(&slice.bytes, &mut host, 0, &input, 100_000_000).expect("zero r status");
     assert_eq!(out, vec![5]);
+}
+
+#[path = "support/morpho_exports.rs"]
+mod morpho_exports;
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_permit_slice(15).bytes, 5);
 }

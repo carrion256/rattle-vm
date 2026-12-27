@@ -31,7 +31,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rattle_mir_lower::lower;
+#[path = "support/morpho_exports.rs"]
+mod morpho_exports;
 use rattle_mir_lower::mir::{
     AbortKind, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function, FunctionRef,
     Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr, Rvalue,
@@ -52,7 +53,6 @@ use vm_exec_core::ExitReason;
 use vm_gas::{words32, GasMeter, GasSchedule};
 use vm_interp::abi::HostCode;
 use vm_interp::{Interpreter, RunError, DEFAULT_MEMORY_SIZE_BYTES_V1};
-use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
 use vm_spec::limits::ResourceLimits;
 use vm_spec::ErrorCode;
 use vm_types::{AccountIdV1, Gas, ReadContextV1, READ_CONTEXT_VERSION_V1};
@@ -75,25 +75,25 @@ const ERR_INSUFFICIENT_ALLOWANCE: u8 = 4;
 const ERR_ARITHMETIC_OVERFLOW: u8 = 5;
 const ERR_STORAGE_FAILURE: u8 = 6;
 
-// Alphabetically assigned root indices (`c_*` roots precede `h_*` helpers).
-const FN_ALLOWANCE: u32 = 0;
-const FN_APPROVE: u32 = 1;
-const FN_BALANCE_OF: u32 = 2;
-const FN_CONSUME_NONCE: u32 = 3;
-const FN_CREATE_SHARES: u32 = 4;
-const FN_DECIMALS: u32 = 5;
-const FN_DELETE_SHARES: u32 = 6;
+// Root indices follow selector order.
+const FN_NAME: u32 = 0;
+const FN_SYMBOL: u32 = 1;
+const FN_DECIMALS: u32 = 2;
+const FN_TOTAL_SUPPLY: u32 = 3;
+const FN_BALANCE_OF: u32 = 4;
+const FN_ALLOWANCE: u32 = 5;
+const FN_NONCE: u32 = 6;
 const FN_INITIALIZE: u32 = 7;
-const FN_NAME: u32 = 8;
-const FN_NEXT_NONCE: u32 = 9;
-const FN_NONCE: u32 = 10;
+const FN_SET_NAME: u32 = 8;
+const FN_SET_SYMBOL: u32 = 9;
+const FN_APPROVE: u32 = 10;
 const FN_SET_ALLOWANCE: u32 = 11;
-const FN_SET_NAME: u32 = 12;
-const FN_SET_SYMBOL: u32 = 13;
-const FN_SYMBOL: u32 = 14;
-const FN_TOTAL_SUPPLY: u32 = 15;
-const FN_TRANSFER: u32 = 16;
-const FN_TRANSFER_FROM: u32 = 17;
+const FN_TRANSFER: u32 = 12;
+const FN_TRANSFER_FROM: u32 = 13;
+const FN_CREATE_SHARES: u32 = 14;
+const FN_DELETE_SHARES: u32 = 15;
+const FN_NEXT_NONCE: u32 = 16;
+const FN_CONSUME_NONCE: u32 = 17;
 
 // Export selectors.
 const SEL_NAME: u32 = 0x7001;
@@ -1595,9 +1595,6 @@ fn build_lowered_share_token_slice() -> LoweredShareTokenSlice {
         target: TargetProfile::RATTLE_VM_V1,
     };
 
-    let mut lowered = lower(&program).expect("Morpho share_token MIR lowers");
-    assert_eq!(lowered.entry_points, (0..18).collect::<Vec<u32>>());
-
     let exports = [
         (SEL_NAME, FN_NAME, true),
         (SEL_SYMBOL, FN_SYMBOL, true),
@@ -1618,14 +1615,8 @@ fn build_lowered_share_token_slice() -> LoweredShareTokenSlice {
         (SEL_NEXT_NONCE, FN_NEXT_NONCE, false),
         (SEL_CONSUME_NONCE, FN_CONSUME_NONCE, false),
     ];
-    lowered.image.exports = exports
-        .iter()
-        .map(|&(selector_id, func_idx, is_view)| ExportEntry {
-            selector_id,
-            func_idx,
-            flags: if is_view { EXPORT_FLAG_VIEW_V1 } else { 0 },
-        })
-        .collect();
+    let lowered = morpho_exports::lower(program, &exports);
+    assert_eq!(lowered.entry_points, (0..18).collect::<Vec<u32>>());
 
     let bytecode = lowered.encode();
     let validated = vm_interp::validate_bytecode(&bytecode)
@@ -2946,4 +2937,12 @@ fn share_token_cold_vs_warm_gas_metrics() {
         cn_cold,
         cn_warm,
     );
+}
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_share_token_slice().bytecode, 18);
 }

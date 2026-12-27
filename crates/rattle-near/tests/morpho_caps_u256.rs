@@ -30,7 +30,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rattle_mir_lower::lower;
+#[path = "support/morpho_exports.rs"]
+mod morpho_exports;
 use rattle_mir_lower::mir::{
     AbortKind, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function, FunctionRef,
     Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr, Rvalue,
@@ -51,7 +52,6 @@ use vm_exec_core::ExitReason;
 use vm_gas::{words32, GasSchedule};
 use vm_interp::abi::HostCode;
 use vm_interp::{Interpreter, RunError, DEFAULT_MEMORY_SIZE_BYTES_V1};
-use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
 use vm_spec::limits::ResourceLimits;
 use vm_spec::opcodes::Opcode;
 use vm_spec::syscalls::v1;
@@ -71,17 +71,16 @@ const LOG_OP_INC_REL_CAP: u8 = 0x14;
 const LOG_OP_DEC_REL_CAP: u8 = 0x15;
 const LOG_OP_UPDATE_ALLOC: u8 = 0x16;
 
-// Exported function indices (lowerer sorts functions lexicographically by name;
-// all `c_*` roots precede `h_*` helpers).
-const FN_ABSOLUTE_CAP_IDX: u32 = 0;
-const FN_ALLOCATION_IDX: u32 = 1;
-const FN_DECREASE_ABS_CAP_IDX: u32 = 2;
-const FN_DECREASE_REL_CAP_IDX: u32 = 3;
-const FN_FIRST_TOTAL_ASSETS_IDX: u32 = 4;
+// Root indices follow selector order.
+const FN_FIRST_TOTAL_ASSETS_IDX: u32 = 0;
+const FN_SET_FIRST_TOTAL_ASSETS_IDX: u32 = 1;
+const FN_ALLOCATION_IDX: u32 = 2;
+const FN_ABSOLUTE_CAP_IDX: u32 = 3;
+const FN_RELATIVE_CAP_IDX: u32 = 4;
 const FN_INCREASE_ABS_CAP_IDX: u32 = 5;
-const FN_INCREASE_REL_CAP_IDX: u32 = 6;
-const FN_RELATIVE_CAP_IDX: u32 = 7;
-const FN_SET_FIRST_TOTAL_ASSETS_IDX: u32 = 8;
+const FN_DECREASE_ABS_CAP_IDX: u32 = 6;
+const FN_INCREASE_REL_CAP_IDX: u32 = 7;
+const FN_DECREASE_REL_CAP_IDX: u32 = 8;
 const FN_UPDATE_ALLOCATION_IDX: u32 = 9;
 
 // Export selectors (`EXPORTS` table).
@@ -2771,95 +2770,6 @@ fn build_lowered_caps_slice() -> LoweredCapsSlice {
         target: TargetProfile::RATTLE_VM_V1,
     };
 
-    let mut lowered = lower(&program).expect("Morpho caps U256 MIR lowers");
-    assert_eq!(lowered.image.functions.len(), 25);
-    assert_eq!(
-        lowered.entry_points,
-        vec![
-            FN_ABSOLUTE_CAP_IDX,
-            FN_ALLOCATION_IDX,
-            FN_DECREASE_ABS_CAP_IDX,
-            FN_DECREASE_REL_CAP_IDX,
-            FN_FIRST_TOTAL_ASSETS_IDX,
-            FN_INCREASE_ABS_CAP_IDX,
-            FN_INCREASE_REL_CAP_IDX,
-            FN_RELATIVE_CAP_IDX,
-            FN_SET_FIRST_TOTAL_ASSETS_IDX,
-            FN_UPDATE_ALLOCATION_IDX,
-        ]
-    );
-
-    assert!(contains_syscall(
-        &lowered.image.code,
-        v1::STORAGE_READ as u16
-    ));
-    assert!(contains_syscall(
-        &lowered.image.code,
-        v1::STORAGE_WRITE as u16
-    ));
-    assert!(contains_syscall(&lowered.image.code, v1::EMIT_LOG as u16));
-    assert!(contains_syscall(&lowered.image.code, v1::MULDIV256 as u16));
-
-    lowered.image.exports = vec![
-        ExportEntry {
-            selector_id: SEL_FIRST_TOTAL_ASSETS,
-            func_idx: FN_FIRST_TOTAL_ASSETS_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_SET_FIRST_TOTAL_ASSETS,
-            func_idx: FN_SET_FIRST_TOTAL_ASSETS_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_ALLOCATION,
-            func_idx: FN_ALLOCATION_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_ABSOLUTE_CAP,
-            func_idx: FN_ABSOLUTE_CAP_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_RELATIVE_CAP,
-            func_idx: FN_RELATIVE_CAP_IDX,
-            flags: EXPORT_FLAG_VIEW_V1,
-        },
-        ExportEntry {
-            selector_id: SEL_INCREASE_ABS_CAP,
-            func_idx: FN_INCREASE_ABS_CAP_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_DECREASE_ABS_CAP,
-            func_idx: FN_DECREASE_ABS_CAP_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_INCREASE_REL_CAP,
-            func_idx: FN_INCREASE_REL_CAP_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_DECREASE_REL_CAP,
-            func_idx: FN_DECREASE_REL_CAP_IDX,
-            flags: 0,
-        },
-        ExportEntry {
-            selector_id: SEL_UPDATE_ALLOCATION,
-            func_idx: FN_UPDATE_ALLOCATION_IDX,
-            flags: 0,
-        },
-    ];
-
-    let bytecode = lowered.encode();
-    let validated = vm_interp::validate_bytecode(&bytecode)
-        .expect("lowered caps .rvm must pass vm_interp::validate_bytecode");
-    assert_eq!(validated.exports().len(), 10);
-    vm_interp::validate_bytecode_manifest_free(&bytecode)
-        .expect("lowered caps .rvm must pass vm_interp::validate_bytecode_manifest_free");
-
     let expected_exports = [
         (SEL_FIRST_TOTAL_ASSETS, FN_FIRST_TOTAL_ASSETS_IDX, true),
         (
@@ -2876,6 +2786,27 @@ fn build_lowered_caps_slice() -> LoweredCapsSlice {
         (SEL_DECREASE_REL_CAP, FN_DECREASE_REL_CAP_IDX, false),
         (SEL_UPDATE_ALLOCATION, FN_UPDATE_ALLOCATION_IDX, false),
     ];
+    let lowered = morpho_exports::lower(program, &expected_exports);
+    assert_eq!(lowered.image.functions.len(), 25);
+
+    assert!(contains_syscall(
+        &lowered.image.code,
+        v1::STORAGE_READ as u16
+    ));
+    assert!(contains_syscall(
+        &lowered.image.code,
+        v1::STORAGE_WRITE as u16
+    ));
+    assert!(contains_syscall(&lowered.image.code, v1::EMIT_LOG as u16));
+    assert!(contains_syscall(&lowered.image.code, v1::MULDIV256 as u16));
+
+    let bytecode = lowered.encode();
+    let validated = vm_interp::validate_bytecode(&bytecode)
+        .expect("lowered caps .rvm must pass vm_interp::validate_bytecode");
+    assert_eq!(validated.exports().len(), 10);
+    vm_interp::validate_bytecode_manifest_free(&bytecode)
+        .expect("lowered caps .rvm must pass vm_interp::validate_bytecode_manifest_free");
+
     for (sel, expected_fn, is_view) in expected_exports {
         let resolved = resolve_export_selector(validated.exports(), sel, is_view)
             .expect("selector must resolve in EXPORTS");
@@ -4435,4 +4366,12 @@ fn cold_vs_warm_gas_measurements_and_exact_deltas() {
         upd_rel_warm,
         upd_wad_warm
     );
+}
+
+#[path = "support/morpho_install.rs"]
+mod morpho_install;
+
+#[test]
+fn independent_state_install_and_reload() {
+    morpho_install::round_trip(&build_lowered_caps_slice().bytecode, 10);
 }
