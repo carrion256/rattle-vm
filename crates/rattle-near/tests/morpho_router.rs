@@ -5326,7 +5326,7 @@ const SHARE_VIEWS: [&str; 11] = [
 // AbiReader permits unused whole words, but never truncated or unaligned arguments.
 fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
-        ALLOWANCE_CALL | SET_SENTINEL => 68,
+        ALLOWANCE_CALL | SET_SENTINEL | SET_NAME | SET_SYMBOL => 68,
         SET_OWNER | SET_CURATOR => 36,
         ACCRUE_VIEW | LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
         PENALTY_CALL => 36,
@@ -5863,6 +5863,208 @@ fn build_setters(declarations: &mut Vec<Declaration>) -> [Function; 3] {
     })
 }
 
+const SET_NAME: &str = "setName(string)";
+const SET_SYMBOL: &str = "setSymbol(string)";
+const META_SETTERS: [(&str, &str); 2] = [
+    (SET_NAME, "SetName(string)"),
+    (SET_SYMBOL, "SetSymbol(string)"),
+];
+
+// Rows 1–3 count continuations; 4–7 restrict the second byte after E0, ED, F0 and F4.
+fn utf8_transitions() -> Vec<u8> {
+    let mut table = vec![0xff; 8 * 256];
+    table[..128].fill(0);
+    table[0xc2..=0xdf].fill(1);
+    table[0xe0..=0xef].fill(2);
+    table[0xf0..=0xf4].fill(3);
+    for (lead, row) in [(0xe0, 4), (0xed, 5), (0xf0, 6), (0xf4, 7)] {
+        table[lead] = row;
+    }
+    for (row, lo, hi, next) in [
+        (1, 128, 191, 0),
+        (2, 128, 191, 1),
+        (3, 128, 191, 2),
+        (4, 160, 191, 1),
+        (5, 128, 159, 1),
+        (6, 144, 191, 2),
+        (7, 128, 143, 2),
+    ] {
+        table[row * 256 + lo..=row * 256 + hi].fill(next);
+    }
+    table
+}
+
+fn build_metadata_calls(declarations: &mut Vec<Declaration>) -> [Function; 2] {
+    use rattle_morpho_v2::{abi::selector, authority, crypto::keccak256};
+    const TABLE: u64 = 2200;
+    const WORK: u64 = 2201;
+    let owner = scalar_key(authority::MODULE, "owner");
+    // Keep each static within the lowerer's 1024-field limit.
+    let transitions = utf8_transitions();
+    let (ty, st) = bytes_static_decls(2300, TABLE, "utf8", &transitions[..1024]);
+    let (hi, special) = bytes_static_decls(2301, TABLE + 2, "special", &transitions[1024..]);
+    declarations.extend([ty, st, hi, special, word_buf_decl(WORK, "Metadata", 3)]);
+    [
+        (13, "c_zzz_name", ST_K_NAME, "name"),
+        (14, "c_zzz_symbol", ST_K_SYMBOL, "symbol"),
+    ]
+    .map(|(id, name, key, field)| {
+        let (sig, event) = META_SETTERS[(id - 13) as usize];
+        let base = TABLE + id * 3;
+        let mut topics = 1u32.to_le_bytes().to_vec();
+        topics.extend(32u32.to_le_bytes());
+        topics.extend(keccak256(event.as_bytes()));
+        for (i, bytes) in [
+            selector(sig).as_slice(),
+            owner.as_slice(),
+            topics.as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sid = base + i as u64;
+            let (ty, st) = bytes_static_decls(sid + 100, sid, name, bytes);
+            declarations.extend([ty, st]);
+        }
+        let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(WORK, vec![])]);
+        let [input, args, ptr, buf, tail, payload, table] = b.locals(Ty::RawPointer);
+        let [ok, bad, done] = b.locals(Ty::Bool);
+        let [off, len, n, idx, state, low, padded, end] = b.locals(U32);
+        let byte = b.local(U8);
+        let unit = b.local(Ty::Unit);
+        let rc = b.local(U64);
+        let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+        let fail = || cond(bad, abort.clone(), vec![]);
+        let require = || cond(ok, vec![], abort.clone());
+        let mut body = abi_view_length(sig, bad, low);
+        body.extend([
+            raw_ptr(input, 0),
+            Statement::Assign(ptr, Rvalue::StaticPointer(base)),
+            call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+            require(),
+            ptr_off(args, input, 4),
+        ]);
+        // MAX_ABI_BYTES bounds both words below 2^16.
+        let read_word = |src, dst| {
+            [
+                call(ok, H_IS_ZERO, vec![cp(src), c32(30)]),
+                require(),
+                Statement::Assign(byte, Rvalue::Load(u8_at(src, c32(30)))),
+                cast(dst, U8, U32, cp(byte)),
+                bin(dst, BinaryOp::Shl(Mode::Strict), U32, cp(dst), c32(8)),
+                Statement::Assign(byte, Rvalue::Load(u8_at(src, c32(31)))),
+                cast(low, U8, U32, cp(byte)),
+                bin(dst, BinaryOp::BitOr, U32, cp(dst), cp(low)),
+            ]
+        };
+        body.extend(read_word(args, off));
+        body.extend([
+            bin(bad, BinaryOp::Lt, U32, cp(off), c32(32)),
+            fail(),
+            bin(low, BinaryOp::BitAnd, U32, cp(off), c32(31)),
+            bin(bad, BinaryOp::Ne, U32, cp(low), c32(0)),
+            fail(),
+            bin(end, BinaryOp::Add(Mode::Strict), U32, cp(off), c32(36)),
+            bin(bad, BinaryOp::Gt, U32, cp(end), cp(1)),
+            fail(),
+            ptr_off_op(tail, args, cp(off)),
+        ]);
+        body.extend(read_word(tail, len));
+        body.extend([
+            bin(bad, BinaryOp::Eq, U32, cp(len), c32(0)),
+            fail(),
+            bin(bad, BinaryOp::Gt, U32, cp(len), c32(MAX_META_LEN)),
+            fail(),
+            bin(n, BinaryOp::Add(Mode::Strict), U32, cp(len), c32(31)),
+            bin(padded, BinaryOp::BitAnd, U32, cp(n), c32(0xffe0)),
+            bin(end, BinaryOp::Add(Mode::Strict), U32, cp(end), cp(padded)),
+            bin(bad, BinaryOp::Gt, U32, cp(end), cp(1)),
+            fail(),
+            ptr_off(payload, tail, 32),
+            ptr_off_op(ptr, payload, cp(len)),
+            bin(n, BinaryOp::Sub(Mode::Strict), U32, cp(padded), cp(len)),
+            call(ok, H_IS_ZERO, vec![cp(ptr), cp(n)]),
+            require(),
+            Statement::WithStorage(
+                buf,
+                Ty::Term(0),
+                vec![
+                    Statement::Assign(ptr, Rvalue::StaticPointer(base + 1)),
+                    sys(
+                        rc,
+                        b"rattle_storage_read",
+                        vec![cp(ptr), c32(owner.len() as u64), cp(buf), c32(20)],
+                    ),
+                    bin(ok, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | 20)),
+                    require(),
+                    Statement::Assign(ptr, Rvalue::StaticPointer(ST_CALLER)),
+                    call(ok, H_BYTES_EQ, vec![cp(buf), cp(ptr), c32(20)]),
+                    require(),
+                ],
+            ),
+            Statement::Assign(table, Rvalue::StaticPointer(TABLE)),
+            set(state, c32(0)),
+        ]);
+        body.extend(loop_u32(
+            idx,
+            done,
+            cp(len),
+            vec![
+                Statement::Assign(byte, Rvalue::Load(u8_at(payload, cp(idx)))),
+                cast(low, U8, U32, cp(byte)),
+                bin(n, BinaryOp::Shl(Mode::Strict), U32, cp(state), c32(8)),
+                bin(n, BinaryOp::BitOr, U32, cp(n), cp(low)),
+                bin(bad, BinaryOp::Ge, U32, cp(n), c32(1024)),
+                cond(
+                    bad,
+                    vec![
+                        Statement::Assign(ptr, Rvalue::StaticPointer(TABLE + 2)),
+                        bin(n, BinaryOp::Sub(Mode::Strict), U32, cp(n), c32(1024)),
+                        Statement::Assign(byte, Rvalue::Load(u8_at(ptr, cp(n)))),
+                    ],
+                    vec![Statement::Assign(byte, Rvalue::Load(u8_at(table, cp(n))))],
+                ),
+                bin(bad, BinaryOp::Eq, U8, cp(byte), c8(255)),
+                fail(),
+                cast(state, U8, U32, cp(byte)),
+            ],
+        ));
+        let klen = scalar_key(native_shares::MODULE, field).len() as u64;
+        body.extend([
+            bin(bad, BinaryOp::Ne, U32, cp(state), c32(0)),
+            fail(),
+            Statement::Assign(ptr, Rvalue::StaticPointer(key)),
+            call(
+                unit,
+                H_WRITE,
+                vec![cp(ptr), c32(klen), cp(payload), cp(len)],
+            ),
+        ]);
+        // Repack the event in place: omit any gap before the tail and trailing words.
+        body.extend([
+            ptr_off(ptr, args, 32),
+            Statement::Store(u8_at(args, c32(30)), c8(0)),
+            Statement::Store(u8_at(args, c32(31)), c8(32)),
+            bin(n, BinaryOp::Add(Mode::Strict), U32, cp(padded), c32(32)),
+            bin(bad, BinaryOp::Ne, U32, cp(off), c32(32)),
+            cond(
+                bad,
+                vec![call(unit, H_COPY, vec![cp(tail), cp(ptr), cp(n)])],
+                vec![],
+            ),
+            bin(n, BinaryOp::Add(Mode::Strict), U32, cp(n), c32(32)),
+            Statement::Assign(ptr, Rvalue::StaticPointer(base + 2)),
+            sys(
+                rc,
+                b"rattle_emit_log",
+                vec![cp(ptr), c32(40), cp(args), cp(n)],
+            ),
+            Statement::Return(c64(0)),
+        ]);
+        b.build(id, name, U64, body)
+    })
+}
+
 fn router_at(now: u64, balance: U256) -> Vec<u8> {
     let mut setter_decls = Vec::new();
     let [owner, curator, sentinel] = build_setters(&mut setter_decls);
@@ -5958,10 +6160,12 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
     body.extend(pack_desc(0, 32, rc, desc));
     declarations.extend(setter_decls);
     let [transfer, approve, transfer_from] = build_router_transfer(&mut declarations);
+    let asset_views = build_asset_views(&mut declarations, assets.len() as u64);
+    let [set_name, set_symbol] = build_metadata_calls(&mut declarations);
     let mut lowered = lower(&MirProgram {
         functions: vec![
             b.build(1, "c_preview", U64, body),
-            build_asset_views(&mut declarations, assets.len() as u64),
+            asset_views,
             transfer,
             approve,
             transfer_from,
@@ -5970,6 +6174,8 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             owner,
             curator,
             sentinel,
+            set_name,
+            set_symbol,
             build_share_move(
                 (map_key(native_shares::MODULE, "balance_of", &ALICE).len() - 20) as u64,
             ),
@@ -6000,7 +6206,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             build_zero_bytes_helper(),
         ],
         declarations,
-        roots: (1..=12).collect(),
+        roots: (1..=14).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -6011,8 +6217,12 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
-    for ((sig, _), &func_idx) in SETTERS.into_iter().zip(&lowered.entry_points[9..]) {
+    assert_eq!(lowered.entry_points, (0..14).collect::<Vec<_>>());
+    for ((sig, _), &func_idx) in SETTERS
+        .into_iter()
+        .chain(META_SETTERS)
+        .zip(&lowered.entry_points[9..])
+    {
         lowered.image.exports.push(ExportEntry {
             selector_id: u32::from_be_bytes(selector(sig)),
             func_idx,
@@ -6376,6 +6586,109 @@ mod share_transfer {
         assert!(pending.logs.is_empty());
         assert!(pending.returned.is_empty());
         assert_eq!(*view.kv.borrow(), before);
+    }
+
+    #[test]
+    fn router_metadata_setters_match_native_storage_and_events() {
+        use rattle_morpho_v2::authority;
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, ALICE, BOB).unwrap();
+        for (sig, event) in META_SETTERS {
+            let entry = entry_for(&code, sig);
+            for value in [
+                "x",
+                "é€🦀\0",
+                "a deliberately long value spanning two ABI words",
+                &"M".repeat(MAX_ACTION_BYTES),
+            ] {
+                let canonical =
+                    encode_call(sig, &[AbiArg::Bytes(value.as_bytes().to_vec())]).unwrap();
+                let mut data = canonical.clone();
+                if value.starts_with('a') {
+                    data[35] = 64;
+                    data.splice(36..36, [0xab; 32]);
+                    data.extend([0xcd; 32]);
+                }
+                let (view, mut host) = transfer_host(&store);
+                let expected =
+                    native_dispatch(&mut store, &mut MemoryAssetPort::new(18), &data).unwrap();
+                let (out, _) = run_vm(&code, &mut host, entry, &data, VM_GAS_BUDGET).unwrap();
+                assert!(out.is_empty());
+                assert_eq!(out, expected.output);
+                let mut changes = host.take_change_set(&out);
+                assert_eq!(changes.storage_changes.len(), 1);
+                assert_eq!(expected.events.len(), 1);
+                let ev = &expected.events[0];
+                assert_eq!(
+                    ev.topic0,
+                    rattle_morpho_v2::crypto::keccak256(event.as_bytes())
+                );
+                assert!(ev.topics.is_empty());
+                assert_eq!(ev.data, canonical[4..]);
+                let mut topics = 1u32.to_le_bytes().to_vec();
+                topics.extend(32u32.to_le_bytes());
+                topics.extend(ev.topic0);
+                assert_eq!(changes.logs.len(), 1);
+                assert_eq!(changes.logs[0].topics, topics);
+                assert_eq!(changes.logs[0].data, ev.data);
+                host.commit_storage_changes(&mut changes).unwrap();
+                host.finish_change_set(&changes);
+                assert_eq!(view.snapshot_morpho(), oracle_map(&store));
+                assert_eq!(
+                    view.kv.borrow().logs,
+                    vec![encode_log_frame(&topics, &ev.data)]
+                );
+            }
+        }
+    }
+    #[test]
+    fn router_metadata_rejects_nonowners_bad_abi_and_invalid_utf8() {
+        use rattle_morpho_v2::authority;
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, ALICE, BOB).unwrap();
+        let mut denied = MemoryStorage::new();
+        authority::initialize(&mut denied, BOB, ALICE).unwrap();
+        for (sig, _) in META_SETTERS {
+            let entry = entry_for(&code, sig);
+            let encode = |bytes| encode_call(sig, &[AbiArg::Bytes(bytes)]).unwrap();
+            let data = encode(vec![b'x']);
+            check_rejection(&code, entry, &denied, &data, Some(VaultError::Unauthorized));
+            let reject = |data: &[u8]| {
+                check_rejection(&code, entry, &store, data, Some(VaultError::InvalidInput))
+            };
+            for end in [3, 4, 36, 68, 99] {
+                reject(&data[..end]);
+            }
+            for (index, v) in [
+                (4, 1),
+                (35, 0),
+                (35, 33),
+                (35, 96),
+                (36, 1),
+                (67, 33),
+                (99, 1),
+            ] {
+                let mut bad = data.clone();
+                bad[index] = v;
+                reject(&bad);
+            }
+            for bytes in [
+                vec![],
+                vec![b'x'; MAX_ACTION_BYTES + 1],
+                vec![0x80],
+                vec![0xc0, 0xaf],
+                vec![0xe0, 0x80, 0x80],
+                vec![0xed, 0xa0, 0x80],
+                vec![0xf0, 0x80, 0x80, 0x80],
+                vec![0xf4, 0x90, 0x80, 0x80],
+                vec![0xc2, b'x'],
+                vec![b'x', 0xe2, 0x82],
+            ] {
+                reject(&encode(bytes));
+            }
+        }
     }
 
     #[test]
