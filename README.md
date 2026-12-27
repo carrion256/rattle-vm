@@ -112,6 +112,24 @@ runs the reproducible per-op/terminal gas benchmark and writes
 `target/near-sandbox-tools/gas_benchmark_results.json` (summary and go/no-go in
 `OPTIMIZATION-NOTES.md`).
 
+### Morpho fixtures (local only)
+
+From the workspace root, build the 15 independent hand-written MIR fixtures and
+run the disk-install regression with:
+
+```sh
+cargo run -p rattle-near --example build_morpho_artifacts -- target/morpho
+cargo test -p rattle-near --test morpho_artifacts
+```
+
+Use a dedicated output directory. The builder writes each suite's `.rvm` and
+canonical binary `.manifest` (ContractDeployManifestV1), plus `manifest.tsv` in
+fixture name order. Each row lists both filenames, bytecode length, export count
+and canonical BLAKE3 program ID. The test builds twice in fresh directories,
+compares every file and installs each pair into a separate local state store.
+Neither command deploys to NEAR. These fixtures carry `Unproven` status:
+**unverified source, unverified runtime**.
+
 ### OpenRattle compiler (Nix)
 
 The pinned OpenRattle compiler (`163b03906d4975a2dda42ca4547afa9171dc39f6`) is

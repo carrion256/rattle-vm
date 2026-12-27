@@ -4646,7 +4646,15 @@ fn isolated_execution_atomic_rollback_hostile_boundaries_and_gas() {
 #[path = "support/morpho_install.rs"]
 mod morpho_install;
 
+pub(crate) fn fixture() -> (Vec<u8>, usize) {
+    (build_lowered_slice().bytecode, 28)
+}
+
 #[test]
 fn independent_state_install_and_reload() {
-    morpho_install::round_trip(&build_lowered_slice().bytecode, 28);
+    let (code, exports) = fixture();
+    let manifest = morpho_install::manifest_for(&code, exports)
+        .encode()
+        .unwrap();
+    morpho_install::round_trip(&code, &manifest, exports);
 }

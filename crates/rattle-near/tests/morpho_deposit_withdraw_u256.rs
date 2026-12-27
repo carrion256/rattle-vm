@@ -5341,7 +5341,15 @@ fn hostile_entry_abi_selector_view_mode_and_output_capacity_bypass_attempts() {
 #[path = "support/morpho_install.rs"]
 mod morpho_install;
 
+pub(crate) fn fixture() -> (Vec<u8>, usize) {
+    (build_lowered_morpho_u256_slice().bytecode, 3)
+}
+
 #[test]
 fn independent_state_install_and_reload() {
-    morpho_install::round_trip(&build_lowered_morpho_u256_slice().bytecode, 3);
+    let (code, exports) = fixture();
+    let manifest = morpho_install::manifest_for(&code, exports)
+        .encode()
+        .unwrap();
+    morpho_install::round_trip(&code, &manifest, exports);
 }

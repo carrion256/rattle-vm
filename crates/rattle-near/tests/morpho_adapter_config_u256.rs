@@ -5364,7 +5364,15 @@ fn deterministic_cold_and_warm_gas_measurements_match_schedule() {
 #[path = "support/morpho_install.rs"]
 mod morpho_install;
 
+pub(crate) fn fixture() -> (Vec<u8>, usize) {
+    (build_lowered_adapter_config_slice().bytecode, 13)
+}
+
 #[test]
 fn independent_state_install_and_reload() {
-    morpho_install::round_trip(&build_lowered_adapter_config_slice().bytecode, 13);
+    let (code, exports) = fixture();
+    let manifest = morpho_install::manifest_for(&code, exports)
+        .encode()
+        .unwrap();
+    morpho_install::round_trip(&code, &manifest, exports);
 }

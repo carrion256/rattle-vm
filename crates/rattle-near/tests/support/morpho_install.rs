@@ -27,7 +27,7 @@ impl StateStore for Store {
     }
 }
 
-pub fn round_trip(bytecode: &[u8], expected_exports: usize) {
+pub fn manifest_for(bytecode: &[u8], expected_exports: usize) -> ContractDeployManifestV1 {
     let program = vm_interp::validate_bytecode_manifest_free(bytecode).unwrap();
     assert_eq!(program.exports.len(), expected_exports);
     let id = canonical_bytecode_hash(bytecode).unwrap();
@@ -43,9 +43,14 @@ pub fn round_trip(bytecode: &[u8], expected_exports: usize) {
         .entry_points
         .windows(2)
         .all(|pair| pair[0] < pair[1]));
-    let encoded = manifest.encode().unwrap();
+    manifest
+}
+
+pub fn round_trip(bytecode: &[u8], encoded: &[u8], expected_exports: usize) {
+    let manifest = manifest_for(bytecode, expected_exports);
+    let id = manifest.bytecode_hash;
     let mut request = CONTRACT_ABI_VERSION_V1.to_le_bytes().to_vec();
-    for field in [bytecode, encoded.as_slice()] {
+    for field in [bytecode, encoded] {
         request.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
         request.extend_from_slice(field);
     }

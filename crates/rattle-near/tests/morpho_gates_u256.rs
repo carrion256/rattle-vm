@@ -3711,7 +3711,15 @@ fn cold_vs_warm_gas_measurements_and_exact_deltas() {
 #[path = "support/morpho_install.rs"]
 mod morpho_install;
 
+pub(crate) fn fixture() -> (Vec<u8>, usize) {
+    (build_lowered_gates_slice().bytecode, 17)
+}
+
 #[test]
 fn independent_state_install_and_reload() {
-    morpho_install::round_trip(&build_lowered_gates_slice().bytecode, 17);
+    let (code, exports) = fixture();
+    let manifest = morpho_install::manifest_for(&code, exports)
+        .encode()
+        .unwrap();
+    morpho_install::round_trip(&code, &manifest, exports);
 }
