@@ -4490,6 +4490,61 @@ const ABDICATED_CALL: &str = "abdicated(bytes4)";
 const EXEC_AT_CALL: &str = "executableAt(bytes)";
 const TIME_VIEWS: [&str; 3] = [DELAY_CALL, ABDICATED_CALL, EXEC_AT_CALL];
 
+fn action_bytes(
+    b: &mut FnBuilder,
+    input: u32,
+    src: u32,
+    len: u32,
+    pad: u32,
+    head: u32,
+) -> Vec<Statement> {
+    let ptr = b.local(Ty::RawPointer);
+    let byte = b.local(U8);
+    let ok = b.local(Ty::Bool);
+    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+    let mut body = Vec::new();
+    let [offset, end, tmp] = b.locals(U32);
+    // ABI size cap fits two bytes. Reject high bits before offset arithmetic.
+    let read_size = |out| {
+        vec![
+            call(ok, H_IS_ZERO, vec![cp(src), c32(30)]),
+            cond(ok, vec![], abort.clone()),
+            Statement::Assign(byte, Rvalue::Load(u8_at(src, c32(30)))),
+            cast(out, U8, U32, cp(byte)),
+            bin(out, BinaryOp::Shl(Mode::Strict), U32, cp(out), c32(8)),
+            Statement::Assign(byte, Rvalue::Load(u8_at(src, c32(31)))),
+            cast(tmp, U8, U32, cp(byte)),
+            bin(out, BinaryOp::BitOr, U32, cp(out), cp(tmp)),
+        ]
+    };
+    body.extend(read_size(offset));
+    body.extend([
+        bin(ok, BinaryOp::Ge, U32, cp(offset), c32(32)),
+        cond(ok, vec![], abort.clone()),
+        bin(tmp, BinaryOp::BitAnd, U32, cp(offset), c32(31)),
+        bin(ok, BinaryOp::Eq, U32, cp(tmp), c32(0)),
+        cond(ok, vec![], abort.clone()),
+        bin(end, BinaryOp::Add(Mode::Strict), U32, cp(offset), c32(36)),
+        bin(ok, BinaryOp::Le, U32, cp(end), cp(1)),
+        cond(ok, vec![], abort.clone()),
+        ptr_off_op(src, src, cp(offset)),
+    ]);
+    body.extend(read_size(len));
+    body.extend([
+        ptr_off_op(src, input, cp(end)),
+        bin(end, BinaryOp::Add(Mode::Strict), U32, cp(end), cp(len)),
+        bin(ok, BinaryOp::Le, U32, cp(end), cp(1)),
+        cond(ok, vec![], abort.clone()),
+        // Word-aligned calldata guarantees enough room for the remaining padding.
+        bin(tmp, BinaryOp::Sub(Mode::Strict), U32, cp(1), cp(end)),
+        bin(pad, BinaryOp::BitAnd, U32, cp(tmp), c32(31)),
+        ptr_off_op(ptr, input, cp(end)),
+        call(ok, H_IS_ZERO, vec![cp(ptr), cp(pad)]),
+        cond(ok, vec![], abort.clone()),
+        bin(head, BinaryOp::Add(Mode::Strict), U32, cp(offset), c32(4)),
+    ]);
+    body
+}
 fn time_view(
     b: &mut FnBuilder,
     input: u32,
@@ -4512,46 +4567,13 @@ fn time_view(
     ];
     let dynamic = sig == EXEC_AT_CALL;
     if dynamic {
-        let [offset, len, end, pad, tmp] = b.locals(U32);
-        // ABI size cap fits two bytes. Reject high bits before offset arithmetic.
-        let read_size = |out| {
-            vec![
-                call(ok, H_IS_ZERO, vec![cp(src), c32(30)]),
-                cond(ok, vec![], abort.clone()),
-                Statement::Assign(byte, Rvalue::Load(u8_at(src, c32(30)))),
-                cast(out, U8, U32, cp(byte)),
-                bin(out, BinaryOp::Shl(Mode::Strict), U32, cp(out), c32(8)),
-                Statement::Assign(byte, Rvalue::Load(u8_at(src, c32(31)))),
-                cast(tmp, U8, U32, cp(byte)),
-                bin(out, BinaryOp::BitOr, U32, cp(out), cp(tmp)),
-            ]
-        };
-        body.extend(read_size(offset));
-        body.extend([
-            bin(ok, BinaryOp::Ge, U32, cp(offset), c32(32)),
-            cond(ok, vec![], abort.clone()),
-            bin(tmp, BinaryOp::BitAnd, U32, cp(offset), c32(31)),
-            bin(ok, BinaryOp::Eq, U32, cp(tmp), c32(0)),
-            cond(ok, vec![], abort.clone()),
-            bin(end, BinaryOp::Add(Mode::Strict), U32, cp(offset), c32(36)),
-            bin(ok, BinaryOp::Le, U32, cp(end), cp(1)),
-            cond(ok, vec![], abort.clone()),
-            ptr_off_op(src, src, cp(offset)),
-        ]);
-        body.extend(read_size(len));
-        body.extend([
-            ptr_off_op(src, input, cp(end)),
-            bin(end, BinaryOp::Add(Mode::Strict), U32, cp(end), cp(len)),
-            bin(ok, BinaryOp::Le, U32, cp(end), cp(1)),
-            cond(ok, vec![], abort.clone()),
-            // Word-aligned calldata guarantees enough room for the remaining padding.
-            bin(tmp, BinaryOp::Sub(Mode::Strict), U32, cp(1), cp(end)),
-            bin(pad, BinaryOp::BitAnd, U32, cp(tmp), c32(31)),
-            ptr_off_op(ptr, input, cp(end)),
-            call(ok, H_IS_ZERO, vec![cp(ptr), cp(pad)]),
-            cond(ok, vec![], abort.clone()),
-            sys(rc, b"rattle_keccak256", vec![cp(src), cp(len), cp(dst)]),
-        ]);
+        let [len, pad, head] = b.locals(U32);
+        body.extend(action_bytes(b, input, src, len, pad, head));
+        body.push(sys(
+            rc,
+            b"rattle_keccak256",
+            vec![cp(src), cp(len), cp(dst)],
+        ));
     } else {
         body.extend([
             ptr_off(ptr, input, 8),
@@ -5326,7 +5348,7 @@ const SHARE_VIEWS: [&str; 11] = [
 // AbiReader permits unused whole words, but never truncated or unaligned arguments.
 fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
-        ALLOWANCE_CALL | SET_SENTINEL | SET_NAME | SET_SYMBOL => 68,
+        ALLOWANCE_CALL | SET_SENTINEL | SET_NAME | SET_SYMBOL | SUBMIT | REVOKE => 68,
         SET_OWNER | SET_CURATOR => 36,
         ACCRUE_VIEW | LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
         PENALTY_CALL => 36,
@@ -6065,6 +6087,209 @@ fn build_metadata_calls(declarations: &mut Vec<Declaration>) -> [Function; 2] {
     })
 }
 
+const SUBMIT: &str = "submit(bytes)";
+const REVOKE: &str = "revoke(bytes)";
+const TIME_COMMANDS: [(&str, &str); 2] = [
+    (SUBMIT, "Submit(bytes4,bytes,uint256)"),
+    (REVOKE, "Revoke(address,bytes4,bytes)"),
+];
+
+fn build_time_commands(declarations: &mut Vec<Declaration>) -> [Function; 2] {
+    use rattle_morpho_v2::{
+        abi::selector, authority, crypto::keccak256, storage_codec::action_key, timelock,
+    };
+    const WORK: u64 = 2500;
+    declarations.push(word_buf_decl(
+        WORK,
+        "Timelock",
+        (MAX_ACTION_BYTES + 384) / 8,
+    ));
+    let curator = scalar_key(authority::MODULE, "curator");
+    let sentinel = map_key(authority::MODULE, "is_sentinel", &ALICE);
+    let pending = action_key(timelock::MODULE, "executable_at", &[]);
+    let delay = map_key(timelock::MODULE, "timelock", &[0; 4]);
+    let mut add = |id, name: &str, data: &[u8]| {
+        let (ty, st) = bytes_static_decls(id + 100, id, name, data);
+        declarations.extend([ty, st]);
+    };
+    add(2501, "sentinelCaller", &sentinel);
+    add(2502, "decrease", &timelock::DECREASE_TIMELOCK_SELECTOR);
+    [(15, "c_zzzz_submit"), (16, "c_zzzz_withdraw_pending")].map(|(id, name)| {
+        let (sig, event) = TIME_COMMANDS[(id - 15) as usize];
+        let submit = sig == SUBMIT;
+        let mut topics = (if submit { 2u32 } else { 3u32 }).to_le_bytes().to_vec();
+        for word in std::iter::once(keccak256(event.as_bytes()))
+            .chain((!submit).then(|| {
+                let mut addr = [0; 32];
+                addr[12..].copy_from_slice(&ALICE);
+                addr
+            }))
+            .chain([[0; 32]])
+        {
+            topics.extend(32u32.to_le_bytes());
+            topics.extend(word);
+        }
+        add(2510 + id, name, &selector(sig));
+        add(2520 + id, event, &topics);
+        let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(WORK, vec![])]);
+        let [input, buf, key, ptr, src, tail, tmp, word, data, clock] = b.locals(Ty::RawPointer);
+        let [bad, ok] = b.locals(Ty::Bool);
+        let [low, len, pad, size] = b.locals(U32);
+        let rc = b.local(U64);
+        let byte = b.local(U8);
+        let unit = b.local(Ty::Unit);
+        let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+        let require = || cond(ok, vec![], abort.clone());
+        let static_ptr = |dst, id| Statement::Assign(dst, Rvalue::StaticPointer(id));
+        let copy = |a, d, n| call(unit, H_COPY, vec![cp(a), cp(d), c32(n)]);
+        let mut body = abi_view_length(sig, bad, low);
+        body.extend([
+            raw_ptr(input, 0),
+            static_ptr(ptr, 2510 + id),
+            call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+            require(),
+            ptr_off(src, input, 4),
+        ]);
+        body.extend(action_bytes(&mut b, input, src, len, pad, low));
+        body.extend([
+            bin(ok, BinaryOp::Le, U32, cp(len), c32(MAX_ACTION_BYTES as u64)),
+            require(),
+            bin(ok, BinaryOp::Ge, U32, cp(len), c32(4)),
+            require(),
+        ]);
+        // ALICE supplies the fixed nonzero caller throughout the router fixture.
+        let mut inner = vec![
+            ptr_off(key, buf, 112),
+            ptr_off(tmp, buf, 192),
+            ptr_off(word, buf, 224),
+            ptr_off(data, buf, 256),
+            static_ptr(ptr, 1048),
+            sys(
+                rc,
+                b"rattle_storage_read",
+                vec![cp(ptr), c32(curator.len() as u64), cp(tmp), c32(20)],
+            ),
+            bin(ok, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | 20)),
+            cond(
+                ok,
+                vec![
+                    static_ptr(ptr, ST_CALLER),
+                    call(ok, H_BYTES_EQ, vec![cp(tmp), cp(ptr), c32(20)]),
+                ],
+                vec![],
+            ),
+        ];
+        if !submit {
+            inner.push(cond(
+                ok,
+                vec![],
+                vec![
+                    static_ptr(ptr, 2501),
+                    sys(
+                        rc,
+                        b"rattle_storage_read",
+                        vec![cp(ptr), c32(sentinel.len() as u64), cp(tmp), c32(1)],
+                    ),
+                    bin(ok, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | 1)),
+                    require(),
+                    Statement::Assign(byte, Rvalue::Load(u8_at(tmp, c32(0)))),
+                    bin(ok, BinaryOp::Eq, U8, cp(byte), c8(1)),
+                ],
+            ));
+        }
+        let k = pending.len() as u64;
+        inner.extend([
+            require(),
+            static_ptr(ptr, 1502),
+            copy(ptr, key, k - 32),
+            ptr_off(tail, key, k - 32),
+            sys(rc, b"rattle_keccak256", vec![cp(src), cp(len), cp(tail)]),
+            sys(
+                rc,
+                b"rattle_storage_read",
+                vec![cp(key), c32(k), cp(tmp), c32(32)],
+            ),
+            bin(
+                ok,
+                BinaryOp::Eq,
+                U64,
+                cp(rc),
+                c64(if submit { 0 } else { (1 << 63) | 32 }),
+            ),
+            require(),
+        ]);
+        let head = if submit { 64 } else { 32 };
+        inner.extend([
+            call(unit, H_ZERO, vec![cp(data), c32(head)]),
+            Statement::Store(u8_at(data, c32(31)), c8(head)),
+        ]);
+        if submit {
+            let d = delay.len() as u64;
+            let reverse = |a, z| {
+                (0..32).flat_map(move |i| {
+                    [
+                        Statement::Assign(byte, Rvalue::Load(u8_at(a, c32(i)))),
+                        Statement::Store(u8_at(z, c32(31 - i)), cp(byte)),
+                    ]
+                })
+            };
+            inner.extend([
+                static_ptr(ptr, 1500),
+                copy(ptr, buf, d - 4),
+                ptr_off(tail, buf, d - 4),
+                static_ptr(ptr, 2502),
+                call(ok, H_BYTES_EQ, vec![cp(src), cp(ptr), c32(4)]),
+                cond(
+                    ok,
+                    vec![
+                        bin(ok, BinaryOp::Ge, U32, cp(len), c32(8)),
+                        require(),
+                        ptr_off(ptr, src, 4),
+                        copy(ptr, tail, 4),
+                    ],
+                    vec![copy(src, tail, 4)],
+                ),
+                call(byte, H_READ_U256_CHECKED, vec![cp(buf), c32(d), cp(tmp)]),
+                bin(ok, BinaryOp::Eq, U8, cp(byte), c8(0)),
+                require(),
+            ]);
+            inner.extend(reverse(tmp, word));
+            inner.extend([
+                static_ptr(clock, 1802),
+                ptr_off(ptr, data, 32),
+                call(ok, H_U256_ADD, vec![cp(clock), cp(word), cp(ptr)]),
+                require(),
+            ]);
+            inner.extend(reverse(ptr, tmp));
+            inner.push(call(unit, H_WRITE, vec![cp(key), c32(k), cp(tmp), c32(32)]));
+        } else {
+            inner.push(sys(rc, b"rattle_storage_remove", vec![cp(key), c32(k)]));
+        }
+        // Copy only the length word and padded action, excluding ABI gaps and trailing words.
+        let t = topics.len() as u64;
+        inner.extend([
+            static_ptr(ptr, 2520 + id),
+            copy(ptr, buf, t),
+            ptr_off(ptr, buf, t - 32),
+            copy(src, ptr, 4),
+            bin(size, BinaryOp::Add(Mode::Strict), U32, cp(len), cp(pad)),
+            bin(size, BinaryOp::Add(Mode::Strict), U32, cp(size), c32(32)),
+            ptr_off_op(ptr, input, cp(low)),
+            ptr_off(tail, data, head),
+            call(unit, H_COPY, vec![cp(ptr), cp(tail), cp(size)]),
+            bin(size, BinaryOp::Add(Mode::Strict), U32, cp(size), c32(head)),
+            sys(
+                rc,
+                b"rattle_emit_log",
+                vec![cp(buf), c32(t), cp(data), cp(size)],
+            ),
+        ]);
+        body.push(Statement::WithStorage(buf, Ty::Term(0), inner));
+        body.push(Statement::Return(c64(0)));
+        b.build(id, name, U64, body)
+    })
+}
+
 fn router_at(now: u64, balance: U256) -> Vec<u8> {
     let mut setter_decls = Vec::new();
     let [owner, curator, sentinel] = build_setters(&mut setter_decls);
@@ -6162,6 +6387,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
     let [transfer, approve, transfer_from] = build_router_transfer(&mut declarations);
     let asset_views = build_asset_views(&mut declarations, assets.len() as u64);
     let [set_name, set_symbol] = build_metadata_calls(&mut declarations);
+    let [submit, revoke] = build_time_commands(&mut declarations);
     let mut lowered = lower(&MirProgram {
         functions: vec![
             b.build(1, "c_preview", U64, body),
@@ -6176,6 +6402,8 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             sentinel,
             set_name,
             set_symbol,
+            submit,
+            revoke,
             build_share_move(
                 (map_key(native_shares::MODULE, "balance_of", &ALICE).len() - 20) as u64,
             ),
@@ -6206,7 +6434,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             build_zero_bytes_helper(),
         ],
         declarations,
-        roots: (1..=14).collect(),
+        roots: (1..=16).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -6217,10 +6445,11 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..14).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..16).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
+        .chain(TIME_COMMANDS)
         .zip(&lowered.entry_points[9..])
     {
         lowered.image.exports.push(ExportEntry {
@@ -6588,6 +6817,91 @@ mod share_transfer {
         assert_eq!(*view.kv.borrow(), before);
     }
 
+    #[test]
+    fn router_submit_revoke_match_native_events_and_deadlines() {
+        use rattle_morpho_v2::{authority, timelock};
+        let code = build_preview_router();
+        let target = [1, 2, 3, 4];
+        let delay = u256_limbs(42, 1, 2, 3);
+        for sentinel in [false, true] {
+            let mut store = MemoryStorage::new();
+            authority::initialize(&mut store, BOB, ALICE).unwrap();
+            timelock::set_timelock(&mut store, target, delay).unwrap();
+            let mut action = Vec::new();
+            if sentinel {
+                action.extend(timelock::DECREASE_TIMELOCK_SELECTOR);
+            }
+            action.extend(target);
+            action.extend([7; 33]);
+            let args = [AbiArg::Bytes(action.clone())];
+            let query = encode_call(EXEC_AT_CALL, &args).unwrap();
+            let valid = vm_interp::validate_bytecode(&code).unwrap();
+            let view_entry = resolve_export_selector(
+                valid.exports(),
+                u32::from_be_bytes(selector(EXEC_AT_CALL)),
+                true,
+            )
+            .unwrap()
+            .func_idx;
+            for (sig, deadline) in [(SUBMIT, delay), (REVOKE, U256::ZERO)] {
+                let data = encode_call(sig, &args).unwrap();
+                let entry = entry_for(&code, sig);
+                let mut denied = store.clone();
+                authority::set_curator(&mut denied, BOB, CAROL).unwrap();
+                check_rejection(&code, entry, &denied, &data, Some(VaultError::Unauthorized));
+                authority::set_is_sentinel(&mut denied, BOB, ALICE, true).unwrap();
+                if sig == SUBMIT {
+                    check_rejection(&code, entry, &denied, &data, Some(VaultError::Unauthorized));
+                } else if sentinel {
+                    store = denied;
+                }
+                let (view, mut host) = transfer_host(&store);
+                let expected =
+                    native_dispatch(&mut store, &mut MemoryAssetPort::new(18), &data).unwrap();
+                let (out, _) = run_vm(&code, &mut host, entry, &data, VM_GAS_BUDGET).unwrap();
+                assert_eq!(out, expected.output);
+                let mut changes = host.take_change_set(&out);
+                assert_eq!(changes.storage_changes.len(), 1);
+                assert_eq!(expected.events.len(), 1);
+                let ev = &expected.events[0];
+                let mut topics = ((ev.topics.len() + 1) as u32).to_le_bytes().to_vec();
+                for topic in std::iter::once(&ev.topic0).chain(&ev.topics) {
+                    topics.extend(32u32.to_le_bytes());
+                    topics.extend(topic);
+                }
+                assert_eq!(changes.logs.len(), 1);
+                assert_eq!(changes.logs[0].topics, topics);
+                assert_eq!(changes.logs[0].data, ev.data);
+                host.commit_storage_changes(&mut changes).unwrap();
+                host.finish_change_set(&changes);
+                assert_eq!(view.snapshot_morpho(), oracle_map(&store));
+                assert_eq!(
+                    view.kv.borrow().logs,
+                    vec![encode_log_frame(&topics, &ev.data)]
+                );
+                let expected =
+                    native_dispatch(&mut store, &mut MemoryAssetPort::new(18), &query).unwrap();
+                assert_eq!(expected.output, deadline.to_be_bytes());
+                assert_eq!(
+                    run_vm(&code, &mut host, view_entry, &query, VM_GAS_BUDGET)
+                        .unwrap()
+                        .0,
+                    expected.output
+                );
+                check_rejection(
+                    &code,
+                    entry,
+                    &store,
+                    &data,
+                    Some(if sig == SUBMIT {
+                        VaultError::DataAlreadyPending
+                    } else {
+                        VaultError::DataNotTimelocked
+                    }),
+                );
+            }
+        }
+    }
     #[test]
     fn router_metadata_setters_match_native_storage_and_events() {
         use rattle_morpho_v2::authority;
