@@ -43,3 +43,6 @@ strip = true
 
 [profile.release.package.vm-validate]
 opt-level = "s"
+
+[profile.release.package.k256]
+opt-level = "s"
