@@ -7382,6 +7382,7 @@ fn build_router_permit(declarations: &mut Vec<Declaration>, now: u64) -> Functio
     b.build(122, "c_zzzzzz_permit", U64, body)
 }
 
+const FORCE_FX: &str = "forceDeallocate(address,bytes,uint256,address)";
 const ALLOCATE: &str = "allocate(address,bytes,uint256)";
 const DEALLOCATE: &str = "deallocate(address,bytes,uint256)";
 const FX_ALLOWANCE: &[u8] = b"fx:allowance";
@@ -7390,9 +7391,17 @@ const FX_BALANCE: &[u8] = b"fx:balance";
 const FX_TRANSFER: &[u8] = b"fx:transfer";
 
 // shortcut: one fixed-response FX adapter and a latched vault, expand for multi-market calls.
-fn build_fx(declarations: &mut Vec<Declaration>, exit: bool) -> Function {
+fn build_fx(declarations: &mut Vec<Declaration>, sig: &str, now: u64) -> Function {
     use rattle_morpho_v2::{abi::selector, adapter, authority, caps, crypto::keccak256};
-    let mut id = if exit { 5400 } else { 5100 };
+    let force = sig == FORCE_FX;
+    let exit = sig != ALLOCATE;
+    let mut id = if force {
+        5700
+    } else if exit {
+        5400
+    } else {
+        5100
+    };
     let mut add = |bytes: &[u8]| {
         id += 1;
         let (t, s) = bytes_static_decls(id + 100, id, "fx", bytes);
@@ -7422,13 +7431,19 @@ fn build_fx(declarations: &mut Vec<Declaration>, exit: bool) -> Function {
     let ge = |a, z| [call(ok, H_U256_SUB, vec![cp(a), cp(z), cp(event)]), check()];
     let mut body = vec![
         raw_ptr(input, 0),
-        bin(ok, BinaryOp::Ge, U32, cp(1), c32(132)),
+        bin(
+            ok,
+            BinaryOp::Ge,
+            U32,
+            cp(1),
+            c32(if force { 164 } else { 132 }),
+        ),
         check(),
         bin(pad, BinaryOp::BitAnd, U32, cp(1), c32(31)),
         bin(ok, BinaryOp::Eq, U32, cp(pad), c32(4)),
         check(),
     ];
-    let mut prefix = selector(if exit { DEALLOCATE } else { ALLOCATE }).to_vec();
+    let mut prefix = selector(sig).to_vec();
     prefix.extend([0; 12]);
     prefix.extend(BOB);
     body.extend([
@@ -7437,7 +7452,25 @@ fn build_fx(declarations: &mut Vec<Declaration>, exit: bool) -> Function {
         check(),
         ptr_off(src, input, 36),
     ]);
-    body.extend(action_bytes(&mut b, input, src, len, pad, head, 96));
+    if force {
+        let mut owner = [0; 32];
+        owner[12..].copy_from_slice(&ALICE);
+        body.extend([
+            ptr_off(ptr, input, 100),
+            sp(key, add(&owner)),
+            call(ok, H_BYTES_EQ, vec![cp(ptr), cp(key), c32(32)]),
+            check(),
+        ]);
+    }
+    body.extend(action_bytes(
+        &mut b,
+        input,
+        src,
+        len,
+        pad,
+        head,
+        if force { 128 } else { 96 },
+    ));
     let mut v = vec![
         bin(ok, BinaryOp::Le, U32, cp(len), c32(128)),
         check(),
@@ -7461,15 +7494,17 @@ fn build_fx(declarations: &mut Vec<Declaration>, exit: bool) -> Function {
             call(ok, H_BYTES_EQ, vec![cp(buf), cp(ptr), c32(1)]),
         ]
     };
-    v.extend(flag(map_key(authority::MODULE, "is_allocator", &ALICE)));
-    if exit {
-        v.push(cond(
-            ok,
-            vec![],
-            flag(map_key(authority::MODULE, "is_sentinel", &ALICE)),
-        ));
+    if !force {
+        v.extend(flag(map_key(authority::MODULE, "is_allocator", &ALICE)));
+        if exit {
+            v.push(cond(
+                ok,
+                vec![],
+                flag(map_key(authority::MODULE, "is_sentinel", &ALICE)),
+            ));
+        }
+        v.push(check());
     }
-    v.push(check());
     v.extend(flag(map_key(adapter::MODULE, "is_adapter", &BOB)));
     v.push(check());
     if !exit {
@@ -7540,6 +7575,77 @@ fn build_fx(declarations: &mut Vec<Declaration>, exit: bool) -> Function {
             call(rc, 123, vec![cp(0), c32(4)]),
         ]);
     }
+    if force {
+        use rattle_morpho_v2::fees;
+        // shortcut: latched, open-gate vault, self-burn only until delegated exits.
+        let [penalty, shares, total, supply, balance] = b.locals(Ty::RawPointer);
+        for (i, d) in [penalty, shares, total, supply, balance]
+            .into_iter()
+            .enumerate()
+        {
+            v.push(ptr_off(d, event, i as u64 * 32));
+        }
+        let ta = scalar_key(fees::MODULE, "total_assets");
+        let ts = scalar_key(native_shares::MODULE, "total_supply");
+        let bal = map_key(native_shares::MODULE, "balance_of", &ALICE);
+        let rate = map_key(adapter::MODULE, "force_deallocate_penalty", &BOB);
+        let first = scalar_key(caps::MODULE, "first_total_assets");
+        v.extend(read(&first, add(&first), buf));
+        v.extend([
+            call(ok, H_IS_ZERO, vec![cp(buf), c32(32)]),
+            cond(ok, vec![Statement::Abort(AbortKind::UserAbort)], vec![]),
+        ]);
+        for (k, d) in [(&ta, total), (&ts, supply), (&bal, balance), (&rate, rel)] {
+            v.extend(read(k, add(k), d));
+        }
+        let ceil = |dst| {
+            [
+                sys(
+                    rc,
+                    b"rattle_muldiv256",
+                    vec![cp(buf), c32(96), cp(dst), c32(1)],
+                ),
+                bin(ok, BinaryOp::Eq, U64, cp(rc), c64(0)),
+                check(),
+            ]
+        };
+        v.extend([
+            copy(amount, buf, 32),
+            sp(ptr, add(&U256::WAD.to_be_bytes())),
+            copy(ptr, wad, 32),
+        ]);
+        v.extend(ceil(penalty));
+        v.push(copy(penalty, buf, 32));
+        for (a, d) in [(supply, rel), (total, wad)] {
+            v.extend([call(ok, H_U256_INC, vec![cp(a), cp(d)]), check()]);
+        }
+        v.extend(ceil(shares));
+        for (a, z) in [(balance, shares), (supply, shares), (total, penalty)] {
+            v.extend([call(ok, H_U256_SUB, vec![cp(a), cp(z), cp(a)]), check()]);
+        }
+        let update = scalar_key(fees::MODULE, "last_update");
+        v.push(sp(ptr, add(&now.to_le_bytes())));
+        for (k, d, n) in [
+            (&ta, total, 32),
+            (&ts, supply, 32),
+            (&bal, balance, 32),
+            (&update, ptr, 8),
+        ] {
+            v.extend([
+                sp(key, add(k)),
+                call(
+                    unit,
+                    H_WRITE,
+                    vec![cp(key), c32(k.len() as u64), cp(d), c32(n)],
+                ),
+            ]);
+        }
+        v.extend([
+            copy(shares, input, 32),
+            ptr_off(ptr, event, 96),
+            copy(penalty, ptr, 32),
+        ]);
+    }
     v.extend([
         sp(key, add(&allocation)),
         call(
@@ -7557,7 +7663,9 @@ fn build_fx(declarations: &mut Vec<Declaration>, exit: bool) -> Function {
     ]);
     let mut topics = 3u32.to_le_bytes().to_vec();
     for topic in [
-        if exit {
+        if force {
+            keccak256(b"ForceDeallocate(address,address,uint256,address,bytes32[],uint256)")
+        } else if exit {
             keccak256(b"Deallocate(address,address,uint256,bytes32[],int256)")
         } else {
             keccak256(b"Allocate(address,address,uint256,bytes32[],int256)")
@@ -7569,12 +7677,42 @@ fn build_fx(declarations: &mut Vec<Declaration>, exit: bool) -> Function {
         },
         {
             let mut w = [0; 32];
-            w[12..].copy_from_slice(&BOB);
+            w[12..].copy_from_slice(if force { &ALICE } else { &BOB });
             w
         },
     ] {
         topics.extend(32u32.to_le_bytes());
         topics.extend(topic);
+    }
+    if force {
+        let mut adapter_word = [0; 32];
+        adapter_word[12..].copy_from_slice(&BOB);
+        for (off, bytes) in [
+            (0, adapter_word),
+            (64, U256::from_u64(128).to_be_bytes()),
+            (128, U256::ONE.to_be_bytes()),
+            (160, FX_ID),
+        ] {
+            v.extend([
+                ptr_off(ptr, event, off),
+                sp(key, add(&bytes)),
+                copy(key, ptr, 32),
+            ]);
+        }
+        v.extend([
+            ptr_off(ptr, event, 32),
+            copy(amount, ptr, 32),
+            sp(ptr, add(&topics)),
+            sys(
+                rc,
+                b"rattle_emit_log",
+                vec![cp(ptr), c32(112), cp(event), c32(192)],
+            ),
+        ]);
+        body.push(Statement::WithStorage(buf, Ty::Term(0), v));
+        let desc = b.local(U64);
+        body.extend(pack_desc(0, 32, rc, desc));
+        return b.build(126, "c_zzzzzzzz_force", U64, body);
     }
     let tail = [
         U256::from_u64(96).to_be_bytes(),
@@ -7723,8 +7861,9 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             build_accrual_view(&mut declarations, now, balance),
             build_router_permit(&mut declarations, now),
             build_accrue_command(&mut declarations, now),
-            build_fx(&mut declarations, false),
-            build_fx(&mut declarations, true),
+            build_fx(&mut declarations, ALLOCATE, now),
+            build_fx(&mut declarations, DEALLOCATE, now),
+            build_fx(&mut declarations, FORCE_FX, now),
             owner,
             curator,
             sentinel,
@@ -7765,7 +7904,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(config)
         .collect(),
         declarations,
-        roots: (1..=16).chain(100..126).collect(),
+        roots: (1..=16).chain(100..127).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -7776,7 +7915,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..42).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..43).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
@@ -7792,6 +7931,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             (ACCRUE, "AccrueInterest"),
             (ALLOCATE, "Allocate"),
             (DEALLOCATE, "Deallocate"),
+            (FORCE_FX, "ForceDeallocate"),
         ])
         .zip(&lowered.entry_points[9..])
     {
@@ -8290,6 +8430,14 @@ mod share_transfer {
 
     #[test]
     fn router_forex_deallocate_matches_native() {
+        fx_exit(DEALLOCATE);
+    }
+    #[test]
+    fn router_forex_force_deallocate_matches_native() {
+        fx_exit(FORCE_FX);
+    }
+    fn fx_exit(sig: &str) {
+        let force = sig == FORCE_FX;
         use rattle_morpho_v2::{
             adapter, authority, caps,
             crypto::SoftwarePrecompile,
@@ -8300,31 +8448,61 @@ mod share_transfer {
             u256::I256,
         };
         let code = build_preview_router();
-        let entry = entry_for(&code, DEALLOCATE);
+        let entry = entry_for(&code, sig);
         let u = U256::from_u64;
         let payload = b"EUR/USD".to_vec();
-        for (allocator, sentinel, allowance, balance, initial, error) in [
-            (true, false, u(70), 100, 80, None),
-            (false, true, U256::MAX, 100, 50, None),
-            (false, false, u(70), 100, 80, Some(VaultError::Unauthorized)),
-            (
-                true,
-                false,
-                u(39),
-                100,
-                80,
-                Some(VaultError::InsufficientAllowance),
-            ),
-            (
-                false,
-                true,
-                u(70),
-                39,
-                80,
-                Some(VaultError::InsufficientBalance),
-            ),
-            (true, false, u(70), 100, 0, Some(VaultError::ZeroAllocation)),
-        ] {
+        for (allocator, sentinel, allowance, balance, initial, error) in if force {
+            vec![
+                (false, false, u(70), 100, 80, None),
+                (
+                    false,
+                    false,
+                    u(39),
+                    100,
+                    80,
+                    Some(VaultError::InsufficientAllowance),
+                ),
+                (
+                    false,
+                    false,
+                    U256::MAX,
+                    100,
+                    0,
+                    Some(VaultError::ZeroAllocation),
+                ),
+                (
+                    false,
+                    false,
+                    U256::MAX,
+                    100,
+                    80,
+                    Some(VaultError::InsufficientBalance),
+                ),
+            ]
+        } else {
+            vec![
+                (true, false, u(70), 100, 80, None),
+                (false, true, U256::MAX, 100, 50, None),
+                (false, false, u(70), 100, 80, Some(VaultError::Unauthorized)),
+                (
+                    true,
+                    false,
+                    u(39),
+                    100,
+                    80,
+                    Some(VaultError::InsufficientAllowance),
+                ),
+                (
+                    false,
+                    true,
+                    u(70),
+                    39,
+                    80,
+                    Some(VaultError::InsufficientBalance),
+                ),
+                (true, false, u(70), 100, 0, Some(VaultError::ZeroAllocation)),
+            ]
+        } {
             let amount = 40;
             let mut store = MemoryStorage::new();
             authority::initialize(&mut store, BOB, CAROL).unwrap();
@@ -8335,6 +8513,22 @@ mod share_transfer {
                 &map_key(caps::MODULE, "allocation", &FX_ID),
                 &u(initial).to_be_bytes(),
             );
+            if force {
+                rattle_morpho_v2::fees::set_total_assets(&mut store, u(100)).unwrap();
+                caps::set_first_total_assets_if_unset(&mut store, u(100)).unwrap();
+                adapter::set_force_deallocate_penalty(
+                    &mut store,
+                    BOB,
+                    adapter::MAX_FORCE_DEALLOCATE_PENALTY,
+                )
+                .unwrap();
+                native_shares::create_shares(
+                    &mut store,
+                    if error.is_none() { ALICE } else { CAROL },
+                    u(200),
+                )
+                .unwrap();
+            }
             let mut tokens = MemoryAssetPort::new(18);
             tokens.mint(BOB, u(balance)).unwrap();
             tokens.set_allowance(BOB, SPENDER, allowance);
@@ -8345,15 +8539,15 @@ mod share_transfer {
             let mut oracle = store.clone();
             let mut assets = tokens.clone();
             let mut ports = adapters.clone();
-            let data = encode_call(
-                DEALLOCATE,
-                &[
-                    AbiArg::Address(BOB),
-                    AbiArg::Bytes(payload.clone()),
-                    AbiArg::Uint(u(amount)),
-                ],
-            )
-            .unwrap();
+            let mut args = vec![
+                AbiArg::Address(BOB),
+                AbiArg::Bytes(payload.clone()),
+                AbiArg::Uint(u(amount)),
+            ];
+            if force {
+                args.push(AbiArg::Address(ALICE));
+            }
+            let data = encode_call(sig, &args).unwrap();
             if error.is_none() {
                 let mut dirty = data.clone();
                 dirty[4] = 1;
@@ -8395,6 +8589,9 @@ mod share_transfer {
             let expected = expected.unwrap();
             let (out, _) = result.unwrap();
             assert_eq!(out, expected.output);
+            if force {
+                assert_eq!(out, u(2).to_be_bytes());
+            }
             let mut changes = host.take_change_set(&out);
             assert_eq!(changes.logs.len(), 1);
             assert_eq!(expected.events.len(), 1);
@@ -8413,12 +8610,16 @@ mod share_transfer {
             let to = transfer[..20].try_into().unwrap();
             let sent = U256::from_be_bytes(transfer[20..52].try_into().unwrap());
             adapters
-                .deallocate(to, &transfer[52..], sent, selector(DEALLOCATE), ALICE)
+                .deallocate(to, &transfer[52..], sent, selector(sig), ALICE)
                 .unwrap();
             tokens.transfer_from(SPENDER, to, SPENDER, sent).unwrap();
             assert_eq!(tokens, assets);
             assert_eq!(adapters, ports);
             assert_eq!(caps::allocation(&view, FX_ID), u(initial - 50));
+            if force {
+                assert_eq!(native_shares::balance_of(&view, ALICE), u(198));
+                assert_eq!(rattle_morpho_v2::fees::total_assets(&view), u(99));
+            }
             view.del(FX_ALLOWANCE);
             view.del(FX_TRANSFER);
             view.del(FX_BALANCE);
