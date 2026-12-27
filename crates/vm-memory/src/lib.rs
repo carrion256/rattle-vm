@@ -1499,6 +1499,13 @@ fn word_mask(start_bit: u32, end_bit: u32) -> u64 {
 /// Number of unset bits in the inclusive page range, scanning 64 pages per
 /// word (`u64::count_ones`), not one page at a time.
 fn count_unset_range(bits: &[u64], start_page: u32, end_page: u32) -> u32 {
+    if start_page == end_page {
+        let Some(word) = bits.get((start_page / 64) as usize) else {
+            return 0;
+        };
+        let mask = 1u64 << (start_page % 64);
+        return u32::from(*word & mask == 0);
+    }
     let mut count = 0u32;
     let first_word = (start_page / 64) as usize;
     let last_word = (end_page / 64) as usize;
@@ -1525,6 +1532,15 @@ fn count_unset_range(bits: &[u64], start_page: u32, end_page: u32) -> u32 {
 
 /// Set all bits in the inclusive page range and return how many flipped 0 -> 1.
 fn set_range_count(bits: &mut [u64], start_page: u32, end_page: u32) -> u32 {
+    if start_page == end_page {
+        let Some(word) = bits.get_mut((start_page / 64) as usize) else {
+            return 0;
+        };
+        let mask = 1u64 << (start_page % 64);
+        let newly = *word & mask == 0;
+        *word |= mask;
+        return u32::from(newly);
+    }
     let mut count = 0u32;
     let first_word = (start_page / 64) as usize;
     let last_word = (end_page / 64) as usize;
@@ -1828,6 +1844,20 @@ mod tests {
         assert_eq!(memory.slice(200, 5).expect("slice").as_slice(), b"hello");
         assert_eq!(memory.copy_into(4094, b"abc"), Err(ErrorCode::OutOfBounds));
         memory.copy_into(0, b"").expect("empty copy");
+    }
+
+    #[test]
+    fn single_page_preview_and_commit_agree() {
+        let mut bits = [0; 2];
+        for page in [0, 63, 64, 127] {
+            assert_eq!(count_unset_range(&bits, page, page), 1);
+            assert_eq!(set_range_count(&mut bits, page, page), 1);
+            assert_eq!(count_unset_range(&bits, page, page), 0);
+            assert_eq!(set_range_count(&mut bits, page, page), 0);
+        }
+        assert_eq!(count_unset_range(&bits, 128, 128), 0);
+        assert_eq!(set_range_count(&mut bits, 128, 128), 0);
+        assert_eq!(bits, [(1 << 63) | 1; 2]);
     }
 
     #[test]

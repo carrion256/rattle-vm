@@ -399,8 +399,8 @@ file and can shell out only in tools/tests).
   interpreter contract (domain-separated contract storage), wasm data-section
   mode for small single-program contracts, and NEP-591 global-contract mode
   (interpreter deployed once by code hash; each vault account references it and
-  stores only its `.rvm` in account-local state). Interpreter wasm budget <
-  ~300 KB.
+  stores only its `.rvm` in account-local state). Prioritize total host gas within the
+  4 MiB Wasm deployment limit; include loading costs in benchmarks.
 - **NEAR entry-point ABI:** separate `call` and `view` wasm entries; selector +
   argument bytes resolve a `selector_id` in the mandatory `.rvm` `EXPORTS` table
   `(selector_id, func_idx, is_view, allow_deposit)`. `manifest.entry_points` is a

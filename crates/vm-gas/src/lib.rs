@@ -870,12 +870,25 @@ impl GasSchedule {
     /// `opcode_category` mapping). Memory/page overlays and syscall costs are
     /// charged separately at the execution call sites.
     pub fn opcode(&self, op: Opcode) -> Gas {
-        self.category(opcode_category(op))
+        // Index directly by the wire opcode rather than branching twice per step.
+        const COSTS: [u8; Opcode::Syscall as usize + 1] = {
+            let mut costs = [0; Opcode::Syscall as usize + 1];
+            let mut i = 0;
+            while i < vm_spec::opcodes::ALL_OPCODES.len() {
+                let op = vm_spec::opcodes::ALL_OPCODES[i];
+                let cost = GasSchedule.category(opcode_category(op));
+                assert!(cost > 0 && cost <= u8::MAX as Gas);
+                costs[op as usize] = cost as u8;
+                i += 1;
+            }
+            costs
+        };
+        Gas::from(COSTS[op as usize])
     }
 
     /// Cost of a named category from either compiled table (`opcode_costs`
     /// or `memory_costs`); see [`GasCategory`].
-    pub fn category(&self, c: GasCategory) -> Gas {
+    pub const fn category(&self, c: GasCategory) -> Gas {
         match c {
             GasCategory::Assign => OPCODE_ASSIGN,
             GasCategory::Stack => OPCODE_STACK,

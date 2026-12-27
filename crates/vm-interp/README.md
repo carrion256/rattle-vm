@@ -38,6 +38,6 @@ the `no_std` library to `libvm_interp.rlib`, not a `.wasm` contract.
   cycles, implement chain host functions (those live behind `vm_syscalls::SyscallHandler`).
 
 `no_std`, `forbid(unsafe_code)`, `core`/`alloc` only (no external crates). wasm32 build notes
-(size budget < ~300 KB, `opt-level=z`, `panic=abort`, allocator supplied by the contract
+(4 MiB deployment limit, `opt-level=2`, `panic=abort`, allocator supplied by the contract
 artifact; `crates/rattle-near` supplies a bounded free-list heap) are in
 `docs/design/interpreter.md` §wasm32 build notes.

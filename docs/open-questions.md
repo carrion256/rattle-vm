@@ -50,8 +50,8 @@ section — and what is the interpreter size budget?**
   accepts a supplied byte slice and parses it at construction. Default mode for
   multi-program deployment is **state** (bytecode + manifest under a key; loaded
   with bounded `storage_read`/`storage_get_range`); **wasm data section** for
-  small single-program contracts. Interpreter size target < ~300 KB wasm
-  (`CONVENTIONS.md` §9, feasibility brief), one memory, one table. Phase 0
+  small single-program contracts. Optimize host gas within the 4 MiB limit
+  (`CONVENTIONS.md` §14, `OPTIMIZATION-NOTES.md`), one memory, one table. Phase 0
   measures both modes.
 
 **Q4. How do `gas-v1` abstract cycles map to NEAR wasm gas, and must the

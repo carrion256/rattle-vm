@@ -9,10 +9,41 @@ fixtures and the existing rattle-near wrapper. Reproduce with:
 The benchmark uses fixtures generated deterministically by
 `cargo run -p rattle-near --example build_gas_bench_fixtures`. Tooling is
 pinned in `scripts/near_sandbox_smoke.sh`: `near-workspaces@5.0.0`,
-`near-sandbox@0.3.6`, `wabt@1.0.36`. Build profile is `opt-level = "z"`, LTO,
+`near-sandbox@0.3.6`, `wabt@1.0.36`. Phase 0 used `opt-level = "z"`, LTO,
 `codegen-units = 1`, `panic = "abort"`, `strip = true`, wasm32 MVP build
 normalized through wabt (near-sandbox rejects bulk-memory). Five repeated
 calls per method produced identical min/median/max outer gas in this sandbox.
+
+## Host gas update: speed-first release
+
+Compare `b2437bc` with the new release default (`opt-level = 2`) using
+`RATTLE_BENCH_REPS=5 bash scripts/near_sandbox_smoke.sh benchmark`.
+Same sandbox and toolchain as the decoding comparison below. Five transactions
+per fixture gave identical min/median/max within each build. All ten VM
+reports matched exactly across builds (status, result or trap, steps, load,
+execution and total guest gas). Prices and charge order did not change.
+
+| Fixture | b2437bc (Tgas) | Speed-first (Tgas) | Saved |
+|---|---:|---:|---:|
+| return42 | 1.525817 | 1.599328 | -4.8% |
+| empty loop | 5.760195 | 3.442134 | 40.2% |
+| arithmetic | 15.919947 | 7.893381 | 50.4% |
+| calls | 11.521264 | 6.710763 | 41.8% |
+| memory | 14.310846 | 7.022720 | 50.9% |
+| mock storage reads | 1.923289 | 1.821420 | 5.3% |
+| bad container | 1.495090 | 1.579884 | -5.7% |
+| bad opcode | 1.503904 | 1.584191 | -5.3% |
+| first opcode OOG | 1.570825 | 1.641284 | -4.5% |
+| memory charge OOG | 1.589613 | 1.654917 | -4.1% |
+| syscall charge OOG | 1.594728 | 1.658696 | -4.0% |
+
+Before source changes, level 2 narrowly beat level 3 for arithmetic
+(10.017 vs 10.032 Tgas) and calls (7.685 vs 7.737). Inlining decode,
+execution and locals, using native unsigned slot arithmetic, specializing
+single-page accounting and indexing compiled prices directly by opcode
+cut loop costs further. Normalized Wasm grew from 268,654 to 347,882 bytes.
+The extra loading cost matters for short calls: return42 rose by 0.074 Tgas.
+These totals include loading; no baseline subtraction.
 
 ## Host gas update: in-place instruction decoding
 

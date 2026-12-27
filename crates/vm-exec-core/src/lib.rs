@@ -424,10 +424,6 @@ fn encode_i128(value: i128, width: u32) -> Word {
     (value as u64) & width_mask(width)
 }
 
-fn encode_u128(value: u128, width: u32) -> Word {
-    (value as u64) & width_mask(width)
-}
-
 fn unary_result(
     opcode: Opcode,
     ty: ArithType,
@@ -626,31 +622,19 @@ fn binary_result(
                     }
                 }
             } else {
-                if opcode == Opcode::BinarySub && a < b {
-                    return match mode {
-                        ArithMode::Strict => Err(ErrorCode::Overflow),
-                        ArithMode::Wrapping => Ok(a.wrapping_sub(b) & mask),
-                        ArithMode::Saturating => Ok(0),
-                    };
-                }
-                let exact: u128 = match opcode {
-                    Opcode::BinaryAdd => a as u128 + b as u128,
-                    Opcode::BinarySub => a as u128 - b as u128,
-                    _ => a as u128 * b as u128,
+                // Stay in native Wasm i64; check both slot and guest-width overflow.
+                let (result, overflow) = match opcode {
+                    Opcode::BinaryAdd => a.overflowing_add(b),
+                    Opcode::BinarySub => a.overflowing_sub(b),
+                    _ => a.overflowing_mul(b),
                 };
-                let hi = mask as u128;
+                if !overflow && result <= mask {
+                    return Ok(result);
+                }
                 match mode {
-                    ArithMode::Strict => {
-                        if exact > hi {
-                            Err(ErrorCode::Overflow)
-                        } else {
-                            Ok(encode_u128(exact, width))
-                        }
-                    }
-                    ArithMode::Wrapping => Ok(encode_u128(exact, width)),
-                    ArithMode::Saturating => {
-                        Ok(encode_u128(if exact > hi { hi } else { exact }, width))
-                    }
+                    ArithMode::Strict => Err(ErrorCode::Overflow),
+                    ArithMode::Wrapping => Ok(result & mask),
+                    ArithMode::Saturating => Ok(if opcode == Opcode::BinarySub { 0 } else { mask }),
                 }
             }
         }
@@ -672,7 +656,7 @@ fn binary_result(
                 }
                 Ok(encode_i128(x / y, width))
             } else {
-                Ok(encode_u128((a as u128) / (b as u128), width))
+                Ok(a / b)
             }
         }
         Opcode::BinaryRem => {
@@ -691,7 +675,7 @@ fn binary_result(
                 }
                 Ok(encode_i128(x % y, width))
             } else {
-                Ok(encode_u128((a as u128) % (b as u128), width))
+                Ok(a % b)
             }
         }
         Opcode::BinaryMin | Opcode::BinaryMax => {
@@ -829,6 +813,7 @@ fn binary_result(
 
 // ---- locals -----------------------------------------------------------------
 
+#[inline(always)]
 fn exec_get_local(state: &mut VmState, local_index: u32) -> Result<(), VmError> {
     let function = state
         .program
@@ -1610,6 +1595,7 @@ fn exec_variant_of(
     Ok(())
 }
 
+#[inline(always)]
 fn exec_set_local(
     state: &mut VmState,
     memory: &mut LinearMemory,
@@ -2105,6 +2091,7 @@ fn exec_return(
     Ok(())
 }
 
+#[inline(always)]
 fn execute<H: SyscallHandler>(
     state: &mut VmState,
     memory: &mut LinearMemory,
@@ -2421,6 +2408,7 @@ fn execute<H: SyscallHandler>(
 ///
 /// All mutable state is passed in — there is no global state
 /// (`ashen: crates/vm-exec-core/src/lib.rs` style).
+#[inline(always)]
 pub fn step<H: SyscallHandler>(
     state: &mut VmState,
     memory: &mut LinearMemory,
@@ -6259,6 +6247,20 @@ mod tests {
 
     fn alloc_vec2(a: LocalInfo, b: LocalInfo) -> Vec<LocalInfo> {
         vec![a, b]
+    }
+
+    #[test]
+    fn unsigned_slot_overflow_modes() {
+        for (op, left, right, wrapped, saturated) in [
+            (Opcode::BinaryAdd, u64::MAX, 1, 0, u64::MAX),
+            (Opcode::BinarySub, 0, 1, u64::MAX, 0),
+            (Opcode::BinaryMul, u64::MAX, 2, u64::MAX - 1, u64::MAX),
+        ] {
+            let run = |mode| binary_result(op, ArithType::U64, mode, left, right);
+            assert_eq!(run(ArithMode::Strict), Err(ErrorCode::Overflow));
+            assert_eq!(run(ArithMode::Wrapping), Ok(wrapped));
+            assert_eq!(run(ArithMode::Saturating), Ok(saturated));
+        }
     }
 
     #[test]

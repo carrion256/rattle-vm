@@ -548,9 +548,9 @@ produces `libvm_interp.rlib`: a `no_std` library compilation for wasm32, not a
   marks, arena, and current-frame buffers, `copy_within` aggregate copies,
   and fixed-buffer scalar/tag reads (`LinearMemory::read_into` /
   `internal_read_into`). Syscall host handlers own any allocation they do.
-- **Profile**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`,
-  `panic = "abort"`, `strip = true` (workspace `Cargo.toml`). Target size
-  budget < ~300 KB wasm (`CONVENTIONS.md` §14, `docs/open-questions.md` Q3);
+- **Profile**: `opt-level = 2`, `lto = true`, `codegen-units = 1`,
+  `panic = "abort"`, `strip = true` (workspace `Cargo.toml`). Optimize host gas
+  within 4 MiB of Wasm (`CONVENTIONS.md` §14, `docs/open-questions.md` Q3);
   one memory, one table, no SIMD/threads/memory64 (NEAR restrictions,
   `docs/research/near-constraints.md`).
 - **No floats** (no f32/f64 instructions generated), no `unsafe`, no wasm

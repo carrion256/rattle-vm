@@ -181,6 +181,7 @@ impl DecodedOp {
 
 // Assign within each arm: MVP Wasm otherwise copies space for 16 place
 // projections even for operand-less opcodes. Only consume the slot on success.
+#[inline(always)]
 pub(super) fn decode_into(code: &[u8], offset: u32, op: &mut DecodedOp) -> Result<(), VmError> {
     let start = offset as usize;
     let tail = code.get(start..).ok_or(ErrorCode::BadCode)?;
