@@ -7754,8 +7754,8 @@ fn build_fx(declarations: &mut Vec<Declaration>, sig: &str, now: u64) -> Functio
 const BATCH_CALL: &str = "multicall(bytes[])";
 
 // Canonical and non-canonical EVM bytes[] framing matching AbiReader::read_bytes_array.
+// PERMIT_CALL (MIR id 122) is composed here with any nonzero wire status converted to UserAbort.
 // Excluded unsafe routes (deferred):
-// - PERMIT_CALL (MIR id 122): returns a 1-byte wire status tag instead of trapping UserAbort.
 // - ALLOCATE / DEALLOCATE / FORCE_FX (MIR ids 124..=126): rely on external host FX_TRANSFER/FX_BALANCE/FX_ALLOWANCE side effects.
 // - BATCH_CALL (MIR id 127): nested multicall requires recursion depth tracking (MAX_MULTICALL_DEPTH).
 fn build_mutating_batch(declarations: &mut Vec<Declaration>) -> Function {
@@ -7968,13 +7968,22 @@ fn build_mutating_batch(declarations: &mut Vec<Declaration>) -> Function {
                 .chain([SET_REGISTRY])
                 .zip(100u64..=121),
         )
-        .chain([(ACCRUE, 123u64)]);
+        .chain([(PERMIT_CALL, 122u64), (ACCRUE, 123u64)]);
     for (id, (sig, callee)) in (6209u64..).zip(dynamic_routes) {
         add_static(id, "batch", &selector(sig));
+        let mut run = vec![invoke(callee)];
+        if callee == 122 {
+            // Permit returns a 1-byte wire status tag at scratch[0] instead of trapping.
+            run.extend([
+                Statement::Assign(byte, Rvalue::Load(u8_at(scratch, c32(0)))),
+                bin(ok, BinaryOp::Eq, U8, cp(byte), c8(u64::from(STATUS_OK))),
+                check(),
+            ]);
+        }
         dispatch = vec![
             Statement::Assign(expected, Rvalue::StaticPointer(id)),
             call(ok, H_BYTES_EQ, vec![cp(scratch), cp(expected), c32(4)]),
-            cond(ok, vec![invoke(callee)], dispatch),
+            cond(ok, run, dispatch),
         ];
     }
     step.extend(dispatch);
@@ -9755,6 +9764,306 @@ mod share_transfer {
         assert_eq!(native_shares::allowance(&store, owner, BOB), value);
         assert_eq!(native_shares::nonce(&store, owner), U256::ONE);
         run(&mut store, &valid, signer);
+    }
+
+    #[test]
+    fn router_multicall_permit_then_transfer_from_matches_native() {
+        use permit_signing::{address_for_privkey, permit_digest_for, sign_digest_evm};
+        const PERMIT_EVENT: &str = "Permit(address,address,uint256,uint256,uint256)";
+        let code = router_at(7, U256::ZERO);
+        let entry = entry_for(&code, BATCH_CALL);
+        let owner = address_for_privkey(U256::ONE);
+        let sign_permit = |key, spender, value, nonce, seconds| {
+            let deadline = U256::from_u64(seconds);
+            let digest =
+                permit_digest_for(owner, spender, value, nonce, deadline, U256::ONE, SPENDER);
+            let (v, r, s) = sign_digest_evm(U256::from_u64(key), &digest);
+            encode_call(
+                PERMIT_CALL,
+                &[
+                    AbiArg::Address(owner),
+                    AbiArg::Address(spender),
+                    AbiArg::Uint(value),
+                    AbiArg::Uint(deadline),
+                    AbiArg::Uint(U256::from_u64(v.into())),
+                    AbiArg::Bytes32(r),
+                    AbiArg::Bytes32(s),
+                ],
+            )
+            .unwrap()
+        };
+        let run = |store: &mut MemoryStorage,
+                   calls: Vec<Vec<u8>>,
+                   writes: usize,
+                   expected_events: &[&str]| {
+            let data = encode_call(BATCH_CALL, &[AbiArg::BytesArray(calls)]).unwrap();
+            let mut oracle = store.clone();
+            let expected = super::vault_entry::dispatch_at(
+                &mut oracle,
+                &mut MemoryAssetPort::new(18),
+                &data,
+                7,
+            )
+            .unwrap();
+            let (view, mut host) = transfer_host(store);
+            let (out, _) = run_vm(&code, &mut host, entry, &data, VM_GAS_BUDGET).unwrap();
+            assert_eq!(out, expected.output);
+            assert!(out.is_empty());
+            let mut changes = host.take_change_set(&out);
+            assert_eq!(changes.storage_changes.len(), writes);
+            assert_eq!(expected.events.len(), expected_events.len());
+            assert_eq!(changes.logs.len(), expected_events.len());
+            let mut frames = Vec::new();
+            for ((event, signature), log) in expected
+                .events
+                .iter()
+                .zip(expected_events)
+                .zip(&changes.logs)
+            {
+                assert_eq!(
+                    event.topic0,
+                    rattle_morpho_v2::crypto::keccak256(signature.as_bytes())
+                );
+                assert_eq!(event.topics.len(), 2);
+                let mut topics = 3u32.to_le_bytes().to_vec();
+                for topic in std::iter::once(&event.topic0).chain(&event.topics) {
+                    topics.extend(32u32.to_le_bytes());
+                    topics.extend(topic);
+                }
+                assert_eq!(log.topics, topics);
+                assert_eq!(log.data, event.data);
+                frames.push(encode_log_frame(&topics, &event.data));
+            }
+            host.commit_storage_changes(&mut changes).unwrap();
+            host.finish_change_set(&changes);
+            assert_eq!(view.snapshot_morpho(), oracle_map(&oracle));
+            assert_eq!(view.kv.borrow().logs, frames);
+            assert_eq!(view.kv.borrow().returned.as_ref(), Some(&out));
+            *store = oracle;
+        };
+
+        let mut store = MemoryStorage::new();
+        let initial = u256_limbs(0, 1, 2, 10);
+        let value = u256_limbs(0, 1, 0, 7);
+        let spend = u256_limbs(0, 0, 1, 4);
+        native_shares::create_shares(&mut store, owner, initial).unwrap();
+
+        // Permit grants ALICE finite allowance at nonce 0; transferFrom spends it in the same batch.
+        run(
+            &mut store,
+            vec![
+                sign_permit(1, ALICE, value, U256::ZERO, 7),
+                share_call(TRANSFER_FROM_CALL, &[owner, CAROL], spend),
+            ],
+            4,
+            &[APPROVAL_EVENT, PERMIT_EVENT, SPEND_EVENT, TRANSFER_EVENT],
+        );
+        assert_eq!(native_shares::nonce(&store, owner), U256::ONE);
+        assert_eq!(
+            native_shares::allowance(&store, owner, ALICE),
+            value.checked_sub(spend).unwrap()
+        );
+        assert_eq!(
+            native_shares::balance_of(&store, owner),
+            initial.checked_sub(spend).unwrap()
+        );
+        assert_eq!(native_shares::balance_of(&store, CAROL), spend);
+
+        // Second batch uses nonce 1 with a trailing ABI word and infinite allowance, then transfers.
+        let mut padded_permit = sign_permit(1, ALICE, U256::MAX, U256::ONE, 7);
+        padded_permit.extend([0xee; 32]);
+        let spend2 = U256::from_u64(5);
+        run(
+            &mut store,
+            vec![
+                padded_permit,
+                share_call(TRANSFER_FROM_CALL, &[owner, BOB], spend2),
+            ],
+            4,
+            &[APPROVAL_EVENT, PERMIT_EVENT, TRANSFER_EVENT],
+        );
+        assert_eq!(native_shares::nonce(&store, owner), U256::from_u64(2));
+        assert_eq!(native_shares::allowance(&store, owner, ALICE), U256::MAX);
+        assert_eq!(
+            native_shares::balance_of(&store, owner),
+            initial
+                .checked_sub(spend)
+                .unwrap()
+                .checked_sub(spend2)
+                .unwrap()
+        );
+        assert_eq!(native_shares::balance_of(&store, BOB), spend2);
+        assert_eq!(native_shares::total_supply(&store), initial);
+    }
+
+    #[test]
+    fn router_multicall_permit_replay_rolls_back_atomically() {
+        use permit_signing::{address_for_privkey, permit_digest_for, sign_digest_evm};
+        const PERMIT_EVENT: &str = "Permit(address,address,uint256,uint256,uint256)";
+        let code = router_at(7, U256::ZERO);
+        let entry = entry_for(&code, BATCH_CALL);
+        let owner = address_for_privkey(U256::ONE);
+        let owner2 = address_for_privkey(U256::from_u64(2));
+        let sign_permit = |signer_addr, key, spender, value, nonce, seconds| {
+            let deadline = U256::from_u64(seconds);
+            let digest = permit_digest_for(
+                signer_addr,
+                spender,
+                value,
+                nonce,
+                deadline,
+                U256::ONE,
+                SPENDER,
+            );
+            let (v, r, s) = sign_digest_evm(U256::from_u64(key), &digest);
+            encode_call(
+                PERMIT_CALL,
+                &[
+                    AbiArg::Address(signer_addr),
+                    AbiArg::Address(spender),
+                    AbiArg::Uint(value),
+                    AbiArg::Uint(deadline),
+                    AbiArg::Uint(U256::from_u64(v.into())),
+                    AbiArg::Bytes32(r),
+                    AbiArg::Bytes32(s),
+                ],
+            )
+            .unwrap()
+        };
+        let assert_rollback = |store: &MemoryStorage,
+                               calls: Vec<Vec<u8>>,
+                               reason: VaultError,
+                               staged_writes: usize,
+                               staged_events: &[&str]| {
+            let data = encode_call(BATCH_CALL, &[AbiArg::BytesArray(calls)]).unwrap();
+            let mut oracle = store.clone();
+            let err = super::vault_entry::dispatch_at(
+                &mut oracle,
+                &mut MemoryAssetPort::new(18),
+                &data,
+                7,
+            )
+            .unwrap_err();
+            assert_eq!(err, reason);
+            assert_eq!(&oracle, store);
+
+            // Probe run proves earlier sub-calls staged writes and logs before the nonzero permit abort.
+            let (_, mut probe) = transfer_host(store);
+            let probe_trap = run_vm(&code, &mut probe, entry, &data, VM_GAS_BUDGET)
+                .unwrap_err()
+                .0;
+            assert_eq!(probe_trap, ErrorCode::UserAbort);
+            let staged = probe.take_change_set(&[]);
+            assert_eq!(staged.storage_changes.len(), staged_writes);
+            assert_eq!(staged.logs.len(), staged_events.len());
+            for (log, sig) in staged.logs.iter().zip(staged_events) {
+                assert_eq!(log.topics.len(), 112);
+                assert_eq!(
+                    &log.topics[8..40],
+                    rattle_morpho_v2::crypto::keccak256(sig.as_bytes()).as_slice(),
+                );
+            }
+
+            // Failure cleanup discards all staged effects without mutating host KV.
+            let (view, mut host) = transfer_host(store);
+            let before = view.kv.borrow().clone();
+            let trap = run_vm(&code, &mut host, entry, &data, VM_GAS_BUDGET)
+                .unwrap_err()
+                .0;
+            assert_eq!(trap, ErrorCode::UserAbort);
+            host.finish_vm_failure(trap);
+            let pending = host.take_change_set(&[]);
+            assert!(pending.storage_changes.is_empty());
+            assert!(pending.logs.is_empty());
+            assert!(pending.returned.is_empty());
+            assert_eq!(view.snapshot_morpho(), oracle_map(store));
+            let mut failed = before;
+            failed.failure = Some(b"RVM-ERR 204".to_vec());
+            assert_eq!(*view.kv.borrow(), failed);
+        };
+
+        let mut store = MemoryStorage::new();
+        let initial = U256::from_u64(25);
+        let value = u256_limbs(1, 2, 3, 4);
+        native_shares::create_shares(&mut store, owner, initial).unwrap();
+        let permit0 = sign_permit(owner, 1, ALICE, value, U256::ZERO, 7);
+
+        // Same-batch direct replay: second identical permit sees staged nonce 1 -> InvalidSigner -> UserAbort.
+        assert_rollback(
+            &store,
+            vec![permit0.clone(), permit0.clone()],
+            VaultError::InvalidSigner,
+            2,
+            &[APPROVAL_EVENT, PERMIT_EVENT],
+        );
+
+        // Same-batch permit + transferFrom + replay rolls back both the permit and the share transfer.
+        assert_rollback(
+            &store,
+            vec![
+                permit0.clone(),
+                share_call(TRANSFER_FROM_CALL, &[owner, CAROL], U256::from_u64(9)),
+                permit0.clone(),
+            ],
+            VaultError::InvalidSigner,
+            4,
+            &[APPROVAL_EVENT, PERMIT_EVENT, SPEND_EVENT, TRANSFER_EVENT],
+        );
+
+        // Nonzero permit statuses (expired, malformed ABI, nonce overflow) also abort and roll back.
+        let expired = sign_permit(owner, 1, BOB, value, U256::ONE, 6);
+        assert_rollback(
+            &store,
+            vec![permit0.clone(), expired],
+            VaultError::PermitDeadlineExpired,
+            2,
+            &[APPROVAL_EVENT, PERMIT_EVENT],
+        );
+
+        let mut dirty_padding = permit0.clone();
+        dirty_padding[4] = 1;
+        assert_rollback(
+            &store,
+            vec![permit0.clone(), dirty_padding],
+            VaultError::InvalidInput,
+            2,
+            &[APPROVAL_EVENT, PERMIT_EVENT],
+        );
+
+        let mut overflow_store = store.clone();
+        overflow_store.put(
+            &map_key(native_shares::MODULE, "nonces", &owner2),
+            &U256::MAX.to_be_bytes(),
+        );
+        let max_nonce_permit = sign_permit(owner2, 2, BOB, U256::ONE, U256::MAX, 7);
+        assert_rollback(
+            &overflow_store,
+            vec![permit0.clone(), max_nonce_permit],
+            VaultError::ArithmeticOverflow,
+            2,
+            &[APPROVAL_EVENT, PERMIT_EVENT],
+        );
+
+        // Cross-batch replay: commit nonce 0 first, then verify replaying permit0 after a valid nonce-1 permit rolls back nonce 1.
+        let commit_first =
+            encode_call(BATCH_CALL, &[AbiArg::BytesArray(vec![permit0.clone()])]).unwrap();
+        config_at(&code, &mut store, BATCH_CALL, &commit_first, 7);
+        assert_eq!(native_shares::nonce(&store, owner), U256::ONE);
+        assert_eq!(native_shares::allowance(&store, owner, ALICE), value);
+
+        let permit1 = sign_permit(owner, 1, BOB, U256::from_u64(99), U256::ONE, 7);
+        assert_rollback(
+            &store,
+            vec![permit1, permit0],
+            VaultError::InvalidSigner,
+            2,
+            &[APPROVAL_EVENT, PERMIT_EVENT],
+        );
+        assert_eq!(native_shares::nonce(&store, owner), U256::ONE);
+        assert_eq!(native_shares::allowance(&store, owner, ALICE), value);
+        assert_eq!(native_shares::allowance(&store, owner, BOB), U256::ZERO);
+        assert_eq!(native_shares::balance_of(&store, owner), initial);
+        assert_eq!(native_shares::balance_of(&store, CAROL), U256::ZERO);
     }
 
     fn transfer_host(store: &MemoryStorage) -> (NamespacedKvView, NearHost<TestNearBackend>) {
