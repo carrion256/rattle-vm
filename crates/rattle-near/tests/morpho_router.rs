@@ -7753,52 +7753,60 @@ fn build_fx(declarations: &mut Vec<Declaration>, sig: &str, now: u64) -> Functio
 
 const BATCH_CALL: &str = "multicall(bytes[])";
 
-// shortcut: canonical approve + deposit pair; generalize when adding other batch shapes.
-fn build_approve_deposit(declarations: &mut Vec<Declaration>) -> Function {
+// shortcut: two canonical pairs; decode arbitrary arrays when adding variable batches.
+fn build_mutating_pair(declarations: &mut Vec<Declaration>) -> Function {
     use rattle_morpho_v2::abi::selector;
     let mut header = selector(BATCH_CALL).to_vec();
     // Array start, count, offsets relative to the element head, first length.
     for n in [32, 2, 64, 192, 68] {
         header.extend(U256::from_u64(n).to_be_bytes());
     }
-    header.extend(selector(APPROVE_CALL));
-    let mut second = U256::from_u64(68).to_be_bytes().to_vec();
-    second.extend(selector(DEPOSIT_CALL));
     let mut b = FnBuilder::new(vec![U32, U32], vec![]);
     let [input, ptr, expected] = b.locals(Ty::RawPointer);
     let ok = b.local(Ty::Bool);
     let arg = b.local(U32);
     let ignored = b.local(U64);
     let check = || cond(ok, vec![], vec![Statement::Abort(AbortKind::UserAbort)]);
-    let mut body = vec![
-        raw_ptr(input, 0),
-        bin(ok, BinaryOp::Eq, U32, cp(1), c32(388)),
-        check(),
-    ];
-    for (id, offset, bytes) in [(6200, 0, header), (6201, 260, second)] {
-        let (ty, st) = bytes_static_decls(id + 10, id, "batch", &bytes);
-        declarations.extend([ty, st]);
+    let mut body = vec![raw_ptr(input, 0)];
+    for (base, first, second, len, a, z) in [
+        (6200, APPROVE_CALL, DEPOSIT_CALL, 68, 6, 2),
+        (6202, DEPOSIT_CALL, WITHDRAW_CALL, 100, 2, 3),
+    ] {
+        let mut start = header.clone();
+        start.extend(selector(first));
+        let mut tail = U256::from_u64(len).to_be_bytes().to_vec();
+        tail.extend(selector(second));
+        let mut branch = Vec::new();
+        for (id, offset, bytes) in [(base, 0, start), (base + 1, 260, tail)] {
+            let (ty, st) = bytes_static_decls(id + 10, id, "batch", &bytes);
+            declarations.extend([ty, st]);
+            branch.extend([
+                ptr_off(ptr, input, offset),
+                Statement::Assign(expected, Rvalue::StaticPointer(id)),
+                call(
+                    ok,
+                    H_BYTES_EQ,
+                    vec![cp(ptr), cp(expected), c32(bytes.len() as u64)],
+                ),
+                check(),
+            ]);
+        }
+        for (offset, callee, size) in [(164, a, 68), (292, z, len)] {
+            branch.extend([
+                ptr_off(ptr, input, offset + size),
+                call(ok, H_IS_ZERO, vec![cp(ptr), c32(28)]),
+                check(),
+                bin(arg, BinaryOp::Add(Mode::Strict), U32, cp(0), c32(offset)),
+                call(ignored, callee, vec![cp(arg), c32(size)]),
+            ]);
+        }
+        branch.push(Statement::Return(c64(0)));
         body.extend([
-            ptr_off(ptr, input, offset),
-            Statement::Assign(expected, Rvalue::StaticPointer(id)),
-            call(
-                ok,
-                H_BYTES_EQ,
-                vec![cp(ptr), cp(expected), c32(bytes.len() as u64)],
-            ),
-            check(),
+            bin(ok, BinaryOp::Eq, U32, cp(1), c32(320 + len)),
+            cond(ok, branch, vec![]),
         ]);
     }
-    for (offset, callee) in [(164, 6), (292, 2)] {
-        body.extend([
-            ptr_off(ptr, input, offset + 68),
-            call(ok, H_IS_ZERO, vec![cp(ptr), c32(28)]),
-            check(),
-            bin(arg, BinaryOp::Add(Mode::Strict), U32, cp(0), c32(offset)),
-            call(ignored, callee, vec![cp(arg), c32(68)]),
-        ]);
-    }
-    body.push(Statement::Return(c64(0)));
+    body.push(Statement::Abort(AbortKind::UserAbort));
     b.build(127, "c_zzzzzzzzz_batch", U64, body)
 }
 
@@ -7915,7 +7923,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             build_fx(&mut declarations, ALLOCATE, now),
             build_fx(&mut declarations, DEALLOCATE, now),
             build_fx(&mut declarations, FORCE_FX, now),
-            build_approve_deposit(&mut declarations),
+            build_mutating_pair(&mut declarations),
             owner,
             curator,
             sentinel,
@@ -8169,6 +8177,112 @@ mod share_transfer {
         ports::MemoryAssetPort,
     };
     use rattle_near::near_host::encode_log_frame;
+
+    fn deposit_withdraw(fail: bool) {
+        use rattle_morpho_v2::{caps, fees, ports::AssetPort};
+        let u = U256::from_u64;
+        let code = build_preview_router();
+        let entry = entry_for(&code, BATCH_CALL);
+        let deposit =
+            encode_call(DEPOSIT_CALL, &[AbiArg::Uint(u(7)), AbiArg::Address(ALICE)]).unwrap();
+        let withdraw = encode_call(
+            WITHDRAW_CALL,
+            &[
+                AbiArg::Uint(u(if fail { 8 } else { 4 })),
+                AbiArg::Address(CAROL),
+                AbiArg::Address(ALICE),
+            ],
+        )
+        .unwrap();
+        let data = encode_call(BATCH_CALL, &[AbiArg::BytesArray(vec![deposit, withdraw])]).unwrap();
+        let mut store = MemoryStorage::new();
+        fees::set_last_update(&mut store, 0).unwrap();
+        fees::set_total_assets(&mut store, u(2)).unwrap();
+        caps::set_first_total_assets_if_unset(&mut store, u(2)).unwrap();
+        native_shares::create_shares(&mut store, BOB, u(2)).unwrap();
+        let mut tokens = MemoryAssetPort::new(18);
+        tokens.mint(SPENDER, u(2)).unwrap();
+        tokens.mint(ALICE, u(7)).unwrap();
+        tokens.set_allowance(ALICE, SPENDER, u(7));
+        let (view, mut host) = transfer_host(&store);
+        let mut oracle = store.clone();
+        let mut assets = tokens.clone();
+        let expected = native_dispatch(&mut oracle, &mut assets, &data);
+        let result = run_vm(&code, &mut host, entry, &data, VM_GAS_BUDGET);
+        // Stage external transfers until both calls succeed.
+        let mut staged = tokens.clone();
+        staged.transfer_from(SPENDER, ALICE, SPENDER, u(7)).unwrap();
+        if fail {
+            assert_eq!(expected.unwrap_err(), VaultError::InsufficientBalance);
+            assert_eq!(oracle, store);
+            assert_eq!(assets, staged);
+            let trap = result.unwrap_err().0;
+            assert_eq!(trap, ErrorCode::UserAbort);
+            let (_, mut probe) = transfer_host(&store);
+            assert_eq!(
+                run_vm(&code, &mut probe, entry, &data, VM_GAS_BUDGET)
+                    .unwrap_err()
+                    .0,
+                trap
+            );
+            let partial = probe.take_change_set(&[]);
+            assert_eq!(partial.logs.len(), 1);
+            assert_eq!(partial.storage_changes.len(), 3);
+            host.finish_vm_failure(trap);
+            let pending = host.take_change_set(&[]);
+            assert!(pending.storage_changes.is_empty());
+            assert!(pending.logs.is_empty());
+            assert!(pending.returned.is_empty());
+            assert_eq!(view.snapshot_morpho(), oracle_map(&store));
+            assert!(view.kv.borrow().logs.is_empty());
+            assert_eq!(tokens.raw_balance(ALICE), u(7));
+            assert_eq!(tokens.allowance(ALICE, SPENDER), u(7));
+            return;
+        }
+        let out = result.unwrap().0;
+        let expected = expected.unwrap();
+        assert_eq!(out, expected.output);
+        let mut changes = host.take_change_set(&out);
+        assert_eq!(expected.events.len(), 2);
+        assert_eq!(changes.logs.len(), 2);
+        let mut frames = Vec::new();
+        for (log, ev) in changes.logs.iter().zip(expected.events) {
+            let mut topics = ((1 + ev.topics.len()) as u32).to_le_bytes().to_vec();
+            for topic in std::iter::once(ev.topic0).chain(ev.topics) {
+                topics.extend(32u32.to_le_bytes());
+                topics.extend(topic);
+            }
+            assert_eq!(log.topics, topics);
+            assert_eq!(log.data, ev.data);
+            frames.push(encode_log_frame(&topics, &ev.data));
+        }
+        staged
+            .transfer(
+                SPENDER,
+                data[340..360].try_into().unwrap(),
+                rattle_morpho_v2::abi::decode_uint256(&data, 296).unwrap(),
+            )
+            .unwrap();
+        host.commit_storage_changes(&mut changes).unwrap();
+        host.finish_change_set(&changes);
+        assert_eq!(staged, assets);
+        assert_eq!(staged.raw_balance(CAROL), u(4));
+        assert_eq!(staged.raw_balance(SPENDER), u(5));
+        assert_eq!(native_shares::balance_of(&view, ALICE), u(3));
+        assert_eq!(native_shares::total_supply(&view), u(5));
+        assert_eq!(fees::total_assets(&view), u(5));
+        assert_eq!(view.snapshot_morpho(), oracle_map(&oracle));
+        assert_eq!(view.kv.borrow().logs, frames);
+        assert_eq!(view.kv.borrow().returned.as_ref(), Some(&out));
+    }
+    #[test]
+    fn router_multicall_deposit_then_withdraw() {
+        deposit_withdraw(false);
+    }
+    #[test]
+    fn router_multicall_late_withdraw_reverts_deposit() {
+        deposit_withdraw(true);
+    }
 
     fn approve_deposit(amount: U256, short: bool) {
         use rattle_morpho_v2::{caps, fees, ports::AssetPort};
