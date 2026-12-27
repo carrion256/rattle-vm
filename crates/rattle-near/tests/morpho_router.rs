@@ -4418,7 +4418,11 @@ const FIRST_TOTAL_CALL: &str = "firstTotalAssets()";
 const STORED_TOTAL_CALL: &str = "_totalAssets()";
 const LAST_UPDATE_CALL: &str = "lastUpdate()";
 const MAX_RATE_CALL: &str = "maxRate()";
-const ACCOUNTING_VIEWS: [&str; 4] = [
+const ACCOUNTING_VIEWS: [&str; 8] = [
+    "performanceFee()",
+    "performanceFeeRecipient()",
+    "managementFee()",
+    "managementFeeRecipient()",
     FIRST_TOTAL_CALL,
     STORED_TOTAL_CALL,
     LAST_UPDATE_CALL,
@@ -4840,6 +4844,26 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
         .collect::<Vec<_>>();
     let mut dispatch = abort;
     let mut address = |id, len| address_view(&mut b, input, id, len);
+    let fields = [
+        "performance_fee",
+        "performance_fee_recipient",
+        "management_fee",
+        "management_fee_recipient",
+    ];
+    let mut fees = Vec::new();
+    for (i, field) in fields.into_iter().enumerate() {
+        let key = scalar_key(rattle_morpho_v2::fees::MODULE, field);
+        let id = 1400 + i as u64;
+        let (ty, st) = bytes_static_decls(id + 50, id, field, &key);
+        declarations.extend([ty, st]);
+        let len = key.len() as u64;
+        let handler = if field.ends_with("_recipient") {
+            address(id, len)
+        } else {
+            word(id, len)
+        };
+        fees.push((id + 10, ACCOUNTING_VIEWS[i], handler));
+    }
     for (id, signature, handler) in [
         (1096, LEN_CALL, length_word),
         (1097, MEMBER_CALL, role(MEMBER, member.len() as u64 - 20)),
@@ -4913,6 +4937,7 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
             .map(|((id, sig), handler)| (id, sig, handler)),
     )
     .chain(times)
+    .chain(fees)
     {
         let (ty, st) = bytes_static_decls(id + 50, id, signature, &selector(signature));
         declarations.extend([ty, st]);
@@ -5211,9 +5236,8 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
         PENALTY_CALL => 36,
         sig if CAP_VIEWS.contains(&sig) || TIME_VIEWS.contains(&sig) => 36,
         AT_CALL | MEMBER_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => 36,
-        REGISTRY_CALL | FIRST_TOTAL_CALL | STORED_TOTAL_CALL | LAST_UPDATE_CALL | MAX_RATE_CALL => {
-            4
-        }
+        REGISTRY_CALL => 4,
+        sig if ACCOUNTING_VIEWS.contains(&sig) => 4,
         DOMAIN_CALL | OWNER_CALL | CURATOR_CALL | RECEIVE_GATE_CALL | SEND_GATE_CALL
         | RECEIVE_ASSETS_CALL | SEND_ASSETS_CALL => 4,
         _ => unreachable!(),
@@ -6419,6 +6443,19 @@ mod vault_entry {
         authority::set_is_sentinel(&mut store, ALICE, CAROL, false).unwrap();
         authority::set_is_allocator(&mut store, BOB, ZERO_ADDR, false).unwrap();
         check(&store);
+    }
+
+    #[test]
+    fn router_fee_views_match_native_without_effects() {
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        let performance = std::array::from_fn(|i| i as u8 + 1);
+        let management = std::array::from_fn(|i| 255 - i as u8);
+        fees::set_performance_fee_recipient(&mut store, performance).unwrap();
+        fees::set_management_fee_recipient(&mut store, management).unwrap();
+        fees::set_performance_fee(&mut store, U256::from_u64(100_000_000_000_000_000)).unwrap();
+        fees::set_management_fee(&mut store, U256::from_u64(123_456_789)).unwrap();
+        check_asset_views(&code, store, MemoryAssetPort::new(18), &ACCOUNTING_VIEWS);
     }
 
     #[test]
