@@ -4481,6 +4481,115 @@ fn address_view(b: &mut FnBuilder, input: u32, id: u64, len: u64) -> Vec<Stateme
     ]
 }
 
+const DELAY_CALL: &str = "timelock(bytes4)";
+const ABDICATED_CALL: &str = "abdicated(bytes4)";
+const EXEC_AT_CALL: &str = "executableAt(bytes)";
+const TIME_VIEWS: [&str; 3] = [DELAY_CALL, ABDICATED_CALL, EXEC_AT_CALL];
+
+fn time_view(
+    b: &mut FnBuilder,
+    input: u32,
+    key: u32,
+    id: u64,
+    prefix: u64,
+    sig: &str,
+) -> Vec<Statement> {
+    let [ptr, src, dst] = b.locals(Ty::RawPointer);
+    let unit = b.local(Ty::Unit);
+    let ok = b.local(Ty::Bool);
+    let rc = b.local(U64);
+    let byte = b.local(U8);
+    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+    let mut body = vec![
+        Statement::Assign(ptr, Rvalue::StaticPointer(id)),
+        call(unit, H_COPY, vec![cp(ptr), cp(key), c32(prefix)]),
+        ptr_off(dst, key, prefix),
+        ptr_off(src, input, 4),
+    ];
+    let dynamic = sig == EXEC_AT_CALL;
+    if dynamic {
+        let [offset, len, end, pad, tmp] = b.locals(U32);
+        // ABI size cap fits two bytes. Reject high bits before offset arithmetic.
+        let read_size = |out| {
+            vec![
+                call(ok, H_IS_ZERO, vec![cp(src), c32(30)]),
+                cond(ok, vec![], abort.clone()),
+                Statement::Assign(byte, Rvalue::Load(u8_at(src, c32(30)))),
+                cast(out, U8, U32, cp(byte)),
+                bin(out, BinaryOp::Shl(Mode::Strict), U32, cp(out), c32(8)),
+                Statement::Assign(byte, Rvalue::Load(u8_at(src, c32(31)))),
+                cast(tmp, U8, U32, cp(byte)),
+                bin(out, BinaryOp::BitOr, U32, cp(out), cp(tmp)),
+            ]
+        };
+        body.extend(read_size(offset));
+        body.extend([
+            bin(ok, BinaryOp::Ge, U32, cp(offset), c32(32)),
+            cond(ok, vec![], abort.clone()),
+            bin(tmp, BinaryOp::BitAnd, U32, cp(offset), c32(31)),
+            bin(ok, BinaryOp::Eq, U32, cp(tmp), c32(0)),
+            cond(ok, vec![], abort.clone()),
+            bin(end, BinaryOp::Add(Mode::Strict), U32, cp(offset), c32(36)),
+            bin(ok, BinaryOp::Le, U32, cp(end), cp(1)),
+            cond(ok, vec![], abort.clone()),
+            ptr_off_op(src, src, cp(offset)),
+        ]);
+        body.extend(read_size(len));
+        body.extend([
+            ptr_off_op(src, input, cp(end)),
+            bin(end, BinaryOp::Add(Mode::Strict), U32, cp(end), cp(len)),
+            bin(ok, BinaryOp::Le, U32, cp(end), cp(1)),
+            cond(ok, vec![], abort.clone()),
+            // Word-aligned calldata guarantees enough room for the remaining padding.
+            bin(tmp, BinaryOp::Sub(Mode::Strict), U32, cp(1), cp(end)),
+            bin(pad, BinaryOp::BitAnd, U32, cp(tmp), c32(31)),
+            ptr_off_op(ptr, input, cp(end)),
+            call(ok, H_IS_ZERO, vec![cp(ptr), cp(pad)]),
+            cond(ok, vec![], abort.clone()),
+            sys(rc, b"rattle_keccak256", vec![cp(src), cp(len), cp(dst)]),
+        ]);
+    } else {
+        body.extend([
+            ptr_off(ptr, input, 8),
+            call(ok, H_IS_ZERO, vec![cp(ptr), c32(28)]),
+            cond(ok, vec![], abort),
+            call(unit, H_COPY, vec![cp(src), cp(dst), c32(4)]),
+        ]);
+    }
+    let size = c32(prefix + if dynamic { 32 } else { 4 });
+    if sig == ABDICATED_CALL {
+        body.extend([
+            call(unit, H_ZERO, vec![cp(input), c32(32)]),
+            ptr_off(ptr, input, 31),
+            sys(
+                rc,
+                b"rattle_storage_read",
+                vec![cp(key), size, cp(ptr), c32(1)],
+            ),
+            Statement::Assign(byte, Rvalue::Load(u8_at(ptr, c32(0)))),
+            bin(ok, BinaryOp::Eq, U8, cp(byte), c8(1)),
+            cond(
+                ok,
+                vec![],
+                vec![Statement::Store(u8_at(ptr, c32(0)), c8(0))],
+            ),
+        ]);
+    } else {
+        body.push(call(
+            unit,
+            H_READ_U256_OR_ZERO,
+            vec![cp(key), size, cp(input)],
+        ));
+        // Timelock storage uses little-endian words; the ABI needs big-endian.
+        for i in 0..32 {
+            body.push(Statement::Assign(byte, Rvalue::Load(u8_at(input, c32(i)))));
+            body.push(Statement::Store(u8_at(key, c32(31 - i)), cp(byte)));
+        }
+        body.push(call(unit, H_COPY, vec![cp(key), cp(input), c32(32)]));
+    }
+    vec![Statement::WithStorage(key, Ty::Term(0), body)]
+}
+
 fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Function {
     use rattle_morpho_v2::{abi::selector, authority, erc4626, gates};
     use rattle_morpho_v2::{adapter, storage_codec::array_key};
@@ -4707,6 +4816,28 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
         ];
         vec![Statement::WithStorage(role_key, Ty::Term(0), lookup)]
     });
+    use rattle_morpho_v2::{storage_codec::action_key, timelock::MODULE};
+    let time_keys = [
+        map_key(MODULE, "timelock", &[0; 4]),
+        map_key(MODULE, "abdicated", &[0; 4]),
+        action_key(MODULE, "executable_at", &[]),
+    ];
+    let times = TIME_VIEWS
+        .into_iter()
+        .zip(time_keys)
+        .enumerate()
+        .map(|(i, (sig, key))| {
+            let id = 1500 + i as u64;
+            let prefix = &key[..key.len() - if sig == EXEC_AT_CALL { 32 } else { 4 }];
+            let (ty, st) = bytes_static_decls(id + 10, id, sig, prefix);
+            declarations.extend([ty, st]);
+            (
+                id + 20,
+                sig,
+                time_view(&mut b, input, role_key, id, prefix.len() as u64, sig),
+            )
+        })
+        .collect::<Vec<_>>();
     let mut dispatch = abort;
     let mut address = |id, len| address_view(&mut b, input, id, len);
     for (id, signature, handler) in [
@@ -4780,7 +4911,9 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
             .zip(CAP_VIEWS)
             .zip(cap_handlers)
             .map(|((id, sig), handler)| (id, sig, handler)),
-    ) {
+    )
+    .chain(times)
+    {
         let (ty, st) = bytes_static_decls(id + 50, id, signature, &selector(signature));
         declarations.extend([ty, st]);
         let mut branch = if matches!(
@@ -5076,7 +5209,7 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
         ALLOWANCE_CALL => 68,
         LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
         PENALTY_CALL => 36,
-        sig if CAP_VIEWS.contains(&sig) => 36,
+        sig if CAP_VIEWS.contains(&sig) || TIME_VIEWS.contains(&sig) => 36,
         AT_CALL | MEMBER_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => 36,
         REGISTRY_CALL | FIRST_TOTAL_CALL | STORED_TOTAL_CALL | LAST_UPDATE_CALL | MAX_RATE_CALL => {
             4
@@ -5478,6 +5611,7 @@ fn build_preview_router() -> Vec<u8> {
             .chain(REGISTRY_ROLE_VIEWS)
             .chain(ADAPTER_VIEWS)
             .chain(CAP_VIEWS)
+            .chain(TIME_VIEWS)
             .chain(ACCOUNTING_VIEWS)
             .map(|signature| ExportEntry {
                 selector_id: u32::from_be_bytes(selector(signature)),
@@ -6387,8 +6521,81 @@ mod vault_entry {
         check(&store);
     }
 
+    const TARGET: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+    fn action() -> Vec<u8> {
+        [TARGET.as_slice(), &[0xab; 33]].concat()
+    }
+
+    #[test]
+    fn router_timelock_views_match_native_without_effects() {
+        use rattle_morpho_v2::timelock;
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        let tokens = MemoryAssetPort::new(18);
+        check_asset_views(&code, store.clone(), tokens.clone(), &TIME_VIEWS);
+        timelock::set_timelock(&mut store, TARGET, u256_limbs(1, 2, 3, 4)).unwrap();
+        timelock::submit(&mut store, &action(), U256::from_u64(42)).unwrap();
+        timelock::abdicate(&mut store, TARGET).unwrap();
+        check_asset_views(&code, store, tokens, &TIME_VIEWS);
+    }
+
+    fn time_calldata(signature: &str) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let encode = |arg| encode_call(signature, &[arg]).unwrap();
+        let mut calls = vec![];
+        let mut bad = vec![
+            vec![],
+            selector(signature).to_vec(),
+            selector(signature)[..3].to_vec(),
+        ];
+        if signature == EXEC_AT_CALL {
+            let raw = encode(AbiArg::Bytes(action()));
+            for (i, value) in [
+                (4, 1),
+                (35, 0),
+                (35, 33),
+                (35, 160),
+                (36, 1),
+                (67, 65),
+                (105, 1),
+            ] {
+                let mut invalid = raw.clone();
+                invalid[i] = value;
+                bad.push(invalid);
+            }
+            bad.push(raw[..36].to_vec());
+            bad.push(raw[..100].to_vec());
+            let mut gap = raw.clone();
+            gap[35] = 64;
+            gap.splice(36..36, [0xee; 32]);
+            let mut other = action();
+            other[36] ^= 1;
+            calls.extend([
+                raw,
+                gap,
+                encode(AbiArg::Bytes(other)),
+                encode(AbiArg::Bytes(vec![])),
+            ]);
+        } else {
+            let mut word = [0; 32];
+            word[..4].copy_from_slice(&TARGET);
+            calls.extend([
+                encode(AbiArg::Bytes32(word)),
+                encode(AbiArg::Bytes32([0; 32])),
+            ]);
+            word[4] = 1;
+            bad.push(encode(AbiArg::Bytes32(word)));
+        }
+        let mut extra = calls[0].clone();
+        extra.push(1);
+        bad.push(extra.clone());
+        extra.extend([1; 31]);
+        calls.push(extra);
+        (calls, bad)
+    }
+
     fn accepts_trailing_words(signature: &str) -> bool {
-        LIQUIDITY_VIEWS.contains(&signature)
+        TIME_VIEWS.contains(&signature)
+            || LIQUIDITY_VIEWS.contains(&signature)
             || CAP_VIEWS.contains(&signature)
             || ADAPTER_VIEWS.contains(&signature)
             || ACCOUNTING_VIEWS.contains(&signature)
@@ -6400,6 +6607,9 @@ mod vault_entry {
     }
 
     fn view_calldata(signature: &str) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        if TIME_VIEWS.contains(&signature) {
+            return time_calldata(signature);
+        }
         let mut calls = match signature {
             ALLOWANCE_CALL => [
                 (ALICE, BOB),
