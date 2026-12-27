@@ -5369,7 +5369,7 @@ const SHARE_VIEWS: [&str; 11] = [
 fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL | SET_SENTINEL | SET_NAME | SET_SYMBOL | SUBMIT | REVOKE => 68,
-        SET_OWNER | SET_CURATOR | ADD_ADAPTER | REMOVE_ADAPTER | SET_REGISTRY => 36,
+        SET_OWNER | SET_CURATOR | ADD_ADAPTER | REMOVE_ADAPTER | SET_REGISTRY | SET_MAX_RATE => 36,
         sig if GATE_SETTERS.iter().any(|g| g.0 == sig) => 36,
         SET_ALLOC | SET_PENALTY | INC_TIME | DEC_TIME => 68,
         sig if FEE_EDITS.iter().any(|f| f.0 == sig) => 36,
@@ -6345,7 +6345,9 @@ const GATE_SETTERS: [(&str, &str, &str); 4] = [
     ),
 ];
 const SET_PENALTY: &str = "setForceDeallocatePenalty(address,uint256)";
-const CONFIG: [(&str, &str); 5] = [
+const SET_MAX_RATE: &str = "setMaxRate(uint256)";
+const CONFIG: [(&str, &str); 6] = [
+    (SET_MAX_RATE, "SetMaxRate(uint256)"),
     (SET_PENALTY, "SetForceDeallocatePenalty(address,uint256)"),
     (SET_ALLOC, "SetIsAllocator(address,bool)"),
     (ADD_ADAPTER, "AddAdapter(address)"),
@@ -6427,7 +6429,8 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
         let duration = matches!(sig, INC_TIME | DEC_TIME);
         let bytes4 = duration || sig == ABDICATE;
         let fee = FEE_EDITS.iter().position(|f| f.0 == sig);
-        let rate = matches!(fee, Some(0 | 2));
+        let max_rate = sig == SET_MAX_RATE;
+        let rate = max_rate || matches!(fee, Some(0 | 2));
         let fee_fields = [
             "performance_fee",
             "performance_fee_recipient",
@@ -6589,22 +6592,33 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 ]);
             }
         }
-        if liq {
-            frame[56..76].copy_from_slice(&ALICE);
+        if liq || max_rate {
             let role = map_key(authority::MODULE, "is_allocator", &ALICE);
-            let a = scalar_key(adapter::MODULE, "liquidity_adapter");
-            let d = scalar_key(adapter::MODULE, "liquidity_data");
-            v.push(ptr_off(src, input, 36));
-            v.extend(action_bytes(&mut b, input, src, len, pad, low, 64));
             v.extend([
-                bin(ok, BinaryOp::Le, U32, cp(len), c32(MAX_ACTION_BYTES as u64)),
-                require(),
                 sp(ptr, add(&role)),
                 read(ptr, role.len() as u64, tmp, 1),
                 bin(ok, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | 1)),
                 require(),
                 Statement::Assign(byte, Rvalue::Load(u8_at(tmp, c32(0)))),
                 bin(ok, BinaryOp::Eq, U8, cp(byte), c8(1)),
+                require(),
+            ]);
+        }
+        if max_rate {
+            let limit = rattle_morpho_v2::fees::MAX_MAX_RATE;
+            v.extend([
+                sp(ptr, add(&limit.to_be_bytes())),
+                call(ok, H_U256_SUB, vec![cp(ptr), cp(account), cp(tmp)]),
+                require(),
+            ]);
+        } else if liq {
+            frame[56..76].copy_from_slice(&ALICE);
+            let a = scalar_key(adapter::MODULE, "liquidity_adapter");
+            let d = scalar_key(adapter::MODULE, "liquidity_data");
+            v.push(ptr_off(src, input, 36));
+            v.extend(action_bytes(&mut b, input, src, len, pad, low, 64));
+            v.extend([
+                bin(ok, BinaryOp::Le, U32, cp(len), c32(MAX_ACTION_BYTES as u64)),
                 require(),
                 sp(ptr, add(&a)),
                 write(ptr, a.len() as u64, account, 20),
@@ -6781,12 +6795,12 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 ]);
             }
         }
-        if let Some(i) = fee {
+        if fee.is_some() || max_rate {
             use rattle_morpho_v2::{caps, fees};
             let total = scalar_key(fees::MODULE, "total_assets");
             let first = scalar_key(caps::MODULE, "first_total_assets");
             let update = scalar_key(fees::MODULE, "last_update");
-            let field = scalar_key(fees::MODULE, fee_fields[i]);
+            let field = scalar_key(fees::MODULE, fee.map_or("max_rate", |i| fee_fields[i]));
             let accrued = topics("AccrueInterest(uint256,uint256,uint256,uint256)", 1);
             let width = if rate { 32 } else { 20 };
             // Preserve the argument while the accrual view returns three words over calldata.
@@ -6830,9 +6844,15 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 copy(ptr, buf, 40),
                 emit(40, data, c32(128)),
                 sp(ptr, add(&field)),
-                write(ptr, field.len() as u64, slot, width),
-                copy(slot, account, width),
             ]);
+            if max_rate {
+                // Store the bounded u64 little-endian; retain the ABI word for the event.
+                v.extend(reverse(slot, tmp));
+                v.push(write(ptr, field.len() as u64, tmp, 8));
+            } else {
+                v.push(write(ptr, field.len() as u64, slot, width));
+            }
+            v.push(copy(slot, account, width));
         } else if bytes4 {
             if duration {
                 v.extend(reverse(src, tmp));
@@ -7191,7 +7211,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(config)
         .collect(),
         declarations,
-        roots: (1..=16).chain(100..121).collect(),
+        roots: (1..=16).chain(100..122).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -7202,7 +7222,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..37).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..38).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
@@ -7584,10 +7604,19 @@ mod share_transfer {
         config_at(code, store, sig, data, 0)
     }
     fn config_at(code: &[u8], store: &mut MemoryStorage, sig: &str, data: &[u8], now: u64) {
+        config_with_assets(code, store, sig, data, now, MemoryAssetPort::new(18));
+    }
+
+    fn config_with_assets(
+        code: &[u8],
+        store: &mut MemoryStorage,
+        sig: &str,
+        data: &[u8],
+        now: u64,
+        mut tokens: MemoryAssetPort,
+    ) {
         let (view, mut host) = transfer_host(store);
-        let expected =
-            super::vault_entry::dispatch_at(store, &mut MemoryAssetPort::new(18), data, now)
-                .unwrap();
+        let expected = super::vault_entry::dispatch_at(store, &mut tokens, data, now).unwrap();
         let (out, _) = run_vm(code, &mut host, entry_for(code, sig), data, VM_GAS_BUDGET).unwrap();
         assert_eq!(out, expected.output);
         let mut changes = host.take_change_set(&out);
@@ -7900,6 +7929,45 @@ mod share_transfer {
                 Some(VaultError::DataNotTimelocked),
             );
         }
+    }
+
+    #[test]
+    fn router_max_rate_accrues_before_updating() {
+        use rattle_morpho_v2::{authority, fees};
+        let code = build_preview_router();
+        let entry = entry_for(&code, SET_MAX_RATE);
+        let call = |rate| encode_call(SET_MAX_RATE, &[AbiArg::Uint(rate)]).unwrap();
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, CAROL).unwrap();
+        let max = fees::MAX_MAX_RATE;
+        check_rejection(&code, entry, &store, &call(max), Some(VaultError::Unauthorized));
+        authority::set_is_allocator(&mut store, CAROL, ALICE, true).unwrap();
+        check_rejection(
+            &code,
+            entry,
+            &store,
+            &call(max.checked_add(U256::ONE).unwrap()),
+            Some(VaultError::MaxRateTooHigh),
+        );
+        config_success(&code, &mut store, SET_MAX_RATE, &call(max));
+        assert_eq!(fees::max_rate(&store), max);
+
+        // One second on WAD assets earns exactly the old rate, not the new zero rate.
+        fees::set_total_assets(&mut store, U256::WAD).unwrap();
+        let balance = U256::WAD.checked_add(max).unwrap().checked_add(U256::ONE).unwrap();
+        let mut tokens = MemoryAssetPort::new(18);
+        tokens.mint(SPENDER, balance).unwrap();
+        config_with_assets(
+            &router_at(1, balance),
+            &mut store,
+            SET_MAX_RATE,
+            &call(U256::ZERO),
+            1,
+            tokens,
+        );
+        assert_eq!(fees::total_assets(&store), U256::WAD.checked_add(max).unwrap());
+        assert_eq!(fees::last_update(&store), 1);
+        assert_eq!(fees::max_rate(&store), U256::ZERO);
     }
 
     #[test]
