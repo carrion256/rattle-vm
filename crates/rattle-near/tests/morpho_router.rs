@@ -7833,6 +7833,7 @@ fn build_mutating_batch(declarations: &mut Vec<Declaration>) -> Function {
         (6204, MINT_CALL, 68, 2),
         (6205, REDEEM_CALL, 100, 3),
         (6206, TRANSFER_CALL, 68, 5),
+        (6208, TRANSFER_FROM_CALL, 100, 7),
     ] {
         let (ty, st) = bytes_static_decls(id + 10, id, "batch", &selector(sig));
         declarations.extend([ty, st]);
@@ -8407,6 +8408,199 @@ mod share_transfer {
         deposit_withdraw(true);
     }
 
+    fn assert_multicall_rollback(
+        code: &[u8],
+        entry: u32,
+        store: &MemoryStorage,
+        calls: Vec<Vec<u8>>,
+        expected_err: VaultError,
+        staged_effects: (usize, &[&str]),
+    ) {
+        let (staged_writes, staged_events) = staged_effects;
+        let data = encode_call(BATCH_CALL, &[AbiArg::BytesArray(calls)]).unwrap();
+        let mut oracle = store.clone();
+        let mut tokens = MemoryAssetPort::new(18);
+        let native_err = native_dispatch(&mut oracle, &mut tokens, &data).unwrap_err();
+        assert_eq!(native_err, expected_err);
+        assert_eq!(oracle, *store);
+        assert_eq!(tokens, MemoryAssetPort::new(18));
+
+        // Probe run proves earlier calls staged writes and logs before the abort.
+        let (_, mut probe) = transfer_host(store);
+        let probe_trap = run_vm(code, &mut probe, entry, &data, VM_GAS_BUDGET)
+            .unwrap_err()
+            .0;
+        assert_eq!(probe_trap, ErrorCode::UserAbort);
+        let staged = probe.take_change_set(&[]);
+        assert_eq!(staged.storage_changes.len(), staged_writes);
+        assert_eq!(staged.logs.len(), staged_events.len());
+        for (log, sig) in staged.logs.iter().zip(staged_events) {
+            assert_eq!(log.topics.len(), 112);
+            assert_eq!(
+                &log.topics[8..40],
+                rattle_morpho_v2::crypto::keccak256(sig.as_bytes()).as_slice(),
+            );
+        }
+
+        // Failure cleanup discards all staged effects without touching host KV.
+        let (view, mut host) = transfer_host(store);
+        let before = view.kv.borrow().clone();
+        let trap = run_vm(code, &mut host, entry, &data, VM_GAS_BUDGET)
+            .unwrap_err()
+            .0;
+        assert_eq!(trap, ErrorCode::UserAbort);
+        host.finish_vm_failure(trap);
+        let pending = host.take_change_set(&[]);
+        assert!(pending.storage_changes.is_empty());
+        assert!(pending.logs.is_empty());
+        assert!(pending.returned.is_empty());
+        assert_eq!(view.snapshot_morpho(), oracle_map(store));
+        let mut failed = before;
+        failed.failure = Some(b"RVM-ERR 204".to_vec());
+        assert_eq!(*view.kv.borrow(), failed);
+    }
+
+    #[test]
+    fn router_multicall_transfer_from_insufficient_allowance_reverts_staged_effects() {
+        let code = build_preview_router();
+        let entry = entry_for(&code, BATCH_CALL);
+        let u = U256::from_u64;
+
+        // First transferFrom consumes staged allowance from 4 to 1; second fails on
+        // allowance even though BOB still holds 2 shares.
+        let mut store = MemoryStorage::new();
+        native_shares::create_shares(&mut store, BOB, u(5)).unwrap();
+        native_shares::approve(&mut store, BOB, ALICE, u(4)).unwrap();
+        assert_multicall_rollback(
+            &code,
+            entry,
+            &store,
+            vec![
+                share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], u(3)),
+                share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], u(2)),
+            ],
+            VaultError::InsufficientAllowance,
+            (3, &[SPEND_EVENT, TRANSFER_EVENT]),
+        );
+
+        // When both allowance and balance are short, native transferFrom rejects
+        // allowance first and rolls back the earlier approve write and log.
+        let mut both_short = MemoryStorage::new();
+        native_shares::create_shares(&mut both_short, BOB, u(1)).unwrap();
+        native_shares::approve(&mut both_short, BOB, ALICE, u(1)).unwrap();
+        assert_multicall_rollback(
+            &code,
+            entry,
+            &both_short,
+            vec![
+                share_call(APPROVE_CALL, &[BOB], u(9)),
+                share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], u(2)),
+            ],
+            VaultError::InsufficientAllowance,
+            (1, &[APPROVAL_EVENT]),
+        );
+    }
+
+    #[test]
+    fn router_multicall_transfer_from_insufficient_balance_reverts_staged_effects() {
+        let code = build_preview_router();
+        let entry = entry_for(&code, BATCH_CALL);
+        let u = U256::from_u64;
+
+        // First transferFrom leaves BOB with 2 shares and 7 remaining allowance;
+        // second passes allowance and fails on staged balance.
+        let mut store = MemoryStorage::new();
+        native_shares::create_shares(&mut store, BOB, u(5)).unwrap();
+        native_shares::approve(&mut store, BOB, ALICE, u(10)).unwrap();
+        assert_multicall_rollback(
+            &code,
+            entry,
+            &store,
+            vec![
+                share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], u(3)),
+                share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], u(4)),
+            ],
+            VaultError::InsufficientBalance,
+            (3, &[SPEND_EVENT, TRANSFER_EVENT]),
+        );
+
+        // Infinite allowance bypasses allowance debit; balance shortfall still
+        // reverts the earlier staged approve write and log.
+        let mut infinite = MemoryStorage::new();
+        native_shares::create_shares(&mut infinite, BOB, u(5)).unwrap();
+        native_shares::approve(&mut infinite, BOB, ALICE, U256::MAX).unwrap();
+        assert_multicall_rollback(
+            &code,
+            entry,
+            &infinite,
+            vec![
+                share_call(APPROVE_CALL, &[CAROL], u(7)),
+                share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], u(6)),
+            ],
+            VaultError::InsufficientBalance,
+            (1, &[APPROVAL_EVENT]),
+        );
+    }
+
+    #[test]
+    fn router_multicall_late_failure_rolls_back_successful_transfer_from() {
+        let code = build_preview_router();
+        let entry = entry_for(&code, BATCH_CALL);
+        let u = U256::from_u64;
+
+        let mut store = MemoryStorage::new();
+        native_shares::create_shares(&mut store, BOB, u(5)).unwrap();
+        native_shares::approve(&mut store, BOB, ALICE, u(4)).unwrap();
+
+        // transferFrom credits ALICE, transfer spends those staged shares to CAROL,
+        // and a late zero-address transfer rolls back all four staged writes and three logs.
+        assert_multicall_rollback(
+            &code,
+            entry,
+            &store,
+            vec![
+                share_call(TRANSFER_FROM_CALL, &[BOB, ALICE], u(3)),
+                share_call(TRANSFER_CALL, &[CAROL], u(2)),
+                share_call(TRANSFER_CALL, &[ZERO_ADDR], U256::ONE),
+            ],
+            VaultError::ZeroAddress,
+            (4, &[SPEND_EVENT, TRANSFER_EVENT, TRANSFER_EVENT]),
+        );
+
+        // An unknown selector after a successful transferFrom fails with InvalidInput
+        // and discards the staged transferFrom writes and logs.
+        assert_multicall_rollback(
+            &code,
+            entry,
+            &store,
+            vec![
+                share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], u(3)),
+                encode_call("unsupported()", &[]).unwrap(),
+            ],
+            VaultError::InvalidInput,
+            (3, &[SPEND_EVENT, TRANSFER_EVENT]),
+        );
+
+        // Recipient balance overflow on a later transferFrom fails with
+        // ArithmeticOverflow and reverts the earlier successful transferFrom.
+        let mut overflow = store.clone();
+        overflow.put(
+            &map_key(native_shares::MODULE, "balance_of", &CAROL),
+            &U256::MAX.to_be_bytes(),
+        );
+        assert_multicall_rollback(
+            &code,
+            entry,
+            &overflow,
+            vec![
+                share_call(TRANSFER_FROM_CALL, &[BOB, ALICE], u(3)),
+                share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], U256::ONE),
+            ],
+            VaultError::ArithmeticOverflow,
+            (3, &[SPEND_EVENT, TRANSFER_EVENT]),
+        );
+    }
+
     fn approve_deposit(amount: U256, short: bool) {
         use rattle_morpho_v2::{caps, fees, ports::AssetPort};
         let code = build_preview_router();
@@ -8694,6 +8888,102 @@ mod share_transfer {
             }
             assert_eq!(view.snapshot_morpho(), oracle_map(&oracle));
         }
+    }
+
+    #[test]
+    fn router_multicall_approve_then_transfer_from() {
+        let code = build_preview_router();
+        let entry = entry_for(&code, BATCH_CALL);
+        let u = U256::from_u64;
+        // Both native_dispatch and the VM fixture execute every multicall sub-call
+        // as caller ALICE: approve(spender, n) stages allowance[ALICE][spender],
+        // while transferFrom(from, to, shares) spends allowance[from][ALICE] only
+        // when from != ALICE and bypasses allowance when from == ALICE.
+        let run = |store: &MemoryStorage,
+                   calls: Vec<Vec<u8>>,
+                   writes: usize,
+                   expected_events: &[&str]| {
+            let data = encode_call(BATCH_CALL, &[AbiArg::BytesArray(calls)]).unwrap();
+            let mut oracle = store.clone();
+            let expected =
+                native_dispatch(&mut oracle, &mut MemoryAssetPort::new(18), &data).unwrap();
+            let (view, mut host) = transfer_host(store);
+            let (out, _) = run_vm(&code, &mut host, entry, &data, VM_GAS_BUDGET).unwrap();
+            assert_eq!(out, expected.output);
+            assert!(out.is_empty());
+            let mut changes = host.take_change_set(&out);
+            assert_eq!(changes.storage_changes.len(), writes);
+            assert_eq!(expected.events.len(), expected_events.len());
+            assert_eq!(changes.logs.len(), expected_events.len());
+            let mut frames = Vec::new();
+            for ((event, signature), log) in expected
+                .events
+                .iter()
+                .zip(expected_events)
+                .zip(&changes.logs)
+            {
+                assert_eq!(
+                    event.topic0,
+                    rattle_morpho_v2::crypto::keccak256(signature.as_bytes())
+                );
+                assert_eq!(event.topics.len(), 2);
+                let mut topics = 3u32.to_le_bytes().to_vec();
+                for topic in std::iter::once(&event.topic0).chain(&event.topics) {
+                    topics.extend(32u32.to_le_bytes());
+                    topics.extend(topic);
+                }
+                assert_eq!(log.topics, topics);
+                assert_eq!(log.data, event.data);
+                frames.push(encode_log_frame(&topics, &event.data));
+            }
+            host.commit_storage_changes(&mut changes).unwrap();
+            host.finish_change_set(&changes);
+            assert_eq!(view.snapshot_morpho(), oracle_map(&oracle));
+            assert_eq!(view.kv.borrow().logs, frames);
+            assert_eq!(view.kv.borrow().returned.as_ref(), Some(&out));
+            view
+        };
+
+        // Delegated transferFrom (from == BOB != ALICE): approve stages
+        // allowance[ALICE][BOB], while transferFrom spends allowance[BOB][ALICE].
+        let mut delegated = MemoryStorage::new();
+        native_shares::create_shares(&mut delegated, BOB, u(10)).unwrap();
+        native_shares::create_shares(&mut delegated, CAROL, u(1)).unwrap();
+        native_shares::approve(&mut delegated, BOB, ALICE, u(7)).unwrap();
+        let view = run(
+            &delegated,
+            vec![
+                share_call(APPROVE_CALL, &[BOB], u(11)),
+                share_call(TRANSFER_FROM_CALL, &[BOB, CAROL], u(4)),
+            ],
+            4,
+            &[APPROVAL_EVENT, SPEND_EVENT, TRANSFER_EVENT],
+        );
+        assert_eq!(native_shares::allowance(&view, ALICE, BOB), u(11));
+        assert_eq!(native_shares::allowance(&view, BOB, ALICE), u(3));
+        assert_eq!(native_shares::balance_of(&view, BOB), u(6));
+        assert_eq!(native_shares::balance_of(&view, CAROL), u(5));
+        assert_eq!(native_shares::total_supply(&view), u(11));
+
+        // Self transferFrom (from == ALICE == caller): approve stages
+        // allowance[ALICE][ALICE], and transferFrom leaves it untouched without
+        // emitting AllowanceUpdatedByTransferFrom.
+        let mut self_pull = MemoryStorage::new();
+        native_shares::create_shares(&mut self_pull, ALICE, u(5)).unwrap();
+        native_shares::create_shares(&mut self_pull, CAROL, u(1)).unwrap();
+        let view = run(
+            &self_pull,
+            vec![
+                share_call(APPROVE_CALL, &[ALICE], u(9)),
+                share_call(TRANSFER_FROM_CALL, &[ALICE, CAROL], u(2)),
+            ],
+            3,
+            &[APPROVAL_EVENT, TRANSFER_EVENT],
+        );
+        assert_eq!(native_shares::allowance(&view, ALICE, ALICE), u(9));
+        assert_eq!(native_shares::balance_of(&view, ALICE), u(3));
+        assert_eq!(native_shares::balance_of(&view, CAROL), u(3));
+        assert_eq!(native_shares::total_supply(&view), u(6));
     }
 
     #[test]
