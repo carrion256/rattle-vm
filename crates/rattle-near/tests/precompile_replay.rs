@@ -170,32 +170,9 @@ fn make_host(view_mode: bool) -> NearHost<SoftwarePrecompileBackend> {
     NearHost::new(SoftwarePrecompileBackend::new(), [0x55u8; 32], view_mode)
 }
 
-fn known_eth_vector() -> ([u8; 32], u8, [u8; 32], [u8; 32], [u8; 20]) {
-    // Independent Ethereum signing vector (ethers-rs / web3.js):
-    // privkey: 0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318
-    // address: 0x2c7536E3605D9C16a7a3D7b1898e529396a65c23
-    let msg: [u8; 42] = [
-        0xe9, 0x80, 0x85, 0x04, 0xe3, 0xb2, 0x92, 0x00, 0x83, 0x1e, 0x84, 0x80, 0x94, 0xf0, 0x10,
-        0x9f, 0xc8, 0xdf, 0x28, 0x30, 0x27, 0xb6, 0x28, 0x5c, 0xc8, 0x89, 0xf5, 0xaa, 0x62, 0x4e,
-        0xac, 0x1f, 0x55, 0x84, 0x3b, 0x9a, 0xca, 0x00, 0x80, 0x01, 0x80, 0x80,
-    ];
-    let digest = keccak256(&msg);
-    let r: [u8; 32] = [
-        0xc9, 0xcf, 0x86, 0x33, 0x3b, 0xcb, 0x06, 0x5d, 0x14, 0x00, 0x32, 0xec, 0xaa, 0xb5, 0xd9,
-        0x28, 0x1b, 0xde, 0x80, 0xf2, 0x1b, 0x96, 0x87, 0xb3, 0xe9, 0x41, 0x61, 0xde, 0x42, 0xd5,
-        0x18, 0x95,
-    ];
-    let s: [u8; 32] = [
-        0x72, 0x7a, 0x10, 0x8a, 0x0b, 0x8d, 0x10, 0x14, 0x65, 0x41, 0x40, 0x33, 0xc3, 0xf7, 0x05,
-        0xa9, 0xc7, 0xb8, 0x26, 0xe5, 0x96, 0x76, 0x60, 0x46, 0xee, 0x11, 0x83, 0xdb, 0xc8, 0xae,
-        0xaa, 0x68,
-    ];
-    let expected_addr: [u8; 20] = [
-        0x2c, 0x75, 0x36, 0xe3, 0x60, 0x5d, 0x9c, 0x16, 0xa7, 0xa3, 0xd7, 0xb1, 0x89, 0x8e, 0x52,
-        0x93, 0x96, 0xa6, 0x5c, 0x23,
-    ];
-    (digest, 27, r, s, expected_addr)
-}
+#[path = "support/recovery_vector.rs"]
+mod recovery_vector;
+use recovery_vector::known_eth_vector;
 
 fn sub_be_u256(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -333,6 +310,34 @@ fn keccak256_known_vectors_and_page_overlay() {
         keccak256(&big_input)
     );
     assert_eq!(host.backend().keccak_calls, 3);
+}
+
+// The recovery benchmark reuses the first input word as its output buffer.
+#[test]
+fn ecrecover_in_place_reads_before_overwriting_digest() {
+    let (digest, v, r, s, address) = known_eth_vector();
+    let mut v_word = [0; 32];
+    v_word[31] = v;
+    let input = pack_ecrecover_input(&digest, &v_word, &r, &s);
+    let mut memory = make_memory();
+    memory.copy_into(HEAP_BASE, &input).unwrap();
+    let mut host = make_host(false);
+    let ptr = u64::from(HEAP_BASE);
+    assert_eq!(
+        host.ecall(
+            v1::ECRECOVER,
+            &[ptr, 128, ptr],
+            &mut memory,
+            &mut GasMeter::new(5_000_000),
+            GasSchedule::v1(),
+        ),
+        Ok(1)
+    );
+    assert_eq!(host.backend().ecrecover_calls, 1);
+    let mut expected = input;
+    expected[..12].fill(0);
+    expected[12..32].copy_from_slice(&address);
+    assert_eq!(memory.slice(HEAP_BASE, 128).unwrap(), expected);
 }
 
 #[test]

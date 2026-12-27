@@ -4,6 +4,8 @@
 //!
 //! Run with:
 //!   cargo run -p rattle-near --example build_lifecycle_fixtures
+//! Append `-- --recovery OUTPUT_DIR` for the local sandbox install/call pair
+//! (docs/design/syscalls-v1.md, ECRECOVER). No source attestation.
 
 use std::fs;
 use std::path::PathBuf;
@@ -536,7 +538,117 @@ fn build_lifecycle_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (bytecode, manifest_bytes, embedded)
 }
 
+#[path = "../tests/support/recovery_vector.rs"]
+mod recovery_vector;
+
+// One real ECRECOVER per call. NearHost reads all four input words before
+// overwriting the first word; a failed recovery returns an empty descriptor.
+fn recovery_program(selector: u32) -> Vec<u8> {
+    let word = Ty::Int(IntTy::U64);
+    let mut body = vec![
+        Statement::Assign(
+            2,
+            Rvalue::Intrinsic(
+                Intrinsic::SystemCall(b"rattle_ecrecover".to_vec()),
+                vec![Operand::Copy(0), Operand::Copy(1), Operand::Copy(0)],
+            ),
+        ),
+        Statement::Assign(
+            3,
+            Rvalue::Binary(
+                BinaryOp::Shl(Mode::Wrapping),
+                word,
+                Operand::Copy(2),
+                Operand::Constant(word, 5),
+            ),
+        ),
+    ];
+    body.extend(pack_desc(0, 3, 4, 5, 6));
+    let mut lowered = lower(&MirProgram {
+        functions: vec![raw_fn(1, "recover", vec![word; 5], body)],
+        declarations: vec![],
+        roots: vec![1],
+        target: TargetProfile::RATTLE_VM_V1,
+    })
+    .unwrap();
+    lowered.image.exports = vec![ExportEntry {
+        selector_id: selector,
+        func_idx: 0,
+        flags: 0,
+    }];
+    lowered.encode()
+}
+
+fn recovery_requests() -> (Vec<u8>, Vec<u8>) {
+    use vm_spec::CONTRACT_ABI_VERSION_V1;
+    let selector = 1;
+    let code = recovery_program(selector);
+    let id = canonical_bytecode_hash(&code).unwrap();
+    let manifest = ContractDeployManifestV1 {
+        rattle_commit: TEST_COMMIT.into(),
+        mir_encoding: rattle_mir_lower::MIR_ENCODING_V1,
+        bytecode_hash: id,
+        entry_points: vec![0],
+        ..Default::default()
+    }
+    .encode()
+    .unwrap();
+    let mut install = CONTRACT_ABI_VERSION_V1.to_le_bytes().to_vec();
+    for bytes in [code, manifest] {
+        install.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+        install.extend(bytes);
+    }
+    let (digest, v, r, s, address) = recovery_vector::known_eth_vector();
+    assert_eq!(
+        rattle_morpho_v2::crypto::ecrecover(&digest, v, &r, &s),
+        Some(address)
+    );
+    let mut call = CONTRACT_ABI_VERSION_V1.to_le_bytes().to_vec();
+    call.extend(id);
+    call.extend(selector.to_le_bytes());
+    call.extend(128u32.to_le_bytes());
+    call.extend(digest);
+    call.extend([0; 31]);
+    call.push(v);
+    call.extend(r);
+    call.extend(s);
+    (install, call)
+}
+
+#[test]
+fn recovery_wire_matches_known_vector() {
+    use rattle_near::abi_wire::{CallRequestV1, InstallRequestV1};
+    let requests = recovery_requests();
+    assert_eq!(requests, recovery_requests());
+    let (install, call) = requests;
+    let install = InstallRequestV1::decode(&install).unwrap();
+    install.validate().unwrap();
+    let call = CallRequestV1::decode(&call).unwrap();
+    assert_eq!(
+        call.program_id,
+        canonical_bytecode_hash(install.bytecode).unwrap()
+    );
+    let program = vm_interp::validate_bytecode_manifest_free(install.bytecode).unwrap();
+    assert_eq!(program.exports[0].selector_id, call.entry_selector);
+    let (digest, v, r, s, _) = recovery_vector::known_eth_vector();
+    assert_eq!(&call.args[..32], &digest);
+    assert_eq!(&call.args[32..63], &[0; 31]);
+    assert_eq!(call.args[63], v);
+    assert_eq!(&call.args[64..96], &r);
+    assert_eq!(&call.args[96..], &s);
+}
+
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(mode) = args.next() {
+        assert_eq!(mode, "--recovery");
+        let out = PathBuf::from(args.next().expect("--recovery OUTPUT_DIR"));
+        let (install, call) = recovery_requests();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("install.bin"), install).unwrap();
+        fs::write(out.join("call.bin"), call).unwrap();
+        return;
+    }
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let (bytecode, manifest, embedded) = build_lifecycle_fixture();
     fs::write(dir.join("lifecycle_lowered.rvm"), &bytecode).expect("write rvm");

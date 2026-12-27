@@ -110,7 +110,9 @@ exports `rattle_run` and a dedicated fixed-budget `smoke_view` smoke export (bot
 a local near-sandbox and prints the expected output and Tgas; `./scripts/near_sandbox_smoke.sh benchmark`
 runs the reproducible per-op/terminal gas benchmark and writes
 `target/near-sandbox-tools/gas_benchmark_results.json` (summary and go/no-go in
-`OPTIMIZATION-NOTES.md`).
+`OPTIMIZATION-NOTES.md`). Run `bash scripts/near_sandbox_smoke.sh recovery` to
+compare k256 size and speed profiles on real signature recovery in local
+Sandbox. See `target/near-sandbox-tools/recovery/results.json` for samples.
 
 ### Morpho fixtures (local only)
 

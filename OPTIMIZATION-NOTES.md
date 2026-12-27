@@ -54,7 +54,7 @@ container (1.579884 → 1.576119). All ten VM reports matched exactly.
 Rejected "s" for rattle-near alone: arithmetic rose from 7.893381 to
 9.165643 Tgas despite cheaper loading.
 
-### k256 release profile: keep opt-level "s"
+### k256 loading experiment: opt-level "s" (superseded below)
 
 Ran `RATTLE_BENCH_REPS=5 bash scripts/near_sandbox_smoke.sh benchmark` in
 isolated copies of both revisions. Both retain validator tuning. Only the
@@ -77,6 +77,36 @@ VM reports matched exactly (return42 emits no VM report).
 | terminal_syscall_charge_oog | 1.654931 | 1.635445 |
 
 These fixtures measure loading and loop costs, not signature recovery speed.
+
+### k256 recovery: restore the release default (opt-level 2)
+
+    RATTLE_BENCH_REPS=5 bash scripts/near_sandbox_smoke.sh recovery
+
+From the same sources, Cargo builds two isolated release targets with only
+the k256 opt-level varied. Both keep vm-validate at "s" and use the MVP +
+wabt recipe above (rustc 1.99.0, Node 22.23.4). The runner rejects normalized
+Wasm above 4,000,000 bytes and requires a strict median recovery improvement.
+See `target/near-sandbox-tools/recovery/results.json` for raw gas samples.
+
+| k256 | Wasm bytes | One recovery (gas) | return42 control (gas) |
+|---|---:|---:|---:|
+| "s" | 326,537 | 12,676,195,498,946 | 1,576,077,223,269 |
+| 2 | 344,426 | 10,932,134,853,173 | 1,595,563,621,524 |
+
+Each cell reports the median of five identical samples. Local NEAR Sandbox
+charged the transaction and all receipts, including contract loading but
+excluding one-time deployment and installation. Each state-mode `call`
+ran one `rattle_ecrecover` (syscall 10) through WasmNearBackend and k256.
+Both profiles returned the known Ethereum address
+`2c7536e3605d9c16a7a3d7b1898e529396a65c23` with 12 leading zero bytes
+and returned 42 on the control. A separate default release build matched
+the speed profile's size, outputs and gas, not its binary hash.
+
+Drop the k256 size override: recovery saves 1.744061 Tgas (13.76%) net
+of loading. The extra 17,889 bytes cost 0.019486 Tgas on the control.
+For a mix of just these two calls, speed wins above roughly 1.1% recovery
+traffic. This single vector cannot predict other workload mixes. No change
+to guest gas-v1 pricing.
 
 ## Host gas update: in-place instruction decoding
 
