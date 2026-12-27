@@ -4594,6 +4594,81 @@ fn time_view(
     vec![Statement::WithStorage(key, Ty::Term(0), body)]
 }
 
+const PREDICATES: [&str; 4] = [
+    "canSendShares(address)",
+    "canReceiveShares(address)",
+    "canSendAssets(address)",
+    "canReceiveAssets(address)",
+];
+const VAULT_ADDRESS: u64 = 1600;
+
+fn gate_view(
+    b: &mut FnBuilder,
+    input: u32,
+    key: u64,
+    len: usize,
+    receive_assets: bool,
+) -> Vec<Statement> {
+    let [ptr, account, gate] = b.locals(Ty::RawPointer);
+    let [ok, allowed] = b.locals(Ty::Bool);
+    let rc = b.local(U64);
+    let unit = b.local(Ty::Unit);
+    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+    let mut body = vec![
+        ptr_off(ptr, input, 4),
+        call(ok, H_IS_ZERO, vec![cp(ptr), c32(12)]),
+        cond(ok, vec![], abort.clone()),
+        ptr_off(account, input, 16),
+        set(allowed, Operand::Constant(Ty::Bool, 1)),
+    ];
+    let read = vec![
+        Statement::Assign(ptr, Rvalue::StaticPointer(key)),
+        sys(
+            rc,
+            b"rattle_storage_read",
+            vec![cp(ptr), c32(len as u64), cp(gate), c32(20)],
+        ),
+        bin(ok, BinaryOp::Eq, U64, cp(rc), c64(0)),
+        cond(
+            ok,
+            vec![],
+            vec![
+                bin(ok, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | 20)),
+                cond(ok, vec![], abort),
+                call(ok, H_IS_ZERO, vec![cp(gate), c32(20)]),
+                cond(
+                    ok,
+                    vec![],
+                    vec![call(
+                        allowed,
+                        H_BYTES_EQ,
+                        vec![cp(gate), cp(account), c32(20)],
+                    )],
+                ),
+            ],
+        ),
+    ];
+    let check = Statement::WithStorage(gate, Ty::Term(0), read);
+    if receive_assets {
+        body.extend([
+            Statement::Assign(ptr, Rvalue::StaticPointer(VAULT_ADDRESS)),
+            call(ok, H_BYTES_EQ, vec![cp(ptr), cp(account), c32(20)]),
+            cond(ok, vec![], vec![check]),
+        ]);
+    } else {
+        body.push(check);
+    }
+    body.extend([
+        call(unit, H_ZERO, vec![cp(input), c32(32)]),
+        cond(
+            allowed,
+            vec![Statement::Store(u8_at(input, c32(31)), c8(1))],
+            vec![],
+        ),
+    ]);
+    body
+}
+
 fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Function {
     use rattle_morpho_v2::{abi::selector, authority, erc4626, gates};
     use rattle_morpho_v2::{adapter, storage_codec::array_key};
@@ -4842,6 +4917,25 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
             )
         })
         .collect::<Vec<_>>();
+    let (ty, st) = bytes_static_decls(1650, VAULT_ADDRESS, "vault", &SPENDER);
+    declarations.extend([ty, st]);
+    let predicates = [
+        (ST_SEND_GATE, send.len()),
+        (ST_RECEIVE_GATE, receive.len()),
+        (SEND_ASSETS_KEY, send_assets.len()),
+        (RECEIVE_ASSETS_KEY, receive_assets.len()),
+    ]
+    .into_iter()
+    .zip(PREDICATES)
+    .enumerate()
+    .map(|(i, ((key, len), sig))| {
+        (
+            1601 + i as u64,
+            sig,
+            gate_view(&mut b, input, key, len, key == RECEIVE_ASSETS_KEY),
+        )
+    })
+    .collect::<Vec<_>>();
     let mut dispatch = abort;
     let mut address = |id, len| address_view(&mut b, input, id, len);
     let fields = [
@@ -4936,6 +5030,7 @@ fn build_asset_views(declarations: &mut Vec<Declaration>, total_len: u64) -> Fun
             .zip(cap_handlers)
             .map(|((id, sig), handler)| (id, sig, handler)),
     )
+    .chain(predicates)
     .chain(times)
     .chain(fees)
     {
@@ -5234,6 +5329,7 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
         ALLOWANCE_CALL => 68,
         LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
         PENALTY_CALL => 36,
+        sig if PREDICATES.contains(&sig) => 36,
         sig if CAP_VIEWS.contains(&sig) || TIME_VIEWS.contains(&sig) => 36,
         AT_CALL | MEMBER_CALL | NONCES_CALL | SENTINEL_CALL | ALLOCATOR_CALL => 36,
         REGISTRY_CALL => 4,
@@ -5633,6 +5729,7 @@ fn build_preview_router() -> Vec<u8> {
             .chain(SHARE_GATE_VIEWS)
             .chain(ASSET_GATE_VIEWS)
             .chain(REGISTRY_ROLE_VIEWS)
+            .chain(PREDICATES)
             .chain(ADAPTER_VIEWS)
             .chain(CAP_VIEWS)
             .chain(TIME_VIEWS)
@@ -6207,7 +6304,7 @@ mod vault_entry {
     };
     use rattle_near::near_host::encode_log_frame;
 
-    // A nonzero share gate grants access to one account, named by its address.
+    // A nonzero fixture gate grants access to one account, named by its address.
     struct SharePermissions;
 
     impl gates::GatePredicatePort for SharePermissions {
@@ -6217,11 +6314,11 @@ mod vault_entry {
         fn can_receive_shares(&self, gate: Address, account: Address) -> VaultResult<bool> {
             Ok(gate == account)
         }
-        fn can_send_assets(&self, _: Address, _: Address) -> VaultResult<bool> {
-            Ok(true)
+        fn can_send_assets(&self, gate: Address, account: Address) -> VaultResult<bool> {
+            Ok(gate == account)
         }
-        fn can_receive_assets(&self, _: Address, _: Address) -> VaultResult<bool> {
-            Ok(true)
+        fn can_receive_assets(&self, gate: Address, account: Address) -> VaultResult<bool> {
+            Ok(gate == account)
         }
     }
 
@@ -6630,8 +6727,27 @@ mod vault_entry {
         (calls, bad)
     }
 
+    #[test]
+    fn router_gate_predicates_return_false_without_reverting() {
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        let check = |store: &MemoryStorage| {
+            check_asset_views(&code, store.clone(), MemoryAssetPort::new(18), &PREDICATES);
+        };
+        check(&store);
+        gates::set_send_shares_gate(&mut store, ALICE).unwrap();
+        gates::set_receive_shares_gate(&mut store, BOB).unwrap();
+        gates::set_send_assets_gate(&mut store, CAROL).unwrap();
+        gates::set_receive_assets_gate(&mut store, [0x55; 20]).unwrap();
+        check(&store);
+        gates::set_send_shares_gate(&mut store, ZERO_ADDR).unwrap();
+        gates::set_receive_assets_gate(&mut store, ZERO_ADDR).unwrap();
+        check(&store);
+    }
+
     fn accepts_trailing_words(signature: &str) -> bool {
-        TIME_VIEWS.contains(&signature)
+        PREDICATES.contains(&signature)
+            || TIME_VIEWS.contains(&signature)
             || LIQUIDITY_VIEWS.contains(&signature)
             || CAP_VIEWS.contains(&signature)
             || ADAPTER_VIEWS.contains(&signature)
@@ -6648,6 +6764,9 @@ mod vault_entry {
             return time_calldata(signature);
         }
         let mut calls = match signature {
+            sig if PREDICATES.contains(&sig) => [ZERO_ADDR, ALICE, BOB, CAROL, SPENDER, [0x55; 20]]
+                .map(|account| encode_call(sig, &[AbiArg::Address(account)]).unwrap())
+                .to_vec(),
             ALLOWANCE_CALL => [
                 (ALICE, BOB),
                 (BOB, ALICE),
