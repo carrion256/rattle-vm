@@ -5353,7 +5353,8 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
         ALLOWANCE_CALL | SET_SENTINEL | SET_NAME | SET_SYMBOL | SUBMIT | REVOKE => 68,
         SET_OWNER | SET_CURATOR | ADD_ADAPTER | REMOVE_ADAPTER => 36,
         sig if GATE_SETTERS.iter().any(|g| g.0 == sig) => 36,
-        SET_ALLOC => 68,
+        SET_ALLOC | INC_TIME | DEC_TIME => 68,
+        ABDICATE => 36,
         SET_LIQ => 100,
         ACCRUE_VIEW | LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
         PENALTY_CALL => 36,
@@ -6328,6 +6329,15 @@ const CONFIG: [(&str, &str); 4] = [
     (SET_LIQ, "SetLiquidityAdapterAndData(address,address,bytes)"),
 ];
 
+const INC_TIME: &str = "increaseTimelock(bytes4,uint256)";
+const DEC_TIME: &str = "decreaseTimelock(bytes4,uint256)";
+const ABDICATE: &str = "abdicate(bytes4)";
+const TIME_EDITS: [(&str, &str); 3] = [
+    (INC_TIME, "IncreaseTimelock(bytes4,uint256)"),
+    (DEC_TIME, "DecreaseTimelock(bytes4,uint256)"),
+    (ABDICATE, "Abdicate(bytes4)"),
+];
+
 fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> {
     use rattle_morpho_v2::{
         abi::selector,
@@ -6363,12 +6373,16 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
     let mut index = 0;
     let commands = CONFIG
         .into_iter()
+        .chain(TIME_EDITS)
         .map(|(sig, event)| (sig, event, None))
         .chain(GATE_SETTERS.map(|(sig, event, key)| (sig, event, Some(key))));
     let functions = commands.map(|(sig, event, gate)| {
         let id = 17 + index;
         index += 1;
         let liq = sig == SET_LIQ;
+        let duration_key = map_key(timelock::MODULE, "timelock", &[0; 4]);
+        let duration = matches!(sig, INC_TIME | DEC_TIME);
+        let bytes4 = duration || sig == ABDICATE;
         let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(WORK, vec![])]);
         let [input, account, buf, key, ptr, tmp, word, slot, addr, count, data, src] =
             b.locals(Ty::RawPointer);
@@ -6391,6 +6405,14 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
         };
         let remove = |p, l| sys(rc, b"rattle_storage_remove", vec![cp(p), c32(l)]);
         let emit = |l, d, s| sys(rc, b"rattle_emit_log", vec![cp(buf), c32(l), cp(d), s]);
+        let reverse = |from, to| {
+            (0..32).flat_map(move |j| {
+                [
+                    Statement::Assign(byte, Rvalue::Load(u8_at(from, c32(j)))),
+                    Statement::Store(u8_at(to, c32(31 - j)), cp(byte)),
+                ]
+            })
+        };
         let sel = selector(sig);
         let mut body = abi_view_length(sig, bad, low);
         body.extend([
@@ -6398,10 +6420,14 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
             sp(ptr, add(&sel)),
             call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
             require(),
-            ptr_off(ptr, input, 4),
-            call(ok, H_IS_ZERO, vec![cp(ptr), c32(12)]),
+            ptr_off(ptr, input, if bytes4 { 8 } else { 4 }),
+            call(
+                ok,
+                H_IS_ZERO,
+                vec![cp(ptr), c32(if bytes4 { 28 } else { 12 })],
+            ),
             require(),
-            ptr_off(account, input, 16),
+            ptr_off(account, input, if bytes4 { 4 } else { 16 }),
         ]);
         let mut v = vec![
             ptr_off(key, buf, 160),
@@ -6457,12 +6483,7 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 bin(ok, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | 32)),
                 require(),
             ]);
-            for j in 0..32 {
-                v.extend([
-                    Statement::Assign(byte, Rvalue::Load(u8_at(tmp, c32(j)))),
-                    Statement::Store(u8_at(word, c32(31 - j)), cp(byte)),
-                ]);
-            }
+            v.extend(reverse(tmp, word));
             v.extend([
                 sp(ptr, clock),
                 call(ok, H_U256_SUB, vec![cp(ptr), cp(word), cp(tmp)]),
@@ -6472,6 +6493,39 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 read(ptr, abd.len() as u64, tmp, 1),
                 call(ok, H_IS_ZERO, vec![cp(tmp), c32(1)]),
                 require(),
+            ]);
+            // Check direction before staging removal or Accept.
+            if duration {
+                let size = duration_key.len() as u64;
+                v.extend([
+                    sp(ptr, add(&timelock::DECREASE_TIMELOCK_SELECTOR)),
+                    call(ok, H_BYTES_EQ, vec![cp(account), cp(ptr), c32(4)]),
+                    cond(ok, abort.clone(), vec![]),
+                    sp(ptr, add(&duration_key)),
+                    copy(ptr, slot, size),
+                    ptr_off(ptr, slot, size - 4),
+                    copy(account, ptr, 4),
+                    call(
+                        byte,
+                        H_READ_U256_CHECKED,
+                        vec![cp(slot), c32(size), cp(tmp)],
+                    ),
+                    bin(ok, BinaryOp::Eq, U8, cp(byte), c8(0)),
+                    require(),
+                    ptr_off(src, input, 36),
+                ]);
+                v.extend(reverse(tmp, word));
+                let (hi, lo) = if sig == INC_TIME {
+                    (src, word)
+                } else {
+                    (word, src)
+                };
+                v.extend([
+                    call(ok, H_U256_SUB, vec![cp(hi), cp(lo), cp(tmp)]),
+                    require(),
+                ]);
+            }
+            v.extend([
                 remove(key, k),
                 // Calldata carries four selector bytes beyond an integral number of words.
                 sp(ptr, add(&accept)),
@@ -6497,7 +6551,23 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 ]);
             }
         }
-        if !liq && gate.is_none() {
+        if bytes4 {
+            if duration {
+                v.extend(reverse(src, tmp));
+                v.push(write(slot, duration_key.len() as u64, tmp, 32));
+            } else {
+                let target = map_key(timelock::MODULE, "abdicated", &[0; 4]);
+                let k = target.len() as u64;
+                v.extend([
+                    sp(ptr, add(&target)),
+                    copy(ptr, key, k),
+                    ptr_off(ptr, key, k - 4),
+                    copy(account, ptr, 4),
+                    Statement::Store(u8_at(tmp, c32(0)), c8(1)),
+                    write(key, k, tmp, 1),
+                ]);
+            }
+        } else if !liq && gate.is_none() {
             let flag = if sig == SET_ALLOC {
                 map_key(authority::MODULE, "is_allocator", &ZERO_ADDR)
             } else {
@@ -6619,8 +6689,18 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
         v.extend([
             sp(ptr, add(&frame)),
             copy(ptr, buf, width),
-            ptr_off(ptr, buf, if liq { 92 } else { 56 }),
-            copy(account, ptr, 20),
+            ptr_off(
+                ptr,
+                buf,
+                if bytes4 {
+                    44
+                } else if liq {
+                    92
+                } else {
+                    56
+                },
+            ),
+            copy(account, ptr, if bytes4 { 4 } else { 20 }),
         ]);
         if liq {
             v.extend([
@@ -6628,7 +6708,7 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 sys(rc, b"rattle_keccak256", vec![cp(src), cp(len), cp(ptr)]),
             ]);
         }
-        if sig == SET_ALLOC {
+        if sig == SET_ALLOC || duration {
             v.push(emit(width, src, c32(32)));
         } else {
             v.push(emit(width, input, c32(0)));
@@ -6788,7 +6868,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(config)
         .collect(),
         declarations,
-        roots: (1..=24).collect(),
+        roots: (1..=27).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -6799,12 +6879,13 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..24).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..27).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
         .chain(TIME_COMMANDS)
         .chain(CONFIG)
+        .chain(TIME_EDITS)
         .chain(GATE_SETTERS.map(|(sig, event, _)| (sig, event)))
         .zip(&lowered.entry_points[9..])
     {
@@ -7174,8 +7255,13 @@ mod share_transfer {
     }
 
     fn config_success(code: &[u8], store: &mut MemoryStorage, sig: &str, data: &[u8]) {
+        config_at(code, store, sig, data, 0)
+    }
+    fn config_at(code: &[u8], store: &mut MemoryStorage, sig: &str, data: &[u8], now: u64) {
         let (view, mut host) = transfer_host(store);
-        let expected = native_dispatch(store, &mut MemoryAssetPort::new(18), data).unwrap();
+        let expected =
+            super::vault_entry::dispatch_at(store, &mut MemoryAssetPort::new(18), data, now)
+                .unwrap();
         let (out, _) = run_vm(code, &mut host, entry_for(code, sig), data, VM_GAS_BUDGET).unwrap();
         assert_eq!(out, expected.output);
         let mut changes = host.take_change_set(&out);
@@ -7240,6 +7326,79 @@ mod share_transfer {
                 Some(VaultError::DataNotTimelocked),
             );
             authority::set_curator(&mut store, BOB, ALICE).unwrap();
+        }
+    }
+
+    #[test]
+    fn router_timelock_edits_match_native() {
+        use rattle_morpho_v2::{authority, timelock};
+        let code = build_preview_router();
+        let expired = router_at(7, U256::ZERO);
+        let target = [0xab, 0xcd, 0, 1];
+        for (sig, _) in TIME_EDITS {
+            let entry = entry_for(&code, sig);
+            let mut store = MemoryStorage::new();
+            authority::initialize(&mut store, BOB, ALICE).unwrap();
+            let delay = U256::from_u64(7);
+            let duration = if sig == DEC_TIME {
+                U256::ONE
+            } else {
+                u256_limbs(3, 2, 1, 4)
+            };
+            timelock::set_timelock(
+                &mut store,
+                if sig == DEC_TIME {
+                    target
+                } else {
+                    selector(sig)
+                },
+                delay,
+            )
+            .unwrap();
+            let mut data = selector(sig).to_vec();
+            data.extend(target);
+            data.resize(36, 0);
+            if sig != ABDICATE {
+                data.extend(duration.to_be_bytes());
+            }
+            let submit = encode_call(SUBMIT, &[AbiArg::Bytes(data.clone())]).unwrap();
+            let mut denied = store.clone();
+            authority::set_curator(&mut denied, BOB, CAROL).unwrap();
+            check_rejection(
+                &code,
+                entry_for(&code, SUBMIT),
+                &denied,
+                &submit,
+                Some(VaultError::Unauthorized),
+            );
+            config_success(&code, &mut store, SUBMIT, &submit);
+            assert_eq!(timelock::executable_at(&store, &data), delay);
+            check_rejection(
+                &code,
+                entry,
+                &store,
+                &data,
+                Some(VaultError::TimelockNotExpired),
+            );
+            authority::set_curator(&mut store, BOB, CAROL).unwrap();
+            let mut dirty = data.clone();
+            dirty[8] = 1;
+            for bad in [&data[..4], &data[..data.len() - 1], &dirty[..]] {
+                check_rejection(&code, entry, &store, bad, Some(VaultError::InvalidInput));
+            }
+            config_at(&expired, &mut store, sig, &data, 7);
+            if sig == ABDICATE {
+                assert!(timelock::is_abdicated(&store, target));
+            } else {
+                assert_eq!(timelock::timelock(&store, target), duration);
+            }
+            check_rejection(
+                &code,
+                entry,
+                &store,
+                &data,
+                Some(VaultError::DataNotTimelocked),
+            );
         }
     }
 
@@ -7862,6 +8021,14 @@ mod vault_entry {
         tokens: &mut MemoryAssetPort,
         data: &[u8],
     ) -> VaultResult<rattle_morpho_v2::router::RouterResultV1> {
+        dispatch_at(store, tokens, data, 0)
+    }
+    pub(super) fn dispatch_at(
+        store: &mut MemoryStorage,
+        tokens: &mut MemoryAssetPort,
+        data: &[u8],
+        now: u64,
+    ) -> VaultResult<rattle_morpho_v2::router::RouterResultV1> {
         dispatch_with_events(
             store,
             tokens,
@@ -7869,7 +8036,7 @@ mod vault_entry {
             &MockAdapterRegistry::new(),
             &SharePermissions,
             &mut SoftwarePrecompile,
-            &RouterContextV1::new(SPENDER, ALICE, U256::ONE, 0),
+            &RouterContextV1::new(SPENDER, ALICE, U256::ONE, now),
             data,
         )
     }
