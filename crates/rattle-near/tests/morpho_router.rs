@@ -8407,6 +8407,96 @@ mod share_transfer {
         encode_call(signature, &args).unwrap()
     }
 
+    // morpho-org/bundler3@4887f33299ba6e60b54a51237b16e7392dceeb97:
+    // CoreAdapter.erc20Transfer, Bundler3.multicall and _multicall.
+    // Model skipRevert=false with one host transaction. ALICE plays the adapter;
+    // the harness resolves MAX, not the underlying ERC20 transfer selector.
+    #[test]
+    fn router_multicall_full_balance_skim() {
+        let code = build_preview_router();
+        let valid = vm_interp::validate_bytecode(&code).unwrap();
+        let balance = resolve_export_selector(
+            valid.exports(),
+            u32::from_be_bytes(selector(BALANCE_CALL)),
+            true,
+        )
+        .unwrap()
+        .func_idx;
+        let transfer = entry_for(&code, TRANSFER_CALL);
+        let query = encode_call(BALANCE_CALL, &[AbiArg::Address(ALICE)]).unwrap();
+        let u = U256::from_u64;
+        for (initial, fail) in [(4, false), (11, false), (11, true)] {
+            let mut store = MemoryStorage::new();
+            native_shares::create_shares(&mut store, ALICE, u(initial)).unwrap();
+            native_shares::create_shares(&mut store, CAROL, u(3)).unwrap();
+            let (view, mut host) = transfer_host(&store);
+            let mut oracle = store.clone();
+            let mut tokens = MemoryAssetPort::new(18);
+            let mut events = Vec::new();
+            let mut calls = vec![(BOB, u(4)), (CAROL, U256::MAX)];
+            if fail {
+                calls.push((BOB, U256::ONE));
+            }
+            let mut failure = None;
+            for (receiver, requested) in calls {
+                let mut amount = requested;
+                if requested == U256::MAX {
+                    let out = run_vm(&code, &mut host, balance, &query, VM_GAS_BUDGET)
+                        .unwrap()
+                        .0;
+                    amount = U256::from_be_bytes(out.try_into().unwrap());
+                    assert_eq!(amount, native_shares::balance_of(&oracle, ALICE));
+                    assert_eq!(amount, u(initial - 4));
+                    if amount.is_zero() {
+                        continue;
+                    }
+                }
+                let data = share_call(TRANSFER_CALL, &[receiver], amount);
+                let expected = native_dispatch(&mut oracle, &mut tokens, &data);
+                let result = run_vm(&code, &mut host, transfer, &data, VM_GAS_BUDGET);
+                match expected {
+                    Ok(call) => {
+                        assert_eq!(result.unwrap().0, call.output);
+                        events.extend(call.events);
+                    }
+                    Err(err) => {
+                        assert_eq!(err, VaultError::InsufficientBalance);
+                        failure = Some(result.unwrap_err().0);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(events.len(), if initial == 4 { 1 } else { 2 });
+            assert_eq!(native_shares::balance_of(&oracle, ALICE), U256::ZERO);
+            assert_eq!(native_shares::balance_of(&oracle, CAROL), u(initial - 1));
+            if fail {
+                assert_eq!(failure, Some(ErrorCode::UserAbort));
+                host.finish_vm_failure(failure.unwrap());
+                let pending = host.take_change_set(&[]);
+                assert!(pending.storage_changes.is_empty());
+                assert!(pending.logs.is_empty());
+                assert_eq!(view.snapshot_morpho(), oracle_map(&store));
+                assert!(view.kv.borrow().logs.is_empty());
+                continue;
+            }
+            assert_eq!(failure, None);
+            let mut changes = host.take_change_set(&[]);
+            assert_eq!(changes.logs.len(), events.len());
+            for (log, event) in changes.logs.iter().zip(events) {
+                assert_eq!(log.data, event.data);
+                let mut topics = 3u32.to_le_bytes().to_vec();
+                for topic in std::iter::once(event.topic0).chain(event.topics) {
+                    topics.extend(32u32.to_le_bytes());
+                    topics.extend(topic);
+                }
+                assert_eq!(log.topics, topics);
+            }
+            host.commit_storage_changes(&mut changes).unwrap();
+            host.finish_change_set(&changes);
+            assert_eq!(view.snapshot_morpho(), oracle_map(&oracle));
+        }
+    }
+
     #[test]
     fn router_permit_status_and_effects() {
         use permit_signing::{address_for_privkey, permit_digest_for, sign_digest_evm};
