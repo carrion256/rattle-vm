@@ -45,6 +45,15 @@ cut loop costs further. Normalized Wasm grew from 268,654 to 347,882 bytes.
 The extra loading cost matters for short calls: return42 rose by 0.074 Tgas.
 These totals include loading; no baseline subtraction.
 
+### Validator size tuning after 838514a
+
+Five sandbox repetitions per fixture with only vm-validate at opt-level "s"
+reduced normalized Wasm from 347,882 to 344,426 bytes. All 11 medians fell
+by about 0.00376 Tgas, including return42 (1.599328 → 1.595564) and bad
+container (1.579884 → 1.576119). All ten VM reports matched exactly.
+Rejected "s" for rattle-near alone: arithmetic rose from 7.893381 to
+9.165643 Tgas despite cheaper loading.
+
 ## Host gas update: in-place instruction decoding
 
 Run `./scripts/near_sandbox_smoke.sh benchmark` at `e3ee1ab` and with the
