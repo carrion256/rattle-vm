@@ -5380,7 +5380,7 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
         ABDICATE => 36,
         SET_LIQ => 100,
         sig if CAP_COMMANDS.iter().any(|c| c.0 == sig) => 100,
-        ACCRUE_VIEW | LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
+        ACCRUE | ACCRUE_VIEW | LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
         PENALTY_CALL => 36,
         sig if PREDICATES.contains(&sig) => 36,
         sig if CAP_VIEWS.contains(&sig) || TIME_VIEWS.contains(&sig) => 36,
@@ -5615,6 +5615,7 @@ fn build_share_views(declarations: &mut Vec<Declaration>, supply_len: u64) -> Fu
     b.build(8, "c_y_share_views", U64, body)
 }
 
+const ACCRUE: &str = "accrueInterest()";
 const ACCRUE_VIEW: &str = "accrueInterestView()";
 
 // shortcut: idle 18-decimal vault with open gates; reject active adapters and gates
@@ -5777,6 +5778,152 @@ fn build_accrual_view(declarations: &mut Vec<Declaration>, now: u64, balance: U2
     body.push(Statement::WithStorage(buf, Ty::Term(0), inner));
     body.extend(pack_desc(0, 96, rc, desc));
     b.build(9, "c_z_accrue_view", U64, body)
+}
+
+fn build_accrue_command(declarations: &mut Vec<Declaration>, now: u64) -> Function {
+    use rattle_morpho_v2::{abi::selector, caps, crypto::keccak256, fees};
+    let mut topics = 1u32.to_le_bytes().to_vec();
+    topics.extend(32u32.to_le_bytes());
+    topics.extend(keccak256(
+        b"AccrueInterest(uint256,uint256,uint256,uint256)",
+    ));
+    let total = scalar_key(fees::MODULE, "total_assets");
+    let first = scalar_key(caps::MODULE, "first_total_assets");
+    let update = scalar_key(fees::MODULE, "last_update");
+    let supply = scalar_key(native_shares::MODULE, "total_supply");
+    let balance = map_key(native_shares::MODULE, "balance_of", &ZERO_ADDR);
+    let mut next = 4100;
+    let mut add = |bytes: &[u8]| {
+        next += 1;
+        let (ty, st) = bytes_static_decls(next + 100, next, "accrue", bytes);
+        declarations.extend([ty, st]);
+        next
+    };
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(1800, vec![])]);
+    let [input, buf, key, ptr, fee, recipient, bal_key, amount, sum] = b.locals(Ty::RawPointer);
+    let [bad, ok] = b.locals(Ty::Bool);
+    let low = b.local(U32);
+    let rc = b.local(U64);
+    let unit = b.local(Ty::Unit);
+    let status = b.local(U8);
+    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+    let require = || cond(ok, vec![], abort.clone());
+    let sp = |dst, id| Statement::Assign(dst, Rvalue::StaticPointer(id));
+    let write = |k, n, value, size| {
+        call(
+            unit,
+            H_WRITE,
+            vec![cp(k), c32(n as u64), cp(value), c32(size)],
+        )
+    };
+    let read = |k, n, dst| {
+        [
+            call(
+                status,
+                H_READ_U256_CHECKED,
+                vec![cp(k), c32(n as u64), cp(dst)],
+            ),
+            bin(ok, BinaryOp::Eq, U8, cp(status), c8(0)),
+            require(),
+        ]
+    };
+    let mut body = abi_view_length(ACCRUE, bad, low);
+    body.extend([
+        raw_ptr(input, 0),
+        sp(ptr, add(&selector(ACCRUE))),
+        call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+        require(),
+        // Reuse the view's three return words as the tail of the event.
+        sp(ptr, 1801),
+        call(unit, H_COPY, vec![cp(ptr), cp(input), c32(4)]),
+        call(rc, 9, vec![cp(0), c32(4)]),
+    ]);
+    let mut v = vec![
+        ptr_off(recipient, buf, 128),
+        ptr_off(bal_key, buf, 160),
+        ptr_off(amount, buf, 256),
+        ptr_off(sum, buf, 288),
+        sp(key, add(&total)),
+    ];
+    v.extend(read(key, total.len(), buf));
+    v.extend([
+        ptr_off(ptr, buf, 32),
+        call(unit, H_COPY, vec![cp(input), cp(ptr), c32(96)]),
+        write(key, total.len(), input, 32),
+        sp(key, add(&first)),
+    ]);
+    v.extend(read(key, first.len(), amount));
+    v.extend([
+        call(ok, H_IS_ZERO, vec![cp(amount), c32(32)]),
+        cond(
+            ok,
+            vec![
+                call(ok, H_IS_ZERO, vec![cp(input), c32(32)]),
+                cond(ok, vec![], vec![write(key, first.len(), input, 32)]),
+            ],
+            vec![],
+        ),
+    ]);
+    let supply_id = add(&supply);
+    for (offset, field) in [
+        (32, "performance_fee_recipient"),
+        (64, "management_fee_recipient"),
+    ] {
+        let address = scalar_key(fees::MODULE, field);
+        let mut mint = vec![
+            sp(key, add(&address)),
+            sys(
+                rc,
+                b"rattle_storage_read",
+                vec![cp(key), c32(address.len() as u64), cp(recipient), c32(20)],
+            ),
+            bin(ok, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | 20)),
+            require(),
+            call(ok, H_IS_ZERO, vec![cp(recipient), c32(20)]),
+            cond(ok, abort.clone(), vec![]),
+            sp(ptr, ST_PFX_BALANCE),
+            call(
+                unit,
+                H_BUILD_MAP_KEY,
+                vec![
+                    cp(ptr),
+                    c32(balance.len() as u64 - 20),
+                    cp(recipient),
+                    cp(bal_key),
+                ],
+            ),
+            sp(key, supply_id),
+        ];
+        for (k, n) in [(bal_key, balance.len()), (key, supply.len())] {
+            mint.extend(read(k, n, amount));
+            mint.extend([
+                call(ok, H_U256_ADD, vec![cp(amount), cp(fee), cp(sum)]),
+                require(),
+                write(k, n, sum, 32),
+            ]);
+        }
+        v.extend([
+            ptr_off(fee, input, offset),
+            call(ok, H_IS_ZERO, vec![cp(fee), c32(32)]),
+            cond(ok, vec![], mint),
+        ]);
+    }
+    v.extend([
+        sp(key, add(&update)),
+        sp(ptr, add(&now.to_le_bytes())),
+        write(key, update.len(), ptr, 8),
+        sp(ptr, add(&topics)),
+        sys(
+            rc,
+            b"rattle_emit_log",
+            vec![cp(ptr), c32(40), cp(buf), c32(128)],
+        ),
+    ]);
+    body.extend([
+        Statement::WithStorage(buf, Ty::Term(0), v),
+        Statement::Return(c64(0)),
+    ]);
+    b.build(123, "c_zzzzzzz_accrue", U64, body)
 }
 
 fn build_preview_router() -> Vec<u8> {
@@ -7344,6 +7491,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             build_share_views(&mut declarations, supply.len() as u64),
             build_accrual_view(&mut declarations, now, balance),
             build_router_permit(&mut declarations, now),
+            build_accrue_command(&mut declarations, now),
             owner,
             curator,
             sentinel,
@@ -7384,7 +7532,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(config)
         .collect(),
         declarations,
-        roots: (1..=16).chain(100..123).collect(),
+        roots: (1..=16).chain(100..124).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -7395,7 +7543,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..39).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..40).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
@@ -7405,7 +7553,11 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(FEE_EDITS)
         .chain(CAP_COMMANDS)
         .chain(GATE_SETTERS.map(|(sig, event, _)| (sig, event)))
-        .chain([(SET_REGISTRY, REGISTRY_EVENT), (PERMIT_CALL, "Permit")])
+        .chain([
+            (SET_REGISTRY, REGISTRY_EVENT),
+            (PERMIT_CALL, "Permit"),
+            (ACCRUE, "AccrueInterest"),
+        ])
         .zip(&lowered.entry_points[9..])
     {
         lowered.image.exports.push(ExportEntry {
@@ -7899,6 +8051,56 @@ mod share_transfer {
         host.commit_storage_changes(&mut changes).unwrap();
         host.finish_change_set(&changes);
         assert_eq!(view.snapshot_morpho(), oracle_map(store));
+    }
+
+    #[test]
+    fn router_accrue_command_matches_native() {
+        use rattle_morpho_v2::{caps, fees, ports::AssetPort};
+        let u = U256::from_u64;
+        let now = 31_536_000;
+        let balance = u(1_500_000);
+        let code = router_at(now, balance);
+        let mut tokens = MemoryAssetPort::new(18);
+        tokens.mint(SPENDER, balance).unwrap();
+        let mut store = MemoryStorage::new();
+        fees::set_total_assets(&mut store, u(1_000_000)).unwrap();
+        fees::set_max_rate(&mut store, fees::MAX_MAX_RATE).unwrap();
+        fees::set_performance_fee_recipient(&mut store, ALICE).unwrap();
+        fees::set_management_fee_recipient(&mut store, BOB).unwrap();
+        fees::set_performance_fee(&mut store, fees::MAX_PERFORMANCE_FEE).unwrap();
+        fees::set_management_fee(&mut store, fees::MAX_MANAGEMENT_FEE).unwrap();
+        native_shares::create_shares(&mut store, CAROL, u(2_000_000)).unwrap();
+        let data = selector(ACCRUE);
+        config_with_assets(&code, &mut store, ACCRUE, &data, now, tokens.clone());
+        assert_eq!(fees::total_assets(&store), balance);
+        assert_eq!(caps::first_total_assets(&store), balance);
+        assert_eq!(fees::last_update(&store), now);
+        for recipient in [ALICE, BOB] {
+            assert!(native_shares::balance_of(&store, recipient) > U256::ZERO);
+        }
+        let supply = native_shares::total_supply(&store);
+        config_with_assets(&code, &mut store, ACCRUE, &data, now, tokens);
+        assert_eq!(native_shares::total_supply(&store), supply);
+    }
+
+    #[test]
+    fn router_accrue_rejects_hostile_calls_without_effects() {
+        use rattle_morpho_v2::fees;
+        let code = build_preview_router();
+        let entry = entry_for(&code, ACCRUE);
+        let mut store = MemoryStorage::new();
+        fees::set_last_update(&mut store, 1).unwrap();
+        let data = selector(ACCRUE);
+        check_rejection(
+            &code,
+            entry,
+            &store,
+            &data,
+            Some(VaultError::ArithmeticOverflow),
+        );
+        for bad in [vec![], data[..3].to_vec(), [data.as_slice(), &[1]].concat()] {
+            check_rejection(&code, entry, &store, &bad, None);
+        }
     }
 
     #[test]
