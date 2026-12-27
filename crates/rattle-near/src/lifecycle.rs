@@ -432,7 +432,8 @@ fn load_call_context<S: StateStore, B: NearHostBackend>(
             return Err(CallFailure::Host(code));
         }
     };
-    let manifest = match ContractDeployManifestV1::decode_valid(&manifest_bytes) {
+    // validate_manifest_fields below checks both v1 constants and deployment policy.
+    let manifest = match ContractDeployManifestV1::decode(&manifest_bytes) {
         Ok(m) => m,
         Err(_) => {
             let code = HostCode::ProgramMismatch;
@@ -756,6 +757,29 @@ mod tests {
         info_req.extend_from_slice(&m.bytecode_hash);
         assert_eq!(handle_program_info(&store, &info_req), Ok(m.clone()));
         assert_eq!(handle_install(&mut store, &req), Ok(()));
+    }
+
+    #[test]
+    fn call_rejects_decodable_manifest_with_wrong_schema() {
+        let m = manifest(BYTECODE);
+        let mut bytes = m.encode().unwrap();
+        bytes[..2].copy_from_slice(&0u16.to_le_bytes());
+        assert!(ContractDeployManifestV1::decode(&bytes).is_ok());
+        let mut store = MemoryStore::new();
+        crate::state_store::store_program_and_manifest(
+            &mut store,
+            &m.bytecode_hash,
+            BYTECODE,
+            &bytes,
+        )
+        .unwrap();
+        let (backend, state) = MockBackend::new();
+        let call = call_request(m.bytecode_hash, 0);
+        assert_eq!(
+            handle_call(&store, backend, &call, false, 10_000_000),
+            Err(CallFailure::Host(HostCode::ProgramMismatch))
+        );
+        assert!(state.borrow().returned.is_none());
     }
 
     #[test]

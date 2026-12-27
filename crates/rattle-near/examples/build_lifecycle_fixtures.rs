@@ -541,31 +541,51 @@ fn build_lifecycle_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 #[path = "../tests/support/recovery_vector.rs"]
 mod recovery_vector;
 
-// One real ECRECOVER per call. NearHost reads all four input words before
-// overwriting the first word; a failed recovery returns an empty descriptor.
-fn recovery_program(selector: u32) -> Vec<u8> {
+// Both precompiles read the entire input before overwriting its first word.
+#[derive(Clone, Copy)]
+enum Fixture {
+    Recover,
+    Keccak,
+    KeccakEmpty,
+}
+
+fn precompile_program(selector: u32, fixture: Fixture) -> Vec<u8> {
     let word = Ty::Int(IntTy::U64);
+    let (syscall, len) = match fixture {
+        Fixture::Recover => ("rattle_ecrecover", Operand::Copy(1)),
+        Fixture::Keccak => ("rattle_keccak256", Operand::Copy(1)),
+        // Hold transaction and guest input size fixed but hash zero bytes.
+        Fixture::KeccakEmpty => (
+            "rattle_keccak256",
+            Operand::Constant(Ty::Int(IntTy::U32), 0),
+        ),
+    };
     let mut body = vec![
         Statement::Assign(
             2,
             Rvalue::Intrinsic(
-                Intrinsic::SystemCall(b"rattle_ecrecover".to_vec()),
-                vec![Operand::Copy(0), Operand::Copy(1), Operand::Copy(0)],
+                Intrinsic::SystemCall(syscall.as_bytes().to_vec()),
+                vec![Operand::Copy(0), len, Operand::Copy(0)],
             ),
         ),
         Statement::Assign(
             3,
-            Rvalue::Binary(
-                BinaryOp::Shl(Mode::Wrapping),
-                word,
-                Operand::Copy(2),
-                Operand::Constant(word, 5),
-            ),
+            if !matches!(fixture, Fixture::Recover) {
+                Rvalue::Operand(Operand::Constant(word, 32))
+            } else {
+                // ECRECOVER returns a success bit; on failure return no bytes.
+                Rvalue::Binary(
+                    BinaryOp::Shl(Mode::Wrapping),
+                    word,
+                    Operand::Copy(2),
+                    Operand::Constant(word, 5),
+                )
+            },
         ),
     ];
     body.extend(pack_desc(0, 3, 4, 5, 6));
     let mut lowered = lower(&MirProgram {
-        functions: vec![raw_fn(1, "recover", vec![word; 5], body)],
+        functions: vec![raw_fn(1, "precompile", vec![word; 5], body)],
         declarations: vec![],
         roots: vec![1],
         target: TargetProfile::RATTLE_VM_V1,
@@ -579,10 +599,10 @@ fn recovery_program(selector: u32) -> Vec<u8> {
     lowered.encode()
 }
 
-fn recovery_requests() -> (Vec<u8>, Vec<u8>) {
+fn precompile_requests(fixture: Fixture) -> (Vec<u8>, Vec<u8>) {
     use vm_spec::CONTRACT_ABI_VERSION_V1;
     let selector = 1;
-    let code = recovery_program(selector);
+    let code = precompile_program(selector, fixture);
     let id = canonical_bytecode_hash(&code).unwrap();
     let manifest = ContractDeployManifestV1 {
         rattle_commit: TEST_COMMIT.into(),
@@ -598,14 +618,19 @@ fn recovery_requests() -> (Vec<u8>, Vec<u8>) {
         install.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
         install.extend(bytes);
     }
+    let mut call = CONTRACT_ABI_VERSION_V1.to_le_bytes().to_vec();
+    call.extend(id);
+    call.extend(selector.to_le_bytes());
+    (install, call)
+}
+
+fn recovery_requests() -> (Vec<u8>, Vec<u8>) {
+    let (install, mut call) = precompile_requests(Fixture::Recover);
     let (digest, v, r, s, address) = recovery_vector::known_eth_vector();
     assert_eq!(
         rattle_morpho_v2::crypto::ecrecover(&digest, v, &r, &s),
         Some(address)
     );
-    let mut call = CONTRACT_ABI_VERSION_V1.to_le_bytes().to_vec();
-    call.extend(id);
-    call.extend(selector.to_le_bytes());
     call.extend(128u32.to_le_bytes());
     call.extend(digest);
     call.extend([0; 31]);
@@ -641,6 +666,27 @@ fn recovery_wire_matches_known_vector() {
 fn main() {
     let mut args = std::env::args_os().skip(1);
     if let Some(mode) = args.next() {
+        if mode == "--keccak" {
+            let out = PathBuf::from(args.next().expect("--keccak OUTPUT_DIR"));
+            let (install, header) = precompile_requests(Fixture::Keccak);
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join("install.bin"), install).unwrap();
+            // Match tests/precompile_replay.rs::keccak256_known_vectors_and_page_overlay.
+            let max = vec![0x42; vm_spec::limits::MAX_PRECOMPILE_INPUT_BYTES_V1 as usize];
+            let (control, control_header) = precompile_requests(Fixture::KeccakEmpty);
+            fs::write(out.join("control-install.bin"), control).unwrap();
+            for (name, input, mut call) in [
+                ("empty", &[][..], header.clone()),
+                ("abc", b"abc", header.clone()),
+                ("max", max.as_slice(), header),
+                ("padded", max.as_slice(), control_header),
+            ] {
+                call.extend(u32::try_from(input.len()).unwrap().to_le_bytes());
+                call.extend(input);
+                fs::write(out.join(format!("{name}.bin")), call).unwrap();
+            }
+            return;
+        }
         assert_eq!(mode, "--recovery");
         let out = PathBuf::from(args.next().expect("--recovery OUTPUT_DIR"));
         let (install, call) = recovery_requests();

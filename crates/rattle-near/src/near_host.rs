@@ -1175,7 +1175,10 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 let input = read_guest_bytes(memory, in_ptr, in_len)?;
                 validate_guest_output_capacity(memory, out_ptr, v1::KECCAK256_OUTPUT_BYTES_V1)?;
                 charge_syscall(gas, schedule, id, in_len, v1::KECCAK256_OUTPUT_BYTES_V1)?;
-                mark_guest_read_pages(memory, in_ptr as u32, in_len as usize)?;
+                // read_guest_bytes already checked permissions. Empty reads touch no pages.
+                if !input.is_empty() {
+                    memory.mark_range_warm(in_ptr as u32, input.len())?;
+                }
                 let digest = self
                     .backend
                     .keccak256(&input)
@@ -2007,6 +2010,51 @@ mod tests {
         buf[64..96].copy_from_slice(r);
         buf[96..128].copy_from_slice(s);
         buf
+    }
+
+    #[test]
+    fn keccak_warms_only_after_charging_and_hashes_before_overwrite() {
+        let mut host = make_precompile_host(true);
+        let mut memory = LinearMemory::new(4 * 4096);
+        memory.copy_into(8191, b"abc").unwrap();
+        let args = &[8191, 3, 8192];
+        let mut short = GasMeter::new(2035);
+        assert_eq!(
+            host.ecall(
+                v1::KECCAK256,
+                args,
+                &mut memory,
+                &mut short,
+                GasSchedule::v1()
+            ),
+            Err(ErrorCode::OutOfGas)
+        );
+        assert_eq!(short.remaining(), 2035);
+        assert!(!memory.is_warm(1));
+        assert!(!memory.is_warm(2));
+        assert_eq!(host.backend().keccak_calls, 0);
+
+        let mut exact = GasMeter::new(2036); // dispatch + base + one input word
+        assert_eq!(
+            host.ecall(
+                v1::KECCAK256,
+                args,
+                &mut memory,
+                &mut exact,
+                GasSchedule::v1()
+            ),
+            Ok(0)
+        );
+        assert_eq!(exact.remaining(), 0);
+        assert_eq!(
+            memory.slice(8192, 32).unwrap(),
+            rattle_morpho_v2::crypto::keccak256(b"abc")
+        );
+        assert!(memory.is_warm(1));
+        assert!(!memory.is_dirty(1));
+        assert!(memory.is_warm(2));
+        assert!(memory.is_dirty(2));
+        assert!(!memory.is_warm(3));
     }
 
     #[test]

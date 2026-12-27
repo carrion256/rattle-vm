@@ -22,6 +22,19 @@ build_wasm() {
   "$WABT/wat2wasm" "$dist/rattle_near.wat" -o "$dist/rattle_near.wasm"
 }
 
+if [ "${1:-}" = keccak ]; then
+  OUT="$TOOLS/keccak"
+  # Build the pre-optimization tree without switching branches or touching local edits.
+  BASE=$(mktemp -d)
+  trap 'rm -rf "$BASE"' EXIT
+  git archive eabe59489850de1c8651df454d4683897ee34da5 | tar -x -C "$BASE"
+  (cd "$BASE" && build_wasm "$OUT/baseline/target" "$OUT/baseline")
+  build_wasm "$OUT/candidate/target" "$OUT/candidate"
+  cargo run --locked -p rattle-near --example build_lifecycle_fixtures -- --keccak "$OUT"
+  NODE_PATH="$TOOLS/node_modules" node "$ROOT/scripts/near_keccak_benchmark.cjs" "$OUT" | tee "$OUT/results.json"
+  exit 0
+fi
+
 if [ "${1:-}" = recovery ]; then
   OUT="$TOOLS/recovery"
   # Pin both sides so the experiment survives a change to the shipped profile.

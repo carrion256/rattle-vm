@@ -114,6 +114,10 @@ runs the reproducible per-op/terminal gas benchmark and writes
 compare k256 size and speed profiles on real signature recovery in local
 Sandbox. See `target/near-sandbox-tools/recovery/results.json` for samples.
 
+Run `bash scripts/near_sandbox_smoke.sh keccak` with Git history through
+`eabe594` to compare five calls per Keccak vector against that baseline and
+`return42`. See `target/near-sandbox-tools/keccak/results.json` for samples.
+
 ### Morpho fixtures (local only)
 
 From the workspace root, build the 15 independent hand-written MIR fixtures and

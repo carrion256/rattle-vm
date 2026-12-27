@@ -108,6 +108,38 @@ For a mix of just these two calls, speed wins above roughly 1.1% recovery
 traffic. This single vector cannot predict other workload mixes. No change
 to guest gas-v1 pricing.
 
+### Keccak-256: skip duplicate checks in the NEAR host
+
+Run `bash scripts/near_sandbox_smoke.sh keccak` from a checkout containing
+`eabe594`. The script builds that revision and the working tree in separate
+target directories with the same locked MVP/wabt recipe. Local Sandbox
+charged transaction plus receipts, excluding setup. All five calls per cell
+returned identical outputs and consumed identical gas. The runner checks
+each digest, the 4,000,000-byte cap and strictly lower raw vector medians.
+Raw samples: `target/near-sandbox-tools/keccak/results.json`.
+
+| Input | eabe594 gas | Candidate gas | Candidate above return42 |
+|---|---:|---:|---:|
+| return42 | 1,595,563,621,524 | 1,595,921,999,579 | 0 |
+| empty | 2,368,517,567,713 | 2,365,974,908,112 | 770,052,908,533 |
+| abc | 2,369,750,199,106 | 2,367,157,351,389 | 771,235,351,810 |
+| 16 KiB of 0x42 | 4,577,868,573,193 | 4,575,268,320,672 | 2,979,346,321,093 |
+| same payload, hash zero bytes | 3,456,613,773,625 | 3,454,071,114,024 | 1,858,149,114,445 |
+
+Fixed execution and loading dominate short calls: return42 alone costs
+1.596 Tgas and skips the state-mode install lookup, validation and dispatch.
+For 16 KiB, the matched payload isolates about 1.121 Tgas for the input-dependent
+syscall path (guest read, page accounting and software Keccak together),
+slightly more than the 1.088 Tgas payload overhead versus empty. These
+controls do not time the hash function alone.
+
+Keep the host change: validate the decoded manifest once via
+`validate_manifest_fields` and warm the already checked Keccak input range
+after charging. No change to gas-v1 or the digest implementation. Savings
+range from 0.057% to 0.109% end to end. Normalized Wasm grew from 344,426
+to 344,755 bytes; return42 rose 0.022%. Reject the earlier borrowed-buffer
+experiment: it raised both short-input medians.
+
 ## Host gas update: in-place instruction decoding
 
 Run `./scripts/near_sandbox_smoke.sh benchmark` at `e3ee1ab` and with the
