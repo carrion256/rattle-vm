@@ -7753,14 +7753,35 @@ fn build_fx(declarations: &mut Vec<Declaration>, sig: &str, now: u64) -> Functio
 
 const BATCH_CALL: &str = "multicall(bytes[])";
 
-// Canonical bytes[] offsets count from the first element head, not the array length.
+// Canonical and non-canonical EVM bytes[] framing matching AbiReader::read_bytes_array.
+// Excluded unsafe routes (deferred):
+// - PERMIT_CALL (MIR id 122): returns a 1-byte wire status tag instead of trapping UserAbort.
+// - ALLOCATE / DEALLOCATE / FORCE_FX (MIR ids 124..=126): rely on external host FX_TRANSFER/FX_BALANCE/FX_ALLOWANCE side effects.
+// - BATCH_CALL (MIR id 127): nested multicall requires recursion depth tracking (MAX_MULTICALL_DEPTH).
 fn build_mutating_batch(declarations: &mut Vec<Declaration>) -> Function {
     use rattle_morpho_v2::{abi::selector, types::MAX_ABI_BYTES};
     let mut b = FnBuilder::new(vec![U32, U32], vec![]);
-    let [input, src, ptr, expected] = b.locals(Ty::RawPointer);
-    let [count, i, head, tail, offset, len, tmp, arg, end] = b.locals(U32);
+    let [input, src, ptr, expected, scratch] = b.locals(Ty::RawPointer);
+    let [
+        array_off,
+        body_start,
+        count,
+        heads_len,
+        i,
+        head,
+        offset,
+        len,
+        padded,
+        pad,
+        arg,
+        end,
+        total_payload,
+        scratch_addr,
+        tmp,
+    ] = b.locals(U32);
     let [ok, done] = b.locals(Ty::Bool);
     let byte = b.local(U8);
+    let unit = b.local(Ty::Unit);
     let ignored = b.local(U64);
     let abort = vec![Statement::Abort(AbortKind::UserAbort)];
     let check = || cond(ok, vec![], abort.clone());
@@ -7778,53 +7799,110 @@ fn build_mutating_batch(declarations: &mut Vec<Declaration>) -> Function {
         ]
     };
     let plus = |dst, a, z| bin(dst, BinaryOp::Add(Mode::Strict), U32, cp(a), z);
-    let mut header = selector(BATCH_CALL).to_vec();
-    header.extend(U256::from_u64(32).to_be_bytes());
-    let (ty, st) = bytes_static_decls(6210, 6200, "batch", &header);
-    declarations.extend([ty, st]);
+    let mut add_static = |id: u64, name: &str, bytes: &[u8]| {
+        let (ty, st) = bytes_static_decls(id + 100, id, name, bytes);
+        declarations.extend([ty, st]);
+    };
+    add_static(6200, "batch", &selector(BATCH_CALL));
     let mut body = vec![
         raw_ptr(input, 0),
         bin(ok, BinaryOp::Ge, U32, cp(1), c32(68)),
         check(),
         bin(ok, BinaryOp::Le, U32, cp(1), c32(MAX_ABI_BYTES as u64)),
         check(),
-        Statement::Assign(expected, Rvalue::StaticPointer(6200)),
-        call(ok, H_BYTES_EQ, vec![cp(input), cp(expected), c32(36)]),
+        bin(tmp, BinaryOp::BitAnd, U32, cp(1), c32(31)),
+        bin(ok, BinaryOp::Eq, U32, cp(tmp), c32(4)),
         check(),
-        ptr_off(src, input, 36),
+        Statement::Assign(expected, Rvalue::StaticPointer(6200)),
+        call(ok, H_BYTES_EQ, vec![cp(input), cp(expected), c32(4)]),
+        check(),
+        ptr_off(src, input, 4),
     ];
+    body.extend(read_size(array_off));
+    body.extend([
+        bin(ok, BinaryOp::Ge, U32, cp(array_off), c32(32)),
+        check(),
+        bin(tmp, BinaryOp::BitAnd, U32, cp(array_off), c32(31)),
+        bin(ok, BinaryOp::Eq, U32, cp(tmp), c32(0)),
+        check(),
+        plus(body_start, array_off, c32(36)),
+        bin(ok, BinaryOp::Le, U32, cp(body_start), cp(1)),
+        check(),
+        plus(tmp, array_off, c32(4)),
+        ptr_off_op(src, input, cp(tmp)),
+    ]);
     body.extend(read_size(count));
     body.extend([
-        set(head, c32(68)),
-        bin(tail, BinaryOp::Shl(Mode::Strict), U32, cp(count), c32(5)),
-        plus(tail, tail, c32(68)),
-        bin(ok, BinaryOp::Le, U32, cp(tail), cp(1)),
+        bin(heads_len, BinaryOp::Shl(Mode::Strict), U32, cp(count), c32(5)),
+        plus(tmp, body_start, cp(heads_len)),
+        bin(ok, BinaryOp::Le, U32, cp(tmp), cp(1)),
         check(),
+        set(head, cp(body_start)),
+        set(total_payload, c32(0)),
+    ]);
+    // Validate all bytes[] elements before executing any sub-call (AbiReader parity).
+    let mut validate = vec![ptr_off_op(src, input, cp(head)), plus(head, head, c32(32))];
+    validate.extend(read_size(offset));
+    validate.extend([
+        bin(ok, BinaryOp::Ge, U32, cp(offset), cp(heads_len)),
+        check(),
+        bin(tmp, BinaryOp::BitAnd, U32, cp(offset), c32(31)),
+        bin(ok, BinaryOp::Eq, U32, cp(tmp), c32(0)),
+        check(),
+        plus(arg, body_start, cp(offset)),
+        ptr_off_op(src, input, cp(arg)),
+        plus(arg, arg, c32(32)),
+        bin(ok, BinaryOp::Le, U32, cp(arg), cp(1)),
+        check(),
+    ]);
+    validate.extend(read_size(len));
+    validate.extend([
+        bin(ok, BinaryOp::Le, U32, cp(len), c32(MAX_ABI_BYTES as u64)),
+        check(),
+        plus(padded, len, c32(31)),
+        bin(padded, BinaryOp::BitAnd, U32, cp(padded), c32(0xffff_ffe0)),
+        bin(pad, BinaryOp::Sub(Mode::Strict), U32, cp(padded), cp(len)),
+        plus(end, arg, cp(len)),
+        plus(tmp, arg, cp(padded)),
+        bin(ok, BinaryOp::Le, U32, cp(tmp), cp(1)),
+        check(),
+        ptr_off_op(ptr, input, cp(end)),
+        call(ok, H_IS_ZERO, vec![cp(ptr), cp(pad)]),
+        check(),
+        plus(total_payload, total_payload, cp(len)),
+        bin(
+            ok,
+            BinaryOp::Le,
+            U32,
+            cp(total_payload),
+            c32(MAX_ABI_BYTES as u64),
+        ),
+        check(),
+    ]);
+    body.extend(loop_u32(i, done, cp(count), validate));
+    // Stage each sub-call past the batch buffer in guest heap so callees that overwrite
+    // up to 96 bytes at input (accrual, fees, maxRate, caps, metadata) never clobber later calls.
+    body.extend([
+        plus(tmp, 1, c32(28)),
+        plus(scratch_addr, 0, cp(tmp)),
+        ptr_off_op(scratch, input, cp(tmp)),
+        set(head, cp(body_start)),
     ]);
     let mut step = vec![ptr_off_op(src, input, cp(head)), plus(head, head, c32(32))];
     step.extend(read_size(offset));
     step.extend([
-        plus(offset, offset, c32(68)),
-        bin(ok, BinaryOp::Eq, U32, cp(offset), cp(tail)),
-        check(),
-        plus(arg, tail, c32(32)),
-        bin(ok, BinaryOp::Le, U32, cp(arg), cp(1)),
-        check(),
-        ptr_off_op(src, input, cp(tail)),
+        plus(arg, body_start, cp(offset)),
+        ptr_off_op(src, input, cp(arg)),
     ]);
     step.extend(read_size(len));
-    // Each supported call contains a selector and whole words, hence 28 padding bytes.
     step.extend([
-        plus(end, arg, cp(len)),
-        plus(tail, end, c32(28)),
-        bin(ok, BinaryOp::Le, U32, cp(tail), cp(1)),
+        bin(ok, BinaryOp::Ge, U32, cp(len), c32(4)),
         check(),
-        ptr_off_op(ptr, input, cp(end)),
-        call(ok, H_IS_ZERO, vec![cp(ptr), c32(28)]),
-        check(),
-        ptr_off_op(ptr, input, cp(arg)),
-        plus(arg, arg, cp(0)),
+        plus(arg, arg, c32(32)),
+        ptr_off_op(src, input, cp(arg)),
+        call(unit, H_COPY, vec![cp(src), cp(scratch), cp(len)]),
     ]);
+    let invoke = |callee| call(ignored, callee, vec![cp(scratch_addr), cp(len)]);
     let mut dispatch = abort.clone();
     for (id, sig, size, callee) in [
         (6201, APPROVE_CALL, 68, 6),
@@ -7835,20 +7913,17 @@ fn build_mutating_batch(declarations: &mut Vec<Declaration>) -> Function {
         (6206, TRANSFER_CALL, 68, 5),
         (6208, TRANSFER_FROM_CALL, 100, 7),
     ] {
-        let (ty, st) = bytes_static_decls(id + 10, id, "batch", &selector(sig));
-        declarations.extend([ty, st]);
-        let invoke = || call(ignored, callee, vec![cp(arg), cp(len)]);
+        add_static(id, "batch", &selector(sig));
         let mut run = vec![bin(ok, BinaryOp::Eq, U32, cp(len), c32(size)), check()];
         if sig == TRANSFER_CALL {
             // Only the batch adapter interprets MAX. Resolve after all preceding writes.
             let balance = map_key(native_shares::MODULE, "balance_of", &ALICE);
-            let (ty, st) = bytes_static_decls(6217, 6207, "adapter_balance", &balance);
-            declarations.extend([ty, st]);
+            add_static(6207, "adapter_balance", &balance);
             run.extend([
-                ptr_off(src, ptr, 4),
+                ptr_off(src, scratch, 4),
                 call(ok, H_IS_ZERO, vec![cp(src), c32(12)]),
                 check(),
-                ptr_off(src, ptr, 36),
+                ptr_off(src, scratch, 36),
                 call(ok, H_U256_IS_MAX, vec![cp(src)]),
                 cond(
                     ok,
@@ -7862,27 +7937,49 @@ fn build_mutating_batch(declarations: &mut Vec<Declaration>) -> Function {
                         bin(ok, BinaryOp::Eq, U8, cp(byte), c8(0)),
                         check(),
                         call(ok, H_IS_ZERO, vec![cp(src), c32(32)]),
-                        cond(ok, vec![], vec![invoke()]),
+                        cond(ok, vec![], vec![invoke(callee)]),
                     ],
-                    vec![invoke()],
+                    vec![invoke(callee)],
                 ),
             ]);
         } else {
-            run.push(invoke());
+            run.push(invoke(callee));
         }
         dispatch = vec![
             Statement::Assign(expected, Rvalue::StaticPointer(id)),
-            call(ok, H_BYTES_EQ, vec![cp(ptr), cp(expected), c32(4)]),
+            call(ok, H_BYTES_EQ, vec![cp(scratch), cp(expected), c32(4)]),
             cond(ok, run, dispatch),
+        ];
+    }
+    let dynamic_routes = SETTERS
+        .into_iter()
+        .map(|(sig, _)| sig)
+        .chain(META_SETTERS.into_iter().map(|(sig, _)| sig))
+        .chain(TIME_COMMANDS.into_iter().map(|(sig, _)| sig))
+        .zip(10u64..=16)
+        .chain(
+            CONFIG
+                .into_iter()
+                .chain(TIME_EDITS)
+                .chain(FEE_EDITS)
+                .chain(CAP_COMMANDS)
+                .map(|(sig, _)| sig)
+                .chain(GATE_SETTERS.into_iter().map(|(sig, _, _)| sig))
+                .chain([SET_REGISTRY])
+                .zip(100u64..=121),
+        )
+        .chain([(ACCRUE, 123u64)]);
+    for (id, (sig, callee)) in (6209u64..).zip(dynamic_routes) {
+        add_static(id, "batch", &selector(sig));
+        dispatch = vec![
+            Statement::Assign(expected, Rvalue::StaticPointer(id)),
+            call(ok, H_BYTES_EQ, vec![cp(scratch), cp(expected), c32(4)]),
+            cond(ok, vec![invoke(callee)], dispatch),
         ];
     }
     step.extend(dispatch);
     body.extend(loop_u32(i, done, cp(count), step));
-    body.extend([
-        bin(ok, BinaryOp::Eq, U32, cp(tail), cp(1)),
-        check(),
-        Statement::Return(c64(0)),
-    ]);
+    body.push(Statement::Return(c64(0)));
     b.build(127, "c_zzzzzzzzz_batch", U64, body)
 }
 
@@ -8601,6 +8698,343 @@ mod share_transfer {
         );
     }
 
+    fn time_call(sig: &str, action: &[u8]) -> Vec<u8> {
+        encode_call(sig, &[AbiArg::Bytes(action.to_vec())]).unwrap()
+    }
+
+    fn check_batch_rollback(
+        code: &[u8],
+        store: &MemoryStorage,
+        calls: Vec<Vec<u8>>,
+        reason: VaultError,
+        staged_writes: usize,
+        staged_logs: usize,
+    ) {
+        let data = encode_call(BATCH_CALL, &[AbiArg::BytesArray(calls)]).unwrap();
+        let entry = entry_for(code, BATCH_CALL);
+        let mut oracle = store.clone();
+        let err = native_dispatch(&mut oracle, &mut MemoryAssetPort::new(18), &data).unwrap_err();
+        assert_eq!(err, reason);
+        assert_eq!(&oracle, store);
+
+        let (view, mut host) = transfer_host(store);
+        let before = view.kv.borrow().clone();
+        let (trap, _) = run_vm(code, &mut host, entry, &data, VM_GAS_BUDGET).unwrap_err();
+        assert_eq!(trap, ErrorCode::UserAbort);
+
+        // Second run proves earlier sub-calls staged writes and logs before the late abort.
+        let (_, mut probe) = transfer_host(store);
+        assert_eq!(
+            run_vm(code, &mut probe, entry, &data, VM_GAS_BUDGET)
+                .unwrap_err()
+                .0,
+            trap
+        );
+        let staged = probe.take_change_set(&[]);
+        assert_eq!(staged.storage_changes.len(), staged_writes);
+        assert_eq!(staged.logs.len(), staged_logs);
+
+        host.finish_vm_failure(trap);
+        let pending = host.take_change_set(&[]);
+        assert!(pending.storage_changes.is_empty());
+        assert!(pending.logs.is_empty());
+        assert!(pending.returned.is_empty());
+        assert_eq!(view.snapshot_morpho(), oracle_map(store));
+        let mut failed = before;
+        failed.failure = Some(b"RVM-ERR 204".to_vec());
+        assert_eq!(*view.kv.borrow(), failed);
+    }
+
+    #[test]
+    fn router_multicall_submit_then_revoke() {
+        use rattle_morpho_v2::{authority, timelock};
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, ALICE).unwrap();
+        timelock::set_timelock(&mut store, selector(SET_ALLOC), u256_limbs(42, 1, 0, 0)).unwrap();
+        timelock::set_timelock(&mut store, selector(CAP_COMMANDS[0].0), U256::from_u64(99))
+            .unwrap();
+        let set_alloc =
+            encode_call(SET_ALLOC, &[AbiArg::Address(CAROL), AbiArg::Bool(true)]).unwrap();
+        let market: Vec<u8> = (0..47u8).collect();
+        let inc_abs = encode_call(
+            CAP_COMMANDS[0].0,
+            &[AbiArg::Bytes(market), AbiArg::Uint(u256_limbs(0, 0, 1, 9))],
+        )
+        .unwrap();
+        let data = encode_call(
+            BATCH_CALL,
+            &[AbiArg::BytesArray(vec![
+                time_call(SUBMIT, &set_alloc),
+                time_call(REVOKE, &set_alloc),
+                time_call(SUBMIT, &inc_abs),
+                time_call(REVOKE, &inc_abs),
+            ])],
+        )
+        .unwrap();
+        config_success(&code, &mut store, BATCH_CALL, &data);
+        assert!(!timelock::is_pending(&store, &set_alloc));
+        assert!(!timelock::is_pending(&store, &inc_abs));
+        assert_eq!(timelock::executable_at(&store, &set_alloc), U256::ZERO);
+        assert_eq!(timelock::executable_at(&store, &inc_abs), U256::ZERO);
+    }
+
+    #[test]
+    fn router_multicall_submit_revoke_late_rollback() {
+        use rattle_morpho_v2::{authority, timelock};
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, ALICE).unwrap();
+        let existing = encode_call(ADD_ADAPTER, &[AbiArg::Address(BOB)]).unwrap();
+        timelock::submit(&mut store, &existing, U256::ZERO).unwrap();
+        let fresh = encode_call(SET_ALLOC, &[AbiArg::Address(CAROL), AbiArg::Bool(true)]).unwrap();
+        timelock::set_timelock(&mut store, selector(SET_ALLOC), U256::from_u64(7)).unwrap();
+        check_batch_rollback(
+            &code,
+            &store,
+            vec![
+                time_call(SUBMIT, &fresh),
+                time_call(REVOKE, &existing),
+                time_call(REVOKE, &fresh),
+                time_call(REVOKE, &fresh),
+            ],
+            VaultError::DataNotTimelocked,
+            2,
+            3,
+        );
+        check_batch_rollback(
+            &code,
+            &store,
+            vec![time_call(SUBMIT, &fresh), time_call(SUBMIT, &fresh)],
+            VaultError::DataAlreadyPending,
+            1,
+            1,
+        );
+    }
+
+    #[test]
+    fn router_multicall_submit_and_execute_timelocked_config() {
+        use rattle_morpho_v2::{adapter, authority, timelock};
+        let code = router_at(7, U256::ZERO);
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, ALICE).unwrap();
+        let set_alloc =
+            encode_call(SET_ALLOC, &[AbiArg::Address(CAROL), AbiArg::Bool(true)]).unwrap();
+        let add_bob = encode_call(ADD_ADAPTER, &[AbiArg::Address(BOB)]).unwrap();
+        let batch_one = encode_call(
+            BATCH_CALL,
+            &[AbiArg::BytesArray(vec![
+                time_call(SUBMIT, &set_alloc),
+                set_alloc.clone(),
+                time_call(SUBMIT, &add_bob),
+                add_bob.clone(),
+            ])],
+        )
+        .unwrap();
+        config_at(&code, &mut store, BATCH_CALL, &batch_one, 7);
+        assert!(authority::is_allocator(&store, CAROL));
+        assert!(adapter::is_adapter(&store, BOB));
+        assert!(!timelock::is_pending(&store, &set_alloc));
+        assert!(!timelock::is_pending(&store, &add_bob));
+
+        let remove_bob = encode_call(REMOVE_ADAPTER, &[AbiArg::Address(BOB)]).unwrap();
+        let penalty = adapter::MAX_FORCE_DEALLOCATE_PENALTY;
+        let set_penalty = encode_call(
+            SET_PENALTY,
+            &[AbiArg::Address(CAROL), AbiArg::Uint(penalty)],
+        )
+        .unwrap();
+        let batch_two = encode_call(
+            BATCH_CALL,
+            &[AbiArg::BytesArray(vec![
+                time_call(SUBMIT, &remove_bob),
+                remove_bob.clone(),
+                time_call(SUBMIT, &set_penalty),
+                set_penalty.clone(),
+            ])],
+        )
+        .unwrap();
+        config_at(&code, &mut store, BATCH_CALL, &batch_two, 7);
+        assert!(!adapter::is_adapter(&store, BOB));
+        assert_eq!(adapter::adapters_len(&store), 0);
+        assert_eq!(adapter::force_deallocate_penalty(&store, CAROL), penalty);
+        assert!(!timelock::is_pending(&store, &remove_bob));
+        assert!(!timelock::is_pending(&store, &set_penalty));
+    }
+
+    #[test]
+    fn router_multicall_timelocked_config_late_rollback() {
+        use rattle_morpho_v2::{adapter, authority, timelock};
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, ALICE).unwrap();
+        timelock::set_timelock(&mut store, selector(ADD_ADAPTER), U256::ONE).unwrap();
+        let set_alloc =
+            encode_call(SET_ALLOC, &[AbiArg::Address(CAROL), AbiArg::Bool(true)]).unwrap();
+        let add_bob = encode_call(ADD_ADAPTER, &[AbiArg::Address(BOB)]).unwrap();
+        let over_penalty = encode_call(
+            SET_PENALTY,
+            &[
+                AbiArg::Address(BOB),
+                AbiArg::Uint(
+                    adapter::MAX_FORCE_DEALLOCATE_PENALTY
+                        .checked_add(U256::ONE)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        check_batch_rollback(
+            &code,
+            &store,
+            vec![
+                time_call(SUBMIT, &set_alloc),
+                set_alloc.clone(),
+                time_call(SUBMIT, &add_bob),
+                add_bob.clone(),
+            ],
+            VaultError::TimelockNotExpired,
+            3,
+            4,
+        );
+        check_batch_rollback(
+            &code,
+            &store,
+            vec![
+                time_call(SUBMIT, &set_alloc),
+                set_alloc.clone(),
+                time_call(SUBMIT, &over_penalty),
+                over_penalty,
+            ],
+            VaultError::PenaltyTooHigh,
+            3,
+            4,
+        );
+        check_batch_rollback(
+            &code,
+            &store,
+            vec![time_call(SUBMIT, &set_alloc), set_alloc, add_bob],
+            VaultError::DataNotTimelocked,
+            2,
+            3,
+        );
+    }
+
+    #[test]
+    fn router_multicall_submit_and_execute_timelocked_caps() {
+        use rattle_morpho_v2::{authority, caps, crypto::keccak256, timelock};
+        let code = router_at(7, U256::ZERO);
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, ALICE).unwrap();
+        let market: Vec<u8> = (0..47u8).collect();
+        let id = keccak256(&market);
+        let abs_cap = u256_limbs(0, 0, u64::MAX, u64::MAX);
+        let rel_cap = U256::WAD;
+        let inc_abs = encode_call(
+            CAP_COMMANDS[0].0,
+            &[AbiArg::Bytes(market.clone()), AbiArg::Uint(abs_cap)],
+        )
+        .unwrap();
+        let inc_rel = encode_call(
+            CAP_COMMANDS[2].0,
+            &[AbiArg::Bytes(market), AbiArg::Uint(rel_cap)],
+        )
+        .unwrap();
+        let data = encode_call(
+            BATCH_CALL,
+            &[AbiArg::BytesArray(vec![
+                time_call(SUBMIT, &inc_abs),
+                inc_abs.clone(),
+                time_call(SUBMIT, &inc_rel),
+                inc_rel.clone(),
+            ])],
+        )
+        .unwrap();
+        config_at(&code, &mut store, BATCH_CALL, &data, 7);
+        assert_eq!(caps::absolute_cap(&store, id), abs_cap);
+        assert_eq!(caps::relative_cap(&store, id), rel_cap);
+        assert!(!timelock::is_pending(&store, &inc_abs));
+        assert!(!timelock::is_pending(&store, &inc_rel));
+    }
+
+    #[test]
+    fn router_multicall_timelocked_caps_late_rollback() {
+        use rattle_morpho_v2::{authority, timelock};
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, ALICE).unwrap();
+        let market: Vec<u8> = (0..47u8).collect();
+        let inc_abs = encode_call(
+            CAP_COMMANDS[0].0,
+            &[
+                AbiArg::Bytes(market.clone()),
+                AbiArg::Uint(U256::from_u64(500)),
+            ],
+        )
+        .unwrap();
+        let inc_abs_lo = encode_call(
+            CAP_COMMANDS[0].0,
+            &[
+                AbiArg::Bytes(market.clone()),
+                AbiArg::Uint(U256::from_u64(499)),
+            ],
+        )
+        .unwrap();
+        let inc_rel = encode_call(
+            CAP_COMMANDS[2].0,
+            &[AbiArg::Bytes(market.clone()), AbiArg::Uint(U256::WAD)],
+        )
+        .unwrap();
+        let rel_over = encode_call(
+            CAP_COMMANDS[2].0,
+            &[
+                AbiArg::Bytes(market),
+                AbiArg::Uint(U256::WAD.checked_add(U256::ONE).unwrap()),
+            ],
+        )
+        .unwrap();
+        check_batch_rollback(
+            &code,
+            &store,
+            vec![
+                time_call(SUBMIT, &inc_abs),
+                inc_abs.clone(),
+                time_call(SUBMIT, &rel_over),
+                rel_over,
+            ],
+            VaultError::RelativeCapAboveOne,
+            3,
+            4,
+        );
+        check_batch_rollback(
+            &code,
+            &store,
+            vec![
+                time_call(SUBMIT, &inc_abs),
+                inc_abs.clone(),
+                time_call(SUBMIT, &inc_abs_lo),
+                inc_abs_lo,
+            ],
+            VaultError::AbsoluteCapNotIncreasing,
+            3,
+            4,
+        );
+        timelock::set_timelock(&mut store, selector(CAP_COMMANDS[2].0), U256::ONE).unwrap();
+        check_batch_rollback(
+            &code,
+            &store,
+            vec![
+                time_call(SUBMIT, &inc_abs),
+                inc_abs,
+                time_call(SUBMIT, &inc_rel),
+                inc_rel,
+            ],
+            VaultError::TimelockNotExpired,
+            3,
+            4,
+        );
+    }
+
     fn approve_deposit(amount: U256, short: bool) {
         use rattle_morpho_v2::{caps, fees, ports::AssetPort};
         let code = build_preview_router();
@@ -8888,6 +9322,250 @@ mod share_transfer {
             }
             assert_eq!(view.snapshot_morpho(), oracle_map(&oracle));
         }
+    }
+
+    fn check_late_batch_rejection(
+        code: &[u8],
+        entry: u32,
+        store: &MemoryStorage,
+        data: &[u8],
+        reason: VaultError,
+        staged_counts: (usize, usize),
+    ) {
+        let mut oracle = store.clone();
+        let err = native_dispatch(&mut oracle, &mut MemoryAssetPort::new(18), data).unwrap_err();
+        assert_eq!(err, reason);
+        assert_eq!(&oracle, store);
+        let (view, mut host) = transfer_host(store);
+        let before = view.kv.borrow().clone();
+        let (trap, _) = run_vm(code, &mut host, entry, data, VM_GAS_BUDGET).unwrap_err();
+        assert_eq!(trap, ErrorCode::UserAbort);
+        // Inspect a second run to prove earlier sub-calls staged writes and logs before trapping.
+        let (_, mut probe) = transfer_host(store);
+        assert_eq!(
+            run_vm(code, &mut probe, entry, data, VM_GAS_BUDGET)
+                .unwrap_err()
+                .0,
+            trap
+        );
+        let staged = probe.take_change_set(&[]);
+        assert_eq!(
+            (staged.storage_changes.len(), staged.logs.len()),
+            staged_counts
+        );
+        host.finish_vm_failure(trap);
+        let pending = host.take_change_set(&[]);
+        assert!(pending.storage_changes.is_empty());
+        assert!(pending.logs.is_empty());
+        assert!(pending.returned.is_empty());
+        let mut failed = before;
+        failed.failure = Some(b"RVM-ERR 204".to_vec());
+        assert_eq!(*view.kv.borrow(), failed);
+        assert_eq!(view.snapshot_morpho(), oracle_map(store));
+    }
+
+    #[test]
+    fn router_multicall_authority_and_metadata_match_native() {
+        use rattle_morpho_v2::authority;
+        let code = build_preview_router();
+        let entry = entry_for(&code, BATCH_CALL);
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, ALICE, BOB).unwrap();
+        let batch = |calls| encode_call(BATCH_CALL, &[AbiArg::BytesArray(calls)]).unwrap();
+        let meta = |sig, bytes: &[u8]| encode_call(sig, &[AbiArg::Bytes(bytes.to_vec())]).unwrap();
+
+        // Interleave multi-word UTF-8 dynamic metadata with static authority mutations,
+        // including a mid-batch self-transfer of ownership before subsequent owner-gated calls.
+        let long_name = "Morpho Vault V2 — é€🦀 spanning two ABI words";
+        let short_symbol = "v2€";
+        let first = batch(vec![
+            meta(SET_NAME, long_name.as_bytes()),
+            encode_call(SET_CURATOR, &[AbiArg::Address(CAROL)]).unwrap(),
+            encode_call(SET_OWNER, &[AbiArg::Address(ALICE)]).unwrap(),
+            meta(SET_SYMBOL, short_symbol.as_bytes()),
+            encode_call(SET_SENTINEL, &[AbiArg::Address(BOB), AbiArg::Bool(true)]).unwrap(),
+        ]);
+        config_success(&code, &mut store, BATCH_CALL, &first);
+        assert_eq!(authority::owner(&store), ALICE);
+        assert_eq!(authority::curator(&store), CAROL);
+        assert!(authority::is_sentinel(&store, BOB));
+        assert_eq!(native_shares::name(&store), long_name.as_bytes());
+        assert_eq!(native_shares::symbol(&store), short_symbol.as_bytes());
+
+        // Exercise a non-canonical dynamic string offset (gap + trailing word), an exact
+        // 32-byte word-boundary string, role teardown, and final ownership handoff to BOB.
+        let gapped_value = "a deliberately long value spanning two ABI words";
+        let mut gapped_name = meta(SET_NAME, gapped_value.as_bytes());
+        gapped_name[35] = 64;
+        gapped_name.splice(36..36, [0xab; 32]);
+        gapped_name.extend([0xcd; 32]);
+        let exact_word_symbol = "0123456789abcdef0123456789abcdef";
+        let second = batch(vec![
+            gapped_name,
+            meta(SET_SYMBOL, exact_word_symbol.as_bytes()),
+            encode_call(SET_SENTINEL, &[AbiArg::Address(BOB), AbiArg::Bool(false)]).unwrap(),
+            encode_call(SET_CURATOR, &[AbiArg::Address(ZERO_ADDR)]).unwrap(),
+            encode_call(SET_OWNER, &[AbiArg::Address(BOB)]).unwrap(),
+        ]);
+        config_success(&code, &mut store, BATCH_CALL, &second);
+        assert_eq!(authority::owner(&store), BOB);
+        assert_eq!(authority::curator(&store), ZERO_ADDR);
+        assert!(!authority::is_sentinel(&store, BOB));
+        assert_eq!(native_shares::name(&store), gapped_value.as_bytes());
+        assert_eq!(native_shares::symbol(&store), exact_word_symbol.as_bytes());
+
+        // Once ownership transfers to BOB, ALICE is rejected immediately with zero staged effects.
+        let post_transfer = batch(vec![meta(SET_SYMBOL, b"STALE")]);
+        check_rejection(
+            &code,
+            entry,
+            &store,
+            &post_transfer,
+            Some(VaultError::Unauthorized),
+        );
+    }
+
+    #[test]
+    fn router_multicall_authority_and_metadata_rejections_roll_back_atomically() {
+        use rattle_morpho_v2::authority;
+        let code = build_preview_router();
+        let entry = entry_for(&code, BATCH_CALL);
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, ALICE, BOB).unwrap();
+        native_shares::initialize(&mut store, "Init", "INI", 18, U256::ZERO).unwrap();
+        let batch = |calls| encode_call(BATCH_CALL, &[AbiArg::BytesArray(calls)]).unwrap();
+        let meta = |sig, bytes: &[u8]| encode_call(sig, &[AbiArg::Bytes(bytes.to_vec())]).unwrap();
+
+        // Early rejections (first sub-call fails before any write or log is staged).
+        let mut denied = MemoryStorage::new();
+        authority::initialize(&mut denied, BOB, ALICE).unwrap();
+        for early in [
+            batch(vec![
+                encode_call(SET_CURATOR, &[AbiArg::Address(CAROL)]).unwrap(),
+                meta(SET_NAME, b"Denied"),
+            ]),
+            batch(vec![
+                meta(SET_NAME, b"Denied"),
+                encode_call(SET_CURATOR, &[AbiArg::Address(CAROL)]).unwrap(),
+            ]),
+        ] {
+            check_rejection(&code, entry, &denied, &early, Some(VaultError::Unauthorized));
+        }
+        check_rejection(
+            &code,
+            entry,
+            &MemoryStorage::new(),
+            &batch(vec![
+                encode_call(SET_OWNER, &[AbiArg::Address(ALICE)]).unwrap(),
+                meta(SET_NAME, b"Uninit"),
+            ]),
+            Some(VaultError::Unauthorized),
+        );
+        let mut bad_pad = meta(SET_NAME, b"x");
+        bad_pad[99] = 1;
+        let mut bad_addr = encode_call(SET_CURATOR, &[AbiArg::Address(CAROL)]).unwrap();
+        bad_addr[4] = 1;
+        let mut bad_bool =
+            encode_call(SET_SENTINEL, &[AbiArg::Address(CAROL), AbiArg::Bool(true)]).unwrap();
+        bad_bool[67] = 2;
+        for malformed in [
+            meta(SET_NAME, b""),
+            meta(SET_SYMBOL, &[0xc0, 0xaf]),
+            meta(SET_NAME, &[b'x'; MAX_ACTION_BYTES + 1]),
+            bad_pad,
+            bad_addr,
+            bad_bool.clone(),
+        ] {
+            let data = batch(vec![
+                malformed,
+                encode_call(SET_CURATOR, &[AbiArg::Address(CAROL)]).unwrap(),
+            ]);
+            check_rejection(&code, entry, &store, &data, Some(VaultError::InvalidInput));
+        }
+
+        // Late rejection: mid-batch ownership transfer revokes ALICE before a dynamic metadata call.
+        let transfer_then_meta = batch(vec![
+            encode_call(SET_CURATOR, &[AbiArg::Address(CAROL)]).unwrap(),
+            meta(
+                SET_NAME,
+                "Staged Vault Name — é€🦀 beyond one word".as_bytes(),
+            ),
+            encode_call(SET_OWNER, &[AbiArg::Address(BOB)]).unwrap(),
+            meta(SET_SYMBOL, b"LATE"),
+        ]);
+        check_late_batch_rejection(
+            &code,
+            entry,
+            &store,
+            &transfer_then_meta,
+            VaultError::Unauthorized,
+            (3, 3),
+        );
+
+        // Late rejection: mid-batch ownership renunciation blocks a subsequent authority mutation.
+        let renounce_then_sentinel = batch(vec![
+            meta(SET_SYMBOL, "v2€".as_bytes()),
+            encode_call(SET_OWNER, &[AbiArg::Address(ZERO_ADDR)]).unwrap(),
+            encode_call(SET_SENTINEL, &[AbiArg::Address(CAROL), AbiArg::Bool(true)]).unwrap(),
+        ]);
+        check_late_batch_rejection(
+            &code,
+            entry,
+            &store,
+            &renounce_then_sentinel,
+            VaultError::Unauthorized,
+            (2, 2),
+        );
+
+        // Late rejection: dynamic metadata fails UTF-8 validation after authority + metadata writes.
+        let late_bad_utf8 = batch(vec![
+            encode_call(SET_CURATOR, &[AbiArg::Address(CAROL)]).unwrap(),
+            encode_call(SET_SENTINEL, &[AbiArg::Address(BOB), AbiArg::Bool(true)]).unwrap(),
+            meta(SET_NAME, b"Valid First Name"),
+            meta(SET_SYMBOL, &[0xc0, 0xaf]),
+        ]);
+        check_late_batch_rejection(
+            &code,
+            entry,
+            &store,
+            &late_bad_utf8,
+            VaultError::InvalidInput,
+            (3, 3),
+        );
+
+        // Late rejection: empty dynamic metadata string after earlier authority + metadata writes.
+        let late_empty_meta = batch(vec![
+            encode_call(SET_SENTINEL, &[AbiArg::Address(CAROL), AbiArg::Bool(true)]).unwrap(),
+            meta(SET_SYMBOL, b"OK"),
+            meta(SET_NAME, b""),
+        ]);
+        check_late_batch_rejection(
+            &code,
+            entry,
+            &store,
+            &late_empty_meta,
+            VaultError::InvalidInput,
+            (2, 2),
+        );
+
+        // Late rejection: malformed authority bool after earlier dynamic metadata write.
+        let late_bad_bool = batch(vec![meta(SET_NAME, b"Staged Name"), bad_bool]);
+        check_late_batch_rejection(
+            &code,
+            entry,
+            &store,
+            &late_bad_bool,
+            VaultError::InvalidInput,
+            (1, 1),
+        );
+
+        // Confirm baseline storage state survived every rejection untouched.
+        assert_eq!(authority::owner(&store), ALICE);
+        assert_eq!(authority::curator(&store), BOB);
+        assert!(!authority::is_sentinel(&store, BOB));
+        assert!(!authority::is_sentinel(&store, CAROL));
+        assert_eq!(native_shares::name(&store), b"Init".as_slice());
+        assert_eq!(native_shares::symbol(&store), b"INI".as_slice());
     }
 
     #[test]
