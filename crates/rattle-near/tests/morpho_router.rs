@@ -7830,6 +7830,8 @@ fn build_mutating_batch(declarations: &mut Vec<Declaration>) -> Function {
         (6201, APPROVE_CALL, 68, 6),
         (6202, DEPOSIT_CALL, 68, 2),
         (6203, WITHDRAW_CALL, 100, 3),
+        (6204, MINT_CALL, 68, 2),
+        (6205, REDEEM_CALL, 100, 3),
     ] {
         let (ty, st) = bytes_static_decls(id + 10, id, "batch", &selector(sig));
         declarations.extend([ty, st]);
@@ -8237,14 +8239,34 @@ mod share_transfer {
         run_batch(true, true);
     }
     fn run_batch(approve: bool, fail: bool) {
+        run_vault_batch(approve, fail, DEPOSIT_CALL, WITHDRAW_CALL);
+    }
+
+    #[test]
+    fn router_multicall_mint_then_redeem() {
+        run_vault_batch(false, false, MINT_CALL, REDEEM_CALL);
+    }
+
+    #[test]
+    fn router_multicall_late_redeem_reverts_mint() {
+        run_vault_batch(false, true, MINT_CALL, REDEEM_CALL);
+    }
+
+    fn run_vault_batch(approve: bool, fail: bool, enter: &str, exit: &str) {
         use rattle_morpho_v2::{caps, fees, ports::AssetPort};
         let u = U256::from_u64;
         let code = build_preview_router();
         let entry = entry_for(&code, BATCH_CALL);
-        let deposit =
-            encode_call(DEPOSIT_CALL, &[AbiArg::Uint(u(7)), AbiArg::Address(ALICE)]).unwrap();
-        let withdraw = encode_call(
-            WITHDRAW_CALL,
+        // With virtual offsets, (5 + 1) / (2 + 1) costs two assets per share.
+        let (initial, cost, payout) = if enter == MINT_CALL {
+            (u(5), u(14), u(8))
+        } else {
+            (u(2), u(7), u(4))
+        };
+        let entry_call =
+            encode_call(enter, &[AbiArg::Uint(u(7)), AbiArg::Address(ALICE)]).unwrap();
+        let exit_call = encode_call(
+            exit,
             &[
                 AbiArg::Uint(u(if fail { 8 } else { 4 })),
                 AbiArg::Address(CAROL),
@@ -8256,17 +8278,17 @@ mod share_transfer {
         if approve {
             calls.push(share_call(APPROVE_CALL, &[BOB], u(11)));
         }
-        calls.extend([deposit, withdraw.clone()]);
+        calls.extend([entry_call, exit_call.clone()]);
         let data = encode_call(BATCH_CALL, &[AbiArg::BytesArray(calls)]).unwrap();
         let mut store = MemoryStorage::new();
         fees::set_last_update(&mut store, 0).unwrap();
-        fees::set_total_assets(&mut store, u(2)).unwrap();
-        caps::set_first_total_assets_if_unset(&mut store, u(2)).unwrap();
+        fees::set_total_assets(&mut store, initial).unwrap();
+        caps::set_first_total_assets_if_unset(&mut store, initial).unwrap();
         native_shares::create_shares(&mut store, BOB, u(2)).unwrap();
         let mut tokens = MemoryAssetPort::new(18);
-        tokens.mint(SPENDER, u(2)).unwrap();
-        tokens.mint(ALICE, u(7)).unwrap();
-        tokens.set_allowance(ALICE, SPENDER, u(7));
+        tokens.mint(SPENDER, initial).unwrap();
+        tokens.mint(ALICE, cost).unwrap();
+        tokens.set_allowance(ALICE, SPENDER, cost);
         let (view, mut host) = transfer_host(&store);
         let mut oracle = store.clone();
         let mut assets = tokens.clone();
@@ -8274,7 +8296,7 @@ mod share_transfer {
         let result = run_vm(&code, &mut host, entry, &data, VM_GAS_BUDGET);
         // Stage external transfers until all calls succeed.
         let mut staged = tokens.clone();
-        staged.transfer_from(SPENDER, ALICE, SPENDER, u(7)).unwrap();
+        staged.transfer_from(SPENDER, ALICE, SPENDER, cost).unwrap();
         if fail {
             assert_eq!(expected.unwrap_err(), VaultError::InsufficientBalance);
             assert_eq!(oracle, store);
@@ -8300,10 +8322,10 @@ mod share_transfer {
             assert!(pending.returned.is_empty());
             assert_eq!(view.snapshot_morpho(), oracle_map(&store));
             assert!(view.kv.borrow().logs.is_empty());
-            assert_eq!(tokens.raw_balance(SPENDER), u(2));
+            assert_eq!(tokens.raw_balance(SPENDER), initial);
             assert_eq!(tokens.raw_balance(CAROL), U256::ZERO);
-            assert_eq!(tokens.raw_balance(ALICE), u(7));
-            assert_eq!(tokens.allowance(ALICE, SPENDER), u(7));
+            assert_eq!(tokens.raw_balance(ALICE), cost);
+            assert_eq!(tokens.allowance(ALICE, SPENDER), cost);
             return;
         }
         let out = result.unwrap().0;
@@ -8326,8 +8348,12 @@ mod share_transfer {
         staged
             .transfer(
                 SPENDER,
-                withdraw[48..68].try_into().unwrap(),
-                rattle_morpho_v2::abi::decode_uint256(&withdraw, 4).unwrap(),
+                exit_call[48..68].try_into().unwrap(),
+                rattle_morpho_v2::abi::decode_uint256(
+                    &changes.logs[usize::from(approve) + 1].data,
+                    0,
+                )
+                .unwrap(),
             )
             .unwrap();
         host.commit_storage_changes(&mut changes).unwrap();
@@ -8336,11 +8362,12 @@ mod share_transfer {
         if approve {
             assert_eq!(native_shares::allowance(&view, ALICE, BOB), u(11));
         }
-        assert_eq!(staged.raw_balance(CAROL), u(4));
-        assert_eq!(staged.raw_balance(SPENDER), u(5));
+        let remaining = initial.checked_add(cost).unwrap().checked_sub(payout).unwrap();
+        assert_eq!(staged.raw_balance(CAROL), payout);
+        assert_eq!(staged.raw_balance(SPENDER), remaining);
         assert_eq!(native_shares::balance_of(&view, ALICE), u(3));
         assert_eq!(native_shares::total_supply(&view), u(5));
-        assert_eq!(fees::total_assets(&view), u(5));
+        assert_eq!(fees::total_assets(&view), remaining);
         assert_eq!(view.snapshot_morpho(), oracle_map(&oracle));
         assert_eq!(view.kv.borrow().logs, frames);
         assert_eq!(view.kv.borrow().returned.as_ref(), Some(&out));
