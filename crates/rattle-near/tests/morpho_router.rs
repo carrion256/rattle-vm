@@ -7832,21 +7832,47 @@ fn build_mutating_batch(declarations: &mut Vec<Declaration>) -> Function {
         (6203, WITHDRAW_CALL, 100, 3),
         (6204, MINT_CALL, 68, 2),
         (6205, REDEEM_CALL, 100, 3),
+        (6206, TRANSFER_CALL, 68, 5),
     ] {
         let (ty, st) = bytes_static_decls(id + 10, id, "batch", &selector(sig));
         declarations.extend([ty, st]);
+        let invoke = || call(ignored, callee, vec![cp(arg), cp(len)]);
+        let mut run = vec![bin(ok, BinaryOp::Eq, U32, cp(len), c32(size)), check()];
+        if sig == TRANSFER_CALL {
+            // Only the batch adapter interprets MAX. Resolve after all preceding writes.
+            let balance = map_key(native_shares::MODULE, "balance_of", &ALICE);
+            let (ty, st) = bytes_static_decls(6217, 6207, "adapter_balance", &balance);
+            declarations.extend([ty, st]);
+            run.extend([
+                ptr_off(src, ptr, 4),
+                call(ok, H_IS_ZERO, vec![cp(src), c32(12)]),
+                check(),
+                ptr_off(src, ptr, 36),
+                call(ok, H_U256_IS_MAX, vec![cp(src)]),
+                cond(
+                    ok,
+                    vec![
+                        Statement::Assign(expected, Rvalue::StaticPointer(6207)),
+                        call(
+                            byte,
+                            H_READ_U256_CHECKED,
+                            vec![cp(expected), c32(balance.len() as u64), cp(src)],
+                        ),
+                        bin(ok, BinaryOp::Eq, U8, cp(byte), c8(0)),
+                        check(),
+                        call(ok, H_IS_ZERO, vec![cp(src), c32(32)]),
+                        cond(ok, vec![], vec![invoke()]),
+                    ],
+                    vec![invoke()],
+                ),
+            ]);
+        } else {
+            run.push(invoke());
+        }
         dispatch = vec![
             Statement::Assign(expected, Rvalue::StaticPointer(id)),
             call(ok, H_BYTES_EQ, vec![cp(ptr), cp(expected), c32(4)]),
-            cond(
-                ok,
-                vec![
-                    bin(ok, BinaryOp::Eq, U32, cp(len), c32(size)),
-                    check(),
-                    call(ignored, callee, vec![cp(arg), cp(len)]),
-                ],
-                dispatch,
-            ),
+            cond(ok, run, dispatch),
         ];
     }
     step.extend(dispatch);
@@ -8590,6 +8616,82 @@ mod share_transfer {
             }
             host.commit_storage_changes(&mut changes).unwrap();
             host.finish_change_set(&changes);
+            assert_eq!(view.snapshot_morpho(), oracle_map(&oracle));
+        }
+    }
+
+    #[test]
+    fn router_multicall_sweep_reads_staged_balance_and_reverts_atomically() {
+        let code = build_preview_router();
+        let entry = entry_for(&code, BATCH_CALL);
+        let mut store = MemoryStorage::new();
+        native_shares::create_shares(&mut store, ALICE, U256::from_u64(11)).unwrap();
+        let mut calls = vec![
+            share_call(TRANSFER_CALL, &[BOB], U256::from_u64(4)),
+            share_call(TRANSFER_CALL, &[CAROL], U256::MAX),
+            share_call(TRANSFER_CALL, &[BOB], U256::MAX),
+        ];
+        // Native ERC20 calls receive concrete amounts; omit the final empty sweep.
+        let mut reference = vec![
+            calls[0].clone(),
+            share_call(TRANSFER_CALL, &[CAROL], U256::from_u64(7)),
+        ];
+        let batch = |items| encode_call(BATCH_CALL, &[AbiArg::BytesArray(items)]).unwrap();
+        for fail in [false, true] {
+            if fail {
+                let late = share_call(TRANSFER_CALL, &[BOB], U256::ONE);
+                calls.push(late.clone());
+                reference.push(late);
+            }
+            let data = batch(calls.clone());
+            let mut oracle = store.clone();
+            let expected = native_dispatch(
+                &mut oracle,
+                &mut MemoryAssetPort::new(18),
+                &batch(reference.clone()),
+            );
+            let (view, mut host) = transfer_host(&store);
+            let result = run_vm(&code, &mut host, entry, &data, VM_GAS_BUDGET);
+            if fail {
+                assert_eq!(expected.unwrap_err(), VaultError::InsufficientBalance);
+                assert_eq!(oracle, store);
+                let trap = result.unwrap_err().0;
+                assert_eq!(trap, ErrorCode::UserAbort);
+                let (_, mut probe) = transfer_host(&store);
+                assert_eq!(
+                    run_vm(&code, &mut probe, entry, &data, VM_GAS_BUDGET)
+                        .unwrap_err()
+                        .0,
+                    trap
+                );
+                let staged = probe.take_change_set(&[]);
+                assert_eq!(staged.logs.len(), 2);
+                assert_eq!(staged.storage_changes.len(), 3);
+                host.finish_vm_failure(trap);
+                let pending = host.take_change_set(&[]);
+                assert!(pending.storage_changes.is_empty());
+                assert!(pending.logs.is_empty());
+                assert!(pending.returned.is_empty());
+                assert!(view.kv.borrow().logs.is_empty());
+            } else {
+                let expected = expected.unwrap();
+                let out = result.unwrap().0;
+                assert_eq!(out, expected.output);
+                let mut changes = host.take_change_set(&out);
+                assert_eq!(expected.events.len(), 2);
+                assert_eq!(changes.logs.len(), 2);
+                for (log, event) in changes.logs.iter().zip(expected.events) {
+                    let mut topics = 3u32.to_le_bytes().to_vec();
+                    for topic in std::iter::once(event.topic0).chain(event.topics) {
+                        topics.extend(32u32.to_le_bytes());
+                        topics.extend(topic);
+                    }
+                    assert_eq!(log.topics, topics);
+                    assert_eq!(log.data, event.data);
+                }
+                host.commit_storage_changes(&mut changes).unwrap();
+                host.finish_change_set(&changes);
+            }
             assert_eq!(view.snapshot_morpho(), oracle_map(&oracle));
         }
     }
