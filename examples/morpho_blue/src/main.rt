@@ -1,0 +1,222 @@
+// Reuse bounded wide multiplication and division from examples/erc4626_like_vault.
+fn main_shr64(a: u64, n: u64) -> u64 {
+    a >> n
+}
+
+fn main_shl64(a: u64, n: u64) -> u64 {
+    a << n
+}
+
+fn main_reject(d: u64) -> u64 {
+    let zero: u64 = d - d;
+    1 / zero
+}
+
+// Bounded u64/u128 policy: d in [1, 2^63), and the exact quotient fits u64.
+// Quotient overflow, d == 0, and d >= 2^63 are rejected by a runtime trap.
+fn main_mul_div_floor(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0 {
+        return main_reject(d);
+    }
+    if main_shr64(d, 63) != 0 {
+        return main_reject(d);
+    }
+    let a0: u64 = a & 0xFFFF_FFFF;
+    let a1: u64 = main_shr64(a, 32);
+    let b0: u64 = b & 0xFFFF_FFFF;
+    let b1: u64 = main_shr64(b, 32);
+    let p00: u64 = a0 * b0;
+    let p01: u64 = a0 * b1;
+    let p10: u64 = a1 * b0;
+    let p11: u64 = a1 * b1;
+    let mid: u64 = main_shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
+    let hi: u64 = p11 + main_shr64(p01, 32) + main_shr64(p10, 32) + main_shr64(mid, 32);
+    let lo: u64 = (p00 & 0xFFFF_FFFF) | main_shl64(mid, 32);
+    if hi == 0 {
+        return lo / d;
+    }
+    // A quotient that fits u64 requires hi < d; then r starts at hi.
+    if hi >= d {
+        return main_reject(d);
+    }
+    let mut q: u64 = 0;
+    let mut r: u64 = hi;
+    let mut pos: u64 = 64;
+    while pos > 0 {
+        pos = pos - 1;
+        let bit: u64 = main_shr64(lo, pos) & 1;
+        r = main_shl64(r, 1) | bit;
+        if r >= d {
+            r = r - d;
+            q = q | main_shl64(1, pos);
+        }
+    }
+    q
+}
+
+fn main_mul_div_ceil(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0 {
+        return main_reject(d);
+    }
+    if main_shr64(d, 63) != 0 {
+        return main_reject(d);
+    }
+    let a0: u64 = a & 0xFFFF_FFFF;
+    let a1: u64 = main_shr64(a, 32);
+    let b0: u64 = b & 0xFFFF_FFFF;
+    let b1: u64 = main_shr64(b, 32);
+    let p00: u64 = a0 * b0;
+    let p01: u64 = a0 * b1;
+    let p10: u64 = a1 * b0;
+    let p11: u64 = a1 * b1;
+    let mid: u64 = main_shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
+    let hi: u64 = p11 + main_shr64(p01, 32) + main_shr64(p10, 32) + main_shr64(mid, 32);
+    let lo: u64 = (p00 & 0xFFFF_FFFF) | main_shl64(mid, 32);
+    if hi == 0 {
+        let q: u64 = lo / d;
+        let r: u64 = lo % d;
+        if r == 0 {
+            return q;
+        }
+        if q == 0xFFFF_FFFF_FFFF_FFFF {
+            return main_reject(d);
+        }
+        return q + 1;
+    }
+    if hi >= d {
+        return main_reject(d);
+    }
+    let mut q: u64 = 0;
+    let mut r: u64 = hi;
+    let mut pos: u64 = 64;
+    while pos > 0 {
+        pos = pos - 1;
+        let bit: u64 = main_shr64(lo, pos) & 1;
+        r = main_shl64(r, 1) | bit;
+        if r >= d {
+            r = r - d;
+            q = q | main_shl64(1, pos);
+        }
+    }
+    if r == 0 {
+        q
+    } else if q == 0xFFFF_FFFF_FFFF_FFFF {
+        main_reject(d)
+    } else {
+        q + 1
+    }
+}
+
+// Blue virtual liquidity: one asset and one million shares.
+fn main_virtual_assets(total: u64) -> u64 {
+    if total >= 0x7FFF_FFFF_FFFF_FFFF { return main_reject(total); }
+    total + 1
+}
+
+fn main_virtual_shares(total: u64) -> u64 {
+    if total >= 0x7FFF_FFFF_FFF0_BDC0 { return main_reject(total); }
+    total + 1_000_000
+}
+
+// Supply and repay round shares down; withdraw and borrow round up.
+fn main_to_shares(amount: u64, assets: u64, shares: u64, up: bool) -> u64 {
+    let a = main_virtual_assets(assets);
+    let s = main_virtual_shares(shares);
+    if up { main_mul_div_ceil(amount, s, a) } else { main_mul_div_floor(amount, s, a) }
+}
+
+fn main_to_assets(amount: u64, assets: u64, shares: u64, up: bool) -> u64 {
+    let a = main_virtual_assets(assets);
+    let s = main_virtual_shares(shares);
+    if up { main_mul_div_ceil(amount, a, s) } else { main_mul_div_floor(amount, a, s) }
+}
+
+// One supplier and borrower per market. Pack supply, debt and collateral
+// in three 16-bit lanes. No interest yet: one asset = 1,000,000 shares.
+fn main_market(supply: u64, debt: u64, collateral: u64) -> u64 {
+    supply + debt * 65536 + collateral * 4294967296
+}
+
+// Price in basis points, fixed 80% LLTV. Reject by returning unchanged state.
+// 1 supply, 2 withdraw, 3 pledge, 4 unpledge, 5 borrow, 6 repay, 7 seize.
+fn main_step(state: u64, op: u64, amount: u64, price: u64) -> u64 {
+    if amount == 0 { return state; }
+    if amount > 65535 { return state; }
+    if price == 0 { return state; }
+    if price > 100000000 { return state; }
+    let supply = state & 65535;
+    let debt = main_shr64(state, 16) & 65535;
+    let collateral = main_shr64(state, 32);
+    let limit = collateral * price / 10000 * 8 / 10;
+    if op == 1 {
+        if supply + amount > 65535 { return state; }
+        return main_market(supply + amount, debt, collateral);
+    }
+    if op == 2 {
+        if amount > supply - debt { return state; }
+        return main_market(supply - amount, debt, collateral);
+    }
+    if op == 3 {
+        if collateral + amount > 65535 { return state; }
+        return main_market(supply, debt, collateral + amount);
+    }
+    if op == 4 {
+        if amount > collateral { return state; }
+        if debt > (collateral - amount) * price / 10000 * 8 / 10 { return state; }
+        return main_market(supply, debt, collateral - amount);
+    }
+    if op == 5 {
+        if debt + amount > supply { return state; }
+        if debt + amount > limit { return state; }
+        return main_market(supply, debt + amount, collateral);
+    }
+    if op == 6 {
+        if amount > debt { return state; }
+        return main_market(supply, debt - amount, collateral);
+    }
+    if op == 7 {
+        if debt <= limit { return state; }
+        if amount > collateral { return state; }
+        // Blue incentive 1 / (1 - 0.3 * (1 - 0.8)), rounded down to WAD.
+        let value = main_mul_div_ceil(amount, price, 10000);
+        let paid = main_mul_div_ceil(value, 1000000000000000000, 1063829787234042553);
+        if paid > debt { return state; }
+        let residual = debt - paid;
+        if amount == collateral {
+            return main_market(supply - residual, 0, 0);
+        }
+        return main_market(supply, residual, collateral - amount);
+    }
+    state
+}
+
+fn main() -> u8 {
+    if main_to_shares(1, 0, 0, false) != 1_000_000 { return 1; }
+    if main_to_assets(1_000_000, 0, 0, true) != 1 { return 2; }
+    if main_to_shares(1, 2, 1_000_000, false) != 666_666 { return 3; }
+    if main_to_shares(1, 2, 1_000_000, true) != 666_667 { return 4; }
+    if main_to_assets(1, 2, 1_000_000, false) != 0 { return 5; }
+    if main_to_assets(1, 2, 1_000_000, true) != 1 { return 6; }
+    let a = main_step(0, 1, 100, 10000);
+    let b = main_step(0, 3, 200, 10000);
+    if main_step(a, 5, 1, 10000) != a { return 7; }
+    if main_step(b, 5, 1, 10000) != b { return 8; }
+    let funded = main_step(a, 3, 100, 10000);
+    if main_step(funded, 5, 81, 10000) != funded { return 9; }
+    let loan = main_step(funded, 5, 80, 10000);
+    if loan != main_market(100, 80, 100) { return 10; }
+    if main_step(loan, 2, 21, 10000) != loan { return 11; }
+    if main_step(loan, 4, 1, 10000) != loan { return 12; }
+    if main_step(loan, 6, 81, 10000) != loan { return 13; }
+    let repaid = main_step(loan, 6, 80, 10000);
+    if main_step(repaid, 4, 100, 10000) != a { return 14; }
+    if main_step(a, 2, 100, 10000) != 0 { return 15; }
+    if main_step(loan, 7, 10, 10000) != loan { return 16; }
+    if main_step(loan, 7, 101, 5000) != loan { return 17; }
+    if main_step(loan, 7, 40, 5000) != main_market(100, 61, 60) { return 18; }
+    if main_step(loan, 7, 100, 5000) != main_market(68, 0, 0) { return 19; }
+    if main_step(loan, 7, 100, 0) != loan { return 20; }
+    if main_step(a, 1, 65535, 10000) != a { return 21; }
+    if b != main_market(0, 0, 200) { return 22; }
+    0
+}
