@@ -5326,7 +5326,8 @@ const SHARE_VIEWS: [&str; 11] = [
 // AbiReader permits unused whole words, but never truncated or unaligned arguments.
 fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
-        ALLOWANCE_CALL => 68,
+        ALLOWANCE_CALL | SET_SENTINEL => 68,
+        SET_OWNER | SET_CURATOR => 36,
         ACCRUE_VIEW | LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
         PENALTY_CALL => 36,
         sig if PREDICATES.contains(&sig) => 36,
@@ -5730,7 +5731,141 @@ fn build_preview_router() -> Vec<u8> {
     router_at(0, U256::ZERO)
 }
 
+const SET_OWNER: &str = "setOwner(address)";
+const SET_CURATOR: &str = "setCurator(address)";
+const SET_SENTINEL: &str = "setIsSentinel(address,bool)";
+const SETTERS: [(&str, &str); 3] = [
+    (SET_OWNER, "SetOwner(address)"),
+    (SET_CURATOR, "SetCurator(address)"),
+    (SET_SENTINEL, "SetIsSentinel(address,bool)"),
+];
+
+fn build_setters(declarations: &mut Vec<Declaration>) -> [Function; 3] {
+    use rattle_morpho_v2::{abi::selector, authority, crypto::keccak256};
+    const WORK: u64 = 2000;
+    declarations.push(word_buf_decl(WORK, "Authority", 10));
+    let owner = scalar_key(authority::MODULE, "owner");
+    let routes = [
+        (10, "c_zz_owner", owner.clone()),
+        (11, "c_zz_role", scalar_key(authority::MODULE, "curator")),
+        (
+            12,
+            "c_zz_sentinel",
+            map_key(authority::MODULE, "is_sentinel", &ZERO_ADDR),
+        ),
+    ];
+    routes.map(|(id, name, key)| {
+        let (sig, event) = SETTERS[(id - 10) as usize];
+        let sentinel = sig == SET_SENTINEL;
+        let mut topics = 2u32.to_le_bytes().to_vec();
+        topics.extend(32u32.to_le_bytes());
+        topics.extend(keccak256(event.as_bytes()));
+        topics.extend(32u32.to_le_bytes());
+        let base = 2000 + id * 4;
+        for (i, bytes) in [
+            selector(sig).as_slice(),
+            owner.as_slice(),
+            key.as_slice(),
+            topics.as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sid = base + i as u64;
+            let (ty, st) = bytes_static_decls(sid + 100, sid, name, bytes);
+            declarations.extend([ty, st]);
+        }
+        let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(WORK, vec![])]);
+        let [input, buf, ptr, account, word, value, caller, data] = b.locals(Ty::RawPointer);
+        let [ok, bad] = b.locals(Ty::Bool);
+        let low = b.local(U32);
+        let unit = b.local(Ty::Unit);
+        let rc = b.local(U64);
+        let byte = b.local(U8);
+        let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+        let mut body = abi_view_length(sig, bad, low);
+        body.extend([
+            raw_ptr(input, 0),
+            Statement::Assign(ptr, Rvalue::StaticPointer(base)),
+            call(ok, H_BYTES_EQ, vec![cp(input), cp(ptr), c32(4)]),
+            cond(ok, vec![], abort.clone()),
+            ptr_off(word, input, 4),
+            call(ok, H_IS_ZERO, vec![cp(word), c32(12)]),
+            cond(ok, vec![], abort.clone()),
+            ptr_off(account, input, 16),
+        ]);
+        if sentinel {
+            body.extend([
+                ptr_off(data, input, 36),
+                call(ok, H_IS_ZERO, vec![cp(data), c32(31)]),
+                cond(ok, vec![], abort.clone()),
+                ptr_off(value, input, 67),
+                Statement::Assign(byte, Rvalue::Load(u8_at(value, c32(0)))),
+                bin(bad, BinaryOp::Gt, U8, cp(byte), c8(1)),
+                cond(bad, abort.clone(), vec![]),
+            ]);
+        } else {
+            body.extend([set(data, cp(input)), set(value, cp(account))]);
+        }
+        let mut inner = vec![
+            Statement::Assign(ptr, Rvalue::StaticPointer(base + 1)),
+            sys(
+                rc,
+                b"rattle_storage_read",
+                vec![cp(ptr), c32(owner.len() as u64), cp(buf), c32(20)],
+            ),
+            bin(ok, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | 20)),
+            cond(ok, vec![], abort.clone()),
+            Statement::Assign(caller, Rvalue::StaticPointer(ST_CALLER)),
+            call(ok, H_BYTES_EQ, vec![cp(buf), cp(caller), c32(20)]),
+            cond(ok, vec![], abort),
+            Statement::Assign(ptr, Rvalue::StaticPointer(base + 2)),
+        ];
+        let len = key.len() as u64;
+        if sentinel {
+            assert!(len <= 80);
+            inner.extend([
+                call(unit, H_COPY, vec![cp(ptr), cp(buf), c32(len - 20)]),
+                ptr_off(ptr, buf, len - 20),
+                call(unit, H_COPY, vec![cp(account), cp(ptr), c32(20)]),
+                set(ptr, cp(buf)),
+            ]);
+        }
+        inner.extend([
+            call(
+                unit,
+                H_WRITE,
+                vec![
+                    cp(ptr),
+                    c32(len),
+                    cp(value),
+                    c32(if sentinel { 1 } else { 20 }),
+                ],
+            ),
+            Statement::Assign(ptr, Rvalue::StaticPointer(base + 3)),
+            call(unit, H_COPY, vec![cp(ptr), cp(buf), c32(44)]),
+            ptr_off(ptr, buf, 44),
+            call(unit, H_COPY, vec![cp(word), cp(ptr), c32(32)]),
+            sys(
+                rc,
+                b"rattle_emit_log",
+                vec![
+                    cp(buf),
+                    c32(76),
+                    cp(data),
+                    c32(if sentinel { 32 } else { 0 }),
+                ],
+            ),
+        ]);
+        body.push(Statement::WithStorage(buf, Ty::Term(0), inner));
+        body.push(Statement::Return(c64(0)));
+        b.build(id, name, U64, body)
+    })
+}
+
 fn router_at(now: u64, balance: U256) -> Vec<u8> {
+    let mut setter_decls = Vec::new();
+    let [owner, curator, sentinel] = build_setters(&mut setter_decls);
     use rattle_morpho_v2::{abi::selector, fees};
     const SCRATCH: u64 = 950;
 
@@ -5821,6 +5956,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
     ]);
     body.push(Statement::WithStorage(buf, Ty::Term(0), inner));
     body.extend(pack_desc(0, 32, rc, desc));
+    declarations.extend(setter_decls);
     let [transfer, approve, transfer_from] = build_router_transfer(&mut declarations);
     let mut lowered = lower(&MirProgram {
         functions: vec![
@@ -5831,6 +5967,9 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             transfer_from,
             build_share_views(&mut declarations, supply.len() as u64),
             build_accrual_view(&mut declarations, now, balance),
+            owner,
+            curator,
+            sentinel,
             build_share_move(
                 (map_key(native_shares::MODULE, "balance_of", &ALICE).len() - 20) as u64,
             ),
@@ -5861,7 +6000,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             build_zero_bytes_helper(),
         ],
         declarations,
-        roots: (1..=9).collect(),
+        roots: (1..=12).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -5872,7 +6011,14 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(lowered.entry_points, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    for ((sig, _), &func_idx) in SETTERS.into_iter().zip(&lowered.entry_points[9..]) {
+        lowered.image.exports.push(ExportEntry {
+            selector_id: u32::from_be_bytes(selector(sig)),
+            func_idx,
+            flags: 0,
+        });
+    }
     lowered.image.exports.push(ExportEntry {
         selector_id: u32::from_be_bytes(selector(ACCRUE_VIEW)),
         func_idx: lowered.entry_points[8],
@@ -6230,6 +6376,105 @@ mod share_transfer {
         assert!(pending.logs.is_empty());
         assert!(pending.returned.is_empty());
         assert_eq!(*view.kv.borrow(), before);
+    }
+
+    #[test]
+    fn router_authority_setters_match_native_state_and_events() {
+        use rattle_morpho_v2::authority;
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, ALICE, BOB).unwrap();
+        for (i, target, flag) in [
+            (1, CAROL, false),
+            (1, ZERO_ADDR, false),
+            (2, BOB, true),
+            (2, BOB, false),
+            (2, ZERO_ADDR, true),
+            (0, BOB, false),
+        ] {
+            let (sig, event) = SETTERS[i];
+            let mut args = vec![AbiArg::Address(target)];
+            if sig == SET_SENTINEL {
+                args.push(AbiArg::Bool(flag));
+            }
+            let data = encode_call(sig, &args).unwrap();
+            let (view, mut host) = transfer_host(&store);
+            let expected =
+                native_dispatch(&mut store, &mut MemoryAssetPort::new(18), &data).unwrap();
+            let (out, _) = run_vm(
+                &code,
+                &mut host,
+                entry_for(&code, sig),
+                &data,
+                VM_GAS_BUDGET,
+            )
+            .unwrap();
+            assert!(out.is_empty());
+            assert_eq!(out, expected.output);
+            let mut changes = host.take_change_set(&out);
+            assert_eq!(changes.storage_changes.len(), 1);
+            assert_eq!(expected.events.len(), 1);
+            let ev = &expected.events[0];
+            assert_eq!(
+                ev.topic0,
+                rattle_morpho_v2::crypto::keccak256(event.as_bytes())
+            );
+            assert_eq!(ev.topics.len(), 1);
+            assert_eq!(ev.topics[0], data[4..36]);
+            assert_eq!(ev.data, data[36..]);
+            let mut topics = 2u32.to_le_bytes().to_vec();
+            for topic in [&ev.topic0, &ev.topics[0]] {
+                topics.extend(32u32.to_le_bytes());
+                topics.extend(topic);
+            }
+            assert_eq!(changes.logs.len(), 1);
+            assert_eq!(changes.logs[0].topics, topics);
+            assert_eq!(changes.logs[0].data, ev.data);
+            host.commit_storage_changes(&mut changes).unwrap();
+            host.finish_change_set(&changes);
+            assert_eq!(view.snapshot_morpho(), oracle_map(&store));
+            assert_eq!(
+                view.kv.borrow().logs,
+                vec![encode_log_frame(&topics, &ev.data)]
+            );
+        }
+        assert_eq!(authority::owner(&store), BOB);
+    }
+    #[test]
+    fn router_authority_setters_reject_nonowners_and_malformed_calls() {
+        use rattle_morpho_v2::authority;
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, ALICE, BOB).unwrap();
+        let mut denied = MemoryStorage::new();
+        authority::initialize(&mut denied, BOB, ALICE).unwrap();
+        for (sig, _) in SETTERS {
+            let entry = entry_for(&code, sig);
+            let mut args = vec![AbiArg::Address(CAROL)];
+            if sig == SET_SENTINEL {
+                args.push(AbiArg::Bool(true));
+            }
+            let data = encode_call(sig, &args).unwrap();
+            check_rejection(&code, entry, &denied, &data, Some(VaultError::Unauthorized));
+            let reject = |bytes: &[u8]| {
+                check_rejection(&code, entry, &store, bytes, Some(VaultError::InvalidInput))
+            };
+            reject(&data[..4]);
+            reject(&data[..data.len() - 1]);
+            reject(&[data.as_slice(), &[0]].concat());
+            let mut bad = data.clone();
+            bad[4] = 1;
+            reject(&bad);
+            if sig == SET_SENTINEL {
+                reject(&data[..36]);
+                let mut bad = data.clone();
+                bad[67] = 2;
+                reject(&bad);
+                bad[67] = 1;
+                bad[36] = 1;
+                reject(&bad);
+            }
+        }
     }
 
     #[test]
