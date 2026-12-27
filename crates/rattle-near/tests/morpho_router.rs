@@ -7753,60 +7753,107 @@ fn build_fx(declarations: &mut Vec<Declaration>, sig: &str, now: u64) -> Functio
 
 const BATCH_CALL: &str = "multicall(bytes[])";
 
-// shortcut: two canonical pairs; decode arbitrary arrays when adding variable batches.
-fn build_mutating_pair(declarations: &mut Vec<Declaration>) -> Function {
-    use rattle_morpho_v2::abi::selector;
-    let mut header = selector(BATCH_CALL).to_vec();
-    // Array start, count, offsets relative to the element head, first length.
-    for n in [32, 2, 64, 192, 68] {
-        header.extend(U256::from_u64(n).to_be_bytes());
-    }
+// Canonical bytes[] offsets count from the first element head, not the array length.
+fn build_mutating_batch(declarations: &mut Vec<Declaration>) -> Function {
+    use rattle_morpho_v2::{abi::selector, types::MAX_ABI_BYTES};
     let mut b = FnBuilder::new(vec![U32, U32], vec![]);
-    let [input, ptr, expected] = b.locals(Ty::RawPointer);
-    let ok = b.local(Ty::Bool);
-    let arg = b.local(U32);
+    let [input, src, ptr, expected] = b.locals(Ty::RawPointer);
+    let [count, i, head, tail, offset, len, tmp, arg, end] = b.locals(U32);
+    let [ok, done] = b.locals(Ty::Bool);
+    let byte = b.local(U8);
     let ignored = b.local(U64);
-    let check = || cond(ok, vec![], vec![Statement::Abort(AbortKind::UserAbort)]);
-    let mut body = vec![raw_ptr(input, 0)];
-    for (base, first, second, len, a, z) in [
-        (6200, APPROVE_CALL, DEPOSIT_CALL, 68, 6, 2),
-        (6202, DEPOSIT_CALL, WITHDRAW_CALL, 100, 2, 3),
+    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+    let check = || cond(ok, vec![], abort.clone());
+    // ABI size cap fits two bytes. Reject high bits before offset arithmetic.
+    let read_size = |out| {
+        vec![
+            call(ok, H_IS_ZERO, vec![cp(src), c32(30)]),
+            cond(ok, vec![], abort.clone()),
+            Statement::Assign(byte, Rvalue::Load(u8_at(src, c32(30)))),
+            cast(out, U8, U32, cp(byte)),
+            bin(out, BinaryOp::Shl(Mode::Strict), U32, cp(out), c32(8)),
+            Statement::Assign(byte, Rvalue::Load(u8_at(src, c32(31)))),
+            cast(tmp, U8, U32, cp(byte)),
+            bin(out, BinaryOp::BitOr, U32, cp(out), cp(tmp)),
+        ]
+    };
+    let plus = |dst, a, z| bin(dst, BinaryOp::Add(Mode::Strict), U32, cp(a), z);
+    let mut header = selector(BATCH_CALL).to_vec();
+    header.extend(U256::from_u64(32).to_be_bytes());
+    let (ty, st) = bytes_static_decls(6210, 6200, "batch", &header);
+    declarations.extend([ty, st]);
+    let mut body = vec![
+        raw_ptr(input, 0),
+        bin(ok, BinaryOp::Ge, U32, cp(1), c32(68)),
+        check(),
+        bin(ok, BinaryOp::Le, U32, cp(1), c32(MAX_ABI_BYTES as u64)),
+        check(),
+        Statement::Assign(expected, Rvalue::StaticPointer(6200)),
+        call(ok, H_BYTES_EQ, vec![cp(input), cp(expected), c32(36)]),
+        check(),
+        ptr_off(src, input, 36),
+    ];
+    body.extend(read_size(count));
+    body.extend([
+        set(head, c32(68)),
+        bin(tail, BinaryOp::Shl(Mode::Strict), U32, cp(count), c32(5)),
+        plus(tail, tail, c32(68)),
+        bin(ok, BinaryOp::Le, U32, cp(tail), cp(1)),
+        check(),
+    ]);
+    let mut step = vec![ptr_off_op(src, input, cp(head)), plus(head, head, c32(32))];
+    step.extend(read_size(offset));
+    step.extend([
+        plus(offset, offset, c32(68)),
+        bin(ok, BinaryOp::Eq, U32, cp(offset), cp(tail)),
+        check(),
+        plus(arg, tail, c32(32)),
+        bin(ok, BinaryOp::Le, U32, cp(arg), cp(1)),
+        check(),
+        ptr_off_op(src, input, cp(tail)),
+    ]);
+    step.extend(read_size(len));
+    // Each supported call contains a selector and whole words, hence 28 padding bytes.
+    step.extend([
+        plus(end, arg, cp(len)),
+        plus(tail, end, c32(28)),
+        bin(ok, BinaryOp::Le, U32, cp(tail), cp(1)),
+        check(),
+        ptr_off_op(ptr, input, cp(end)),
+        call(ok, H_IS_ZERO, vec![cp(ptr), c32(28)]),
+        check(),
+        ptr_off_op(ptr, input, cp(arg)),
+        plus(arg, arg, cp(0)),
+    ]);
+    let mut dispatch = abort.clone();
+    for (id, sig, size, callee) in [
+        (6201, APPROVE_CALL, 68, 6),
+        (6202, DEPOSIT_CALL, 68, 2),
+        (6203, WITHDRAW_CALL, 100, 3),
     ] {
-        let mut start = header.clone();
-        start.extend(selector(first));
-        let mut tail = U256::from_u64(len).to_be_bytes().to_vec();
-        tail.extend(selector(second));
-        let mut branch = Vec::new();
-        for (id, offset, bytes) in [(base, 0, start), (base + 1, 260, tail)] {
-            let (ty, st) = bytes_static_decls(id + 10, id, "batch", &bytes);
-            declarations.extend([ty, st]);
-            branch.extend([
-                ptr_off(ptr, input, offset),
-                Statement::Assign(expected, Rvalue::StaticPointer(id)),
-                call(
-                    ok,
-                    H_BYTES_EQ,
-                    vec![cp(ptr), cp(expected), c32(bytes.len() as u64)],
-                ),
-                check(),
-            ]);
-        }
-        for (offset, callee, size) in [(164, a, 68), (292, z, len)] {
-            branch.extend([
-                ptr_off(ptr, input, offset + size),
-                call(ok, H_IS_ZERO, vec![cp(ptr), c32(28)]),
-                check(),
-                bin(arg, BinaryOp::Add(Mode::Strict), U32, cp(0), c32(offset)),
-                call(ignored, callee, vec![cp(arg), c32(size)]),
-            ]);
-        }
-        branch.push(Statement::Return(c64(0)));
-        body.extend([
-            bin(ok, BinaryOp::Eq, U32, cp(1), c32(320 + len)),
-            cond(ok, branch, vec![]),
-        ]);
+        let (ty, st) = bytes_static_decls(id + 10, id, "batch", &selector(sig));
+        declarations.extend([ty, st]);
+        dispatch = vec![
+            Statement::Assign(expected, Rvalue::StaticPointer(id)),
+            call(ok, H_BYTES_EQ, vec![cp(ptr), cp(expected), c32(4)]),
+            cond(
+                ok,
+                vec![
+                    bin(ok, BinaryOp::Eq, U32, cp(len), c32(size)),
+                    check(),
+                    call(ignored, callee, vec![cp(arg), cp(len)]),
+                ],
+                dispatch,
+            ),
+        ];
     }
-    body.push(Statement::Abort(AbortKind::UserAbort));
+    step.extend(dispatch);
+    body.extend(loop_u32(i, done, cp(count), step));
+    body.extend([
+        bin(ok, BinaryOp::Eq, U32, cp(tail), cp(1)),
+        check(),
+        Statement::Return(c64(0)),
+    ]);
     b.build(127, "c_zzzzzzzzz_batch", U64, body)
 }
 
@@ -7923,7 +7970,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             build_fx(&mut declarations, ALLOCATE, now),
             build_fx(&mut declarations, DEALLOCATE, now),
             build_fx(&mut declarations, FORCE_FX, now),
-            build_mutating_pair(&mut declarations),
+            build_mutating_batch(&mut declarations),
             owner,
             curator,
             sentinel,
@@ -8179,6 +8226,17 @@ mod share_transfer {
     use rattle_near::near_host::encode_log_frame;
 
     fn deposit_withdraw(fail: bool) {
+        run_batch(false, fail);
+    }
+    #[test]
+    fn router_multicall_three_mutations() {
+        run_batch(true, false);
+    }
+    #[test]
+    fn router_multicall_third_call_reverts_both() {
+        run_batch(true, true);
+    }
+    fn run_batch(approve: bool, fail: bool) {
         use rattle_morpho_v2::{caps, fees, ports::AssetPort};
         let u = U256::from_u64;
         let code = build_preview_router();
@@ -8194,7 +8252,12 @@ mod share_transfer {
             ],
         )
         .unwrap();
-        let data = encode_call(BATCH_CALL, &[AbiArg::BytesArray(vec![deposit, withdraw])]).unwrap();
+        let mut calls = vec![];
+        if approve {
+            calls.push(share_call(APPROVE_CALL, &[BOB], u(11)));
+        }
+        calls.extend([deposit, withdraw.clone()]);
+        let data = encode_call(BATCH_CALL, &[AbiArg::BytesArray(calls)]).unwrap();
         let mut store = MemoryStorage::new();
         fees::set_last_update(&mut store, 0).unwrap();
         fees::set_total_assets(&mut store, u(2)).unwrap();
@@ -8209,7 +8272,7 @@ mod share_transfer {
         let mut assets = tokens.clone();
         let expected = native_dispatch(&mut oracle, &mut assets, &data);
         let result = run_vm(&code, &mut host, entry, &data, VM_GAS_BUDGET);
-        // Stage external transfers until both calls succeed.
+        // Stage external transfers until all calls succeed.
         let mut staged = tokens.clone();
         staged.transfer_from(SPENDER, ALICE, SPENDER, u(7)).unwrap();
         if fail {
@@ -8226,8 +8289,10 @@ mod share_transfer {
                 trap
             );
             let partial = probe.take_change_set(&[]);
-            assert_eq!(partial.logs.len(), 1);
-            assert_eq!(partial.storage_changes.len(), 3);
+            assert_eq!(partial.logs.len(), 1 + usize::from(approve));
+            assert_eq!(partial.storage_changes.len(), 3 + usize::from(approve));
+            assert_ne!(staged, tokens);
+            drop(staged);
             host.finish_vm_failure(trap);
             let pending = host.take_change_set(&[]);
             assert!(pending.storage_changes.is_empty());
@@ -8235,6 +8300,8 @@ mod share_transfer {
             assert!(pending.returned.is_empty());
             assert_eq!(view.snapshot_morpho(), oracle_map(&store));
             assert!(view.kv.borrow().logs.is_empty());
+            assert_eq!(tokens.raw_balance(SPENDER), u(2));
+            assert_eq!(tokens.raw_balance(CAROL), U256::ZERO);
             assert_eq!(tokens.raw_balance(ALICE), u(7));
             assert_eq!(tokens.allowance(ALICE, SPENDER), u(7));
             return;
@@ -8243,8 +8310,8 @@ mod share_transfer {
         let expected = expected.unwrap();
         assert_eq!(out, expected.output);
         let mut changes = host.take_change_set(&out);
-        assert_eq!(expected.events.len(), 2);
-        assert_eq!(changes.logs.len(), 2);
+        assert_eq!(expected.events.len(), 2 + usize::from(approve));
+        assert_eq!(changes.logs.len(), 2 + usize::from(approve));
         let mut frames = Vec::new();
         for (log, ev) in changes.logs.iter().zip(expected.events) {
             let mut topics = ((1 + ev.topics.len()) as u32).to_le_bytes().to_vec();
@@ -8259,13 +8326,16 @@ mod share_transfer {
         staged
             .transfer(
                 SPENDER,
-                data[340..360].try_into().unwrap(),
-                rattle_morpho_v2::abi::decode_uint256(&data, 296).unwrap(),
+                withdraw[48..68].try_into().unwrap(),
+                rattle_morpho_v2::abi::decode_uint256(&withdraw, 4).unwrap(),
             )
             .unwrap();
         host.commit_storage_changes(&mut changes).unwrap();
         host.finish_change_set(&changes);
         assert_eq!(staged, assets);
+        if approve {
+            assert_eq!(native_shares::allowance(&view, ALICE, BOB), u(11));
+        }
         assert_eq!(staged.raw_balance(CAROL), u(4));
         assert_eq!(staged.raw_balance(SPENDER), u(5));
         assert_eq!(native_shares::balance_of(&view, ALICE), u(3));
