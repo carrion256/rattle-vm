@@ -54,6 +54,30 @@ container (1.579884 → 1.576119). All ten VM reports matched exactly.
 Rejected "s" for rattle-near alone: arithmetic rose from 7.893381 to
 9.165643 Tgas despite cheaper loading.
 
+### k256 release profile: keep opt-level "s"
+
+Ran `RATTLE_BENCH_REPS=5 bash scripts/near_sandbox_smoke.sh benchmark` in
+isolated copies of both revisions. Both retain validator tuning. Only the
+k256 release override changed. Normalized Wasm shrank from 344,426 to
+326,537 bytes, well below 4 MB. All eleven outer gas medians fell; all ten
+VM reports matched exactly (return42 emits no VM report).
+
+| Fixture | 36ad752 (Tgas) | 7e8864a (Tgas) |
+|---|---:|---:|
+| baseline_return42 | 1.595564 | 1.576077 |
+| empty_loop | 3.438370 | 3.418883 |
+| arith_loop | 7.889616 | 7.870130 |
+| call_loop | 6.706998 | 6.687512 |
+| memory_loop | 7.018956 | 6.999469 |
+| storage_read_loop | 1.817655 | 1.798169 |
+| terminal_bad_container | 1.576119 | 1.556633 |
+| terminal_bad_opcode | 1.580426 | 1.560940 |
+| terminal_first_opcode_oog | 1.637520 | 1.618033 |
+| terminal_memory_charge_oog | 1.651153 | 1.631666 |
+| terminal_syscall_charge_oog | 1.654931 | 1.635445 |
+
+These fixtures measure loading and loop costs, not signature recovery speed.
+
 ## Host gas update: in-place instruction decoding
 
 Run `./scripts/near_sandbox_smoke.sh benchmark` at `e3ee1ab` and with the
