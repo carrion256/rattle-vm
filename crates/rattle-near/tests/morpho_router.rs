@@ -5371,7 +5371,7 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
         ALLOWANCE_CALL | SET_SENTINEL | SET_NAME | SET_SYMBOL | SUBMIT | REVOKE => 68,
         SET_OWNER | SET_CURATOR | ADD_ADAPTER | REMOVE_ADAPTER | SET_REGISTRY => 36,
         sig if GATE_SETTERS.iter().any(|g| g.0 == sig) => 36,
-        SET_ALLOC | INC_TIME | DEC_TIME => 68,
+        SET_ALLOC | SET_PENALTY | INC_TIME | DEC_TIME => 68,
         sig if FEE_EDITS.iter().any(|f| f.0 == sig) => 36,
         ABDICATE => 36,
         SET_LIQ => 100,
@@ -6344,7 +6344,9 @@ const GATE_SETTERS: [(&str, &str, &str); 4] = [
         "send_assets_gate",
     ),
 ];
-const CONFIG: [(&str, &str); 4] = [
+const SET_PENALTY: &str = "setForceDeallocatePenalty(address,uint256)";
+const CONFIG: [(&str, &str); 5] = [
+    (SET_PENALTY, "SetForceDeallocatePenalty(address,uint256)"),
     (SET_ALLOC, "SetIsAllocator(address,bool)"),
     (ADD_ADAPTER, "AddAdapter(address)"),
     (REMOVE_ADAPTER, "RemoveAdapter(address)"),
@@ -6616,6 +6618,15 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
         } else if !decrease {
             let k = pending.len() as u64;
             let abd = map_key(timelock::MODULE, "abdicated", &sel);
+            if sig == SET_PENALTY {
+                let max = adapter::MAX_FORCE_DEALLOCATE_PENALTY.to_be_bytes();
+                v.extend([
+                    ptr_off(src, input, 36),
+                    sp(ptr, add(&max)),
+                    call(ok, H_U256_SUB, vec![cp(ptr), cp(src), cp(tmp)]),
+                    require(),
+                ]);
+            }
             if sig == SET_REGISTRY {
                 // Native dispatch supplies an empty registry, so no existing adapter qualifies.
                 let length = scalar_key(adapter::MODULE, "adapters_len");
@@ -6839,7 +6850,9 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 ]);
             }
         } else if !liq && !cap && gate.is_none() {
-            let flag = if sig == SET_ALLOC {
+            let flag = if sig == SET_PENALTY {
+                map_key(adapter::MODULE, "force_deallocate_penalty", &ZERO_ADDR)
+            } else if sig == SET_ALLOC {
                 map_key(authority::MODULE, "is_allocator", &ZERO_ADDR)
             } else {
                 map_key(adapter::MODULE, "is_adapter", &ZERO_ADDR)
@@ -6851,7 +6864,9 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 ptr_off(ptr, key, f - 20),
                 copy(account, ptr, 20),
             ]);
-            if sig == SET_ALLOC {
+            if sig == SET_PENALTY {
+                v.push(write(key, f, src, 32));
+            } else if sig == SET_ALLOC {
                 v.extend([
                     ptr_off(src, input, 36),
                     call(ok, H_IS_ZERO, vec![cp(src), c32(31)]),
@@ -7016,7 +7031,7 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
         }
         if rate {
             v.push(emit(width, account, c32(32)));
-        } else if sig == SET_ALLOC || duration {
+        } else if matches!(sig, SET_ALLOC | SET_PENALTY) || duration {
             v.push(emit(width, src, c32(32)));
         } else {
             v.push(emit(width, input, c32(0)));
@@ -7176,7 +7191,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(config)
         .collect(),
         declarations,
-        roots: (1..=16).chain(100..120).collect(),
+        roots: (1..=16).chain(100..121).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -7187,7 +7202,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..36).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..37).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
@@ -7884,6 +7899,46 @@ mod share_transfer {
                 &data,
                 Some(VaultError::DataNotTimelocked),
             );
+        }
+    }
+
+    #[test]
+    fn router_force_penalty_matches_native() {
+        use rattle_morpho_v2::{adapter, authority, timelock};
+        let code = build_preview_router();
+        let expired = router_at(7, U256::ZERO);
+        let entry = entry_for(&code, SET_PENALTY);
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, ALICE).unwrap();
+        adapter::add_adapter(&mut store, BOB).unwrap();
+        let max = adapter::MAX_FORCE_DEALLOCATE_PENALTY;
+        // Native dispatch allows configuring a penalty before listing an adapter.
+        for (target, amount) in [(BOB, max), (CAROL, U256::ONE), (BOB, U256::ZERO)] {
+            let encode = |value| {
+                encode_call(SET_PENALTY, &[AbiArg::Address(target), AbiArg::Uint(value)]).unwrap()
+            };
+            let submit = |data| encode_call(SUBMIT, &[AbiArg::Bytes(data)]).unwrap();
+            let data = encode(amount);
+            assert_eq!(data.len(), 68);
+            let mut dirty = data.clone();
+            dirty[4] = 1;
+            for bad in [&data[..4], &data[..36], &data[..67], &dirty[..]] {
+                check_rejection(&code, entry, &store, bad, Some(VaultError::InvalidInput));
+            }
+            let set_delay = |s: &mut MemoryStorage, delay| {
+                timelock::set_timelock(s, selector(SET_PENALTY), U256::from_u64(delay)).unwrap()
+            };
+            let mut rejected = store.clone();
+            set_delay(&mut rejected, 0);
+            let over = encode(max.checked_add(U256::ONE).unwrap());
+            config_success(&code, &mut rejected, SUBMIT, &submit(over.clone()));
+            check_rejection(&code, entry, &rejected, &over, Some(VaultError::PenaltyTooHigh));
+            set_delay(&mut store, 7);
+            config_success(&code, &mut store, SUBMIT, &submit(data.clone()));
+            check_rejection(&code, entry, &store, &data, Some(VaultError::TimelockNotExpired));
+            config_at(&expired, &mut store, SET_PENALTY, &data, 7);
+            assert_eq!(adapter::force_deallocate_penalty(&store, target), amount);
+            check_rejection(&code, entry, &store, &data, Some(VaultError::DataNotTimelocked));
         }
     }
 
