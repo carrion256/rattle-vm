@@ -5352,6 +5352,7 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL | SET_SENTINEL | SET_NAME | SET_SYMBOL | SUBMIT | REVOKE => 68,
         SET_OWNER | SET_CURATOR | ADD_ADAPTER | REMOVE_ADAPTER => 36,
+        sig if GATE_SETTERS.iter().any(|g| g.0 == sig) => 36,
         SET_ALLOC => 68,
         SET_LIQ => 100,
         ACCRUE_VIEW | LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
@@ -6298,6 +6299,28 @@ const SET_ALLOC: &str = "setIsAllocator(address,bool)";
 const ADD_ADAPTER: &str = "addAdapter(address)";
 const REMOVE_ADAPTER: &str = "removeAdapter(address)";
 const SET_LIQ: &str = "setLiquidityAdapterAndData(address,bytes)";
+const GATE_SETTERS: [(&str, &str, &str); 4] = [
+    (
+        "setReceiveSharesGate(address)",
+        "SetReceiveSharesGate(address)",
+        "receive_shares_gate",
+    ),
+    (
+        "setSendSharesGate(address)",
+        "SetSendSharesGate(address)",
+        "send_shares_gate",
+    ),
+    (
+        "setReceiveAssetsGate(address)",
+        "SetReceiveAssetsGate(address)",
+        "receive_assets_gate",
+    ),
+    (
+        "setSendAssetsGate(address)",
+        "SetSendAssetsGate(address)",
+        "send_assets_gate",
+    ),
+];
 const CONFIG: [(&str, &str); 4] = [
     (SET_ALLOC, "SetIsAllocator(address,bool)"),
     (ADD_ADAPTER, "AddAdapter(address)"),
@@ -6305,7 +6328,7 @@ const CONFIG: [(&str, &str); 4] = [
     (SET_LIQ, "SetLiquidityAdapterAndData(address,address,bytes)"),
 ];
 
-fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> [Function; 4] {
+fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> {
     use rattle_morpho_v2::{
         abi::selector,
         adapter, authority,
@@ -6338,7 +6361,11 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> [Function; 4] 
     let pending = action_key(timelock::MODULE, "executable_at", &[]);
     let clock = add(&U256::from_u64(now).to_be_bytes());
     let mut index = 0;
-    CONFIG.map(|(sig, event)| {
+    let commands = CONFIG
+        .into_iter()
+        .map(|(sig, event)| (sig, event, None))
+        .chain(GATE_SETTERS.map(|(sig, event, key)| (sig, event, Some(key))));
+    let functions = commands.map(|(sig, event, gate)| {
         let id = 17 + index;
         index += 1;
         let liq = sig == SET_LIQ;
@@ -6462,6 +6489,15 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> [Function; 4] 
                 call(unit, H_COPY, vec![cp(input), cp(ptr), cp(1)]),
                 emit(76, data, cp(size)),
             ]);
+            if let Some(field) = gate {
+                let gate_key = scalar_key(rattle_morpho_v2::gates::MODULE, field);
+                v.extend([
+                    sp(ptr, add(&gate_key)),
+                    write(ptr, gate_key.len() as u64, account, 20),
+                ]);
+            }
+        }
+        if !liq && gate.is_none() {
             let flag = if sig == SET_ALLOC {
                 map_key(authority::MODULE, "is_allocator", &ZERO_ADDR)
             } else {
@@ -6600,7 +6636,8 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> [Function; 4] 
         body.push(Statement::WithStorage(buf, Ty::Term(0), v));
         body.push(Statement::Return(c64(0)));
         b.build(id, &format!("c_zzzzz_config_{id}"), U64, body)
-    })
+    });
+    functions.collect()
 }
 
 fn router_at(now: u64, balance: U256) -> Vec<u8> {
@@ -6700,7 +6737,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
     let [transfer, approve, transfer_from] = build_router_transfer(&mut declarations);
     let asset_views = build_asset_views(&mut declarations, assets.len() as u64);
     let [set_name, set_symbol] = build_metadata_calls(&mut declarations);
-    let [alloc, add_adapter, remove_adapter, liquidity] = build_config(&mut declarations, now);
+    let config = build_config(&mut declarations, now);
     let [submit, revoke] = build_time_commands(&mut declarations);
     let mut lowered = lower(&MirProgram {
         functions: vec![
@@ -6718,10 +6755,6 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             set_symbol,
             submit,
             revoke,
-            alloc,
-            add_adapter,
-            remove_adapter,
-            liquidity,
             build_share_move(
                 (map_key(native_shares::MODULE, "balance_of", &ALICE).len() - 20) as u64,
             ),
@@ -6750,9 +6783,12 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             build_read_u256_checked_helper(),
             build_u256_checked_inc_helper(),
             build_zero_bytes_helper(),
-        ],
+        ]
+        .into_iter()
+        .chain(config)
+        .collect(),
         declarations,
-        roots: (1..=20).collect(),
+        roots: (1..=24).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -6763,12 +6799,13 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..20).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..24).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
         .chain(TIME_COMMANDS)
         .chain(CONFIG)
+        .chain(GATE_SETTERS.map(|(sig, event, _)| (sig, event)))
         .zip(&lowered.entry_points[9..])
     {
         lowered.image.exports.push(ExportEntry {
@@ -7203,6 +7240,47 @@ mod share_transfer {
                 Some(VaultError::DataNotTimelocked),
             );
             authority::set_curator(&mut store, BOB, ALICE).unwrap();
+        }
+    }
+
+    #[test]
+    fn router_gate_setters_match_native_timelocks_and_events() {
+        use rattle_morpho_v2::{authority, timelock};
+        let code = build_preview_router();
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, ALICE).unwrap();
+        for (sig, _, _) in GATE_SETTERS {
+            let entry = entry_for(&code, sig);
+            for target in [CAROL, ZERO_ADDR] {
+                let data = encode_call(sig, &[AbiArg::Address(target)]).unwrap();
+                let submit = encode_call(SUBMIT, &[AbiArg::Bytes(data.clone())]).unwrap();
+                let mut early = store.clone();
+                timelock::set_timelock(&mut early, selector(sig), U256::ONE).unwrap();
+                config_success(&code, &mut early, SUBMIT, &submit);
+                check_rejection(
+                    &code,
+                    entry,
+                    &early,
+                    &data,
+                    Some(VaultError::TimelockNotExpired),
+                );
+                config_success(&code, &mut store, SUBMIT, &submit);
+                authority::set_curator(&mut store, BOB, CAROL).unwrap();
+                let mut dirty = data.clone();
+                dirty[4] = 1;
+                for bad in [&data[..4], &data[..35], &dirty[..]] {
+                    check_rejection(&code, entry, &store, bad, Some(VaultError::InvalidInput));
+                }
+                config_success(&code, &mut store, sig, &data);
+                check_rejection(
+                    &code,
+                    entry,
+                    &store,
+                    &data,
+                    Some(VaultError::DataNotTimelocked),
+                );
+                authority::set_curator(&mut store, BOB, ALICE).unwrap();
+            }
         }
     }
 
