@@ -5327,7 +5327,7 @@ const SHARE_VIEWS: [&str; 11] = [
 fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL => 68,
-        LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
+        ACCRUE_VIEW | LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
         PENALTY_CALL => 36,
         sig if PREDICATES.contains(&sig) => 36,
         sig if CAP_VIEWS.contains(&sig) || TIME_VIEWS.contains(&sig) => 36,
@@ -5562,7 +5562,175 @@ fn build_share_views(declarations: &mut Vec<Declaration>, supply_len: u64) -> Fu
     b.build(8, "c_y_share_views", U64, body)
 }
 
+const ACCRUE_VIEW: &str = "accrueInterestView()";
+
+// shortcut: idle 18-decimal vault with open gates; reject active adapters and gates
+// until the router fixture supplies their external ports.
+fn build_accrual_view(declarations: &mut Vec<Declaration>, now: u64, balance: U256) -> Function {
+    use rattle_morpho_v2::{abi::selector, adapter, caps, fees, gates};
+    const WORK: u64 = 1800;
+    declarations.push(word_buf_decl(WORK, "Accrual", 64));
+    let mut add = |id, name: &str, data: &[u8]| {
+        let (ty, st) = bytes_static_decls(id + 100, id, name, data);
+        declarations.extend([ty, st]);
+        data.len() as u64
+    };
+    add(1801, ACCRUE_VIEW, &selector(ACCRUE_VIEW));
+    add(1802, "clock", &U256::from_u64(now).to_be_bytes());
+    add(1803, "idle", &balance.to_be_bytes());
+    add(1804, "wad", &U256::WAD.to_be_bytes());
+    add(1805, "one", &U256::ONE.to_be_bytes());
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(WORK, vec![])]);
+    let [input, buf, key, x, y, z, assets, supply, elapsed, rate, pf, mf, interest, net, one, wad, idle, clock, tmp] =
+        b.locals(Ty::RawPointer);
+    let [ok, bad] = b.locals(Ty::Bool);
+    let [rc, desc] = b.locals(U64);
+    let byte = b.local(U8);
+    let unit = b.local(Ty::Unit);
+    let abort = vec![Statement::Abort(AbortKind::UserAbort)];
+    let low = b.local(U32);
+    let mut body = abi_view_length(ACCRUE_VIEW, bad, low);
+    body.extend([
+        raw_ptr(input, 0),
+        Statement::Assign(key, Rvalue::StaticPointer(1801)),
+        call(ok, H_BYTES_EQ, vec![cp(input), cp(key), c32(4)]),
+        cond(ok, vec![], abort.clone()),
+    ]);
+    let mut inner = vec![
+        call(unit, H_ZERO, vec![cp(buf), c32(512)]),
+        Statement::Assign(clock, Rvalue::StaticPointer(1802)),
+        Statement::Assign(idle, Rvalue::StaticPointer(1803)),
+        Statement::Assign(wad, Rvalue::StaticPointer(1804)),
+        Statement::Assign(one, Rvalue::StaticPointer(1805)),
+    ];
+    for (i, p) in [
+        x, y, z, assets, supply, elapsed, rate, pf, mf, interest, net, tmp,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        inner.push(ptr_off(p, buf, 32 * i as u64));
+    }
+    let mut read = |id, module, field, dst, n| {
+        let len = add(id, field, &scalar_key(module, field));
+        vec![
+            Statement::Assign(key, Rvalue::StaticPointer(id)),
+            sys(
+                rc,
+                b"rattle_storage_read",
+                vec![cp(key), c32(len), cp(dst), c32(n)],
+            ),
+            bin(bad, BinaryOp::Ne, U64, cp(rc), c64(0)),
+            cond(
+                bad,
+                vec![
+                    bin(ok, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | n)),
+                    cond(ok, vec![], abort.clone()),
+                ],
+                vec![],
+            ),
+        ]
+    };
+    let copy = |src, dst| call(unit, H_COPY, vec![cp(src), cp(dst), c32(32)]);
+    let checked = |op, a, b, d| {
+        [
+            call(ok, op, vec![cp(a), cp(b), cp(d)]),
+            cond(ok, vec![], abort.clone()),
+        ]
+    };
+    let mul = |a, b, d, out| {
+        [
+            copy(a, x),
+            copy(b, y),
+            copy(d, z),
+            sys(
+                rc,
+                b"rattle_muldiv256",
+                vec![cp(buf), c32(96), cp(out), c32(0)],
+            ),
+            bin(bad, BinaryOp::Ne, U64, cp(rc), c64(0)),
+            cond(bad, abort.clone(), vec![]),
+        ]
+    };
+    inner.extend(read(1810, fees::MODULE, "total_assets", assets, 32));
+    inner.extend(read(1811, caps::MODULE, "first_total_assets", tmp, 32));
+    inner.push(call(ok, H_IS_ZERO, vec![cp(tmp), c32(32)]));
+    let mut live = Vec::new();
+    for (id, module, field, n) in [
+        (1812, adapter::MODULE, "adapters_len", 8),
+        (1813, gates::MODULE, "receive_shares_gate", 20),
+    ] {
+        live.extend(read(id, module, field, x, n));
+        live.extend([
+            call(ok, H_IS_ZERO, vec![cp(x), c32(n)]),
+            cond(ok, vec![], abort.clone()),
+        ]);
+    }
+    for (id, field, dst) in [(1814, "last_update", elapsed), (1815, "max_rate", rate)] {
+        live.push(call(unit, H_ZERO, vec![cp(x), c32(8)]));
+        live.extend(read(id, fees::MODULE, field, x, 8));
+        for i in 0..8 {
+            live.extend([
+                Statement::Assign(byte, Rvalue::Load(u8_at(x, c32(i)))),
+                Statement::Store(u8_at(dst, c32(31 - i)), cp(byte)),
+            ]);
+        }
+    }
+    live.extend(read(1816, fees::MODULE, "performance_fee", pf, 32));
+    live.extend(read(1817, fees::MODULE, "management_fee", mf, 32));
+    live.extend(read(
+        1818,
+        native_shares::MODULE,
+        "total_supply",
+        supply,
+        32,
+    ));
+    live.extend(checked(H_U256_SUB, clock, elapsed, elapsed));
+    live.extend(mul(assets, elapsed, one, tmp));
+    live.extend(mul(tmp, rate, wad, interest));
+    live.extend(checked(H_U256_ADD, assets, interest, net));
+    // Clip gains, recognize losses, and charge performance fees only on gains.
+    live.extend([
+        call(ok, H_U256_SUB, vec![cp(net), cp(idle), cp(tmp)]),
+        cond(ok, vec![copy(idle, net)], vec![]),
+        call(ok, H_U256_SUB, vec![cp(net), cp(assets), cp(interest)]),
+        cond(
+            ok,
+            vec![],
+            vec![call(unit, H_ZERO, vec![cp(interest), c32(32)])],
+        ),
+        copy(net, assets),
+    ]);
+    live.extend(mul(interest, pf, wad, pf));
+    live.extend(mul(assets, elapsed, one, tmp));
+    live.extend(mul(tmp, mf, wad, mf));
+    for fee in [pf, mf] {
+        live.extend(checked(H_U256_SUB, net, fee, net));
+    }
+    for value in [net, supply] {
+        live.extend(checked(H_U256_ADD, value, one, value));
+    }
+    for fee in [pf, mf] {
+        live.extend(mul(fee, supply, net, fee));
+    }
+    inner.push(cond(ok, live, vec![]));
+    inner.extend([
+        copy(assets, input),
+        ptr_off(tmp, input, 32),
+        copy(pf, tmp),
+        ptr_off(tmp, input, 64),
+        copy(mf, tmp),
+    ]);
+    body.push(Statement::WithStorage(buf, Ty::Term(0), inner));
+    body.extend(pack_desc(0, 96, rc, desc));
+    b.build(9, "c_z_accrue_view", U64, body)
+}
+
 fn build_preview_router() -> Vec<u8> {
+    router_at(0, U256::ZERO)
+}
+
+fn router_at(now: u64, balance: U256) -> Vec<u8> {
     use rattle_morpho_v2::{abi::selector, fees};
     const SCRATCH: u64 = 950;
 
@@ -5662,6 +5830,7 @@ fn build_preview_router() -> Vec<u8> {
             approve,
             transfer_from,
             build_share_views(&mut declarations, supply.len() as u64),
+            build_accrual_view(&mut declarations, now, balance),
             build_share_move(
                 (map_key(native_shares::MODULE, "balance_of", &ALICE).len() - 20) as u64,
             ),
@@ -5692,7 +5861,7 @@ fn build_preview_router() -> Vec<u8> {
             build_zero_bytes_helper(),
         ],
         declarations,
-        roots: (1..=8).collect(),
+        roots: (1..=9).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -5703,7 +5872,12 @@ fn build_preview_router() -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(lowered.entry_points, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    lowered.image.exports.push(ExportEntry {
+        selector_id: u32::from_be_bytes(selector(ACCRUE_VIEW)),
+        func_idx: lowered.entry_points[8],
+        flags: EXPORT_FLAG_VIEW_V1,
+    });
     lowered
         .image
         .exports
@@ -6337,6 +6511,116 @@ mod vault_entry {
             &RouterContextV1::new(SPENDER, ALICE, U256::ONE, 0),
             data,
         )
+    }
+
+    #[test]
+    fn router_accrual_matches_native_without_effects() {
+        let mut store = MemoryStorage::new();
+        let u = U256::from_u64;
+        fees::set_total_assets(&mut store, u(1_000_000)).unwrap();
+        fees::set_last_update(&mut store, 10).unwrap();
+        fees::set_max_rate(&mut store, fees::MAX_MAX_RATE).unwrap();
+        fees::set_performance_fee_recipient(&mut store, ALICE).unwrap();
+        fees::set_management_fee_recipient(&mut store, BOB).unwrap();
+        fees::set_performance_fee(&mut store, u(100_000_000_000_000_000)).unwrap();
+        fees::set_management_fee(&mut store, fees::MAX_MANAGEMENT_FEE).unwrap();
+        native_shares::create_shares(&mut store, ALICE, u(2_000_000)).unwrap();
+        let year = 31_536_000;
+        for (now, balance) in [
+            (10, 900_000),
+            (10 + year, 1_500_000),
+            (10 + year, 4_000_000),
+            (9, 1_000_000),
+        ] {
+            let mut tokens = MemoryAssetPort::new(18);
+            tokens.mint(SPENDER, u(balance)).unwrap();
+            let before = (store.clone(), tokens.clone());
+            let code = router_at(now, u(balance));
+            let valid = vm_interp::validate_bytecode(&code).unwrap();
+            let sel = selector(ACCRUE_VIEW);
+            let id = u32::from_be_bytes(sel);
+            let entry = resolve_export_selector(valid.exports(), id, true).unwrap();
+            assert_eq!(entry.flags, EXPORT_FLAG_VIEW_V1);
+            assert_eq!(
+                resolve_export_selector(valid.exports(), id, false),
+                Err(HostCode::BadSelector)
+            );
+            let snapshot = KvState {
+                entries: store
+                    .iter()
+                    .map(|(k, v)| (guest_storage_key(&[0; 32], k), v.clone()))
+                    .collect(),
+                ..Default::default()
+            };
+            for data in [
+                sel.to_vec(),
+                [sel.as_slice(), &[0xff; 32]].concat(),
+                sel[..3].to_vec(),
+                [sel.as_slice(), &[0]].concat(),
+            ] {
+                let expected = dispatch_with_events(
+                    &mut store,
+                    &mut tokens,
+                    &mut MockAdapterPort::new(),
+                    &MockAdapterRegistry::new(),
+                    &SharePermissions,
+                    &mut SoftwarePrecompile,
+                    &RouterContextV1::new(SPENDER, ALICE, U256::ONE, now),
+                    &data,
+                );
+                let kv = Rc::new(RefCell::new(snapshot.clone()));
+                let mut host = NearHost::new(TestNearBackend { kv: kv.clone() }, [0; 32], true);
+                let result = run_vm(&code, &mut host, entry.func_idx, &data, VM_GAS_BUDGET);
+                if data.len() % 32 != 4 || now < 10 {
+                    assert_eq!(
+                        expected.unwrap_err(),
+                        if data.len() % 32 != 4 {
+                            VaultError::InvalidInput
+                        } else {
+                            VaultError::ArithmeticOverflow
+                        }
+                    );
+                    assert_eq!(result.unwrap_err().0, ErrorCode::UserAbort);
+                } else {
+                    let expected = expected.unwrap();
+                    assert!(expected.events.is_empty());
+                    let (out, _) = result.unwrap();
+                    assert_eq!(out.len(), 96);
+                    assert_eq!(out, expected.output);
+                    let oracle = fees::accrue_interest_view(
+                        &store,
+                        &mut tokens,
+                        &mut MockAdapterPort::new(),
+                        &SharePermissions,
+                        SPENDER,
+                        now,
+                    )
+                    .unwrap();
+                    assert_eq!(decode_uint256(&out, 0).unwrap(), oracle.new_total_assets);
+                    assert_eq!(
+                        decode_uint256(&out, 32).unwrap(),
+                        oracle.performance_fee_shares
+                    );
+                    assert_eq!(
+                        decode_uint256(&out, 64).unwrap(),
+                        oracle.management_fee_shares
+                    );
+                    if balance == 1_500_000 {
+                        let interest = oracle.new_total_assets.checked_sub(u(1_000_000)).unwrap();
+                        assert_eq!(interest, u(500_000));
+                        assert_ne!(oracle.performance_fee_shares, U256::ZERO);
+                        assert_ne!(oracle.performance_fee_shares, interest);
+                        assert_ne!(oracle.management_fee_shares, U256::ZERO);
+                        assert_ne!(oracle.management_fee_shares, oracle.performance_fee_shares);
+                    }
+                }
+                let pending = host.take_change_set(&[]);
+                assert!(pending.storage_changes.is_empty());
+                assert!(pending.logs.is_empty());
+                assert_eq!(*kv.borrow(), snapshot);
+                assert_eq!((&store, &tokens), (&before.0, &before.1));
+            }
+        }
     }
 
     #[test]
