@@ -47,18 +47,21 @@ impl<'a> Cursor<'a> {
         self.data.len().saturating_sub(self.pos)
     }
 
+    #[inline(always)]
     fn u8(&mut self) -> Result<u8, ErrorCode> {
         let byte = *self.data.get(self.pos).ok_or(ErrorCode::BadCode)?;
         self.pos += 1;
         Ok(byte)
     }
 
+    #[inline(always)]
     fn u16(&mut self) -> Result<u16, ErrorCode> {
         let v = read_u16_le(self.data, self.pos).ok_or(ErrorCode::BadCode)?;
         self.pos += 2;
         Ok(v)
     }
 
+    #[inline(always)]
     fn u32(&mut self) -> Result<u32, ErrorCode> {
         let v = read_u32_le(self.data, self.pos).ok_or(ErrorCode::BadCode)?;
         self.pos += 4;
@@ -83,14 +86,21 @@ impl<'a> Cursor<'a> {
     }
 
     /// `PlaceEnc` = `OperandRef ptr` + `u32 ty` + `u16 nprj` + projections.
-    fn place_enc(&mut self) -> Result<PlaceEnc, ErrorCode> {
+    fn place_enc(&mut self, operand: &mut Operand) -> Result<(), ErrorCode> {
         let ptr = self.operand_ref()?;
         let ty = self.u32()?;
         let nprj = self.u16()?;
         if nprj > MAX_PROJECTIONS_PER_PLACE_V1 {
             return Err(ErrorCode::BadCode);
         }
-        let mut projections = PlaceProjections::new();
+        *operand = Operand::Place(PlaceEnc {
+            ptr,
+            ty,
+            projections: PlaceProjections::new(),
+        });
+        let Operand::Place(place) = operand else {
+            return Err(ErrorCode::InternalError);
+        };
         let mut i: u32 = 0;
         while i < nprj as u32 {
             let tag_raw = self.u8()?;
@@ -105,16 +115,12 @@ impl<'a> Cursor<'a> {
                 ProjectionTag::Further => Projection::Further(self.operand_ref()?),
                 ProjectionTag::Unaligned => Projection::Unaligned,
             };
-            if !projections.try_push(projection) {
+            if !place.projections.try_push(projection) {
                 return Err(ErrorCode::BadCode);
             }
             i += 1;
         }
-        Ok(PlaceEnc {
-            ptr,
-            ty,
-            projections,
-        })
+        Ok(())
     }
 }
 
@@ -158,13 +164,31 @@ fn decode_switch(cur: &mut Cursor<'_>, base_offset: u32) -> Result<SwitchTable, 
 /// 2-byte opcode) and decoded operands. Does not validate branch targets,
 /// index bounds or stack discipline (`vm-validate`'s job).
 pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
+    let mut op = DecodedOp::scratch();
+    decode_into(code, offset, &mut op)?;
+    Ok(op)
+}
+
+impl DecodedOp {
+    pub(super) fn scratch() -> Self {
+        Self {
+            opcode: Opcode::Return,
+            len: 0,
+            operand: Operand::None,
+        }
+    }
+}
+
+// Assign within each arm: MVP Wasm otherwise copies space for 16 place
+// projections even for operand-less opcodes. Only consume the slot on success.
+pub(super) fn decode_into(code: &[u8], offset: u32, op: &mut DecodedOp) -> Result<(), VmError> {
     let start = offset as usize;
     let tail = code.get(start..).ok_or(ErrorCode::BadCode)?;
     let mut cur = Cursor::new(tail);
     let raw = cur.u16()?;
     let opcode = Opcode::from_u16(raw).ok_or(ErrorCode::BadOpcode)?;
 
-    let operand = match opcode {
+    match opcode {
         // 0x00xx control
         Opcode::Return
         | Opcode::Unreachable
@@ -173,31 +197,33 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
         | Opcode::Swap
         | Opcode::FreeStorage
         | Opcode::PtrEq
-        | Opcode::PtrNe => Operand::None,
-        Opcode::Jump | Opcode::JumpIfZero | Opcode::Exit => Operand::Target(cur.u32()?),
-        Opcode::Label => Operand::Label(cur.u32()?),
+        | Opcode::PtrNe => op.operand = Operand::None,
+        Opcode::Jump | Opcode::JumpIfZero | Opcode::Exit => {
+            op.operand = Operand::Target(cur.u32()?)
+        }
+        Opcode::Label => op.operand = Operand::Label(cur.u32()?),
         Opcode::Abort => {
             let raw_kind = cur.u8()?;
             let kind = AbortKind::from_u8(raw_kind).ok_or(ErrorCode::BadOpcode)?;
-            Operand::Abort(kind)
+            op.operand = Operand::Abort(kind)
         }
-        Opcode::Switch => Operand::Switch(decode_switch(&mut cur, offset)?),
+        Opcode::Switch => op.operand = Operand::Switch(decode_switch(&mut cur, offset)?),
 
         // 0x01xx stack / const / exchange
-        Opcode::PushConst => Operand::ConstIndex(cur.u32()?),
-        Opcode::PushStatic => Operand::StaticIndex(cur.u32()?),
+        Opcode::PushConst => op.operand = Operand::ConstIndex(cur.u32()?),
+        Opcode::PushStatic => op.operand = Operand::StaticIndex(cur.u32()?),
 
         // 0x02xx locals
-        Opcode::GetLocal | Opcode::SetLocal => Operand::Local(cur.u32()?),
+        Opcode::GetLocal | Opcode::SetLocal => op.operand = Operand::Local(cur.u32()?),
 
         // 0x03xx memory
         Opcode::Load | Opcode::Store | Opcode::AddressOf | Opcode::VariantAt => {
-            Operand::Place(cur.place_enc()?)
+            cur.place_enc(&mut op.operand)?
         }
         Opcode::AllocStorage => {
             let ty = cur.u32()?;
             let local = cur.u32()?;
-            Operand::AllocStorage { ty, local }
+            op.operand = Operand::AllocStorage { ty, local }
         }
 
         // 0x04xx integer arithmetic / logic: all unary ops are `ty: u8, mode: u8`
@@ -220,7 +246,7 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
             if !mode_allowed {
                 return Err(ErrorCode::BadOpcode.into());
             }
-            Operand::UnaryArith { ty, mode }
+            op.operand = Operand::UnaryArith { ty, mode }
         }
         Opcode::BinaryAdd
         | Opcode::BinarySub
@@ -263,43 +289,42 @@ pub fn decode_at(code: &[u8], offset: u32) -> Result<DecodedOp, VmError> {
             if !mode_allowed {
                 return Err(ErrorCode::BadOpcode.into());
             }
-            Operand::BinaryArith { ty, mode }
+            op.operand = Operand::BinaryArith { ty, mode }
         }
 
         // 0x05xx casts
         Opcode::Cast | Opcode::TruncatingCast | Opcode::SaturatingCast | Opcode::BitCast => {
             let from_ty = cur.u32()?;
             let to_ty = cur.u32()?;
-            Operand::Cast { from_ty, to_ty }
+            op.operand = Operand::Cast { from_ty, to_ty }
         }
 
         // 0x06xx aggregates / layout queries
         Opcode::Construct => {
             let ty = cur.u32()?;
             let variant = cur.u32()?;
-            Operand::Construct { ty, variant }
+            op.operand = Operand::Construct { ty, variant }
         }
         Opcode::Extract => {
             let ty = cur.u32()?;
             let variant = cur.u32()?;
             let field = cur.u32()?;
-            Operand::Extract { ty, variant, field }
+            op.operand = Operand::Extract { ty, variant, field }
         }
-        Opcode::VariantOf | Opcode::SizeOf | Opcode::AlignOf => Operand::TypeIndex(cur.u32()?),
+        Opcode::VariantOf | Opcode::SizeOf | Opcode::AlignOf => {
+            op.operand = Operand::TypeIndex(cur.u32()?)
+        }
 
         // 0x07xx calls
-        Opcode::Call => Operand::Call(cur.u32()?),
+        Opcode::Call => op.operand = Operand::Call(cur.u32()?),
 
         // 0x08xx host / syscall
-        Opcode::Syscall => Operand::Syscall(cur.u16()?),
-    };
+        Opcode::Syscall => op.operand = Operand::Syscall(cur.u16()?),
+    }
 
-    let len = u32::try_from(cur.pos).map_err(|_| ErrorCode::BadCode)?;
-    Ok(DecodedOp {
-        opcode,
-        len,
-        operand,
-    })
+    op.opcode = opcode;
+    op.len = u32::try_from(cur.pos).map_err(|_| ErrorCode::BadCode)?;
+    Ok(())
 }
 
 #[cfg(test)]

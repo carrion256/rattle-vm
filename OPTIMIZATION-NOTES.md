@@ -14,7 +14,38 @@ pinned in `scripts/near_sandbox_smoke.sh`: `near-workspaces@5.0.0`,
 normalized through wabt (near-sandbox rejects bulk-memory). Five repeated
 calls per method produced identical min/median/max outer gas in this sandbox.
 
-## Per-op and loop measurements
+## Host gas update: in-place instruction decoding
+
+Run `./scripts/near_sandbox_smoke.sh benchmark` at `e3ee1ab` and with the
+decoder changes, using the same sandbox for both builds. This comparison
+used rustc 1.99.0, the MVP release recipe above and the sandbox binary
+resolved by near-workspaces (neard 2.6.2, protocol 77). Five transactions
+per method per build gave identical min/median/max within each build.
+All guest reports matched across builds, including traps, load and execution
+gas, and steps. The historical Phase 0 numbers below use earlier artifacts.
+
+| Fixture | Before (Tgas) | After (Tgas) | Saved |
+|---|---:|---:|---:|
+| return42 | 1.530796 | 1.525817 | 0.3% |
+| empty loop | 16.984198 | 5.760195 | 66.1% |
+| arithmetic | 52.728051 | 15.919947 | 69.8% |
+| calls | 29.054686 | 11.521264 | 60.3% |
+| memory | 33.466277 | 14.310846 | 57.2% |
+| mock storage reads | 2.597123 | 1.923289 | 25.9% |
+| bad container | 1.491943 | 1.495090 | −0.2% |
+| bad opcode | 1.500798 | 1.503904 | −0.2% |
+| first opcode OOG | 1.574270 | 1.570825 | 0.2% |
+| memory charge OOG | 1.600723 | 1.589613 | 0.7% |
+| syscall charge OOG | 1.619937 | 1.594728 | 1.6% |
+
+Each decode arm fills the caller’s operand slot directly, avoiding copies
+sized for 16 projections on scalar instructions. Boundary scans reuse the
+slot and skip the target-check pass only for functions without branches.
+Inlining small cursor and stack helpers trades some code size for lower
+dispatch cost: normalized Wasm grew from 265,765 to 268,654 bytes (+1.1%).
+These measurements do not change the VM schedule or outer budget policy.
+
+## Per-op and loop measurements (Phase 0)
 
 All inner gas figures are VM gas (abstract cycles). Outer gas is NEAR
 `gas_burnt` from the sandbox transaction. Outer/inner ratio is raw NEAR gas

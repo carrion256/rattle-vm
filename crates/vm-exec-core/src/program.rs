@@ -23,8 +23,8 @@ use vm_spec::limits::{ResourceLimits, MAX_FIELDS_PER_TYPE_V1, MAX_PARAMS_PER_FUN
 use vm_spec::ErrorCode;
 use vm_types::Word;
 
-use crate::decode::decode_at;
-use crate::op::Operand;
+use crate::decode::decode_into;
+use crate::op::{DecodedOp, Operand};
 
 /// One field of a `Record` or `Enum` variant: `offset` from the aggregate
 /// start and its `TYPES` index (`docs/design/bytecode-v1.md` §3.4).
@@ -240,9 +240,12 @@ impl Program {
     pub fn compute_boundaries(slice: &[u8]) -> Result<Vec<u64>, ErrorCode> {
         let len = slice.len();
         let mut bits = alloc::vec![0u64; len.div_ceil(64)];
+        let mut op = DecodedOp::scratch();
+        let mut has_targets = false;
         let mut pos = 0usize;
         while pos < len {
-            let op = decode_at(slice, pos as u32).map_err(|err| err.code())?;
+            decode_into(slice, pos as u32, &mut op).map_err(|err| err.code())?;
+            has_targets |= matches!(op.operand, Operand::Target(_) | Operand::Switch(_));
             let op_len = op.len as usize;
             let next = pos.checked_add(op_len).ok_or(ErrorCode::BadCode)?;
             if op_len < 2 || next > len {
@@ -251,9 +254,12 @@ impl Program {
             bits[pos / 64] |= 1u64 << (pos % 64);
             pos = next;
         }
+        if !has_targets {
+            return Ok(bits);
+        }
         let mut pos = 0usize;
         while pos < len {
-            let op = decode_at(slice, pos as u32).map_err(|err| err.code())?;
+            decode_into(slice, pos as u32, &mut op).map_err(|err| err.code())?;
             match &op.operand {
                 Operand::Target(target) => check_boundary(&bits, len, *target)?,
                 Operand::Switch(table) => {

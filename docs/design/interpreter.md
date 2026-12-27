@@ -60,7 +60,9 @@ fetch + decode at state.pc (current function's CODE slice)
 
 - **Fetch/decode**: `VmState::pc` is a byte offset into the current function's
   `CODE` slice (`code_offset..code_offset+code_len`, bytecode-v1 §3.7);
-  `decode_at(code, pc)` reads the `u16` opcode and its fixed-width inline
+  Execution and boundary scans use the same decoder as `decode_at(code, pc)`,
+  writing into a caller-owned slot to avoid copying the largest operand on
+  every instruction. The decoder reads the `u16` opcode and its fixed-width inline
   operands (no LEB128 in v1): `OperandRef` (5 B), `PlaceEnc` (11 B header +
   projections), `SWITCH` arm tables, immediates. Unassigned/reserved opcode
   numbers → `BadOpcode` (107); truncated instructions or an offset at/after the

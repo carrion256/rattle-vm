@@ -73,8 +73,8 @@ pub use crate::state::{
     frame_bytes_for, ExitReason, FrameRecord, MemoryLayout, StepOutcome, VmError, VmState,
 };
 
-/// Decode the instruction at `state.pc` from the current function's `CODE`
-/// slice.
+/// Bound instruction fetches and switch-table reads to the current function.
+#[inline(always)]
 fn function_code(state: &VmState) -> Result<&[u8], ErrorCode> {
     let function = state
         .program
@@ -91,13 +91,9 @@ fn function_code(state: &VmState) -> Result<&[u8], ErrorCode> {
         .ok_or(ErrorCode::BadFunctionTable)
 }
 
-fn fetch_decode(state: &VmState) -> Result<DecodedOp, VmError> {
-    let code = function_code(state)?;
-    decode::decode_at(code, state.pc)
-}
-
 // ---- value-stack helpers ---------------------------------------------------
 
+#[inline(always)]
 fn push_slot(state: &mut VmState, value: Word) -> Result<(), ErrorCode> {
     let max_stack = match state.program.function(state.fn_index) {
         Some(f) => f.max_stack,
@@ -110,6 +106,7 @@ fn push_slot(state: &mut VmState, value: Word) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+#[inline(always)]
 fn pop_slot(state: &mut VmState) -> Result<Word, ErrorCode> {
     state.stack.pop().ok_or(ErrorCode::InternalError)
 }
@@ -2434,7 +2431,8 @@ pub fn step<H: SyscallHandler>(
     if let Some(reason) = state.halted {
         return Ok(StepOutcome::Halted(reason));
     }
-    let op = fetch_decode(state)?;
+    let mut op = DecodedOp::scratch();
+    decode::decode_into(function_code(state)?, state.pc, &mut op)?;
     let dispatch_cost = u64::from(op.len)
         .checked_mul(schedule.category(GasCategory::PredecodePerByte))
         .and_then(|cost| cost.checked_add(schedule.opcode(op.opcode)))
@@ -3166,6 +3164,52 @@ mod tests {
         let err = step(&mut state, &mut memory, &mut syscalls, &mut gas, schedule)
             .expect_err("bad target");
         assert_eq!(err.code(), ErrorCode::BadBranchTarget);
+    }
+
+    #[test]
+    fn reused_decode_slot_clears_projections_and_operands() {
+        let mut code = Vec::new();
+        op_place(
+            &mut code,
+            Opcode::Load,
+            OperandRef::Local(0),
+            0,
+            &[Projection::Unaligned],
+        );
+        op_place(&mut code, Opcode::Store, OperandRef::Const(1), 2, &[]);
+        op_none(&mut code, Opcode::Return);
+
+        let mut op = DecodedOp::scratch();
+        decode::decode_into(&code, 0, &mut op).unwrap();
+        assert_eq!(op.len, 14);
+        decode::decode_into(&code, 14, &mut op).unwrap();
+        let Operand::Place(place) = &op.operand else {
+            panic!("expected store place")
+        };
+        assert!(place.projections.is_empty());
+        assert_eq!(place.ptr, OperandRef::Const(1));
+        decode::decode_into(&code, 27, &mut op).unwrap();
+        assert_eq!(op.operand, Operand::None);
+        assert_eq!(
+            Program::compute_boundaries(&code).unwrap(),
+            vec![1 | 1 << 14 | 1 << 27]
+        );
+    }
+
+    #[test]
+    fn boundary_scan_checks_switch_targets_after_straight_line_code() {
+        let mut code = Vec::new();
+        op_const(&mut code, 0);
+        op_switch(&mut code, &[(&[7], 1)], 0);
+        op_none(&mut code, Opcode::Return);
+        assert_eq!(
+            Program::compute_boundaries(&code),
+            Err(ErrorCode::BadBranchTarget)
+        );
+
+        // Finish decoding before reporting a bad target, even for a later truncation.
+        code.pop();
+        assert_eq!(Program::compute_boundaries(&code), Err(ErrorCode::BadCode));
     }
 
     #[test]
