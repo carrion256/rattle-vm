@@ -5354,6 +5354,7 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
         SET_OWNER | SET_CURATOR | ADD_ADAPTER | REMOVE_ADAPTER => 36,
         sig if GATE_SETTERS.iter().any(|g| g.0 == sig) => 36,
         SET_ALLOC | INC_TIME | DEC_TIME => 68,
+        sig if FEE_EDITS.iter().any(|f| f.0 == sig) => 36,
         ABDICATE => 36,
         SET_LIQ => 100,
         ACCRUE_VIEW | LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
@@ -6332,6 +6333,19 @@ const CONFIG: [(&str, &str); 4] = [
 const INC_TIME: &str = "increaseTimelock(bytes4,uint256)";
 const DEC_TIME: &str = "decreaseTimelock(bytes4,uint256)";
 const ABDICATE: &str = "abdicate(bytes4)";
+const FEE_EDITS: [(&str, &str); 4] = [
+    ("setPerformanceFee(uint256)", "SetPerformanceFee(uint256)"),
+    (
+        "setPerformanceFeeRecipient(address)",
+        "SetPerformanceFeeRecipient(address)",
+    ),
+    ("setManagementFee(uint256)", "SetManagementFee(uint256)"),
+    (
+        "setManagementFeeRecipient(address)",
+        "SetManagementFeeRecipient(address)",
+    ),
+];
+
 const TIME_EDITS: [(&str, &str); 3] = [
     (INC_TIME, "IncreaseTimelock(bytes4,uint256)"),
     (DEC_TIME, "DecreaseTimelock(bytes4,uint256)"),
@@ -6374,15 +6388,25 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
     let commands = CONFIG
         .into_iter()
         .chain(TIME_EDITS)
+        .chain(FEE_EDITS)
         .map(|(sig, event)| (sig, event, None))
         .chain(GATE_SETTERS.map(|(sig, event, key)| (sig, event, Some(key))));
     let functions = commands.map(|(sig, event, gate)| {
-        let id = 17 + index;
+        // Keep command IDs clear of the helper range starting at 30.
+        let id = 100 + index;
         index += 1;
         let liq = sig == SET_LIQ;
         let duration_key = map_key(timelock::MODULE, "timelock", &[0; 4]);
         let duration = matches!(sig, INC_TIME | DEC_TIME);
         let bytes4 = duration || sig == ABDICATE;
+        let fee = FEE_EDITS.iter().position(|f| f.0 == sig);
+        let rate = matches!(fee, Some(0 | 2));
+        let fee_fields = [
+            "performance_fee",
+            "performance_fee_recipient",
+            "management_fee",
+            "management_fee_recipient",
+        ];
         let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(WORK, vec![])]);
         let [input, account, buf, key, ptr, tmp, word, slot, addr, count, data, src] =
             b.locals(Ty::RawPointer);
@@ -6424,10 +6448,19 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
             call(
                 ok,
                 H_IS_ZERO,
-                vec![cp(ptr), c32(if bytes4 { 28 } else { 12 })],
+                vec![
+                    cp(ptr),
+                    c32(if rate {
+                        0
+                    } else if bytes4 {
+                        28
+                    } else {
+                        12
+                    }),
+                ],
             ),
             require(),
-            ptr_off(account, input, if bytes4 { 4 } else { 16 }),
+            ptr_off(account, input, if bytes4 || rate { 4 } else { 16 }),
         ]);
         let mut v = vec![
             ptr_off(key, buf, 160),
@@ -6440,7 +6473,16 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
             ptr_off(count, buf, 376),
             ptr_off(data, buf, 384),
         ];
-        let mut frame = topics(event, if liq { 4 } else { 2 });
+        let mut frame = topics(
+            event,
+            if rate {
+                1
+            } else if liq {
+                4
+            } else {
+                2
+            },
+        );
         if liq {
             frame[56..76].copy_from_slice(&ALICE);
             let role = map_key(authority::MODULE, "is_allocator", &ALICE);
@@ -6494,6 +6536,56 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 call(ok, H_IS_ZERO, vec![cp(tmp), c32(1)]),
                 require(),
             ]);
+            // Validate before staging consumption so failed guards leave the queue intact.
+            if let Some(i) = fee {
+                use rattle_morpho_v2::fees;
+                let other = if rate { 20 } else { 32 };
+                let paired = scalar_key(fees::MODULE, fee_fields[i ^ 1]);
+                if rate {
+                    let max = if i == 0 {
+                        fees::MAX_PERFORMANCE_FEE
+                    } else {
+                        fees::MAX_MANAGEMENT_FEE
+                    };
+                    v.extend([
+                        sp(ptr, add(&max.to_be_bytes())),
+                        call(ok, H_U256_SUB, vec![cp(ptr), cp(account), cp(tmp)]),
+                        require(),
+                    ]);
+                }
+                v.extend([
+                    sp(ptr, add(&paired)),
+                    call(unit, H_ZERO, vec![cp(tmp), c32(other)]),
+                    read(ptr, paired.len() as u64, tmp, other),
+                ]);
+                v.extend([
+                    call(
+                        ok,
+                        H_IS_ZERO,
+                        vec![cp(account), c32(if rate { 32 } else { 20 })],
+                    ),
+                    bin(
+                        bad,
+                        BinaryOp::Eq,
+                        Ty::Bool,
+                        cp(ok),
+                        Operand::Constant(Ty::Bool, u64::from(!rate)),
+                    ),
+                    cond(
+                        bad,
+                        vec![
+                            call(ok, H_IS_ZERO, vec![cp(tmp), c32(other)]),
+                            cond(
+                                ok,
+                                if rate { abort.clone() } else { vec![] },
+                                if rate { vec![] } else { abort.clone() },
+                            ),
+                        ],
+                        vec![],
+                    ),
+                ]);
+            }
+            // Reuse the view's input buffer for accrual only after encoding Accept.
             // Check direction before staging removal or Accept.
             if duration {
                 let size = duration_key.len() as u64;
@@ -6551,7 +6643,59 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 ]);
             }
         }
-        if bytes4 {
+        if let Some(i) = fee {
+            use rattle_morpho_v2::{caps, fees};
+            let total = scalar_key(fees::MODULE, "total_assets");
+            let first = scalar_key(caps::MODULE, "first_total_assets");
+            let update = scalar_key(fees::MODULE, "last_update");
+            let field = scalar_key(fees::MODULE, fee_fields[i]);
+            let accrued = topics("AccrueInterest(uint256,uint256,uint256,uint256)", 1);
+            let width = if rate { 32 } else { 20 };
+            // Preserve the argument while the accrual view returns three words over calldata.
+            v.extend([
+                copy(account, slot, width),
+                sp(ptr, 1801),
+                copy(ptr, input, 4),
+                call(rc, 9, vec![cp(0), c32(4)]),
+                ptr_off(ptr, input, 32),
+                // shortcut: reject nonzero mints until this fixture routes share creation.
+                call(ok, H_IS_ZERO, vec![cp(ptr), c32(64)]),
+                require(),
+                sp(ptr, add(&total)),
+                call(
+                    unit,
+                    H_READ_U256_OR_ZERO,
+                    vec![cp(ptr), c32(total.len() as u64), cp(data)],
+                ),
+                write(ptr, total.len() as u64, input, 32),
+                ptr_off(ptr, data, 32),
+                copy(input, ptr, 96),
+                sp(ptr, add(&first)),
+                call(
+                    unit,
+                    H_READ_U256_OR_ZERO,
+                    vec![cp(ptr), c32(first.len() as u64), cp(tmp)],
+                ),
+                call(ok, H_IS_ZERO, vec![cp(tmp), c32(32)]),
+                cond(
+                    ok,
+                    vec![
+                        call(ok, H_IS_ZERO, vec![cp(input), c32(32)]),
+                        cond(ok, vec![], vec![write(ptr, first.len() as u64, input, 32)]),
+                    ],
+                    vec![],
+                ),
+                sp(ptr, add(&update)),
+                sp(word, add(&now.to_le_bytes())),
+                write(ptr, update.len() as u64, word, 8),
+                sp(ptr, add(&accrued)),
+                copy(ptr, buf, 40),
+                emit(40, data, c32(128)),
+                sp(ptr, add(&field)),
+                write(ptr, field.len() as u64, slot, width),
+                copy(slot, account, width),
+            ]);
+        } else if bytes4 {
             if duration {
                 v.extend(reverse(src, tmp));
                 v.push(write(slot, duration_key.len() as u64, tmp, 32));
@@ -6700,7 +6844,17 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                     56
                 },
             ),
-            copy(account, ptr, if bytes4 { 4 } else { 20 }),
+            copy(
+                account,
+                ptr,
+                if rate {
+                    0
+                } else if bytes4 {
+                    4
+                } else {
+                    20
+                },
+            ),
         ]);
         if liq {
             v.extend([
@@ -6708,7 +6862,9 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 sys(rc, b"rattle_keccak256", vec![cp(src), cp(len), cp(ptr)]),
             ]);
         }
-        if sig == SET_ALLOC || duration {
+        if rate {
+            v.push(emit(width, account, c32(32)));
+        } else if sig == SET_ALLOC || duration {
             v.push(emit(width, src, c32(32)));
         } else {
             v.push(emit(width, input, c32(0)));
@@ -6868,7 +7024,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(config)
         .collect(),
         declarations,
-        roots: (1..=27).collect(),
+        roots: (1..=16).chain(100..115).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -6879,13 +7035,14 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..27).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..31).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
         .chain(TIME_COMMANDS)
         .chain(CONFIG)
         .chain(TIME_EDITS)
+        .chain(FEE_EDITS)
         .chain(GATE_SETTERS.map(|(sig, event, _)| (sig, event)))
         .zip(&lowered.entry_points[9..])
     {
@@ -7326,6 +7483,81 @@ mod share_transfer {
                 Some(VaultError::DataNotTimelocked),
             );
             authority::set_curator(&mut store, BOB, ALICE).unwrap();
+        }
+    }
+
+    #[test]
+    fn router_fee_edits_match_native() {
+        use rattle_morpho_v2::{authority, fees, timelock};
+        let code = build_preview_router();
+        let expired = router_at(7, U256::ZERO);
+        for (pair, max) in FEE_EDITS
+            .chunks_exact(2)
+            .zip([fees::MAX_PERFORMANCE_FEE, fees::MAX_MANAGEMENT_FEE])
+        {
+            let rate = pair[0].0;
+            let recipient = pair[1].0;
+            let mut store = MemoryStorage::new();
+            authority::initialize(&mut store, BOB, ALICE).unwrap();
+            for (sig, arg, error) in [
+                (
+                    rate,
+                    AbiArg::Uint(U256::ONE),
+                    Some(VaultError::FeeInvariantBroken),
+                ),
+                (recipient, AbiArg::Address(CAROL), None),
+                (
+                    rate,
+                    AbiArg::Uint(max.checked_add(U256::ONE).unwrap()),
+                    Some(VaultError::FeeTooHigh),
+                ),
+                (rate, AbiArg::Uint(max), None),
+                (
+                    recipient,
+                    AbiArg::Address(ZERO_ADDR),
+                    Some(VaultError::FeeInvariantBroken),
+                ),
+                (rate, AbiArg::Uint(U256::ZERO), None),
+                (recipient, AbiArg::Address(ZERO_ADDR), None),
+            ] {
+                let data = encode_call(sig, &[arg]).unwrap();
+                let submit = encode_call(SUBMIT, &[AbiArg::Bytes(data.clone())]).unwrap();
+                let entry = entry_for(&code, sig);
+                let mut queued = store.clone();
+                authority::set_curator(&mut queued, BOB, CAROL).unwrap();
+                check_rejection(
+                    &code,
+                    entry_for(&code, SUBMIT),
+                    &queued,
+                    &submit,
+                    Some(VaultError::Unauthorized),
+                );
+                authority::set_curator(&mut queued, BOB, ALICE).unwrap();
+                let delay = if error.is_none() { 7 } else { 0 };
+                timelock::set_timelock(&mut queued, selector(sig), U256::from_u64(delay)).unwrap();
+                config_success(&code, &mut queued, SUBMIT, &submit);
+                if let Some(reason) = error {
+                    check_rejection(&code, entry, &queued, &data, Some(reason));
+                    continue;
+                }
+                check_rejection(
+                    &code,
+                    entry,
+                    &queued,
+                    &data,
+                    Some(VaultError::TimelockNotExpired),
+                );
+                authority::set_curator(&mut queued, BOB, CAROL).unwrap();
+                config_at(&expired, &mut queued, sig, &data, 7);
+                assert!(!timelock::is_pending(&queued, &data));
+                super::vault_entry::check_asset_views(
+                    &expired,
+                    queued.clone(),
+                    MemoryAssetPort::new(18),
+                    &ACCOUNTING_VIEWS,
+                );
+                store = queued;
+            }
         }
     }
 
@@ -8645,7 +8877,7 @@ mod vault_entry {
         (calls, malformed)
     }
 
-    fn check_asset_views(
+    pub(super) fn check_asset_views(
         code: &[u8],
         mut store: MemoryStorage,
         mut tokens: MemoryAssetPort,
