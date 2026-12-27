@@ -5369,7 +5369,7 @@ const SHARE_VIEWS: [&str; 11] = [
 fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
     let min = match signature {
         ALLOWANCE_CALL | SET_SENTINEL | SET_NAME | SET_SYMBOL | SUBMIT | REVOKE => 68,
-        SET_OWNER | SET_CURATOR | ADD_ADAPTER | REMOVE_ADAPTER => 36,
+        SET_OWNER | SET_CURATOR | ADD_ADAPTER | REMOVE_ADAPTER | SET_REGISTRY => 36,
         sig if GATE_SETTERS.iter().any(|g| g.0 == sig) => 36,
         SET_ALLOC | INC_TIME | DEC_TIME => 68,
         sig if FEE_EDITS.iter().any(|f| f.0 == sig) => 36,
@@ -6316,6 +6316,8 @@ fn build_time_commands(declarations: &mut Vec<Declaration>) -> [Function; 2] {
     })
 }
 
+const SET_REGISTRY: &str = "setAdapterRegistry(address)";
+const REGISTRY_EVENT: &str = "SetAdapterRegistry(address)";
 const SET_ALLOC: &str = "setIsAllocator(address,bool)";
 const ADD_ADAPTER: &str = "addAdapter(address)";
 const REMOVE_ADAPTER: &str = "removeAdapter(address)";
@@ -6410,7 +6412,8 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
         .chain(FEE_EDITS)
         .chain(CAP_COMMANDS)
         .map(|(sig, event)| (sig, event, None))
-        .chain(GATE_SETTERS.map(|(sig, event, key)| (sig, event, Some(key))));
+        .chain(GATE_SETTERS.map(|(sig, event, key)| (sig, event, Some(key))))
+        .chain([(SET_REGISTRY, REGISTRY_EVENT, Some("adapter_registry"))]);
     let functions = commands.map(|(sig, event, gate)| {
         // Keep command IDs clear of the helper range starting at 30.
         let id = 100 + index;
@@ -6613,6 +6616,24 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
         } else if !decrease {
             let k = pending.len() as u64;
             let abd = map_key(timelock::MODULE, "abdicated", &sel);
+            if sig == SET_REGISTRY {
+                // Native dispatch supplies an empty registry, so no existing adapter qualifies.
+                let length = scalar_key(adapter::MODULE, "adapters_len");
+                v.extend([
+                    call(ok, H_IS_ZERO, vec![cp(account), c32(20)]),
+                    cond(
+                        ok,
+                        vec![],
+                        vec![
+                            sp(ptr, add(&length)),
+                            call(unit, H_ZERO, vec![cp(tmp), c32(8)]),
+                            read(ptr, length.len() as u64, tmp, 8),
+                            call(ok, H_IS_ZERO, vec![cp(tmp), c32(8)]),
+                            require(),
+                        ],
+                    ),
+                ]);
+            }
             let mut accept = topics("Accept(bytes4,bytes)", 2);
             accept[44..48].copy_from_slice(&sel);
             v.extend([
@@ -6737,7 +6758,12 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 emit(76, data, cp(size)),
             ]);
             if let Some(field) = gate {
-                let gate_key = scalar_key(rattle_morpho_v2::gates::MODULE, field);
+                let module = if sig == SET_REGISTRY {
+                    adapter::MODULE
+                } else {
+                    rattle_morpho_v2::gates::MODULE
+                };
+                let gate_key = scalar_key(module, field);
                 v.extend([
                     sp(ptr, add(&gate_key)),
                     write(ptr, gate_key.len() as u64, account, 20),
@@ -7150,7 +7176,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(config)
         .collect(),
         declarations,
-        roots: (1..=16).chain(100..119).collect(),
+        roots: (1..=16).chain(100..120).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -7161,7 +7187,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..35).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..36).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
@@ -7171,6 +7197,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(FEE_EDITS)
         .chain(CAP_COMMANDS)
         .chain(GATE_SETTERS.map(|(sig, event, _)| (sig, event)))
+        .chain([(SET_REGISTRY, REGISTRY_EVENT)])
         .zip(&lowered.entry_points[9..])
     {
         lowered.image.exports.push(ExportEntry {
@@ -7850,6 +7877,48 @@ mod share_transfer {
             } else {
                 assert_eq!(timelock::timelock(&store, target), duration);
             }
+            check_rejection(
+                &code,
+                entry,
+                &store,
+                &data,
+                Some(VaultError::DataNotTimelocked),
+            );
+        }
+    }
+
+    #[test]
+    fn router_registry_setter_matches_native() {
+        use rattle_morpho_v2::{adapter, authority};
+        let code = build_preview_router();
+        let entry = entry_for(&code, SET_REGISTRY);
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, ALICE).unwrap();
+        for target in [CAROL, ZERO_ADDR] {
+            let data = encode_call(SET_REGISTRY, &[AbiArg::Address(target)]).unwrap();
+            assert_eq!(data.len(), 36);
+            let submit = encode_call(SUBMIT, &[AbiArg::Bytes(data.clone())]).unwrap();
+            config_success(&code, &mut store, SUBMIT, &submit);
+            let mut dirty = data.clone();
+            dirty[4] = 1;
+            for bad in [&data[..4], &data[..35], &dirty[..]] {
+                check_rejection(&code, entry, &store, bad, Some(VaultError::InvalidInput));
+            }
+            if target != ZERO_ADDR {
+                let mut denied = store.clone();
+                adapter::add_adapter(&mut denied, BOB).unwrap();
+                check_rejection(
+                    &code,
+                    entry,
+                    &denied,
+                    &data,
+                    Some(VaultError::NotInAdapterRegistry),
+                );
+            } else {
+                adapter::add_adapter(&mut store, BOB).unwrap();
+            }
+            config_success(&code, &mut store, SET_REGISTRY, &data);
+            assert_eq!(adapter::adapter_registry(&store), target);
             check_rejection(
                 &code,
                 entry,
