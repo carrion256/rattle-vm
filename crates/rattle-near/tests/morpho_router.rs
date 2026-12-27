@@ -4432,6 +4432,24 @@ const AT_CALL: &str = "adapters(uint256)";
 const LEN_CALL: &str = "adaptersLength()";
 const MEMBER_CALL: &str = "isAdapter(address)";
 const ADAPTER_VIEWS: [&str; 3] = [AT_CALL, LEN_CALL, MEMBER_CALL];
+const CAP_COMMANDS: [(&str, &str); 4] = [
+    (
+        "increaseAbsoluteCap(bytes,uint256)",
+        "IncreaseAbsoluteCap(bytes32,bytes,uint256)",
+    ),
+    (
+        "decreaseAbsoluteCap(bytes,uint256)",
+        "DecreaseAbsoluteCap(address,bytes32,bytes,uint256)",
+    ),
+    (
+        "increaseRelativeCap(bytes,uint256)",
+        "IncreaseRelativeCap(bytes32,bytes,uint256)",
+    ),
+    (
+        "decreaseRelativeCap(bytes,uint256)",
+        "DecreaseRelativeCap(address,bytes32,bytes,uint256)",
+    ),
+];
 const CAP_VIEWS: [&str; 3] = [
     "allocation(bytes32)",
     "absoluteCap(bytes32)",
@@ -5357,6 +5375,7 @@ fn abi_view_length(signature: &str, bad: u32, low_bits: u32) -> Vec<Statement> {
         sig if FEE_EDITS.iter().any(|f| f.0 == sig) => 36,
         ABDICATE => 36,
         SET_LIQ => 100,
+        sig if CAP_COMMANDS.iter().any(|c| c.0 == sig) => 100,
         ACCRUE_VIEW | LEN_CALL | LIQUIDITY_CALL | DATA_CALL => 4,
         PENALTY_CALL => 36,
         sig if PREDICATES.contains(&sig) => 36,
@@ -6362,7 +6381,7 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
         types::MAX_ADAPTERS,
     };
     const WORK: u64 = 3000;
-    declarations.push(word_buf_decl(WORK, "Config", (MAX_ACTION_BYTES + 512) / 8));
+    declarations.push(word_buf_decl(WORK, "Config", (MAX_ACTION_BYTES + 640) / 8));
     let mut next = 3010;
     let mut add = |data: &[u8]| {
         next += 1;
@@ -6389,6 +6408,7 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
         .into_iter()
         .chain(TIME_EDITS)
         .chain(FEE_EDITS)
+        .chain(CAP_COMMANDS)
         .map(|(sig, event)| (sig, event, None))
         .chain(GATE_SETTERS.map(|(sig, event, key)| (sig, event, Some(key))));
     let functions = commands.map(|(sig, event, gate)| {
@@ -6396,6 +6416,8 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
         let id = 100 + index;
         index += 1;
         let liq = sig == SET_LIQ;
+        let cap = CAP_COMMANDS.iter().any(|c| c.0 == sig);
+        let decrease = cap && sig.starts_with("decrease");
         let duration_key = map_key(timelock::MODULE, "timelock", &[0; 4]);
         let duration = matches!(sig, INC_TIME | DEC_TIME);
         let bytes4 = duration || sig == ABDICATE;
@@ -6450,7 +6472,7 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 H_IS_ZERO,
                 vec![
                     cp(ptr),
-                    c32(if rate {
+                    c32(if rate || cap {
                         0
                     } else if bytes4 {
                         28
@@ -6471,11 +6493,13 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
             // Reuse the expired deadline word, not the scan buffer.
             ptr_off(addr, buf, 256),
             ptr_off(count, buf, 376),
-            ptr_off(data, buf, 384),
+            ptr_off(data, buf, 464),
         ];
         let mut frame = topics(
             event,
-            if rate {
+            if decrease {
+                3
+            } else if rate {
                 1
             } else if liq {
                 4
@@ -6483,6 +6507,83 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                 2
             },
         );
+        let cap_head = b.local(U32);
+        let cap_key = b.local(Ty::RawPointer);
+        let digest = b.local(Ty::RawPointer);
+        let mut cap_len = 0;
+        if cap {
+            use rattle_morpho_v2::caps;
+            let relative = sig.contains("Relative");
+            let field = if relative {
+                "relative_cap"
+            } else {
+                "absolute_cap"
+            };
+            let template = map_key(caps::MODULE, field, &[0; 32]);
+            cap_len = template.len() as u64;
+            assert!(cap_len <= 80);
+            v.push(ptr_off(src, input, 4));
+            v.extend(action_bytes(&mut b, input, src, len, pad, cap_head, 64));
+            if decrease {
+                frame[56..76].copy_from_slice(&ALICE);
+                let curator = scalar_key(authority::MODULE, "curator");
+                let sentinel = map_key(authority::MODULE, "is_sentinel", &ALICE);
+                v.extend([
+                    sp(ptr, add(&curator)),
+                    call(unit, H_ZERO, vec![cp(tmp), c32(20)]),
+                    read(ptr, curator.len() as u64, tmp, 20),
+                    sp(ptr, ST_CALLER),
+                    call(ok, H_BYTES_EQ, vec![cp(tmp), cp(ptr), c32(20)]),
+                    cond(
+                        ok,
+                        vec![],
+                        vec![
+                            sp(ptr, add(&sentinel)),
+                            read(ptr, sentinel.len() as u64, tmp, 1),
+                            bin(ok, BinaryOp::Eq, U64, cp(rc), c64((1 << 63) | 1)),
+                            require(),
+                            Statement::Assign(byte, Rvalue::Load(u8_at(tmp, c32(0)))),
+                            bin(ok, BinaryOp::Eq, U8, cp(byte), c8(1)),
+                            require(),
+                        ],
+                    ),
+                ]);
+            }
+            // Keep the market key live across the Accept event.
+            v.extend([
+                ptr_off(cap_key, buf, 384),
+                sp(ptr, add(&template)),
+                copy(ptr, cap_key, cap_len),
+                ptr_off(digest, cap_key, cap_len - 32),
+                sys(rc, b"rattle_keccak256", vec![cp(src), cp(len), cp(digest)]),
+                ptr_off(account, input, 36),
+                call(
+                    byte,
+                    H_READ_U256_CHECKED,
+                    vec![cp(cap_key), c32(cap_len), cp(word)],
+                ),
+                bin(ok, BinaryOp::Eq, U8, cp(byte), c8(0)),
+                require(),
+            ]);
+            let (hi, lo) = if decrease {
+                (word, account)
+            } else {
+                (account, word)
+            };
+            v.extend([
+                call(ok, H_U256_SUB, vec![cp(hi), cp(lo), cp(tmp)]),
+                require(),
+            ]);
+            if !relative {
+                v.extend([call(ok, H_IS_ZERO, vec![cp(account), c32(16)]), require()]);
+            } else {
+                v.extend([
+                    sp(ptr, add(&U256::WAD.to_be_bytes())),
+                    call(ok, H_U256_SUB, vec![cp(ptr), cp(account), cp(tmp)]),
+                    require(),
+                ]);
+            }
+        }
         if liq {
             frame[56..76].copy_from_slice(&ALICE);
             let role = map_key(authority::MODULE, "is_allocator", &ALICE);
@@ -6509,7 +6610,7 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                     vec![cp(ptr), c32(d.len() as u64), cp(src), cp(len)],
                 ),
             ]);
-        } else {
+        } else if !decrease {
             let k = pending.len() as u64;
             let abd = map_key(timelock::MODULE, "abdicated", &sel);
             let mut accept = topics("Accept(bytes4,bytes)", 2);
@@ -6711,7 +6812,7 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
                     write(key, k, tmp, 1),
                 ]);
             }
-        } else if !liq && gate.is_none() {
+        } else if !liq && !cap && gate.is_none() {
             let flag = if sig == SET_ALLOC {
                 map_key(authority::MODULE, "is_allocator", &ZERO_ADDR)
             } else {
@@ -6830,6 +6931,31 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
             }
         }
         let width = frame.len() as u64;
+        if cap {
+            // Repack the dynamic tail over calldata, excluding gaps and trailing words.
+            v.extend([
+                write(cap_key, cap_len, account, 32),
+                sp(ptr, add(&frame)),
+                copy(ptr, buf, width),
+                ptr_off(ptr, buf, width - 32),
+                copy(digest, ptr, 32),
+                ptr_off(data, input, 4),
+                ptr_off(ptr, input, 68),
+                ptr_off_op(src, input, cp(cap_head)),
+                bin(size, BinaryOp::Add(Mode::Strict), U32, cp(len), cp(pad)),
+                bin(size, BinaryOp::Add(Mode::Strict), U32, cp(size), c32(32)),
+                call(unit, H_COPY, vec![cp(src), cp(ptr), cp(size)]),
+                call(unit, H_ZERO, vec![cp(data), c32(32)]),
+                Statement::Store(u8_at(data, c32(31)), c8(64)),
+                bin(size, BinaryOp::Add(Mode::Strict), U32, cp(size), c32(64)),
+                emit(width, data, cp(size)),
+            ]);
+            body.extend([
+                Statement::WithStorage(buf, Ty::Term(0), v),
+                Statement::Return(c64(0)),
+            ]);
+            return b.build(id, &format!("c_zzzzz_config_{id}"), U64, body);
+        }
         v.extend([
             sp(ptr, add(&frame)),
             copy(ptr, buf, width),
@@ -7024,7 +7150,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(config)
         .collect(),
         declarations,
-        roots: (1..=16).chain(100..115).collect(),
+        roots: (1..=16).chain(100..119).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -7035,7 +7161,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..31).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..35).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
@@ -7043,6 +7169,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(CONFIG)
         .chain(TIME_EDITS)
         .chain(FEE_EDITS)
+        .chain(CAP_COMMANDS)
         .chain(GATE_SETTERS.map(|(sig, event, _)| (sig, event)))
         .zip(&lowered.entry_points[9..])
     {
@@ -7483,6 +7610,105 @@ mod share_transfer {
                 Some(VaultError::DataNotTimelocked),
             );
             authority::set_curator(&mut store, BOB, ALICE).unwrap();
+        }
+    }
+
+    #[test]
+    fn router_cap_commands_match_native() {
+        use rattle_morpho_v2::{authority, crypto::keccak256, timelock};
+        let code = build_preview_router();
+        let expired = router_at(7, U256::ZERO);
+        let market = (0..47u8).collect::<Vec<_>>();
+        let id = keccak256(&market);
+        let mut store = MemoryStorage::new();
+        authority::initialize(&mut store, BOB, ALICE).unwrap();
+        let verify = |s: &MemoryStorage| {
+            let valid = vm_interp::validate_bytecode(&code).unwrap();
+            for sig in &CAP_VIEWS[1..] {
+                let data = encode_call(sig, &[AbiArg::Bytes32(id)]).unwrap();
+                let expected =
+                    native_dispatch(&mut s.clone(), &mut MemoryAssetPort::new(18), &data).unwrap();
+                let entry = resolve_export_selector(
+                    valid.exports(),
+                    u32::from_be_bytes(selector(sig)),
+                    true,
+                )
+                .unwrap();
+                let (_, mut host) = transfer_host(s);
+                assert_eq!(
+                    run_vm(&code, &mut host, entry.func_idx, &data, VM_GAS_BUDGET)
+                        .unwrap()
+                        .0,
+                    expected.output
+                );
+            }
+        };
+        for (pair, max) in CAP_COMMANDS
+            .chunks_exact(2)
+            .zip([u256_limbs(0, 0, u64::MAX, u64::MAX), U256::WAD])
+        {
+            let inc = pair[0].0;
+            let dec = pair[1].0;
+            let call = |sig: &str, value| {
+                encode_call(sig, &[AbiArg::Bytes(market.clone()), AbiArg::Uint(value)]).unwrap()
+            };
+            let excess = call(inc, max.checked_add(U256::ONE).unwrap());
+            let mut invalid = store.clone();
+            config_success(
+                &code,
+                &mut invalid,
+                SUBMIT,
+                &encode_call(SUBMIT, &[AbiArg::Bytes(excess.clone())]).unwrap(),
+            );
+            check_rejection(
+                &code,
+                entry_for(&code, inc),
+                &invalid,
+                &excess,
+                Some(if inc == CAP_COMMANDS[0].0 {
+                    VaultError::CastOverflow
+                } else {
+                    VaultError::RelativeCapAboveOne
+                }),
+            );
+            let data = call(inc, max);
+            let submit = encode_call(SUBMIT, &[AbiArg::Bytes(data.clone())]).unwrap();
+            timelock::set_timelock(&mut store, selector(inc), U256::from_u64(7)).unwrap();
+            config_success(&code, &mut store, SUBMIT, &submit);
+            for sig in [inc, dec] {
+                let entry = entry_for(&code, sig);
+                let full = call(sig, max);
+                for end in [0, 4, 35, 68, 99, full.len() - 1] {
+                    check_rejection(&code, entry, &store, &full[..end], None);
+                }
+            }
+            let entry = entry_for(&code, inc);
+            check_rejection(
+                &code,
+                entry,
+                &store,
+                &data,
+                Some(VaultError::TimelockNotExpired),
+            );
+            authority::set_curator(&mut store, BOB, CAROL).unwrap();
+            config_at(&expired, &mut store, inc, &data, 7);
+            assert!(!timelock::is_pending(&store, &data));
+            verify(&store);
+            let lower = call(dec, U256::ONE);
+            check_rejection(
+                &code,
+                entry_for(&code, dec),
+                &store,
+                &lower,
+                Some(VaultError::Unauthorized),
+            );
+            authority::set_is_sentinel(&mut store, BOB, ALICE, true).unwrap();
+            config_success(&code, &mut store, dec, &lower);
+            verify(&store);
+            authority::set_is_sentinel(&mut store, BOB, ALICE, false).unwrap();
+            authority::set_curator(&mut store, BOB, ALICE).unwrap();
+            config_success(&code, &mut store, dec, &call(dec, U256::ZERO));
+            verify(&store);
         }
     }
 
