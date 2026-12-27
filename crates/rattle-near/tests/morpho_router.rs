@@ -200,6 +200,10 @@ impl NearHostBackend for TestNearBackend {
         Ok(rattle_morpho_v2::crypto::keccak256(data))
     }
 
+    fn ecrecover(&mut self, digest: &Bytes32, v: u8, r: &Bytes32, s: &Bytes32) -> Result<Option<Address>, HostCode> {
+        Ok(rattle_morpho_v2::crypto::ecrecover(digest, v, r, s))
+    }
+
     fn prepaid_gas(&mut self) -> Result<Gas, HostCode> {
         Ok(300_000_000_000_000)
     }
@@ -7063,6 +7067,174 @@ fn build_config(declarations: &mut Vec<Declaration>, now: u64) -> Vec<Function> 
     functions.collect()
 }
 
+#[path = "support/permit_signing.rs"]
+mod permit_signing;
+const PERMIT_CALL: &str = "permit(address,address,uint256,uint256,uint8,bytes32,bytes32)";
+
+// Permit wire tags match morpho_permit_u256; malformed ABI uses router InvalidInput.
+const EXPIRED: u8 = 2;
+const INVALID_SIGNER: u8 = 3;
+
+fn build_router_permit(declarations: &mut Vec<Declaration>, now: u64) -> Function {
+    use rattle_morpho_v2::{abi::selector, crypto::keccak256, permit};
+    const WORK: u64 = 4000;
+    declarations.push(word_buf_decl(WORK, "Permit", 96));
+    let nonce = map_key(native_shares::MODULE, "nonces", &ZERO_ADDR);
+    let allowance = pair_map_key(native_shares::MODULE, "allowance", &ZERO_ADDR, &ZERO_ADDR);
+    let nl = nonce.len() as u64;
+    let al = allowance.len() as u64;
+    let mut topics = 3u32.to_le_bytes().to_vec();
+    for topic in [
+        keccak256(b"Permit(address,address,uint256,uint256,uint256)"),
+        [0; 32],
+        [0; 32],
+    ] {
+        topics.extend(32u32.to_le_bytes());
+        topics.extend(topic);
+    }
+    let mut add = |id, name, bytes: &[u8]| {
+        let (ty, st) = bytes_static_decls(id + 100, id, name, bytes);
+        declarations.extend([ty, st]);
+    };
+    add(4001, "permit", &selector(PERMIT_CALL));
+    add(4002, "timestamp", &U256::from_u64(now).to_be_bytes());
+    add(4003, "permit_type", &permit::PERMIT_TYPEHASH);
+    add(4004, "permit_nonce", &nonce[..nonce.len() - 20]);
+    add(4005, "permit_allowance", &allowance[..allowance.len() - 44]);
+    add(4006, "permit_event", &topics);
+    let mut b = FnBuilder::new(vec![U32, U32], vec![Term::Named(WORK, vec![])]);
+    let [input, owner, spender, value, deadline, sig, ws, nk, ak, current, next, ptr, payload, ec, rec] =
+        b.locals(Ty::RawPointer);
+    let ok = b.local(Ty::Bool);
+    let [rc, desc] = b.locals(U64);
+    let unit = b.local(Ty::Unit);
+    let status = b.local(U8);
+    let low = b.local(U32);
+    let fail = |tag| ret_status(0, input, tag, rc, desc);
+    let require = |tag| cond(ok, vec![], fail(tag));
+    let sp = |id| Statement::Assign(ptr, Rvalue::StaticPointer(id));
+    let copy = |from, to, len| call(unit, H_COPY, vec![cp(from), cp(to), c32(len)]);
+    let hash = |from, len, to| sys(rc, b"rattle_keccak256", vec![cp(from), c32(len), cp(to)]);
+    let mut body = vec![
+        raw_ptr(input, 0),
+        bin(ok, BinaryOp::Ge, U32, cp(1), c32(228)),
+        require(ERR_INVALID_INPUT),
+        bin(
+            ok,
+            BinaryOp::Le,
+            U32,
+            cp(1),
+            c32(rattle_morpho_v2::types::MAX_ABI_BYTES as u64),
+        ),
+        require(ERR_INVALID_INPUT),
+        bin(low, BinaryOp::BitAnd, U32, cp(1), c32(31)),
+        bin(ok, BinaryOp::Eq, U32, cp(low), c32(4)),
+        require(ERR_INVALID_INPUT),
+        sp(4001),
+        call(ok, H_BYTES_EQ, vec![cp(ptr), cp(input), c32(4)]),
+        require(ERR_INVALID_INPUT),
+    ];
+    for (off, n) in [(4, 12), (36, 12), (132, 31)] {
+        body.extend([
+            ptr_off(ptr, input, off),
+            call(ok, H_IS_ZERO, vec![cp(ptr), c32(n)]),
+            require(ERR_INVALID_INPUT),
+        ]);
+    }
+    body.extend([
+        ptr_off(owner, input, 16),
+        ptr_off(spender, input, 48),
+        ptr_off(value, input, 68),
+        ptr_off(deadline, input, 100),
+        ptr_off(sig, input, 132),
+    ]);
+    let mut inner = vec![
+        ptr_off(nk, ws, 192),
+        ptr_off(ak, ws, 288),
+        ptr_off(current, ws, 128),
+        ptr_off(next, ws, 384),
+        ptr_off(payload, ws, 416),
+        ptr_off(ec, ws, 512),
+        ptr_off(rec, ws, 640),
+        sp(4002),
+        call(ok, H_U256_SUB, vec![cp(deadline), cp(ptr), cp(next)]),
+        require(EXPIRED),
+        call(ok, H_IS_ZERO, vec![cp(owner), c32(20)]),
+        cond(ok, fail(INVALID_SIGNER), vec![]),
+        sp(4004),
+        call(
+            unit,
+            H_BUILD_MAP_KEY,
+            vec![cp(ptr), c32(nl - 20), cp(owner), cp(nk)],
+        ),
+        call(
+            status,
+            H_READ_U256_CHECKED,
+            vec![cp(nk), c32(nl), cp(current)],
+        ),
+        bin(ok, BinaryOp::Eq, U8, cp(status), c8(0)),
+        require(8),
+        call(ok, H_U256_INC, vec![cp(current), cp(next)]),
+        require(4),
+        // typehash || owner || spender || value || current nonce || deadline
+        sp(4003),
+        copy(ptr, ws, 32),
+        ptr_off(ptr, input, 4),
+        ptr_off(payload, ws, 32),
+        copy(ptr, payload, 96),
+        ptr_off(ptr, ws, 160),
+        copy(deadline, ptr, 32),
+        ptr_off(payload, ws, 416),
+        ptr_off(ptr, payload, 34),
+        hash(ws, 192, ptr),
+        Statement::Store(u8_at(payload, c32(0)), c8(25)),
+        Statement::Store(u8_at(payload, c32(1)), c8(1)),
+        sp(1070),
+        ptr_off(rec, payload, 2),
+        hash(ptr, 96, rec),
+        hash(payload, 66, ec),
+        ptr_off(ptr, ec, 32),
+        copy(sig, ptr, 96),
+        ptr_off(rec, ws, 640),
+        sys(rc, b"rattle_ecrecover", vec![cp(ec), c32(128), cp(rec)]),
+        ptr_off(ptr, rec, 12),
+        call(ok, H_BYTES_EQ, vec![cp(ptr), cp(owner), c32(20)]),
+        require(INVALID_SIGNER),
+        // Delay both writes until all signature checks pass.
+        sp(4005),
+        call(
+            unit,
+            H_BUILD_PAIR_KEY,
+            vec![cp(ptr), c32(al - 44), cp(owner), cp(spender), cp(ak)],
+        ),
+        call(unit, H_WRITE, vec![cp(nk), c32(nl), cp(next), c32(32)]),
+        call(unit, H_WRITE, vec![cp(ak), c32(al), cp(value), c32(32)]),
+        copy(value, payload, 32),
+        ptr_off(ptr, payload, 32),
+        copy(current, ptr, 32),
+        ptr_off(ptr, payload, 64),
+        copy(deadline, ptr, 32),
+    ];
+    for (id, n) in [(1055, 32), (4006, 96)] {
+        inner.extend([
+            sp(id),
+            copy(ptr, ws, 112),
+            ptr_off(ptr, ws, 56),
+            copy(owner, ptr, 20),
+            ptr_off(ptr, ws, 92),
+            copy(spender, ptr, 20),
+            sys(
+                rc,
+                b"rattle_emit_log",
+                vec![cp(ws), c32(112), cp(payload), c32(n)],
+            ),
+        ]);
+    }
+    body.push(Statement::WithStorage(ws, Ty::Term(0), inner));
+    body.extend(fail(STATUS_OK));
+    b.build(122, "c_zzzzzz_permit", U64, body)
+}
+
 fn router_at(now: u64, balance: U256) -> Vec<u8> {
     let mut setter_decls = Vec::new();
     let [owner, curator, sentinel] = build_setters(&mut setter_decls);
@@ -7171,6 +7343,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             transfer_from,
             build_share_views(&mut declarations, supply.len() as u64),
             build_accrual_view(&mut declarations, now, balance),
+            build_router_permit(&mut declarations, now),
             owner,
             curator,
             sentinel,
@@ -7211,7 +7384,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(config)
         .collect(),
         declarations,
-        roots: (1..=16).chain(100..122).collect(),
+        roots: (1..=16).chain(100..123).collect(),
         target: TargetProfile::RATTLE_VM_V1,
     })
     .expect("lower preview router");
@@ -7222,7 +7395,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
             flags: EXPORT_FLAG_VIEW_V1,
         })
         .to_vec();
-    assert_eq!(lowered.entry_points, (0..38).collect::<Vec<_>>());
+    assert_eq!(lowered.entry_points, (0..39).collect::<Vec<_>>());
     for ((sig, _), &func_idx) in SETTERS
         .into_iter()
         .chain(META_SETTERS)
@@ -7232,7 +7405,7 @@ fn router_at(now: u64, balance: U256) -> Vec<u8> {
         .chain(FEE_EDITS)
         .chain(CAP_COMMANDS)
         .chain(GATE_SETTERS.map(|(sig, event, _)| (sig, event)))
-        .chain([(SET_REGISTRY, REGISTRY_EVENT)])
+        .chain([(SET_REGISTRY, REGISTRY_EVENT), (PERMIT_CALL, "Permit")])
         .zip(&lowered.entry_points[9..])
     {
         lowered.image.exports.push(ExportEntry {
@@ -7421,6 +7594,99 @@ mod share_transfer {
         let mut args: Vec<_> = accounts.iter().copied().map(AbiArg::Address).collect();
         args.push(AbiArg::Uint(amount));
         encode_call(signature, &args).unwrap()
+    }
+
+    #[test]
+    fn router_permit_status_and_effects() {
+        use permit_signing::{address_for_privkey, permit_digest_for, sign_digest_evm};
+        let code = router_at(7, U256::ZERO);
+        let entry = entry_for(&code, PERMIT_CALL);
+        let owner = address_for_privkey(U256::ONE);
+        let value = u256_limbs(1, 2, 3, 4);
+        let signed = |key, chain, seconds| {
+            let deadline = U256::from_u64(seconds);
+            let digest = permit_digest_for(
+                owner,
+                BOB,
+                value,
+                U256::ZERO,
+                deadline,
+                U256::from_u64(chain),
+                SPENDER,
+            );
+            let (v, r, s) = sign_digest_evm(U256::from_u64(key), &digest);
+            encode_call(
+                PERMIT_CALL,
+                &[
+                    AbiArg::Address(owner),
+                    AbiArg::Address(BOB),
+                    AbiArg::Uint(value),
+                    AbiArg::Uint(deadline),
+                    AbiArg::Uint(U256::from_u64(v.into())),
+                    AbiArg::Bytes32(r),
+                    AbiArg::Bytes32(s),
+                ],
+            )
+            .unwrap()
+        };
+        let mut store = MemoryStorage::new();
+        let run = |store: &mut MemoryStorage, data: &[u8], error: Option<(VaultError, u8)>| {
+            let before = store.clone();
+            let (view, mut host) = transfer_host(store);
+            let native = super::vault_entry::dispatch_at(store, &mut MemoryAssetPort::new(18), data, 7);
+            let (out, _) = run_vm(&code, &mut host, entry, data, VM_GAS_BUDGET).unwrap();
+            let mut changes = host.take_change_set(&out);
+            if let Some((reason, tag)) = error {
+                assert_eq!(native.unwrap_err(), reason);
+                assert_eq!(out, [tag]);
+                assert_eq!(*store, before);
+                assert!(changes.storage_changes.is_empty());
+                assert!(changes.logs.is_empty());
+            } else {
+                let expected = native.unwrap();
+                assert_eq!(out, [STATUS_OK]);
+                assert!(expected.output.is_empty());
+                assert_eq!(changes.logs.len(), 2);
+                assert_eq!(expected.events.len(), 2);
+                for (log, ev) in changes.logs.iter().zip(expected.events) {
+                    let mut topics = 3u32.to_le_bytes().to_vec();
+                    for topic in std::iter::once(ev.topic0).chain(ev.topics) {
+                        topics.extend(32u32.to_le_bytes());
+                        topics.extend(topic);
+                    }
+                    assert_eq!(log.topics, topics);
+                    assert_eq!(log.data, ev.data);
+                }
+                host.commit_storage_changes(&mut changes).unwrap();
+                host.finish_change_set(&changes);
+            }
+            assert_eq!(view.snapshot_morpho(), oracle_map(store));
+        };
+        let valid = signed(1, 1, 7);
+        let invalid = Some((VaultError::InvalidInput, 1));
+        for n in [4, 196, 227] {
+            run(&mut store, &valid[..n], invalid);
+        }
+        for pos in [4, 36, 132] {
+            let mut bad = valid.clone();
+            bad[pos] = 1;
+            run(&mut store, &bad, invalid);
+        }
+        run(
+            &mut store,
+            &signed(1, 1, 6),
+            Some((VaultError::PermitDeadlineExpired, 2)),
+        );
+        let signer = Some((VaultError::InvalidSigner, 3));
+        let mut changed = valid.clone();
+        changed[99] ^= 1;
+        for bad in [signed(2, 1, 7), signed(1, 2, 7), changed] {
+            run(&mut store, &bad, signer);
+        }
+        run(&mut store, &valid, None);
+        assert_eq!(native_shares::allowance(&store, owner, BOB), value);
+        assert_eq!(native_shares::nonce(&store, owner), U256::ONE);
+        run(&mut store, &valid, signer);
     }
 
     fn transfer_host(store: &MemoryStorage) -> (NamespacedKvView, NearHost<TestNearBackend>) {
