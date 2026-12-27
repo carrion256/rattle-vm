@@ -147,6 +147,10 @@ the same change**. Unverified claims are a bug.
 
 ### Git, Jujutsu, and workspaces
 
+- **Solo work:** Work and commit directly on `main` in the primary workspace.
+  Create a separate branch only on explicit request. Use isolated workspaces
+  for parallel writers.
+
 - **Never run `git worktree remove --force`** or `jj workspace remove --force`
   (or otherwise force workspace removal). Check the workspace is clean first; if
   cleanup refuses, inspect and preserve local changes instead of forcing deletion.
