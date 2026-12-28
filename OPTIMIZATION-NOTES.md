@@ -430,3 +430,25 @@ Keep the edit: all four medians fell by **71,579,772 gas** (~0.003%).
 check and the 5,054-cycle gas-v1 charge. Only after successful charging
 does `mark_range_warm` warm those pages without repeating the permission
 check. These local measurements cover only the listed inputs.
+
+## STORAGE_READ: warm the validated key after charging
+
+Run `bash scripts/near_sandbox_smoke.sh storage-read` with commit `768cc4e`
+available locally. The script builds that baseline and the working tree with
+the same MVP/wabt recipe and prints a fresh results.json path. Each local
+Sandbox call runs eight reads of `aaaa` through NearHost (lifecycle selector
+`0x8899aabb`). The runner checks the absent key, then seeds an eight-byte
+value and checks the stored bytes before and after the hit series. Misses
+stay cold; hits switch to warm pricing after the first read in each call.
+The loop declares zero output capacity and discards the descriptor.
+
+| Eight reads per call | 768cc4e median gas | Candidate median gas |
+|---|---:|---:|
+| Miss | 3,219,718,864,736 | 3,219,138,555,217 |
+| Hit | 3,300,811,513,420 | 3,300,231,203,901 |
+
+Each group produced five identical transaction-plus-receipt readings
+(excluding setup). Both medians fell by 580,309,519 gas per call (~0.018%).
+Normalized Wasm shrank from 344,755 to 344,754 bytes. The change skips only
+the redundant guest key permission check after charging and committing I/O.
+It leaves gas-v1 prices, buffer validation and storage-slot warmth unchanged.

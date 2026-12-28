@@ -22,6 +22,18 @@ build_wasm() {
   "$WABT/wat2wasm" "$dist/rattle_near.wat" -o "$dist/rattle_near.wasm"
 }
 
+if [ "${1:-}" = storage-read ]; then
+  OUT=$(mktemp -d "$TOOLS/storage-read.XXXXXXXX")
+  BASE=$(mktemp -d)
+  trap 'rm -rf "$BASE"' EXIT
+  git archive 768cc4eafee9eed72f22e550434880d37d89eda3 | tar -x -C "$BASE"
+  (cd "$BASE" && build_wasm "$TOOLS/storage-base-target" "$OUT/baseline")
+  build_wasm "$TOOLS/storage-candidate-target" "$OUT/candidate"
+  echo "Samples: $OUT/results.json" >&2
+  NODE_PATH="$TOOLS/node_modules" node "$ROOT/scripts/near_sandbox_smoke.cjs" storage-read "$OUT" | tee "$OUT/results.json"
+  exit 0
+fi
+
 if [ "${1:-}" = muldiv ]; then
   OUT=$(mktemp -d "$TOOLS/muldiv.XXXXXXXX")
   BASE=$(mktemp -d)

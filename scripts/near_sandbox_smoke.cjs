@@ -4,7 +4,8 @@ const path = require('path');
 const { Worker } = require('near-workspaces');
 
 const wasmPath = process.env.RATTLE_NEAR_WASM;
-if (!wasmPath) {
+const storageDir = process.argv[2] === 'storage-read' ? process.argv[3] : undefined;
+if (!storageDir && !wasmPath) {
   throw new Error('RATTLE_NEAR_WASM is required');
 }
 const fixtureDir = path.join(__dirname, '..', 'crates', 'rattle-near', 'tests', 'fixtures');
@@ -70,9 +71,50 @@ async function expectError(fn, expectedSubstring, label) {
 
 const expectedOutput = Buffer.from([42, 0, 0, 0, 0, 0, 0, 0]); // return42 word, little-endian
 
+// lifecycle_lowered selector 0x8899aabb reads args[0..4] args.length times
+// with zero output capacity. Check actual storage since the loop returns no bytes.
+async function storageRead(root, build) {
+  const wasm = fs.readFileSync(path.join(storageDir, build, 'rattle_near.wasm'));
+  assert(wasm.length > 0 && wasm.length <= 4_000_000, 'invalid Wasm size');
+  const contract = await root.devDeploy(wasm);
+  const id = contract.accountId;
+  const opts = { gas: 300_000_000_000_000n };
+  const tx = await contract.callRaw(id, '__vm_install', install, opts);
+  assert.strictEqual(successValue(tx, 'install').length, 0);
+  const key = Buffer.concat([Buffer.from([1]), programId, Buffer.from('aaaa')]);
+  const value = Buffer.from('abcdefgh');
+  const args = encodeCall(0x8899aabb, Buffer.alloc(8, 0x61));
+  const result = { bytes: wasm.length };
+  for (const kind of ['miss', 'hit']) {
+    if (kind === 'hit') await contract.updateData(key, value);
+    const expected = kind === 'hit' ? [{ key, value }] : [];
+    assert.deepStrictEqual(await contract.provider.viewState(id, key), expected);
+    const samples = [];
+    for (let i = 0; i < 5; i++) {
+      const call = await root.callRaw(id, 'call', args, opts);
+      assert.strictEqual(successValue(call, kind).length, 0);
+      const gas = Number(call.gas_burnt);
+      assert(Number.isSafeInteger(gas) && gas > 0);
+      samples.push(gas);
+    }
+    assert.deepStrictEqual(await contract.provider.viewState(id, key), expected);
+    result[kind] = { samples, median: [...samples].sort((a, b) => a - b)[2] };
+  }
+  return result;
+}
+
 (async () => {
-  const worker = await Worker.init();
+  const worker = await Worker.init({ network: 'sandbox' });
   try {
+    if (storageDir) {
+      const baseline = await storageRead(worker.rootAccount, 'baseline');
+      const candidate = await storageRead(worker.rootAccount, 'candidate');
+      console.log(JSON.stringify({ run: path.basename(storageDir), baseline, candidate }, null, 2));
+      for (const kind of ['miss', 'hit']) {
+        assert(candidate[kind].median < baseline[kind].median, kind + ': no strict improvement');
+      }
+      return;
+    }
     const contract = await worker.rootAccount.devDeploy(wasmPath);
 
     // 1. Smoke exports: smoke_view and rattle_run.

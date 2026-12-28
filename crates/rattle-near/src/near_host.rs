@@ -1041,7 +1041,8 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 let warm = self.warm_keys.contains(&prefixed);
                 charge_syscall_cost(gas, schedule, schedule.storage_read(warm), key_len, output)?;
                 self.storage_io_budget.commit_io(io)?;
-                mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
+                // read_guest_bytes checked the nonempty key before charging.
+                memory.mark_range_warm(key_ptr as u32, key.len())?;
                 let value = match self.overlay_lookup(&prefixed) {
                     Some(value) => value,
                     None => self
@@ -1301,6 +1302,7 @@ mod tests {
         returned: Option<Vec<u8>>,
         failure: Option<Vec<u8>>,
         prepaid_calls: u32,
+        storage_reads: u32,
     }
 
     impl MockBackend {
@@ -1328,6 +1330,7 @@ mod tests {
                 returned: None,
                 failure: None,
                 prepaid_calls: 0,
+                storage_reads: 0,
             }
         }
     }
@@ -1346,6 +1349,7 @@ mod tests {
         }
 
         fn storage_read(&mut self, key: &[u8], max_len: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
+            self.storage_reads += 1;
             for (k, v) in &self.storage {
                 if k.as_slice() == key {
                     if v.len() as u64 > max_len {
@@ -1495,6 +1499,106 @@ mod tests {
         assert!(host.pop_kernel_scope());
         read(&mut host, &mut gas, &mut memory, true);
         assert_eq!(memory.slice(8, 1).expect("parent value"), b"k");
+    }
+
+    #[test]
+    fn storage_read_rejects_bad_ranges_before_charging() {
+        let mut host = make_host(false);
+        let mut memory = LinearMemory::new(3 * 4096);
+        memory.set_region(0, 4096, PageRegion::Stack).unwrap();
+        memory.copy_into(8192, b"keep").unwrap();
+        let mut gas = GasMeter::new(0);
+        for args in [
+            [4096, 0, 8192, 4],
+            [4095, 2, 8192, 4],
+            [1 << 32, 1, 8192, 4],
+            [8191, 2, 1, 4],
+            [8191, 2, 12287, 4],
+        ] {
+            assert_eq!(
+                host.ecall(
+                    v1::STORAGE_READ,
+                    &args,
+                    &mut memory,
+                    &mut gas,
+                    GasSchedule::v1()
+                ),
+                Err(ErrorCode::BadSyscallArgument)
+            );
+        }
+        assert_eq!(host.backend().storage_reads, 0);
+        assert_eq!(host.storage_io_budget.used_bytes(), 0);
+        assert_eq!(memory.slice(8192, 4).unwrap(), b"keep");
+        for page in 0..memory.page_count() {
+            assert!(!memory.is_warm(page));
+            assert!(!memory.is_dirty(page));
+        }
+    }
+
+    #[test]
+    fn storage_read_cross_page_key_warms_only_after_charge() {
+        let schedule = GasSchedule::v1();
+        let limits = vm_spec::limits::ResourceLimits::default_limits();
+        let output = storage_read_charge_bytes(8, &limits).unwrap();
+        for hit in [false, true] {
+            let mut host = make_host(false);
+            let key = guest_storage_key(&host.current_program_id(), b"abc");
+            if hit {
+                host.backend_mut().storage_write(&key, b"xyz").unwrap();
+            }
+            // Retry with fresh pages: only a previous hit warms the storage slot.
+            for previous_reads in 0..2 {
+                let mut memory = LinearMemory::new(4 * 4096);
+                memory.copy_into(4095, b"abc").unwrap();
+                memory.copy_into(12284, b"........").unwrap();
+                let args = &[4095, 3, 12284, 8];
+                let warm = hit && previous_reads == 1;
+                let mut expected = GasMeter::new(1_000_000);
+                charge_syscall_cost(
+                    &mut expected,
+                    schedule,
+                    schedule.storage_read(warm),
+                    3,
+                    output,
+                )
+                .unwrap();
+                let cost = expected.consumed();
+                let io = host.storage_io_budget.used_bytes();
+                let mut short = GasMeter::new(cost - 1);
+                assert_eq!(
+                    host.ecall(v1::STORAGE_READ, args, &mut memory, &mut short, schedule),
+                    Err(ErrorCode::OutOfGas)
+                );
+                assert_eq!(short.remaining(), cost - 1);
+                assert_eq!(host.storage_io_budget.used_bytes(), io);
+                assert_eq!(host.backend().storage_reads, previous_reads);
+                assert_eq!(host.warm_keys.contains(&key), warm);
+                assert_eq!(memory.slice(12284, 8).unwrap(), b"........");
+                for page in 0..4 {
+                    assert!(!memory.is_warm(page));
+                    assert!(!memory.is_dirty(page));
+                }
+
+                let mut exact = GasMeter::new(cost);
+                assert_eq!(
+                    host.ecall(v1::STORAGE_READ, args, &mut memory, &mut exact, schedule),
+                    Ok(if hit { storage_read_result(true, 3) } else { 0 })
+                );
+                assert_eq!(exact.remaining(), 0);
+                assert_eq!(host.backend().storage_reads, previous_reads + 1);
+                assert_eq!(host.warm_keys.contains(&key), hit);
+                let bytes = if hit { b"xyz....." } else { b"........" };
+                assert_eq!(memory.slice(12284, 8).unwrap(), bytes);
+                assert_eq!(
+                    [0, 1, 2, 3].map(|p| memory.is_warm(p)),
+                    [true, true, hit, false]
+                );
+                assert_eq!(
+                    [0, 1, 2, 3].map(|p| memory.is_dirty(p)),
+                    [false, false, hit, false]
+                );
+            }
+        }
     }
 
     #[test]
