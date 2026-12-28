@@ -206,6 +206,9 @@ fn seeded_histories_exercise_both_sides_of_lltv() {
 }
 
 #[cfg(feature = "blue-sweep")]
+mod vault;
+
+#[cfg(feature = "blue-sweep")]
 mod replay {
     use super::*;
     use crate::differential::{
@@ -213,7 +216,7 @@ mod replay {
     };
     use std::{fmt::Write, fs};
 
-    fn word(n: U256) -> String {
+    pub(super) fn word(n: U256) -> String {
         let bytes = n.to_le_bytes();
         let [a, b, c, d] = std::array::from_fn(|i| {
             u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())
@@ -225,9 +228,7 @@ mod replay {
         }
     }
 
-    fn checkpoint(row: &Expected) -> String {
-        let m = row.market;
-        let p = row.position;
+    pub(super) fn checkpoint(m: Market, p: Position) -> String {
         format!(
             "Market {{
             supply: Book {{ assets: {}, shares: {}, balance: {} }},
@@ -286,7 +287,7 @@ mod replay {
             }}",
                 word(amount),
                 word(rate),
-                checkpoint(row),
+                checkpoint(row.market, row.position),
                 row.accepted
             )
             .unwrap();

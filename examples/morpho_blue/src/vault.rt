@@ -1,0 +1,71 @@
+// Append to the Blue kernel in main.rt. Sweep deposits into Blue in full;
+// withdrawals source the entire payout there, leaving no idle cash.
+struct Vault { market: Market, alice: Word, bob: Word }
+
+// The storage entry calls this only for a missing key on fresh zeroed storage.
+fn main_init(v: &mut Vault) -> bool {
+    let market = main_empty();
+    main_snapshot(&mut v.market, &market);
+    main_drop_market(market);
+    v.market.fee_wad.a = 100_000_000_000_000_000;
+    true
+}
+
+fn main_vault() -> Vault {
+    let mut market = main_empty();
+    market.fee_wad.a = 100_000_000_000_000_000;
+    Vault { market: market, alice: main_n(0), bob: main_n(0) }
+}
+
+fn main_drop_vault(v: Vault) {
+    let Vault { market, alice, bob } = v;
+    main_drop_market(market);
+    main_drop(alice);
+    main_drop(bob);
+}
+
+// 1 deposit assets, 2 withdraw assets, 3 redeem shares. Stage both ledgers.
+fn main_order(v: &mut Vault, user: u64, op: u64, amount: &Word, now: u64, rate: &Word) -> bool {
+    if user > 1 || op < 1 || op > 3 || main_small(amount, 0) { return false; }
+    let mut m = main_empty();
+    main_snapshot(&mut m, &v.market);
+    let one = main_n(1);
+    let mut a = main_n(0);
+    let mut s = main_copy(&v.alice);
+    // Convert only the supplier's Blue shares, excluding accrued fee shares.
+    let mut ok = main_accrue_stage(&mut m, now, rate)
+        && main_quote(&mut a, &m.supply, &m.supply.balance, true, false)
+        && main_add(&mut a, &one) == 0 && main_add(&mut s, &v.bob) == 0
+        && main_add(&mut s, &one) == 0;
+    let mut assets = main_copy(amount);
+    let mut shares = main_copy(amount);
+    if op == 3 {
+        ok = ok && main_mul_div(&mut assets, amount, &a, &s, false);
+    } else {
+        ok = ok && main_mul_div(&mut shares, amount, &s, &a, op == 2);
+    }
+    let mut balance = main_copy(&v.alice);
+    if user == 1 { main_set(&mut balance, &v.bob); }
+    if op == 1 {
+        ok = ok && main_add(&mut balance, &shares) == 0;
+    } else {
+        ok = ok && main_sub(&mut balance, &shares);
+    }
+    ok = ok && !main_small(&assets, 0) && !main_small(&shares, 0)
+        && main_update(&mut m.supply, &assets, false, op == 1, false)
+        && !main_eq(&m.supply.balance, &v.market.supply.balance)
+        && !main_lt(&m.supply.assets, &m.borrow.assets);
+    if ok {
+        main_snapshot(&mut v.market, &m);
+        if user == 0 { main_set(&mut v.alice, &balance); }
+        else { main_set(&mut v.bob, &balance); }
+    }
+    main_drop_market(m);
+    main_drop(balance);
+    main_drop(assets);
+    main_drop(shares);
+    main_drop(a);
+    main_drop(s);
+    main_drop(one);
+    ok
+}

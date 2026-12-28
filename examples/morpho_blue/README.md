@@ -75,6 +75,39 @@ rejections. A deliberately incorrect rollback timestamp triggered the
 expected mismatch at seed 0, step 7. A nonzero guest return identifies
 the first failing step, even when both guest engines agree.
 
+## Two-user vault over one Blue market
+
+With the pinned `RATTLE_BIN` above, run:
+
+```sh
+cargo test --locked -p rattle-morpho-v2 --lib blue::
+cargo test --locked -p vm-conformance --lib --features blue-sweep combined_vault_history
+```
+
+The [Rust vault](../../crates/rattle-morpho-v2/src/blue/vault.rs) and
+[guest](src/vault.rt) invest each deposit immediately and pull each payout
+from Blue. No idle cash remains between calls. After accrual, price the
+vault's Blue supply shares down against the whole supply book, excluding
+the fee recipient's shares from the vault's claim. Use that claim plus one
+asset and the two user balances plus one virtual share. Round deposits and
+redemptions down, withdrawals up. Reject zero outputs.
+
+The [15-call test](../../crates/vm-conformance/src/differential/blue_history/vault.rs)
+combines the guest with the unchanged Blue kernel in a temporary source file.
+Alice deposits 10,000. A borrower reaches exactly 80% LLTV. After ten seconds
+of interest and fee minting, Bob's 1,000 assets buy 929 shares. Alice burns
+93 shares to withdraw 100 assets; Bob redeems 100 shares for 107 assets.
+Five rejections cover excess debt, collateral removal at LLTV, insufficient
+liquidity, excess redemption and a dust deposit. Each must preserve both
+balances, market totals, borrower state, fee shares and timestamp.
+
+OpenRattle and the VM check the whole history against Rust in memory.
+A second pass starts a fresh VM per call and checks one 400-byte ledger
+in the local test host. The MIR entry reads the ledger and writes only on
+success. Raw input length selects a fixture command. The test pins the
+compiler's layout, not a portable storage ABI. Trusted user slots and
+simulated cash flows do not provide authentication or token custody.
+
 ## Wide reference kernel
 
 [blue.rs](../../crates/rattle-morpho-v2/src/blue.rs) runs separately from

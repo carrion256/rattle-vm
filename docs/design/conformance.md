@@ -219,6 +219,12 @@ Implemented Rattle-free in `vm-conformance` where noted; the remaining Phase-1 o
   VM gas and requires both engines to return zero. Guest assertions compare
   in-memory state against Rust after each step, not host storage snapshots.
   See [reproduction instructions](../../examples/morpho_blue/README.md#reproduce-the-guest-checks).
+- **Blue vault** (`src/differential/blue_history/vault.rs`, `blue-sweep`):
+  compare a two-user vault and one market against Rust after every call
+  under the same sweep limit. Separately, replay the compiled dispatch in
+  fresh VM instances against one test host. Check the entire stored ledger
+  after each call and require no write on rejection. Only the VM pass
+  covers storage; OpenRattle checks the in-memory history.
 - **Random valid bytecode** (`src/generator.rs`, `tests/generator_sweep.rs`): a deterministic seeded generator that builds structurally valid
   containers (header/directory/sections, valid opcodes, in-range indices, real
   branch targets) from a grammar matching `docs/design/bytecode-v1.md`;

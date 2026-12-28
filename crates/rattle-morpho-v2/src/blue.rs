@@ -281,5 +281,7 @@ impl Market {
     }
 }
 
+pub mod vault;
+
 #[cfg(test)]
 mod tests;
