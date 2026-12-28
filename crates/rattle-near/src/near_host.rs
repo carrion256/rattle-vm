@@ -24,8 +24,8 @@ use vm_spec::limits::{MAX_CALL_ARGS_BYTES_V1, MAX_PRECOMPILE_INPUT_BYTES_V1, MAX
 use vm_spec::syscalls::v1;
 use vm_spec::ErrorCode;
 use vm_syscalls::{
-    charge_syscall, charge_syscall_cost, emit_log_topic_input_bytes, mark_guest_read_pages,
-    read_guest_bytes, storage_read_charge_bytes, storage_read_result, storage_write_charge_bytes,
+    charge_syscall, charge_syscall_cost, emit_log_topic_input_bytes, read_guest_bytes,
+    storage_read_charge_bytes, storage_read_result, storage_write_charge_bytes,
     validate_guest_output_capacity, validate_log_topics_blob_count, validate_muldiv256_round_up,
     validate_read_context_out_len, validate_storage_key_len, write_guest_bytes,
     CumulativeLogBudget, CumulativeStorageIoBudget, SyscallHandler,
@@ -1161,7 +1161,8 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                     return Err(ErrorCode::InternalError);
                 }
                 charge_syscall(gas, schedule, v1::KERNEL_CALL, req_len, out_len)?;
-                mark_guest_read_pages(memory, req_ptr as u32, req_len as usize)?;
+                // read_guest_bytes validated the entire request, including the mandatory header.
+                memory.mark_range_warm(req_ptr as u32, request.len())?;
                 self.dispatch = KernelDispatch::Pending(PendingKernelCallV1 {
                     kernel_hash,
                     selector,
@@ -1294,6 +1295,7 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
 #[cfg(test)]
 mod tests {
     mod emit_log;
+    mod kernel_call;
     mod storage_remove;
     mod storage_write;
 

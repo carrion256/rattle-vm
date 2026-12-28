@@ -7,7 +7,8 @@ const wasmPath = process.env.RATTLE_NEAR_WASM;
 const remove = process.argv[2] === 'storage-remove';
 const mutation = remove || process.argv[2] === 'storage-write';
 const emitLog = process.argv[2] === 'emit-log';
-const benchDir = emitLog || mutation || process.argv[2] === 'storage-read' ? process.argv[3] : undefined;
+const kernel = process.argv[2] === 'kernel-call';
+const benchDir = kernel || emitLog || mutation || process.argv[2] === 'storage-read' ? process.argv[3] : undefined;
 if (!benchDir && !wasmPath) {
   throw new Error('RATTLE_NEAR_WASM is required');
 }
@@ -121,6 +122,28 @@ async function logSamples(root, id, opts, kind) {
   return { samples, median: [...samples].sort((a, b) => a - b)[2] };
 }
 
+async function kernelSamples(root, id, opts, bytes, build) {
+  const plainBytes = fs.statSync(path.join(benchDir, build, 'plain', 'rattle_near.wasm')).size;
+  assert(plainBytes > 0 && plainBytes <= 4_000_000, 'invalid ordinary Wasm size');
+  const samples = [];
+  const cycles = [];
+  for (let i = 0; i < 5; i++) {
+    const input = Buffer.alloc(33, 0xa0 + i);
+    const request = Buffer.concat([programId, u32(0x11223344), u32(0), u32(input.length), input]);
+    const call = await root.callRaw(id, 'bench_kernel_call', request, opts);
+    const report = successValue(call, 'kernel call');
+    assert.strictEqual(report.readBigUInt64LE(8), 500n);
+    assert.deepStrictEqual(report.subarray(16), Buffer.concat(Array(8).fill(input)));
+    const inner = Number(report.readBigUInt64LE());
+    assert(Number.isSafeInteger(inner) && inner > 0);
+    cycles.push(inner);
+    const gas = Number(call.gas_burnt);
+    assert(Number.isSafeInteger(gas) && gas > 0);
+    samples.push(gas);
+  }
+  return { bytes, plainBytes, cycles, kernel: { samples, median: [...samples].sort((a, b) => a - b)[2] } };
+}
+
 async function hostBenchmark(root, build) {
   const wasm = fs.readFileSync(path.join(benchDir, build, 'rattle_near.wasm'));
   assert(wasm.length > 0 && wasm.length <= 4_000_000, 'invalid Wasm size');
@@ -129,6 +152,7 @@ async function hostBenchmark(root, build) {
   successValue(await contract.deploy(wasm), 'deploy');
   const id = contract.accountId;
   const opts = { gas: 300_000_000_000_000n };
+  if (kernel) return kernelSamples(root, id, opts, wasm.length, build);
   const request = emitLog ? fs.readFileSync(path.join(benchDir, 'log.install')) : install;
   const tx = await contract.callRaw(id, '__vm_install', request, opts);
   assert.strictEqual(successValue(tx, 'install').length, 0);
@@ -187,10 +211,11 @@ async function measureHost(build) {
     const report = JSON.stringify({ run: path.basename(benchDir), baseline, candidate }, null, 2);
     fs.writeFileSync(path.join(benchDir, 'results.json'), report + '\n');
     console.log(report);
-    const cases = emitLog ? logCases : mutation ? mutationCases : ['miss', 'hit'];
+    if (kernel) assert.deepStrictEqual(candidate.cycles, baseline.cycles);
+    const cases = kernel ? ['kernel'] : emitLog ? logCases : mutation ? mutationCases : ['miss', 'hit'];
     for (const kind of cases) {
       assert(candidate[kind].median < baseline[kind].median, kind + ': no strict improvement');
-      if (emitLog || mutation) {
+      if (kernel || emitLog || mutation) {
         assert(candidate[kind].samples.every((gas, i) => gas < baseline[kind].samples[i]),
           kind + ': a matched call did not improve');
       }

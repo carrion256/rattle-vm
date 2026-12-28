@@ -636,9 +636,40 @@ fn log_requests() -> (Vec<u8>, Vec<u8>) {
     benchmark_requests(raw_fn(1, "emit_log", vec![addr, addr, word], body))
 }
 
-fn benchmark_requests(entry: Function) -> (Vec<u8>, Vec<u8>) {
-    use vm_spec::CONTRACT_ABI_VERSION_V1;
-    let selector = 1;
+fn write_kernel_caller(out: PathBuf) {
+    let word = Ty::Int(IntTy::U64);
+    let mut body = vec![Statement::WithStorage(2, Ty::Term(0), Vec::new())];
+    for _ in 0..4 {
+        body.push(Statement::Assign(
+            3,
+            Rvalue::Intrinsic(
+                Intrinsic::SystemCall(b"rattle_kernel_call".to_vec()),
+                vec![
+                    Operand::Copy(0),
+                    Operand::Copy(1),
+                    Operand::Copy(2),
+                    Operand::Constant(word, 64),
+                ],
+            ),
+        ));
+        body.push(Statement::Assign(
+            4,
+            Rvalue::Intrinsic(
+                Intrinsic::SystemCall(b"report".to_vec()),
+                vec![Operand::Copy(2), Operand::Copy(3)],
+            ),
+        ));
+    }
+    body.push(Statement::Return(Operand::Constant(word, 0)));
+    let mut caller = raw_fn(1, "kernel_caller", vec![Ty::RawPointer, word, word], body);
+    caller
+        .generics
+        .terms
+        .push(Term::FixedArray(Ty::Int(IntTy::U8), 64));
+    fs::write(out.join("caller.rvm"), benchmark_code(caller)).unwrap();
+}
+
+fn benchmark_code(entry: Function) -> Vec<u8> {
     let mut lowered = lower(&MirProgram {
         functions: vec![entry],
         declarations: vec![],
@@ -647,11 +678,17 @@ fn benchmark_requests(entry: Function) -> (Vec<u8>, Vec<u8>) {
     })
     .unwrap();
     lowered.image.exports = vec![ExportEntry {
-        selector_id: selector,
+        selector_id: 1,
         func_idx: 0,
         flags: 0,
     }];
-    let code = lowered.encode();
+    lowered.encode()
+}
+
+fn benchmark_requests(entry: Function) -> (Vec<u8>, Vec<u8>) {
+    use vm_spec::CONTRACT_ABI_VERSION_V1;
+    let selector = 1u32;
+    let code = benchmark_code(entry);
     let id = canonical_bytecode_hash(&code).unwrap();
     let manifest = ContractDeployManifestV1 {
         rattle_commit: TEST_COMMIT.into(),
@@ -722,6 +759,9 @@ fn write_log_fixture(out: PathBuf) {
 fn main() {
     let mut args = std::env::args_os().skip(1);
     if let Some(mode) = args.next() {
+        if mode == "--kernel-call" {
+            return write_kernel_caller(args.next().expect("--kernel-call OUTPUT_DIR").into());
+        }
         if mode == "--emit-log" {
             return write_log_fixture(args.next().expect("--emit-log OUTPUT_DIR").into());
         }

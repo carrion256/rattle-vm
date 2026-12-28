@@ -22,10 +22,22 @@ build_wasm() {
   "$WABT/wat2wasm" "$dist/rattle_near.wat" -o "$dist/rattle_near.wasm"
 }
 
+# Only the kernel scheduler can dispatch KERNEL_CALL. Link the same test
+# export into disposable copies, never into the ordinary adapter.
+kernel_build() {
+  local src=$1 dist=$2
+  (cd "$src" && build_wasm "$dist/target" "$dist/plain")
+  cp "$ROOT/scripts/kernel_call_bench.rs" "$OUT/caller.rvm" "$src/crates/rattle-near/src/"
+  cp "$ROOT/crates/rattle-near/tests/fixtures/lifecycle_lowered.rvm" "$src/crates/rattle-near/src/child.rvm"
+  printf '\nmod kernel_call_bench;\n' >> "$src/crates/rattle-near/src/lib.rs"
+  (cd "$src" && build_wasm "$dist/target" "$dist")
+}
+
 case "${1:-}" in
   storage-read) revision=768cc4eafee9eed72f22e550434880d37d89eda3 ;;
   storage-write) revision=3957194dff917d371adc6d04cbe6768cbb9a9a4c ;;
   storage-remove) revision=69e30faf1f34e30708fc302cd36e1a7eeff2d6b6 ;;
+  kernel-call) revision=4c10069638e6800976b7346d0fb4ef3f828c0863 ;;
   emit-log) revision=3fd8a3f44524ec4c3a8283ba552aa641fca0f92d ;;
   *) revision= ;;
 esac
@@ -34,9 +46,17 @@ if [ -n "$revision" ]; then
   BASE=$(mktemp -d)
   trap 'rm -rf "$BASE"' EXIT
   git archive "$revision" | tar -x -C "$BASE"
-  # Cargo can reuse a newer archive's output when switching to an older revision.
-  (cd "$BASE" && build_wasm "$TOOLS/storage-base-$revision" "$OUT/baseline")
-  build_wasm "$TOOLS/storage-candidate-target" "$OUT/candidate"
+  if [ "$1" = kernel-call ]; then
+    cargo run --locked -p rattle-near --example build_lifecycle_fixtures -- --kernel-call "$OUT"
+    mkdir "$BASE/current"
+    git ls-files -z | tar --null -T - -cf - | tar -xf - -C "$BASE/current"
+    kernel_build "$BASE" "$OUT/baseline"
+    kernel_build "$BASE/current" "$OUT/candidate"
+  else
+    # Cargo can reuse a newer archive's output when switching to an older revision.
+    (cd "$BASE" && build_wasm "$TOOLS/storage-base-$revision" "$OUT/baseline")
+    build_wasm "$TOOLS/storage-candidate-target" "$OUT/candidate"
+  fi
   if [ "$1" = emit-log ]; then
     cargo run --locked -p rattle-near --example build_lifecycle_fixtures -- --emit-log "$OUT"
   fi

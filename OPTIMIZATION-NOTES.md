@@ -522,3 +522,32 @@ gate. Normalized Wasm grew from 344,759 to 344,775 bytes (+16), below the
 checks limits, charges gas-v1 and commits the log budget before warming
 nonempty ranges and buffering the log. Only duplicate permission walks
 changed.
+
+## KERNEL_CALL: warm the validated request after charging
+
+Run `bash scripts/near_sandbox_smoke.sh kernel-call` with `4c10069`
+available locally. The ordinary lifecycle entry point lacks a kernel
+scheduler. The script first measures ordinary MVP/wabt Wasm size, then
+links the same Sandbox-only export from `scripts/kernel_call_bench.rs`
+into disposable copies of both builds. No production export changes.
+
+Each fresh Sandbox uses the same account and five matched transactions.
+Each transaction builds a registry and runs a caller through
+`execute_kernel_v1` with four synchronous calls to the lifecycle echo
+selector `0x11223344` (44-byte header, 33 argument bytes, 64-byte output
+capacity). The runner checks four child echoes, four resumed caller
+replies, 500 total royalties and matching guest gas (65,939 cycles).
+Reported NEAR gas includes transaction and receipt costs, including
+registry setup, but excludes Wasm deployment.
+
+| Metric | 4c10069 | Candidate |
+|---|---:|---:|
+| Median gas per four-call transaction | 4,513,320,041,991 | 4,513,029,342,584 |
+| Sandbox Wasm bytes | 369,485 | 369,484 |
+| Ordinary Wasm bytes | 344,775 | 344,774 |
+
+Every pair saved 290,699,407 gas. Identical builds tied and failed the
+strict gate. Both artifacts stayed below 4,000,000 bytes. The host still
+checks the header, static mode, output capacity and pending dispatch before
+charging. Only the second request permission walk changed; gas-v1 pricing
+and dispatch order stayed unchanged.
