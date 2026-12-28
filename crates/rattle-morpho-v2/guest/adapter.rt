@@ -1,4 +1,9 @@
-fn penalty_ok(value: &Word) -> bool {
+use crate::authority::valid_address;
+use crate::caps::fits_u64;
+use crate::governance::bool_word;
+use crate::word::{Word, main_drop, main_eq, main_lt, main_n, main_set, main_small};
+
+pub(crate) fn penalty_ok(value: &Word) -> bool {
     fits_u64(value) && value.a <= 20_000_000_000_000_000
 }
 

@@ -1,9 +1,12 @@
-// Append to the Blue kernel in main.rt. Sweep deposits into Blue in full;
+use crate::market::*;
+use crate::word::*;
+
+// Sweep deposits into Blue in full;
 // withdrawals source the entire payout there, leaving no idle cash.
-struct Vault { market: Market, alice: Word, bob: Word }
+pub(crate) struct Vault { pub(crate) market: Market, pub(crate) alice: Word, pub(crate) bob: Word }
 
 // The storage entry calls this only for a missing key on fresh zeroed storage.
-fn main_init(v: &mut Vault) -> bool {
+pub(crate) fn main_init(v: &mut Vault) -> bool {
     let market = main_empty();
     main_snapshot(&mut v.market, &market);
     main_drop_market(market);
@@ -11,13 +14,13 @@ fn main_init(v: &mut Vault) -> bool {
     true
 }
 
-fn main_vault() -> Vault {
+pub(crate) fn main_vault() -> Vault {
     let mut market = main_empty();
     market.fee_wad.a = 100_000_000_000_000_000;
     Vault { market: market, alice: main_n(0), bob: main_n(0) }
 }
 
-fn main_drop_vault(v: Vault) {
+pub(crate) fn main_drop_vault(v: Vault) {
     let Vault { market, alice, bob } = v;
     main_drop_market(market);
     main_drop(alice);
@@ -25,19 +28,19 @@ fn main_drop_vault(v: Vault) {
 }
 
 // Reserve 32 input bytes for the result. Extra length selects the user slot.
-fn main_user_shares(v: &Vault, len: u64, out: &mut Word) -> bool {
+pub(crate) fn main_user_shares(v: &Vault, len: u64, out: &mut Word) -> bool {
     if len == 32 { main_set(out, &v.alice); return true; }
     if len == 33 { main_set(out, &v.bob); return true; }
     false
 }
 
 // At the persisted timestamp, only the vault's supply shares back user assets.
-fn main_total_assets(v: &Vault, len: u64, out: &mut Word) -> bool {
+pub(crate) fn main_total_assets(v: &Vault, len: u64, out: &mut Word) -> bool {
     len == 32 && main_quote(out, &v.market.supply, &v.market.supply.balance, true, false)
 }
 
 // 1 deposit assets, 2 withdraw assets, 3 redeem shares, 4 mint shares.
-fn main_order(v: &mut Vault, user: u64, op: u64, amount: &Word, now: u64, rate: &Word) -> bool {
+pub(crate) fn main_order(v: &mut Vault, user: u64, op: u64, amount: &Word, now: u64, rate: &Word) -> bool {
     if user > 1 || op < 1 || op > 4 || main_small(amount, 0) { return false; }
     let mut m = main_empty();
     main_snapshot(&mut m, &v.market);

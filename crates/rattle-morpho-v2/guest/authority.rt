@@ -1,11 +1,13 @@
-// Each address uses a Word with its top 96 bits clear.
-struct Authority { owner: Word, curator: Word, initialized: bool }
+use crate::word::{Word, main_eq, main_set, main_small};
 
-fn valid_address(x: &Word) -> bool {
+// Each address uses a Word with its top 96 bits clear.
+pub(crate) struct Authority { pub(crate) owner: Word, pub(crate) curator: Word, pub(crate) initialized: bool }
+
+pub(crate) fn valid_address(x: &Word) -> bool {
     x.d == 0 && x.c <= 0xffff_ffff
 }
 
-fn authority_init(a: &mut Authority, owner: &Word, curator: &Word) -> bool {
+pub(crate) fn authority_init(a: &mut Authority, owner: &Word, curator: &Word) -> bool {
     if a.initialized || !main_small(&a.owner, 0) || !main_small(&a.curator, 0)
         || !valid_address(owner) || !valid_address(curator)
         || main_small(owner, 0) || main_small(curator, 0) { return false; }
@@ -16,19 +18,19 @@ fn authority_init(a: &mut Authority, owner: &Word, curator: &Word) -> bool {
 }
 
 // 0 owner, 1 owner or curator, 2 also allocator, 3 also sentinel.
-fn authority_require(a: &Authority, caller: &Word, role: u64, allocator: bool, sentinel: bool) -> bool {
+pub(crate) fn authority_require(a: &Authority, caller: &Word, role: u64, allocator: bool, sentinel: bool) -> bool {
     if role > 3 || !valid_address(caller) || main_small(caller, 0) { return false; }
     main_eq(caller, &a.owner) || (role != 0 && main_eq(caller, &a.curator))
         || (role == 2 && allocator) || (role == 3 && sentinel)
 }
 
-fn authority_set(a: &mut Authority, caller: &Word, next: &Word, owner: bool) -> bool {
+pub(crate) fn authority_set(a: &mut Authority, caller: &Word, next: &Word, owner: bool) -> bool {
     if !authority_require(a, caller, 0, false, false) || !valid_address(next) { return false; }
     if owner { main_set(&mut a.owner, next); } else { main_set(&mut a.curator, next); }
     true
 }
 
-fn authority_role(a: &Authority, caller: &Word, allocator: bool, flag: &mut bool, value: bool) -> bool {
+pub(crate) fn authority_role(a: &Authority, caller: &Word, allocator: bool, flag: &mut bool, value: bool) -> bool {
     if main_small(caller, 0) { return false; }
     if allocator {
         if !main_eq(caller, &a.curator) { return false; }

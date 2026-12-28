@@ -1,3 +1,6 @@
+use crate::caps::fits_u64;
+use crate::word::Word;
+
 // Strings arrive as UTF-8 bytes padded to MAX_ACTION_BYTES. Length counts
 // bytes, not characters. The caller supplies zero padding beyond that length.
 pub struct MetadataCall {

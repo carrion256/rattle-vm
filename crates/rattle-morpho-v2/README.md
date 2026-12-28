@@ -15,11 +15,11 @@ MORPHO_SOURCE_OUT="$PWD/target/morpho-source" \
 ```
 
 Choose a new directory or omit `MORPHO_SOURCE_OUT` for temporary output.
-The [harness](../vm-conformance/tests/morpho_source.rs) joins the shared
-[Blue arithmetic and vault sources](../../examples/morpho_blue/src/) without
-the example's main function, then appends the guest files in filename order.
-It saves the combined `main.rt`, runs `rattle bodies` to produce `morpho.bodies`,
-and selects each named compiler function as the sole root for lowering.
+The [harness](../vm-conformance/tests/morpho_source.rs) stages the guest
+files alongside [Blue's word, market and vault modules](../../examples/morpho_blue/src/).
+OpenRattle resolves sibling modules from the guest `main.rt` via `mod` and
+`use`. The harness checks the qualified names in `morpho.bodies` and selects
+each named compiler function as the sole root for lowering.
 It neither constructs MIR bodies nor executes the dummy CLI `main`.
 Each root produces a separate `.rvm`; the test prints its entry index.
 

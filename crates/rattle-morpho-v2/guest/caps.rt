@@ -1,8 +1,10 @@
-fn fits_u64(n: &Word) -> bool { (n.b | n.c | n.d) == 0 }
+use crate::word::*;
 
-fn within_wad(n: &Word) -> bool { fits_u64(n) && n.a <= 1_000_000_000_000_000_000 }
+pub(crate) fn fits_u64(n: &Word) -> bool { (n.b | n.c | n.d) == 0 }
 
-fn cap_change(slot: &mut Word, value: &Word, increase: bool) -> bool {
+pub(crate) fn within_wad(n: &Word) -> bool { fits_u64(n) && n.a <= 1_000_000_000_000_000_000 }
+
+pub(crate) fn cap_change(slot: &mut Word, value: &Word, increase: bool) -> bool {
     if increase && main_lt(value, slot) { return false; }
     if !increase && main_lt(slot, value) { return false; }
     main_set(slot, value);
@@ -21,7 +23,7 @@ fn caps_allow(next: &Word, absolute: &Word, relative: &Word, first: &Word) -> bo
 }
 
 // One id per packet. Stage all affected packets before committing a batch.
-fn apply_delta(current: &mut Word, value: &Word, negative: bool, exit: bool,
+pub(crate) fn apply_delta(current: &mut Word, value: &Word, negative: bool, exit: bool,
                absolute: &Word, relative: &Word, first: &Word) -> bool {
     if exit && main_small(current, 0) { return false; }
     let mut next = main_copy(current);

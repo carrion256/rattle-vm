@@ -72,23 +72,21 @@ fn native_sibling_module() {
 type Images = std::collections::BTreeMap<&'static str, (Vec<u8>, u32)>;
 
 fn compile(dir: &Path, names: &[&'static str]) -> Images {
-    let guest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rattle-morpho-v2/guest");
-    let blue = include_str!("../../../examples/morpho_blue/src/main.rt");
-    let mut text = blue.split_once("fn main() -> u8").unwrap().0.to_owned();
-    text.push_str(include_str!("../../../examples/morpho_blue/src/vault.rt"));
-    let mut sources: Vec<_> = fs::read_dir(guest)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "rt"))
-        .collect();
-    sources.sort();
-    for path in sources {
-        text.push_str(&fs::read_to_string(path).unwrap());
-        text.push('\n');
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let blue = root.join("../../examples/morpho_blue/src");
+    for module in ["word.rt", "market.rt", "vault.rt"] {
+        fs::copy(blue.join(module), dir.join(module)).unwrap();
+    }
+    for file in fs::read_dir(root.join("../rattle-morpho-v2/guest")).unwrap() {
+        let file = file.unwrap();
+        if file.path().extension().is_some_and(|ext| ext == "rt") {
+            let target = dir.join(file.file_name());
+            assert!(!target.exists(), "duplicate module: {}", target.display());
+            fs::copy(file.path(), target).unwrap();
+        }
     }
     let src = dir.join("main.rt");
     let bodies = dir.join("morpho.bodies");
-    fs::write(&src, text).unwrap();
     let status = Command::new(vm_conformance::differential::rattle_bin_from_env().unwrap())
         .arg("bodies")
         .arg(src)
@@ -98,6 +96,17 @@ fn compile(dir: &Path, names: &[&'static str]) -> Images {
         .unwrap();
     assert!(status.success());
     let mut program = decode_bodies_bytes(&fs::read(bodies).unwrap()).unwrap();
+    for name in [
+        "word::main_mul_div",
+        "market::main_apply",
+        "vault::main_order",
+    ] {
+        let qualified = format!("morpho::{name}");
+        assert!(
+            program.functions.iter().any(|f| f.name == qualified),
+            "missing {qualified}"
+        );
+    }
     names
         .iter()
         .map(|name| {

@@ -216,6 +216,15 @@ mod replay {
     };
     use std::{fmt::Write, fs};
 
+    pub(super) fn stage_modules(dir: &std::path::Path) {
+        fs::create_dir_all(dir).unwrap();
+        let blue =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/morpho_blue/src");
+        for module in ["word.rt", "market.rt", "vault.rt"] {
+            fs::copy(blue.join(module), dir.join(module)).unwrap();
+        }
+    }
+
     pub(super) fn word(n: U256) -> String {
         let bytes = n.to_le_bytes();
         let [a, b, c, d] = std::array::from_fn(|i| {
@@ -252,9 +261,7 @@ mod replay {
 
     // Replace only the example entry point. Never reload the guest from a checkpoint.
     fn source(rows: &[Expected]) -> String {
-        let guest = include_str!("../../../../examples/morpho_blue/src/main.rt");
-        let (kernel, _) = guest.split_once("fn main() -> u8 {").unwrap();
-        let mut src = kernel.to_owned();
+        let mut src = String::from("mod market; mod word; use market::*; use word::*;\n");
         let mut calls = String::new();
         for (i, row) in rows.iter().enumerate() {
             let Step {
@@ -315,7 +322,7 @@ mod replay {
     fn rust_vs_guest_histories() {
         let work = WorkDir::new().unwrap();
         let root = work.path.join("blue_history");
-        fs::create_dir_all(root.join("src")).unwrap();
+        stage_modules(&root.join("src"));
         let bin = rattle_bin_from_env().unwrap();
         let run = |seed, rows: &[Expected]| {
             fs::write(root.join("src/main.rt"), source(rows)).unwrap();

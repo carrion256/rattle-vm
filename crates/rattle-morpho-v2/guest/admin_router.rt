@@ -1,3 +1,10 @@
+use crate::adapter::penalty_ok;
+use crate::authority::valid_address;
+use crate::caps::{cap_change, fits_u64, within_wad};
+use crate::governance::bool_word;
+use crate::token_entry::nonzero_address;
+use crate::word::{Word, main_drop, main_eq, main_lt, main_n, main_set};
+
 // The caller selects the queue slot by exact calldata, not just selector.
 // Dispatch against authenticated role slots. Consume the ticket only on success.
 pub struct AdminRouterCall {

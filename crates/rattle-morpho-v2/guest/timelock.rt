@@ -1,7 +1,9 @@
-// Select slots by action digest; use the target delay for decreaseTimelock.
-struct Pending { active: bool, at: Word }
+use crate::word::{Word, main_add, main_copy, main_drop, main_lt, main_n, main_set};
 
-fn timelock_change(delay: &mut Word, selector: u64, next: &Word, increase: bool) -> bool {
+// Select slots by action digest; use the target delay for decreaseTimelock.
+pub(crate) struct Pending { pub(crate) active: bool, pub(crate) at: Word }
+
+pub(crate) fn timelock_change(delay: &mut Word, selector: u64, next: &Word, increase: bool) -> bool {
     if selector == 0x5c1a1a4f || selector > 0xffff_ffff { return false; }
     if increase && main_lt(next, delay) { return false; }
     if !increase && main_lt(delay, next) { return false; }
@@ -9,7 +11,7 @@ fn timelock_change(delay: &mut Word, selector: u64, next: &Word, increase: bool)
     true
 }
 
-fn timelock_submit(p: &mut Pending, now: &Word, delay: &Word, target_delay: &Word,
+pub(crate) fn timelock_submit(p: &mut Pending, now: &Word, delay: &Word, target_delay: &Word,
                    selector: u64, size: u64) -> bool {
     if p.active || size < 4 || size > 2048 || selector > 0xffff_ffff { return false; }
     let mut at = main_copy(now);
@@ -24,7 +26,7 @@ fn timelock_submit(p: &mut Pending, now: &Word, delay: &Word, target_delay: &Wor
     ok
 }
 
-fn timelock_finish(p: &mut Pending, now: &Word, abdicated: bool, revoke: bool) -> bool {
+pub(crate) fn timelock_finish(p: &mut Pending, now: &Word, abdicated: bool, revoke: bool) -> bool {
     if !p.active || (!revoke && (abdicated || main_lt(now, &p.at))) { return false; }
     let zero = main_n(0);
     main_set(&mut p.at, &zero);

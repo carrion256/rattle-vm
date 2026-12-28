@@ -2,7 +2,7 @@
 
 ## U256 Rattle guest
 
-[src/main.rt](src/main.rt) stores each amount in four little-endian u64
+[src/word.rt](src/word.rt) stores each amount in four little-endian u64
 limbs. Multiply/divide keeps both halves of the 512-bit product, rejects
 quotient overflow and rounds up only on a nonzero remainder. The guest
 stages both books, active share balances, collateral, fee shares and
@@ -42,7 +42,7 @@ export RATTLE_BIN="$(command -v rattle)"
 cargo run -q --locked -p vm-conformance --example differential_sweep -- examples/morpho_blue 0 2
 ```
 
-The compiler produced 42,515 bytes of packed MIR. The same sweep as
+The compiler produced 42,777 bytes of packed MIR. The same sweep as
 [erc4626_like_vault](../erc4626_like_vault/README.md) gave:
 
 ```text
@@ -65,8 +65,8 @@ crash and recovery. Six more steps randomize the action order. Even
 seeds liquidate by collateral and odd seeds by repaid shares.
 
 Rust records each outcome and checks that rejections leave the market
-and position unchanged. The harness replaces only the guest entry point
-in a temporary copy, carries one position through all 18 steps, and
+and position unchanged. The harness generates an entry point that imports
+the unchanged word and market modules, carries one position through all 18 steps, and
 compares every field against Rust after each step. Price updates set
 the oracle input directly. Each history gets 5,000,000 VM gas in total.
 
@@ -100,7 +100,7 @@ supply shares. The mint history checks an exact 10,001-share quote for
 requests and Blue supply overflow must leave the entire ledger unchanged.
 
 The [15-call test](../../crates/vm-conformance/src/differential/blue_history/vault.rs)
-combines the guest with the unchanged Blue kernel in a temporary source file.
+imports the same word, market and vault modules from a temporary crate root.
 Alice deposits 10,000. A borrower reaches exactly 80% LLTV. After ten seconds
 of interest and fee minting, Bob's 1,000 assets buy 929 shares. Alice burns
 93 shares to withdraw 100 assets; Bob redeems 100 shares for 107 assets.

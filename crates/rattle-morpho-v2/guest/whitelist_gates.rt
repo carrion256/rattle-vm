@@ -1,5 +1,9 @@
+use crate::authority::valid_address;
+use crate::share_token::token_next_nonce;
+use crate::word::{Word, main_eq, main_lt, main_small};
+
 // Select the role and membership slots by gate kind, signer and account.
-fn whitelist_signed(listed: &mut bool, nonce: &mut Word, signed_nonce: &Word,
+pub(crate) fn whitelist_signed(listed: &mut bool, nonce: &mut Word, signed_nonce: &Word,
                     value: bool, whitelister: &Word, authorized: bool,
                     recovered: &Word, now: &Word, deadline: &Word) -> bool {
     if !authorized || main_small(whitelister, 0) || !valid_address(whitelister)

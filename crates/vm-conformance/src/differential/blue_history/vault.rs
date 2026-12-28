@@ -180,11 +180,9 @@ fn guest_action(row: &Row) -> (String, U256) {
 
 // Both paths run the same dispatch. Only the in-memory oracle reads checkpoints.
 fn source(rows: &[Row]) -> String {
-    let guest = include_str!("../../../../../examples/morpho_blue/src/main.rt");
-    let mut src = guest.split_once("fn main() -> u8 {").unwrap().0.to_owned();
-    src.push_str(include_str!(
-        "../../../../../examples/morpho_blue/src/vault.rt"
-    ));
+    let mut src = String::from(
+        "mod market; mod vault; mod word; use market::*; use vault::*; use word::*;\n",
+    );
     src.push_str("\nfn main_dispatch(v: &mut Vault, id: u64) -> bool {\n");
     let mut checks = String::new();
     let mut calls = String::new();
@@ -332,7 +330,7 @@ fn seeded_vault_histories() {
 fn check_history(seed: u64, rows: &[Row]) {
     let work = WorkDir::new().unwrap();
     let root = work.path.join("blue_vault");
-    fs::create_dir_all(root.join("src")).unwrap();
+    super::replay::stage_modules(&root.join("src"));
     fs::write(root.join("src/main.rt"), source(rows)).unwrap();
     let cfg = SweepConfig {
         rattle_bin: rattle_bin_from_env().unwrap(),

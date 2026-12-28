@@ -1,3 +1,8 @@
+use crate::caps::fits_u64;
+use crate::share_token::{token_issue, token_unlimited};
+use crate::token_entry::nonzero_address;
+use crate::word::*;
+
 // Input contains the accrued snapshot and the two resolved gate decisions.
 // Operations 1..4 deposit, mint, withdraw, redeem; 5..8 preview in that order.
 fn virtual_offset(decimals: u64) -> u64 {
@@ -11,22 +16,22 @@ fn virtual_offset(decimals: u64) -> u64 {
 }
 
 pub struct Erc4626Call {
-    assets: Word,
-    supply: Word,
-    balance: Word,
-    allowance: Word,
-    decimals: Word,
-    amount: Word,
-    caller: Word,
-    owner: Word,
-    receiver: Word,
-    receive_ok: Word,
-    send_ok: Word,
-    quoted_assets: Word,
-    quoted_shares: Word,
+    pub(crate) assets: Word,
+    pub(crate) supply: Word,
+    pub(crate) balance: Word,
+    pub(crate) allowance: Word,
+    pub(crate) decimals: Word,
+    pub(crate) amount: Word,
+    pub(crate) caller: Word,
+    pub(crate) owner: Word,
+    pub(crate) receiver: Word,
+    pub(crate) receive_ok: Word,
+    pub(crate) send_ok: Word,
+    pub(crate) quoted_assets: Word,
+    pub(crate) quoted_shares: Word,
 }
 
-pub struct Erc4626Result { packet: Erc4626Call, accepted: u64 }
+pub struct Erc4626Result { pub(crate) packet: Erc4626Call, pub(crate) accepted: u64 }
 
 fn erc4626_apply(t: &mut Erc4626Call, op: u64) -> bool {
     if op < 1 || op > 8 || !fits_u64(&t.decimals) || t.decimals.a > 255 { return false; }

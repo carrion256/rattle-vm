@@ -1,3 +1,9 @@
+use crate::authority::valid_address;
+use crate::caps::fits_u64;
+use crate::governance::bool_word;
+use crate::token_entry::nonzero_address;
+use crate::word::*;
+
 // One snapshot of the asset and adapter ports. A nonzero first-assets latch
 // suppresses further accrual in the transaction.
 fn fee_rate(rate: &mut Word, value: &Word, recipient: &Word, limit: u64) -> bool {

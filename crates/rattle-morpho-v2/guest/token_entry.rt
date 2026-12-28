@@ -1,11 +1,16 @@
+use crate::authority::valid_address;
+use crate::permit::permit_apply;
+use crate::share_token::{token_approve, token_issue, token_next_nonce, token_transfer_from};
+use crate::word::{Word, main_eq, main_small};
+
 // Typed state for one call. The caller selects the corresponding keyed slots.
 pub struct TokenCall {
-    caller: Word, owner: Word, recipient: Word, amount: Word,
-    balance: Word, destination: Word, supply: Word, allowance: Word, nonce: Word,
-    signed_nonce: Word, recovered: Word, now: Word, deadline: Word,
+    pub(crate) caller: Word, pub(crate) owner: Word, pub(crate) recipient: Word, pub(crate) amount: Word,
+    pub(crate) balance: Word, pub(crate) destination: Word, pub(crate) supply: Word, pub(crate) allowance: Word, pub(crate) nonce: Word,
+    pub(crate) signed_nonce: Word, pub(crate) recovered: Word, pub(crate) now: Word, pub(crate) deadline: Word,
 }
 
-fn nonzero_address(x: &Word) -> bool {
+pub(crate) fn nonzero_address(x: &Word) -> bool {
     valid_address(x) && !main_small(x, 0)
 }
 

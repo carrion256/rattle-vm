@@ -221,7 +221,8 @@ Implemented Rattle-free in `vm-conformance` where noted; the remaining Phase-1 o
   not cross-crate linking or ordered concatenation.
 - **Morpho guest kernels** (`tests/morpho_source.rs`, `blue-sweep`):
   compile the [guest sources](../../crates/rattle-morpho-v2/README.md) with
-  `rattle bodies`. Select existing function IDs as roots, lower each image,
+  `rattle bodies`. Check module-qualified functions from the shared Blue
+  word, market and vault files. Select existing function IDs as roots, lower each image,
   then run typed packets in fresh VMs. Check results against Rust reference
   transitions and fixed vectors; require unchanged packet bytes on rejection.
   This checks neither the NEAR storage ABI nor full router equivalence.

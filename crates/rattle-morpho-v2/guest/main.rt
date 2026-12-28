@@ -1,5 +1,29 @@
+mod adapter;
+mod admin_router;
+mod allocation;
+mod authority;
+mod blue;
+mod caps;
+mod eip712;
+mod erc4626;
+mod fees;
+mod gates;
+mod governance;
+mod market;
+mod metadata;
+mod permit;
+mod router;
+mod share_token;
+mod timelock;
+mod token_entry;
+mod vault;
+mod whitelist_gates;
+mod word;
+
+use crate::token_entry::{TokenCall, token_call};
+
 // By-value conformance entry: status follows the thirteen input words.
-pub struct TokenResult { packet: TokenCall, accepted: u64 }
+pub struct TokenResult { pub(crate) packet: TokenCall, pub(crate) accepted: u64 }
 
 pub fn share_token(packet: TokenCall, op: u64) -> TokenResult {
     let mut t = packet;

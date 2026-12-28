@@ -1,3 +1,9 @@
+use crate::caps::fits_u64;
+use crate::governance::bool_word;
+use crate::market::main_apply;
+use crate::vault::*;
+use crate::word::{Word, main_drop, main_n, main_set};
+
 // Opcodes 0..7: Blue. 8: oracle update. 9..12: vault orders.
 // 13: user shares. 14: total assets. Views change only output.
 pub struct BlueCall {

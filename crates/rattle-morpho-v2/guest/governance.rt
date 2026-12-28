@@ -1,5 +1,12 @@
+use crate::authority::{Authority, authority_init, authority_require, authority_role, authority_set, valid_address};
+use crate::gates::{gate_allows, whitelist_send_assets, whitelist_setter, whitelist_update};
+use crate::timelock::{Pending, timelock_change, timelock_finish, timelock_submit};
+use crate::token_entry::nonzero_address;
+use crate::whitelist_gates::whitelist_signed;
+use crate::word::{Word, main_copy, main_drop, main_eq, main_set, main_small};
+
 // Select role flags by subject. Access checks use the current caller's flags.
-fn bool_word(x: &Word) -> bool {
+pub(crate) fn bool_word(x: &Word) -> bool {
     main_small(x, 0) || main_small(x, 1)
 }
 

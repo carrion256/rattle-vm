@@ -1,3 +1,8 @@
+use crate::adapter::penalty_ok;
+use crate::caps::apply_delta;
+use crate::governance::bool_word;
+use crate::word::*;
+
 // Adapter port supplies the signed delta; deallocation bypasses lowered caps.
 pub struct AllocationCall {
     allocation: Word,

@@ -1,6 +1,8 @@
+use crate::word::*;
+
 // A caller supplies the account, allowance and supply slots selected by key.
 // Split the self-transfer path so the two mutable balances never alias.
-fn token_issue(balance: &mut Word, supply: &mut Word, amount: &Word, mint: bool) -> bool {
+pub(crate) fn token_issue(balance: &mut Word, supply: &mut Word, amount: &Word, mint: bool) -> bool {
     let mut b = main_copy(balance);
     let mut s = main_copy(supply);
     let ok = if mint {
@@ -17,11 +19,11 @@ fn token_issue(balance: &mut Word, supply: &mut Word, amount: &Word, mint: bool)
     ok
 }
 
-fn token_unlimited(x: &Word) -> bool {
+pub(crate) fn token_unlimited(x: &Word) -> bool {
     (x.a & x.b & x.c & x.d) == 0xffff_ffff_ffff_ffff
 }
 
-fn token_transfer_from(src: &mut Word, dst: &mut Word, allowance: &mut Word,
+pub(crate) fn token_transfer_from(src: &mut Word, dst: &mut Word, allowance: &mut Word,
                        amount: &Word, delegated: bool, same: bool) -> bool {
     let spend = delegated && !token_unlimited(allowance);
     if spend && main_lt(allowance, amount) { return false; }
@@ -40,11 +42,11 @@ fn token_transfer_from(src: &mut Word, dst: &mut Word, allowance: &mut Word,
     true
 }
 
-fn token_approve(allowance: &mut Word, amount: &Word) {
+pub(crate) fn token_approve(allowance: &mut Word, amount: &Word) {
     main_set(allowance, amount);
 }
 
-fn token_next_nonce(nonce: &mut Word) -> bool {
+pub(crate) fn token_next_nonce(nonce: &mut Word) -> bool {
     if token_unlimited(nonce) { return false; }
     let one = main_n(1);
     main_add(nonce, &one);

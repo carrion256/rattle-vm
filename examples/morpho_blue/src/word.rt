@@ -1,0 +1,222 @@
+// Little-endian U256. Only scratch values can wrap; callers discard a failed stage.
+pub(crate) struct Word { pub(crate) a: u64, pub(crate) b: u64, pub(crate) c: u64, pub(crate) d: u64 }
+
+pub(crate) fn main_n(a: u64) -> Word {
+    Word { a: a, b: 0, c: 0, d: 0 }
+}
+
+pub(crate) fn main_copy(x: &Word) -> Word {
+    Word { a: x.a, b: x.b, c: x.c, d: x.d }
+}
+
+pub(crate) fn main_drop(x: Word) {
+    let Word { a: _, b: _, c: _, d: _ } = x;
+}
+
+pub(crate) fn main_set(x: &mut Word, y: &Word) {
+    x.a = y.a;
+    x.b = y.b;
+    x.c = y.c;
+    x.d = y.d;
+}
+
+pub(crate) fn main_eq(x: &Word, y: &Word) -> bool {
+    x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d
+}
+
+pub(crate) fn main_small(x: &Word, n: u64) -> bool {
+    x.a == n && (x.b | x.c | x.d) == 0
+}
+
+pub(crate) fn main_lt(x: &Word, y: &Word) -> bool {
+    if x.d != y.d { return x.d < y.d; }
+    if x.c != y.c { return x.c < y.c; }
+    if x.b != y.b { return x.b < y.b; }
+    x.a < y.a
+}
+
+// Add one limb with carry without overflowing a Rattle scalar.
+fn main_adc(x: &mut u64, y: u64, carry: u64) -> u64 {
+    let room = 0xffff_ffff_ffff_ffff - y;
+    if *x > room {
+        *x = *x - room - 1 + carry;
+        return 1;
+    }
+    if *x == room && carry == 1 {
+        *x = 0;
+        return 1;
+    }
+    *x = *x + y + carry;
+    0
+}
+
+pub(crate) fn main_add(x: &mut Word, y: &Word) -> u64 {
+    let p = main_adc(&mut x.a, y.a, 0);
+    let q = main_adc(&mut x.b, y.b, p);
+    let r = main_adc(&mut x.c, y.c, q);
+    main_adc(&mut x.d, y.d, r)
+}
+
+// x + complement(y) + 1; a final carry means no underflow.
+pub(crate) fn main_sub(x: &mut Word, y: &Word) -> bool {
+    let max: u64 = 0xffff_ffff_ffff_ffff;
+    let p = main_adc(&mut x.a, max - y.a, 1);
+    let q = main_adc(&mut x.b, max - y.b, p);
+    let r = main_adc(&mut x.c, max - y.c, q);
+    main_adc(&mut x.d, max - y.d, r) == 1
+}
+
+fn main_shift(x: &mut Word, bit: u64) -> u64 {
+    let top = x.d / 0x8000_0000_0000_0000;
+    x.d = (x.d & 0x7fff_ffff_ffff_ffff) * 2 + x.c / 0x8000_0000_0000_0000;
+    x.c = (x.c & 0x7fff_ffff_ffff_ffff) * 2 + x.b / 0x8000_0000_0000_0000;
+    x.b = (x.b & 0x7fff_ffff_ffff_ffff) * 2 + x.a / 0x8000_0000_0000_0000;
+    x.a = (x.a & 0x7fff_ffff_ffff_ffff) * 2 + bit;
+    top
+}
+
+fn main_shift_limb(x: &mut Word, limb: u64) -> u64 {
+    let top = x.d;
+    x.d = x.c;
+    x.c = x.b;
+    x.b = x.a;
+    x.a = limb;
+    top
+}
+
+// Shift a 512-bit product into a restoring divider. Reuse lo for the quotient.
+fn main_div(hi: &mut Word, lo: &mut Word, den: &Word, up: bool) -> bool {
+    if !main_lt(hi, den) { return false; }
+    let mut i: u64 = 0;
+    while i < 256 {
+        // Consume 64 zero quotient bits when the next limb cannot reach den.
+        if i <= 192 && main_small(hi, 0) && ((den.b | den.c | den.d) != 0 || lo.d < den.a) {
+            hi.a = main_shift_limb(lo, 0);
+            i = i + 64;
+        } else {
+            let bit = main_shift(lo, 0);
+            let carry = main_shift(hi, bit);
+            if carry != 0 || !main_lt(hi, den) {
+                main_sub(hi, den);
+                lo.a = lo.a + 1;
+            }
+            i = i + 1;
+        }
+    }
+    if up && !main_small(hi, 0) {
+        let one = main_n(1);
+        let ok = main_add(lo, &one) == 0;
+        main_drop(one);
+        return ok;
+    }
+    true
+}
+
+// Divide a 64x64 product one bit at a time when the high half fits below d.
+// The caller guards d < 2^63 so doubling the remainder cannot overflow.
+fn main_half(out: &mut Word, x: u64, y: u64, d: u64, up: bool) -> bool {
+    let base: u64 = 4294967296;
+    let p = (x % base) * (y % base);
+    let q = (x % base) * (y / base);
+    let r = (x / base) * (y % base);
+    let mid = p / base + q % base + r % base;
+    let mut rem = (x / base) * (y / base) + q / base + r / base + mid / base;
+    if rem >= d { return false; }
+    let low = p % base + (mid % base) * base;
+    let mut result: u64 = 0;
+    let mut i: u64 = 64;
+    while i > 0 {
+        i = i - 1;
+        rem = rem * 2 + ((low >> i) & 1);
+        result = result * 2;
+        if rem >= d {
+            rem = rem - d;
+            result = result + 1;
+        }
+    }
+    if up && rem != 0 {
+        if result == 0xffff_ffff_ffff_ffff { return false; }
+        result = result + 1;
+    }
+    out.a = result;
+    out.b = 0;
+    out.c = 0;
+    out.d = 0;
+    true
+}
+
+// Cancel decimal scale factors exactly, never truncate an oracle price.
+// Long division in base 2^32 keeps each remainder times base within u64.
+fn main_cancel_billion(x: &mut Word) -> bool {
+    let base: u64 = 4294967296;
+    let d: u64 = 1_000_000_000;
+    let mid = (x.b % d) * base + x.a / base;
+    let low = (mid % d) * base + x.a % base;
+    if low % d != 0 { return false; }
+    x.b = x.b / d;
+    x.a = (mid / d) * base + low / d;
+    true
+}
+
+pub(crate) fn main_mul_div(out: &mut Word, x: &Word, y: &Word, den: &Word, up: bool) -> bool {
+    if main_small(den, 0) { return false; }
+    if main_eq(x, den) { main_set(out, y); return true; }
+    if main_eq(y, den) { main_set(out, x); return true; }
+    if (x.b | x.c | x.d | y.b | y.c | y.d | den.b | den.c | den.d) == 0 {
+        if y.a == 0 || x.a <= 0xffff_ffff_ffff_ffff / y.a {
+            let product = x.a * y.a;
+            out.a = product / den.a;
+            if up && product % den.a != 0 { out.a = out.a + 1; }
+            out.b = 0;
+            out.c = 0;
+            out.d = 0;
+            return true;
+        }
+        if den.a < 0x8000_0000_0000_0000 && main_half(out, x.a, y.a, den.a, up) {
+            return true;
+        }
+    }
+    if (y.c | y.d | den.c | den.d) == 0 && (y.b | den.b) != 0 {
+        let mut num = main_copy(y);
+        let mut div = main_copy(den);
+        let reduced = main_cancel_billion(&mut num) && main_cancel_billion(&mut div)
+            && main_cancel_billion(&mut num) && main_cancel_billion(&mut div);
+        if reduced && (x.b | x.c | x.d | num.b | div.b) == 0
+            && div.a < 0x8000_0000_0000_0000 && main_half(out, x.a, num.a, div.a, up) {
+            main_drop(num);
+            main_drop(div);
+            return true;
+        }
+        main_drop(num);
+        main_drop(div);
+    }
+    let mut bits = main_copy(x);
+    let mut hi = main_n(0);
+    let mut lo = main_n(0);
+    let mut i: u64 = 0;
+    while i < 256 {
+        // A zero multiplier limb shifts the full product without any adds.
+        if i <= 192 && bits.d == 0 {
+            main_shift_limb(&mut bits, 0);
+            let limb = main_shift_limb(&mut lo, 0);
+            main_shift_limb(&mut hi, limb);
+            i = i + 64;
+        } else {
+            let bit = main_shift(&mut bits, 0);
+            let carry = main_shift(&mut lo, 0);
+            main_shift(&mut hi, carry);
+            if bit != 0 && main_add(&mut lo, y) != 0 {
+                let one = main_n(1);
+                main_add(&mut hi, &one);
+                main_drop(one);
+            }
+            i = i + 1;
+        }
+    }
+    let ok = main_div(&mut hi, &mut lo, den, up);
+    if ok { main_set(out, &lo); }
+    main_drop(bits);
+    main_drop(hi);
+    main_drop(lo);
+    ok
+}

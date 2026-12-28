@@ -1,21 +1,24 @@
+use crate::authority::valid_address;
+use crate::word::{Word, main_eq, main_set, main_small};
+
 // Predicate and intermediary lookups come from the selected external port.
 // 0 receive shares, 1 send shares, 2 receive assets, 3 send assets.
-fn gate_allows(kind: u64, gate: &Word, account: &Word, vault: &Word, predicate: bool) -> bool {
+pub(crate) fn gate_allows(kind: u64, gate: &Word, account: &Word, vault: &Word, predicate: bool) -> bool {
     kind < 4 && (main_small(gate, 0) || (kind == 2 && main_eq(account, vault)) || predicate)
 }
 
-fn whitelist_send_assets(intermediary: bool, listed: bool, resolved: bool, initiator_listed: bool) -> bool {
+pub(crate) fn whitelist_send_assets(intermediary: bool, listed: bool, resolved: bool, initiator_listed: bool) -> bool {
     if intermediary { return resolved && initiator_listed; }
     listed
 }
 
-fn whitelist_setter(setter: &mut Word, caller: &Word, next: &Word) -> bool {
+pub(crate) fn whitelist_setter(setter: &mut Word, caller: &Word, next: &Word) -> bool {
     if main_small(caller, 0) || !main_eq(caller, setter) || !valid_address(next) { return false; }
     main_set(setter, next);
     true
 }
 
-fn whitelist_update(listed: &mut bool, whitelister: &Word, authorized: bool, value: bool) -> bool {
+pub(crate) fn whitelist_update(listed: &mut bool, whitelister: &Word, authorized: bool, value: bool) -> bool {
     if !authorized || main_small(whitelister, 0) { return false; }
     *listed = value;
     true

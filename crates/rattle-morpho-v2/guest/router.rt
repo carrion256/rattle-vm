@@ -1,3 +1,8 @@
+use crate::erc4626::{Erc4626Call, Erc4626Result, erc4626};
+use crate::{TokenResult, share_token};
+use crate::token_entry::TokenCall;
+use crate::word::main_set;
+
 // Dispatch the first four calldata bytes (big-endian) over typed, decoded inputs.
 // Keep transfer and vault state separate: they select different balance slots.
 pub fn router(packet: Erc4626Call, selector: u64) -> Erc4626Result {

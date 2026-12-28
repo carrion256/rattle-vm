@@ -1,3 +1,9 @@
+use crate::authority::valid_address;
+use crate::governance::bool_word;
+use crate::share_token::token_unlimited;
+use crate::token_entry::nonzero_address;
+use crate::word::{Word, main_drop, main_lt, main_n, main_set};
+
 // Prepare requests for the trusted Keccak and recovery ports, never calldata.
 // Serialize the domain and message as big-endian ABI words. Hash the final
 // 66 bytes of (prefix, domain_hash, message_hash) for EIP-712 recovery.
