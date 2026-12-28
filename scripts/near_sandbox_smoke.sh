@@ -22,12 +22,16 @@ build_wasm() {
   "$WABT/wat2wasm" "$dist/rattle_near.wat" -o "$dist/rattle_near.wasm"
 }
 
-if [ "${1:-}" = storage-read ] || [ "${1:-}" = storage-write ]; then
+case "${1:-}" in
+  storage-read) revision=768cc4eafee9eed72f22e550434880d37d89eda3 ;;
+  storage-write) revision=3957194dff917d371adc6d04cbe6768cbb9a9a4c ;;
+  storage-remove) revision=69e30faf1f34e30708fc302cd36e1a7eeff2d6b6 ;;
+  *) revision= ;;
+esac
+if [ -n "$revision" ]; then
   OUT=$(mktemp -d "$TOOLS/$1.XXXXXXXX")
   BASE=$(mktemp -d)
   trap 'rm -rf "$BASE"' EXIT
-  revision=768cc4eafee9eed72f22e550434880d37d89eda3
-  if [ "$1" = storage-write ]; then revision=3957194dff917d371adc6d04cbe6768cbb9a9a4c; fi
   git archive "$revision" | tar -x -C "$BASE"
   # Cargo can reuse a newer archive's output when switching to an older revision.
   (cd "$BASE" && build_wasm "$TOOLS/storage-base-$revision" "$OUT/baseline")

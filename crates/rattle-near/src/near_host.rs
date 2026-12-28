@@ -1096,7 +1096,8 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 self.storage_io_budget.check_io(io)?;
                 charge_syscall(gas, schedule, id, key_len, 0)?;
                 self.storage_io_budget.commit_io(io)?;
-                mark_guest_read_pages(memory, key_ptr as u32, key_len as usize)?;
+                // read_guest_bytes checked the nonempty key before charging.
+                memory.mark_range_warm(key_ptr as u32, key.len())?;
                 let prefixed = guest_storage_key(&self.current_program_id(), &key);
                 self.warm_keys.remove(&prefixed);
                 self.upsert_pending_remove(prefixed);
@@ -1287,6 +1288,7 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
 /// Pack the canonical max-length `RVM-ERR`/`RVM-HOST-ERR` framing tests.
 #[cfg(test)]
 mod tests {
+    mod storage_remove;
     mod storage_write;
 
     use super::*;

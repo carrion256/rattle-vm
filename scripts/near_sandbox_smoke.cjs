@@ -4,8 +4,9 @@ const path = require('path');
 const { Worker } = require('near-workspaces');
 
 const wasmPath = process.env.RATTLE_NEAR_WASM;
-const write = process.argv[2] === 'storage-write';
-const storageDir = write || process.argv[2] === 'storage-read' ? process.argv[3] : undefined;
+const remove = process.argv[2] === 'storage-remove';
+const mutation = remove || process.argv[2] === 'storage-write';
+const storageDir = mutation || process.argv[2] === 'storage-read' ? process.argv[3] : undefined;
 if (!storageDir && !wasmPath) {
   throw new Error('RATTLE_NEAR_WASM is required');
 }
@@ -72,29 +73,32 @@ async function expectError(fn, expectedSubstring, label) {
 
 const expectedOutput = Buffer.from([42, 0, 0, 0, 0, 0, 0, 0]); // return42 word, little-endian
 
-// Selector 0x66778899 writes args[4..] under the four-byte guest key.
-async function storageWrite(root, contract, opts, kind) {
+const mutationCases = remove ? ['missing', 'present', 'empty'] : ['fresh', 'overwrite', 'empty'];
+
+async function storageMutation(root, contract, opts, kind) {
   const id = contract.accountId;
   const samples = [];
   for (let i = 0; i < 5; i++) {
     const guest = Buffer.from(kind[0] + '00' + i);
     const key = Buffer.concat([Buffer.from([1]), programId, guest]);
     const value = Buffer.from(kind === 'empty' ? '' : 'abcdefgh');
-    const before = kind === 'overwrite' ? [{ key, value: Buffer.from('12345678') }] : [];
+    const before = [];
+    if (remove && kind !== 'missing') before.push({ key, value });
+    if (kind === 'overwrite') before.push({ key, value: Buffer.from('12345678') });
     if (before.length) await contract.updateData(key, before[0].value);
     assert.deepStrictEqual(await contract.provider.viewState(id, key), before);
-    const args = encodeCall(0x66778899, Buffer.concat([guest, value]));
+    const args = remove
+      ? encodeCall(0x778899aa, guest)
+      : encodeCall(0x66778899, Buffer.concat([guest, value]));
     const call = await root.callRaw(id, 'call', args, opts);
     assert.strictEqual(successValue(call, kind).length, 0);
-    assert.deepStrictEqual(await contract.provider.viewState(id, key), [{ key, value }]);
+    assert.deepStrictEqual(await contract.provider.viewState(id, key), remove ? [] : [{ key, value }]);
     const gas = Number(call.gas_burnt);
     assert(Number.isSafeInteger(gas) && gas > 0);
     samples.push(gas);
   }
   return { samples, median: [...samples].sort((a, b) => a - b)[2] };
 }
-
-const writeCases = ['fresh', 'overwrite', 'empty'];
 
 async function storageBenchmark(root, build) {
   const wasm = fs.readFileSync(path.join(storageDir, build, 'rattle_near.wasm'));
@@ -106,9 +110,9 @@ async function storageBenchmark(root, build) {
   const opts = { gas: 300_000_000_000_000n };
   const tx = await contract.callRaw(id, '__vm_install', install, opts);
   assert.strictEqual(successValue(tx, 'install').length, 0);
-  if (write) {
+  if (mutation) {
     const result = { bytes: wasm.length };
-    for (const kind of writeCases) result[kind] = await storageWrite(root, contract, opts, kind);
+    for (const kind of mutationCases) result[kind] = await storageMutation(root, contract, opts, kind);
     return result;
   }
   // Selector 0x8899aabb reads args[0..4] args.length times with zero output capacity.
@@ -148,11 +152,11 @@ async function measureStorage(build) {
     const baseline = await measureStorage('baseline');
     const candidate = await measureStorage('candidate');
     console.log(JSON.stringify({ run: path.basename(storageDir), baseline, candidate }, null, 2));
-    for (const kind of write ? writeCases : ['miss', 'hit']) {
+    for (const kind of mutation ? mutationCases : ['miss', 'hit']) {
       assert(candidate[kind].median < baseline[kind].median, kind + ': no strict improvement');
-      if (write) {
+      if (mutation) {
         assert(candidate[kind].samples.every((gas, i) => gas < baseline[kind].samples[i]),
-          kind + ': a matched write did not improve');
+          kind + ': a matched mutation did not improve');
       }
     }
     return;

@@ -477,3 +477,26 @@ Normalized Wasm grew from 344,754 to 344,760 bytes. Only the post-charge
 permission rechecks changed. The host still validates both inputs before
 charging, commits I/O before warming pages, and skips empty value ranges.
 Guest gas-v1 pricing, buffered writes and storage-key warmth stay unchanged.
+
+## STORAGE_REMOVE: warm the validated key after charging
+
+Run `bash scripts/near_sandbox_smoke.sh storage-remove` with `69e30fa`
+available locally. The runner builds that revision and the working tree
+with the same MVP/wabt recipe. Each fresh Sandbox uses the same account
+and four-byte keys. Selector `0x778899aa` removes one key per call.
+The runner checks the starting value (including present-empty) or absence
+and confirms absence after each removal. Only the measured transaction
+and its receipts count toward gas, not setup or seeding.
+
+| Remove | 69e30fa median gas | Candidate median gas | Saved per call |
+|---|---:|---:|---:|
+| Missing | 2,791,886,051,700 | 2,791,812,559,877 | 73,491,823 |
+| Present, 8 bytes | 2,843,180,106,924 | 2,843,106,615,101 | 73,491,823 |
+| Present, empty | 2,843,057,441,964 | 2,842,983,950,141 | 73,491,823 |
+
+All five matched samples per case improved by the same amount. Identical
+builds tied on all 15 calls and failed the strict gate. Normalized Wasm
+shrank from 344,760 to 344,759 bytes. The host still validates the key
+before charging, commits I/O before warming pages, drops the prefixed
+key from the warm set and buffers removal. Only the duplicate page
+permission check changed; guest gas-v1 pricing did not.
