@@ -550,7 +550,7 @@ enum Fixture {
     MulDiv(bool),
 }
 
-fn precompile_program(selector: u32, fixture: Fixture) -> Vec<u8> {
+fn precompile_requests(fixture: Fixture) -> (Vec<u8>, Vec<u8>) {
     let word = Ty::Int(IntTy::U64);
     let (syscall, len) = match fixture {
         Fixture::Recover => ("rattle_ecrecover", Operand::Copy(1)),
@@ -590,8 +590,57 @@ fn precompile_program(selector: u32, fixture: Fixture) -> Vec<u8> {
         Statement::Assign(3, result_len),
     ];
     body.extend(pack_desc(0, 3, 4, 5, 6));
+    benchmark_requests(raw_fn(1, "precompile", vec![word; 5], body))
+}
+
+fn log_requests() -> (Vec<u8>, Vec<u8>) {
+    let addr = Ty::Int(IntTy::U32);
+    let word = Ty::Int(IntTy::U64);
+    // Two length-prefixed 32-byte topics followed by the data payload.
+    let topics_len = Operand::Constant(addr, 4 + 2 * (4 + 32));
+    let mut body = vec![
+        Statement::Assign(
+            2,
+            Rvalue::Binary(
+                BinaryOp::Add(Mode::Strict),
+                addr,
+                Operand::Copy(0),
+                topics_len.clone(),
+            ),
+        ),
+        Statement::Assign(
+            3,
+            Rvalue::Binary(
+                BinaryOp::Sub(Mode::Strict),
+                addr,
+                Operand::Copy(1),
+                topics_len.clone(),
+            ),
+        ),
+    ];
+    for _ in 0..4 {
+        body.push(Statement::Assign(
+            4,
+            Rvalue::Intrinsic(
+                Intrinsic::SystemCall(b"rattle_emit_log".to_vec()),
+                vec![
+                    Operand::Copy(0),
+                    topics_len.clone(),
+                    Operand::Copy(2),
+                    Operand::Copy(3),
+                ],
+            ),
+        ));
+    }
+    body.push(Statement::Return(Operand::Constant(word, 0)));
+    benchmark_requests(raw_fn(1, "emit_log", vec![addr, addr, word], body))
+}
+
+fn benchmark_requests(entry: Function) -> (Vec<u8>, Vec<u8>) {
+    use vm_spec::CONTRACT_ABI_VERSION_V1;
+    let selector = 1;
     let mut lowered = lower(&MirProgram {
-        functions: vec![raw_fn(1, "precompile", vec![word; 5], body)],
+        functions: vec![entry],
         declarations: vec![],
         roots: vec![1],
         target: TargetProfile::RATTLE_VM_V1,
@@ -602,13 +651,7 @@ fn precompile_program(selector: u32, fixture: Fixture) -> Vec<u8> {
         func_idx: 0,
         flags: 0,
     }];
-    lowered.encode()
-}
-
-fn precompile_requests(fixture: Fixture) -> (Vec<u8>, Vec<u8>) {
-    use vm_spec::CONTRACT_ABI_VERSION_V1;
-    let selector = 1;
-    let code = precompile_program(selector, fixture);
+    let code = lowered.encode();
     let id = canonical_bytecode_hash(&code).unwrap();
     let manifest = ContractDeployManifestV1 {
         rattle_commit: TEST_COMMIT.into(),
@@ -669,9 +712,19 @@ fn recovery_wire_matches_known_vector() {
     assert_eq!(&call.args[96..], &s);
 }
 
+fn write_log_fixture(out: PathBuf) {
+    fs::create_dir_all(&out).unwrap();
+    let (install, header) = log_requests();
+    fs::write(out.join("log.install"), install).unwrap();
+    fs::write(out.join("log.header"), header).unwrap();
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     if let Some(mode) = args.next() {
+        if mode == "--emit-log" {
+            return write_log_fixture(args.next().expect("--emit-log OUTPUT_DIR").into());
+        }
         if mode == "--muldiv" {
             let out = PathBuf::from(args.next().expect("--muldiv OUTPUT_DIR"));
             fs::create_dir_all(&out).unwrap();

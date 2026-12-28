@@ -26,6 +26,7 @@ case "${1:-}" in
   storage-read) revision=768cc4eafee9eed72f22e550434880d37d89eda3 ;;
   storage-write) revision=3957194dff917d371adc6d04cbe6768cbb9a9a4c ;;
   storage-remove) revision=69e30faf1f34e30708fc302cd36e1a7eeff2d6b6 ;;
+  emit-log) revision=3fd8a3f44524ec4c3a8283ba552aa641fca0f92d ;;
   *) revision= ;;
 esac
 if [ -n "$revision" ]; then
@@ -36,8 +37,11 @@ if [ -n "$revision" ]; then
   # Cargo can reuse a newer archive's output when switching to an older revision.
   (cd "$BASE" && build_wasm "$TOOLS/storage-base-$revision" "$OUT/baseline")
   build_wasm "$TOOLS/storage-candidate-target" "$OUT/candidate"
+  if [ "$1" = emit-log ]; then
+    cargo run --locked -p rattle-near --example build_lifecycle_fixtures -- --emit-log "$OUT"
+  fi
   echo "Samples: $OUT/results.json" >&2
-  NODE_PATH="$TOOLS/node_modules" node "$ROOT/scripts/near_sandbox_smoke.cjs" "$1" "$OUT" | tee "$OUT/results.json"
+  NODE_PATH="$TOOLS/node_modules" node "$ROOT/scripts/near_sandbox_smoke.cjs" "$1" "$OUT"
   exit 0
 fi
 

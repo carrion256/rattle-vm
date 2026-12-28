@@ -6,8 +6,9 @@ const { Worker } = require('near-workspaces');
 const wasmPath = process.env.RATTLE_NEAR_WASM;
 const remove = process.argv[2] === 'storage-remove';
 const mutation = remove || process.argv[2] === 'storage-write';
-const storageDir = mutation || process.argv[2] === 'storage-read' ? process.argv[3] : undefined;
-if (!storageDir && !wasmPath) {
+const emitLog = process.argv[2] === 'emit-log';
+const benchDir = emitLog || mutation || process.argv[2] === 'storage-read' ? process.argv[3] : undefined;
+if (!benchDir && !wasmPath) {
   throw new Error('RATTLE_NEAR_WASM is required');
 }
 const fixtureDir = path.join(__dirname, '..', 'crates', 'rattle-near', 'tests', 'fixtures');
@@ -100,26 +101,57 @@ async function storageMutation(root, contract, opts, kind) {
   return { samples, median: [...samples].sort((a, b) => a - b)[2] };
 }
 
-async function storageBenchmark(root, build) {
-  const wasm = fs.readFileSync(path.join(storageDir, build, 'rattle_near.wasm'));
+const logCases = ['data', 'empty'];
+
+async function logSamples(root, id, opts, kind) {
+  const header = fs.readFileSync(path.join(benchDir, 'log.header'));
+  const topics = Buffer.concat([u32(2), u32(32), Buffer.alloc(32, 0xaa), u32(32), Buffer.alloc(32, 0xbb)]);
+  const samples = [];
+  for (let i = 0; i < 5; i++) {
+    const data = Buffer.alloc(kind === 'data' ? 33 : 0, 0xc0 + i);
+    const args = Buffer.concat([header, u32(topics.length + data.length), topics, data]);
+    const call = await root.callRaw(id, 'call', args, opts);
+    assert.strictEqual(successValue(call, kind).length, 0);
+    const frame = 'RVM-LOG ' + topics.toString('hex') + ':' + data.toString('hex');
+    assert.deepStrictEqual(call.logs, Array(4).fill(frame));
+    const gas = Number(call.gas_burnt);
+    assert(Number.isSafeInteger(gas) && gas > 0);
+    samples.push(gas);
+  }
+  return { samples, median: [...samples].sort((a, b) => a - b)[2] };
+}
+
+async function hostBenchmark(root, build) {
+  const wasm = fs.readFileSync(path.join(benchDir, build, 'rattle_near.wasm'));
   assert(wasm.length > 0 && wasm.length <= 4_000_000, 'invalid Wasm size');
   // Match the account path and initial trie: random accounts skew write gas.
   const contract = await root.createSubAccount('storage');
   successValue(await contract.deploy(wasm), 'deploy');
   const id = contract.accountId;
   const opts = { gas: 300_000_000_000_000n };
-  const tx = await contract.callRaw(id, '__vm_install', install, opts);
+  const request = emitLog ? fs.readFileSync(path.join(benchDir, 'log.install')) : install;
+  const tx = await contract.callRaw(id, '__vm_install', request, opts);
   assert.strictEqual(successValue(tx, 'install').length, 0);
+  if (emitLog) {
+    const result = { bytes: wasm.length };
+    for (const kind of logCases) result[kind] = await logSamples(root, id, opts, kind);
+    return result;
+  }
   if (mutation) {
     const result = { bytes: wasm.length };
     for (const kind of mutationCases) result[kind] = await storageMutation(root, contract, opts, kind);
     return result;
   }
+  return storageReads(root, contract, opts, wasm.length);
+}
+
+async function storageReads(root, contract, opts, bytes) {
+  const id = contract.accountId;
   // Selector 0x8899aabb reads args[0..4] args.length times with zero output capacity.
   const key = Buffer.concat([Buffer.from([1]), programId, Buffer.from('aaaa')]);
   const value = Buffer.from('abcdefgh');
   const args = encodeCall(0x8899aabb, Buffer.alloc(8, 0x61));
-  const result = { bytes: wasm.length };
+  const result = { bytes };
   for (const kind of ['miss', 'hit']) {
     if (kind === 'hit') await contract.updateData(key, value);
     const expected = kind === 'hit' ? [{ key, value }] : [];
@@ -138,25 +170,29 @@ async function storageBenchmark(root, build) {
   return result;
 }
 
-async function measureStorage(build) {
+async function measureHost(build) {
   const worker = await Worker.init({ network: 'sandbox' });
   try {
-    return await storageBenchmark(worker.rootAccount, build);
+    return await hostBenchmark(worker.rootAccount, build);
   } finally {
     await worker.tearDown();
   }
 }
 
 (async () => {
-  if (storageDir) {
-    const baseline = await measureStorage('baseline');
-    const candidate = await measureStorage('candidate');
-    console.log(JSON.stringify({ run: path.basename(storageDir), baseline, candidate }, null, 2));
-    for (const kind of mutation ? mutationCases : ['miss', 'hit']) {
+  if (benchDir) {
+    const baseline = await measureHost('baseline');
+    const candidate = await measureHost('candidate');
+    // The SDK also prints receipts to stdout, so write the JSON separately.
+    const report = JSON.stringify({ run: path.basename(benchDir), baseline, candidate }, null, 2);
+    fs.writeFileSync(path.join(benchDir, 'results.json'), report + '\n');
+    console.log(report);
+    const cases = emitLog ? logCases : mutation ? mutationCases : ['miss', 'hit'];
+    for (const kind of cases) {
       assert(candidate[kind].median < baseline[kind].median, kind + ': no strict improvement');
-      if (mutation) {
+      if (emitLog || mutation) {
         assert(candidate[kind].samples.every((gas, i) => gas < baseline[kind].samples[i]),
-          kind + ': a matched mutation did not improve');
+          kind + ': a matched call did not improve');
       }
     }
     return;

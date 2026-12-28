@@ -1115,8 +1115,13 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 let input = emit_log_topic_input_bytes(topic_count);
                 charge_syscall(gas, schedule, id, input, data_len)?;
                 self.log_budget.commit_log(topics_len, data_len)?;
-                mark_guest_read_pages(memory, topics_ptr as u32, topics_len as usize)?;
-                mark_guest_read_pages(memory, data_ptr as u32, data_len as usize)?;
+                // read_guest_bytes validated both ranges before charging.
+                if !topics.is_empty() {
+                    memory.mark_range_warm(topics_ptr as u32, topics.len())?;
+                }
+                if !data.is_empty() {
+                    memory.mark_range_warm(data_ptr as u32, data.len())?;
+                }
                 self.logs.push((topics, data));
                 Ok(0)
             }
@@ -1288,6 +1293,7 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
 /// Pack the canonical max-length `RVM-ERR`/`RVM-HOST-ERR` framing tests.
 #[cfg(test)]
 mod tests {
+    mod emit_log;
     mod storage_remove;
     mod storage_write;
 

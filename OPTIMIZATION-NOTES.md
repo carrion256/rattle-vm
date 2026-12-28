@@ -500,3 +500,25 @@ shrank from 344,760 to 344,759 bytes. The host still validates the key
 before charging, commits I/O before warming pages, drops the prefixed
 key from the warm set and buffers removal. Only the duplicate page
 permission check changed; guest gas-v1 pricing did not.
+
+## EMIT_LOG: warm validated topic and data ranges after charging
+
+Run `bash scripts/near_sandbox_smoke.sh emit-log` with `3fd8a3f` available
+locally. The script builds both revisions with the same MVP/wabt recipe,
+then installs the same generated guest at matching accounts in fresh local
+Sandboxes. Each call emits four logs with two distinct 32-byte topics and
+either 33 data bytes or none. The runner checks all four frames byte for
+byte, plus the empty return. Gas includes the transaction and receipts,
+not setup. Each row reports the median of five calls per build.
+
+| Data per log | 3fd8a3f gas | Candidate gas | Saved per four-log call |
+|---|---:|---:|---:|
+| 33 bytes | 2,733,407,359,375 | 2,732,868,605,039 | 538,754,336 |
+| Empty | 2,640,323,193,508 | 2,639,985,191,636 | 338,001,872 |
+
+All ten matched calls improved. Identical builds tied and failed the strict
+gate. Normalized Wasm grew from 344,759 to 344,775 bytes (+16), below the
+4,000,000-byte limit. The host still checks permissions, decodes topics,
+checks limits, charges gas-v1 and commits the log budget before warming
+nonempty ranges and buffering the log. Only duplicate permission walks
+changed.
