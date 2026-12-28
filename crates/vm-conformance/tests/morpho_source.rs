@@ -10,6 +10,65 @@ use vm_exec_core::ExitReason;
 use vm_interp::Interpreter;
 use vm_syscalls::NullSyscallHandler;
 
+#[test]
+fn native_sibling_module() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/module_probe");
+    let dir = std::env::temp_dir().join(format!("rattle-module-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let rattle = vm_conformance::differential::rattle_bin_from_env().unwrap();
+    let bodies = |name: &str| {
+        Command::new(&rattle)
+            .arg("bodies")
+            .arg(dir.join(format!("{name}.rt")))
+            .args(["--crate-name", name, "--output"])
+            .arg(dir.join(format!("{name}.bodies")))
+            .output()
+            .unwrap()
+    };
+
+    fs::copy(fixtures.join("consumer.rt"), dir.join("consumer.rt")).unwrap();
+    let missing = bodies("consumer");
+    assert!(!missing.status.success());
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(error.contains("helper.rt"), "{error}");
+
+    fs::copy(fixtures.join("helper.rt"), dir.join("helper.rt")).unwrap();
+    let compile_probe = |name: &str| {
+        let result = bodies(name);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        decode_bodies_bytes(&fs::read(dir.join(format!("{name}.bodies"))).unwrap()).unwrap()
+    };
+    let helper = compile_probe("helper");
+    assert_eq!(helper.functions[0].name, "helper::twice");
+    // The consumer must resolve the source, not a previous compilation output.
+    fs::remove_file(dir.join("helper.bodies")).unwrap();
+    let mut consumer = compile_probe("consumer");
+    fs::remove_dir_all(dir).unwrap();
+
+    let main = consumer
+        .functions
+        .iter()
+        .find(|f| f.name == "consumer::main")
+        .unwrap();
+    consumer.roots = vec![main.id];
+    assert!(consumer
+        .functions
+        .iter()
+        .any(|f| f.name == "consumer::helper::twice"));
+    let image = lower(&consumer).unwrap();
+    assert_eq!(image.image.functions.len(), 2, "main must reach twice");
+    let code = image.encode();
+    let mut vm = Interpreter::new(&code, DEFAULT_MEMORY_SIZE, 5_000_000).unwrap();
+    vm.state = vm_exec_core::VmState::new(vm.state.program, image.entry_points[0], vm.state.layout)
+        .unwrap();
+    let ExitReason::Return(value) = vm.run(&mut NullSyscallHandler, DEFAULT_MAX_STEPS).unwrap();
+    assert_eq!(value, 42);
+}
+
 type Images = std::collections::BTreeMap<&'static str, (Vec<u8>, u32)>;
 
 fn compile(dir: &Path, names: &[&'static str]) -> Images {

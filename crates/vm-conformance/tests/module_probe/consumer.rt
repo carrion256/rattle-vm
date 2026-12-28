@@ -1,0 +1,4 @@
+mod helper;
+use helper::twice;
+
+fn main() -> u8 { twice(21) }

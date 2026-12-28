@@ -213,6 +213,12 @@ preview, not security audited (`rattle: README.md`).
 
 Implemented Rattle-free in `vm-conformance` where noted; the remaining Phase-1 oracle comparison is covered in §(b):
 
+- **Sibling modules** (`tests/morpho_source.rs::native_sibling_module`, `blue-sweep`):
+  OpenRattle `163b039` resolves `mod helper; use helper::twice;` from an adjacent
+  `helper.rt`. The [probe](../../crates/vm-conformance/tests/module_probe/)
+  compiles each root separately, checks rejection without the helper source,
+  and runs the consumer in the VM (42). This tests same-crate source resolution,
+  not cross-crate linking or ordered concatenation.
 - **Morpho guest kernels** (`tests/morpho_source.rs`, `blue-sweep`):
   compile the [guest sources](../../crates/rattle-morpho-v2/README.md) with
   `rattle bodies`. Select existing function IDs as roots, lower each image,
