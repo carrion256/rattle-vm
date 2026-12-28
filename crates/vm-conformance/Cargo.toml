@@ -15,5 +15,9 @@ vm-gas = { path = "../vm-gas" }
 vm-syscalls = { path = "../vm-syscalls" }
 rattle-mir-lower = { path = "../rattle-mir-lower" }
 
+[features]
+blue-sweep = []
+
 [dev-dependencies]
+rattle-morpho-v2 = { path = "../rattle-morpho-v2" }
 serde_json = "1"

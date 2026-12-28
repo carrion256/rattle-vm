@@ -213,6 +213,12 @@ preview, not security audited (`rattle: README.md`).
 
 Implemented Rattle-free in `vm-conformance` where noted; the remaining Phase-1 oracle comparison is covered in §(b):
 
+- **Morpho Blue histories** (`src/differential/blue_history.rs`): default
+  tests check seeded U256 reference transitions and rollback. With
+  `blue-sweep`, the harness runs each history through §(b) under 5,000,000
+  VM gas and requires both engines to return zero. Guest assertions compare
+  in-memory state against Rust after each step, not host storage snapshots.
+  See [reproduction instructions](../../examples/morpho_blue/README.md#reproduce-the-guest-checks).
 - **Random valid bytecode** (`src/generator.rs`, `tests/generator_sweep.rs`): a deterministic seeded generator that builds structurally valid
   containers (header/directory/sections, valid opcodes, in-range indices, real
   branch targets) from a grammar matching `docs/design/bytecode-v1.md`;

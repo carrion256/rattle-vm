@@ -48,11 +48,16 @@ oracle report stderr byte-for-byte against flattened `VmReport.logs`, normalized
 output-channel host events, and `returned <value>` against
 `VmReport.returned`. Direct packed inputs are rejected for oracle sweeps;
 storage/context post-state comparison remains pending evidence because the
-pinned interpreter exposes no snapshot. Unit/integration tests use a mock
+pinned interpreter exposes no snapshot. Default runner tests use a mock
 `rattle` script; a local stage-2 OpenRattle `163b039` binary produced a real
 2-seed clean sweep for a local `main() -> u8 { 42 }` crate (see
 `docs/design/conformance.md` §(b)). Vectors pin exit/gas and expected
 return/host-event/log values where set. See the design doc.
+
+The [Morpho Blue history test](../../examples/morpho_blue/README.md#reproduce-the-guest-checks)
+uses the local `rattle-morpho-v2` dev-dependency for expected state.
+Default tests check the seeded reference paths. Enable `blue-sweep` with
+`RATTLE_BIN` set to replay those paths against OpenRattle and the VM.
 
 ## Reconciliation notes (concurrent crates)
 

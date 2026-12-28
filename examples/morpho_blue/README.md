@@ -51,8 +51,29 @@ seed 1: divergences=0 oracle=Completed vm_returned=Some(0)
 2 seeds: 2 clean, 0 divergent
 ```
 
-Both seeds exercise the same built-in checks. The sweep compares the
-OpenRattle interpreter with the VM, not random histories against Rust.
+Both seeds exercise the same built-in checks. For different market
+histories, run the following test with the same pinned `RATTLE_BIN`:
+
+```sh
+cargo test --locked -p vm-conformance --lib --features blue-sweep blue_history -- --nocapture
+```
+
+[The harness](../../crates/vm-conformance/src/differential/blue_history.rs)
+uses SplitMix64 seeds 0–7. Each history starts with 12 steps that vary
+amounts, share quotes, rates, elapsed time and prices across a price
+crash and recovery. Six more steps randomize the action order. Even
+seeds liquidate by collateral and odd seeds by repaid shares.
+
+Rust records each outcome and checks that rejections leave the market
+and position unchanged. The harness replaces only the guest entry point
+in a temporary copy, carries one position through all 18 steps, and
+compares every field against Rust after each step. Price updates set
+the oracle input directly. Each history gets 5,000,000 VM gas in total.
+
+OpenRattle and the VM matched Rust on 120 accepted steps and 24
+rejections. A deliberately incorrect rollback timestamp triggered the
+expected mismatch at seed 0, step 7. A nonzero guest return identifies
+the first failing step, even when both guest engines agree.
 
 ## Wide reference kernel
 

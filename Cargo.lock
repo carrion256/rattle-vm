@@ -463,6 +463,7 @@ name = "vm-conformance"
 version = "0.1.0"
 dependencies = [
  "rattle-mir-lower",
+ "rattle-morpho-v2",
  "serde_json",
  "vm-exec-core",
  "vm-gas",

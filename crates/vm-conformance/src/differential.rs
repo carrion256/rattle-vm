@@ -904,6 +904,9 @@ pub fn run_seed_sweep(config: &SweepConfig) -> Result<SweepReport, DifferentialE
 }
 
 #[cfg(test)]
+mod blue_history;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
