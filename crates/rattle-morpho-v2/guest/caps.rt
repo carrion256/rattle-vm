@@ -1,0 +1,65 @@
+fn fits_u64(n: &Word) -> bool { (n.b | n.c | n.d) == 0 }
+
+fn within_wad(n: &Word) -> bool { fits_u64(n) && n.a <= 1_000_000_000_000_000_000 }
+
+fn cap_change(slot: &mut Word, value: &Word, increase: bool) -> bool {
+    if increase && main_lt(value, slot) { return false; }
+    if !increase && main_lt(slot, value) { return false; }
+    main_set(slot, value);
+    true
+}
+
+fn caps_allow(next: &Word, absolute: &Word, relative: &Word, first: &Word) -> bool {
+    if main_small(absolute, 0) || main_lt(absolute, next) || !within_wad(relative) { return false; }
+    if relative.a == 1_000_000_000_000_000_000 { return true; }
+    let mut limit = main_n(0);
+    let wad = main_n(1_000_000_000_000_000_000);
+    let ok = main_mul_div(&mut limit, first, relative, &wad, false) && !main_lt(&limit, next);
+    main_drop(limit);
+    main_drop(wad);
+    ok
+}
+
+// One id per packet. Stage all affected packets before committing a batch.
+fn apply_delta(current: &mut Word, value: &Word, negative: bool, exit: bool,
+               absolute: &Word, relative: &Word, first: &Word) -> bool {
+    if exit && main_small(current, 0) { return false; }
+    let mut next = main_copy(current);
+    let fits = if negative { main_sub(&mut next, value) } else { main_add(&mut next, value) == 0 };
+    let ok = fits && (exit || caps_allow(&next, absolute, relative, first));
+    if ok { main_set(current, &next); }
+    main_drop(next);
+    ok
+}
+
+pub struct CapsCall {
+    allocation: Word,
+    absolute: Word,
+    relative: Word,
+    first: Word,
+    value: Word,
+}
+
+pub struct CapsResult { packet: CapsCall, accepted: u64 }
+
+fn caps_apply(t: &mut CapsCall, op: u64) -> bool {
+    if op == 1 || op == 2 {
+        return (t.value.c | t.value.d) == 0 && cap_change(&mut t.absolute, &t.value, op == 1);
+    }
+    if op == 3 || op == 4 {
+        return within_wad(&t.value) && cap_change(&mut t.relative, &t.value, op == 3);
+    }
+    if op == 5 {
+        if main_small(&t.first, 0) { main_set(&mut t.first, &t.value); }
+        return true;
+    }
+    (op == 6 || op == 7) && apply_delta(&mut t.allocation, &t.value, op == 7, false,
+                                       &t.absolute, &t.relative, &t.first)
+}
+
+pub fn caps(packet: CapsCall, op: u64) -> CapsResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if caps_apply(&mut t, op) { status = 1; }
+    CapsResult { packet: t, accepted: status }
+}

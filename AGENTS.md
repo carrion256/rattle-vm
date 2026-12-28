@@ -12,9 +12,9 @@ MIR subset into `.rvm` bytecode, and a `no_std` interpreter runs it in a
 
 **Current state (verify before claiming):** core VM, packed MIR decoding and
 MIR lowering are implemented, and the differential runner (`rattle bodies` +
-`rattle-mir-lower` + `rattle interpret` vs `vm-interp`) exists but has only
-been tested against a mock `rattle` script; no built `rattle` binary executes a
-real program end-to-end here. `cargo check --workspace` is clean,
+`rattle-mir-lower` + `rattle interpret` vs `vm-interp`) supports real sweeps
+with pinned OpenRattle. See `docs/design/conformance.md` §(b)–(c) for evidence
+and limitations. `cargo check --workspace` passes,
 `cargo test --workspace` passes across all crates, and `vm-interp` and
 `rattle-near` build for `wasm32-unknown-unknown --release`. The interpreter/
 executor (all opcodes including aggregate `CALL`/`RETURN`, `WithStorage`,
@@ -26,8 +26,7 @@ enforcement, buffered transaction-scoped `HostChangeSetV1`, and replay tests.
 `rattle-mir-lower` decodes packed Rattle `MirFile`/`bodies` bytes and lowers
 the resulting `MirProgram` through layout/emission (validated with
 `vm-validate`); `vm-conformance::differential` runs the bounded seed sweep.
-Phase 2 proofs/`VerifiedRuntime` do not exist; no built Rattle binary runs a
-real program end-to-end in this workspace yet.
+Phase 2 proofs/`VerifiedRuntime` do not exist.
 
 **Honest label rule:** never call anything `VerifiedRuntime`. Until the Phase 2
 `IsRunByVm` theorem and progress lemma exist, an attested `VerifiedSource`
@@ -55,6 +54,20 @@ Treat design docs as part of the diff: code and its doc/table must agree **in
 the same change**. Unverified claims are a bug.
 
 ## 3. Hard invariants (do not violate)
+
+### Guest kernels: Rattle first
+
+- Implement every contract kernel and its entry points in checked-in `.rt`
+  source. For Morpho, keep the guest sources alongside the kernel crate or
+  link their exact paths from the crate README. Use Rust only for independent
+  references, differential exploration and test/build harnesses, never as
+  the guest implementation. This rule does not change the VM language.
+- Compile the actual source through pinned OpenRattle (`RATTLE_BIN`, §7).
+  Do not hand-construct or patch MIR to implement a kernel, wrapper or
+  missing host operation. Keep legacy MIR fixtures clearly labelled as tests;
+  never substitute them for source-built artifacts.
+- If the toolchain blocks an operation, record a reproducer and the missing
+  behavior. Leave that kernel incomplete rather than shipping a Rust fallback.
 
 ### Language and dependency policy
 
@@ -366,6 +379,12 @@ cargo build -p vm-interp --target wasm32-unknown-unknown --release
   questions must stay visible; no premature "verified" wording.
 
 ## 8. Definition of done
+
+- [ ] For each guest kernel, name the `.rt` implementation and entry points,
+      reproduce the pinned OpenRattle build, and run its compiled output
+      against the Rust reference for success, rejection and rollback.
+      Rust-only tests, generated MIR, stubs and source-free artifacts do not
+      satisfy this check.
 
 - [ ] The change matches `CONVENTIONS.md` and the relevant design doc; both are
       updated in the same diff if behavior or decisions changed.

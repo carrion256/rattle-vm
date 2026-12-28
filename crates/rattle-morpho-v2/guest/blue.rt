@@ -1,0 +1,86 @@
+// Opcodes 0..7: Blue. 8: oracle update. 9..12: vault orders.
+// 13: user shares. 14: total assets. Views change only output.
+pub struct BlueCall {
+    supply_assets: Word,
+    supply_shares: Word,
+    supplier: Word,
+    borrow_assets: Word,
+    borrow_shares: Word,
+    borrower: Word,
+    collateral: Word,
+    price: Word,
+    fee: Word,
+    fee_shares: Word,
+    lltv: Word,
+    last: Word,
+    alice: Word,
+    bob: Word,
+    amount: Word,
+    now: Word,
+    rate: Word,
+    by_shares: Word,
+    user: Word,
+    output: Word,
+}
+
+pub struct BlueResult { packet: BlueCall, accepted: u64 }
+
+fn blue_apply(t: &mut BlueCall, op: u64) -> bool {
+    if !fits_u64(&t.lltv) || !fits_u64(&t.last) || !fits_u64(&t.now)
+        || !bool_word(&t.user) || !bool_word(&t.by_shares) { return false; }
+    let mut v = main_vault();
+    main_set(&mut v.market.supply.assets, &t.supply_assets);
+    main_set(&mut v.market.supply.shares, &t.supply_shares);
+    main_set(&mut v.market.supply.balance, &t.supplier);
+    main_set(&mut v.market.borrow.assets, &t.borrow_assets);
+    main_set(&mut v.market.borrow.shares, &t.borrow_shares);
+    main_set(&mut v.market.borrow.balance, &t.borrower);
+    main_set(&mut v.market.collateral, &t.collateral);
+    main_set(&mut v.market.price, &t.price);
+    main_set(&mut v.market.fee_wad, &t.fee);
+    main_set(&mut v.market.fee_shares, &t.fee_shares);
+    v.market.lltv = t.lltv.a;
+    v.market.last_update = t.last.a;
+    main_set(&mut v.alice, &t.alice);
+    main_set(&mut v.bob, &t.bob);
+    let mut ok = false;
+    if op <= 7 {
+        ok = main_apply(&mut v.market, op, &t.amount, t.by_shares.a == 1, t.now.a, &t.rate);
+    }
+    if op == 8 {
+        main_set(&mut v.market.price, &t.amount);
+        ok = true;
+    }
+    if op >= 9 && op <= 12 {
+        ok = main_order(&mut v, t.user.a, op - 8, &t.amount, t.now.a, &t.rate);
+    }
+    let mut result = main_n(0);
+    if op == 13 { ok = main_user_shares(&v, 32 + t.user.a, &mut result); }
+    if op == 14 { ok = main_total_assets(&v, 32, &mut result); }
+    if ok && op < 13 {
+        main_set(&mut t.supply_assets, &v.market.supply.assets);
+        main_set(&mut t.supply_shares, &v.market.supply.shares);
+        main_set(&mut t.supplier, &v.market.supply.balance);
+        main_set(&mut t.borrow_assets, &v.market.borrow.assets);
+        main_set(&mut t.borrow_shares, &v.market.borrow.shares);
+        main_set(&mut t.borrower, &v.market.borrow.balance);
+        main_set(&mut t.collateral, &v.market.collateral);
+        main_set(&mut t.price, &v.market.price);
+        main_set(&mut t.fee, &v.market.fee_wad);
+        main_set(&mut t.fee_shares, &v.market.fee_shares);
+        t.last.a = v.market.last_update;
+        main_set(&mut t.alice, &v.alice);
+        main_set(&mut t.bob, &v.bob);
+    }
+    if ok && op >= 13 { main_set(&mut t.output, &result); }
+    main_drop(result);
+    main_drop_vault(v);
+    ok
+}
+
+pub fn blue(packet: BlueCall, op: u64) -> BlueResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if blue_apply(&mut t, op) { status = 1; }
+    BlueResult { packet: t, accepted: status }
+}

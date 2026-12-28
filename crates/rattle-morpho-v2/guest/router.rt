@@ -1,0 +1,33 @@
+// Dispatch the first four calldata bytes (big-endian) over typed, decoded inputs.
+// Keep transfer and vault state separate: they select different balance slots.
+pub fn router(packet: Erc4626Call, selector: u64) -> Erc4626Result {
+    let mut op: u64 = 0;
+    if selector == 0x6e553f65 { op = 1; } // deposit
+    if selector == 0x94bf804d { op = 2; } // mint
+    if selector == 0xb460af94 { op = 3; } // withdraw
+    if selector == 0xba087652 { op = 4; } // redeem
+    if selector == 0xef8b30f7 || selector == 0xc6e6f592 { op = 5; }
+    if selector == 0xb3d7f6b9 { op = 6; }
+    if selector == 0x0a28a477 { op = 7; }
+    if selector == 0x4cdad506 || selector == 0x07a2d13a { op = 8; }
+    erc4626(packet, op)
+}
+
+pub fn token_router(packet: TokenCall, selector: u64) -> TokenResult {
+    // For views return the selected slot in the amount word.
+    if selector == 0x70a08231 || selector == 0x18160ddd || selector == 0xdd62ed3e
+        || selector == 0x7ecebe00 {
+        let mut t = packet;
+        if selector == 0x70a08231 { main_set(&mut t.amount, &t.balance); }
+        if selector == 0x18160ddd { main_set(&mut t.amount, &t.supply); }
+        if selector == 0xdd62ed3e { main_set(&mut t.amount, &t.allowance); }
+        if selector == 0x7ecebe00 { main_set(&mut t.amount, &t.nonce); }
+        return TokenResult { packet: t, accepted: 1 };
+    }
+    let mut op: u64 = 0;
+    if selector == 0xa9059cbb { op = 3; }
+    if selector == 0x23b872dd { op = 4; }
+    if selector == 0x095ea7b3 { op = 5; }
+    if selector == 0xd505accf { op = 7; }
+    share_token(packet, op)
+}

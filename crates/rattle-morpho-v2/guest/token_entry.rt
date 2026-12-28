@@ -1,0 +1,35 @@
+// Typed state for one call. The caller selects the corresponding keyed slots.
+pub struct TokenCall {
+    caller: Word, owner: Word, recipient: Word, amount: Word,
+    balance: Word, destination: Word, supply: Word, allowance: Word, nonce: Word,
+    signed_nonce: Word, recovered: Word, now: Word, deadline: Word,
+}
+
+fn nonzero_address(x: &Word) -> bool {
+    valid_address(x) && !main_small(x, 0)
+}
+
+// 1 issue, 2 burn, 3 transfer, 4 transferFrom, 5 approve, 6 nonce, 7 permit.
+pub fn token_call(t: &mut TokenCall, op: u64) -> bool {
+    if !nonzero_address(&t.owner) { return false; }
+    if op == 1 || op == 2 {
+        return token_issue(&mut t.balance, &mut t.supply, &t.amount, op == 1);
+    }
+    if op == 6 { return token_next_nonce(&mut t.nonce); }
+    if !valid_address(&t.recipient) { return false; }
+    if op == 7 {
+        return permit_apply(&mut t.allowance, &mut t.nonce, &t.signed_nonce, &t.amount,
+                            &t.owner, &t.recovered, &t.now, &t.deadline);
+    }
+    if !nonzero_address(&t.caller) { return false; }
+    let delegated = !main_eq(&t.caller, &t.owner);
+    if op == 5 && !delegated {
+        token_approve(&mut t.allowance, &t.amount);
+        return true;
+    }
+    if (op == 3 && !delegated || op == 4) && nonzero_address(&t.recipient) {
+        return token_transfer_from(&mut t.balance, &mut t.destination, &mut t.allowance,
+                                   &t.amount, delegated, main_eq(&t.owner, &t.recipient));
+    }
+    false
+}

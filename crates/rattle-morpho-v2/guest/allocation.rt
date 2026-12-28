@@ -1,0 +1,51 @@
+// Adapter port supplies the signed delta; deallocation bypasses lowered caps.
+pub struct AllocationCall {
+    allocation: Word,
+    absolute: Word,
+    relative: Word,
+    first: Word,
+    delta: Word,
+    negative: Word,
+    member: Word,
+    registry: Word,
+    registered: Word,
+    assets: Word,
+    penalty: Word,
+    charged: Word,
+    idle: Word,
+}
+
+pub struct AllocationResult { packet: AllocationCall, accepted: u64 }
+
+fn allocation_apply(t: &mut AllocationCall, op: u64) -> bool {
+    if op == 4 {
+        let mut shortfall = main_copy(&t.assets);
+        if !main_sub(&mut shortfall, &t.idle) {
+            let zero = main_n(0);
+            main_set(&mut shortfall, &zero);
+            main_drop(zero);
+        }
+        main_set(&mut t.assets, &shortfall);
+        main_drop(shortfall);
+        return true;
+    }
+    if op < 1 || op > 3 || !main_small(&t.member, 1) || !bool_word(&t.negative) { return false; }
+    if op == 1 && !main_small(&t.registry, 0) && !main_small(&t.registered, 1) { return false; }
+    let mut charged = main_n(0);
+    let wad = main_n(1_000_000_000_000_000_000);
+    let ok = (op != 3 || (penalty_ok(&t.penalty)
+        && main_mul_div(&mut charged, &t.assets, &t.penalty, &wad, true)))
+        && apply_delta(&mut t.allocation, &t.delta, t.negative.a == 1, op != 1,
+                       &t.absolute, &t.relative, &t.first);
+    if ok { main_set(&mut t.charged, &charged); }
+    main_drop(charged);
+    main_drop(wad);
+    ok
+}
+
+pub fn allocation(packet: AllocationCall, op: u64) -> AllocationResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if allocation_apply(&mut t, op) { status = 1; }
+    AllocationResult { packet: t, accepted: status }
+}

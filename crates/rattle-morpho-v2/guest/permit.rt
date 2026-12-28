@@ -1,0 +1,11 @@
+// Apply only after the trusted precompile port recovers the signer over
+// this owner's domain, spender, value, nonce and deadline.
+fn permit_apply(allowance: &mut Word, nonce: &mut Word, signed_nonce: &Word,
+                value: &Word, owner: &Word, recovered: &Word,
+                now: &Word, deadline: &Word) -> bool {
+    if main_lt(deadline, now) || main_small(owner, 0) || !valid_address(owner) || !main_eq(owner, recovered)
+        || !main_eq(nonce, signed_nonce) { return false; }
+    if !token_next_nonce(nonce) { return false; }
+    token_approve(allowance, value);
+    true
+}

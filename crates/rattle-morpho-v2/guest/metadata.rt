@@ -1,0 +1,40 @@
+// Strings arrive as UTF-8 bytes padded to MAX_ACTION_BYTES. Length counts
+// bytes, not characters. The caller supplies zero padding beyond that length.
+pub struct MetadataCall {
+    name: [u64; 256], symbol: [u64; 256], replacement: [u64; 256],
+    name_len: Word, symbol_len: Word, replacement_len: Word,
+    decimals: Word, supply: Word,
+}
+
+pub struct MetadataResult { packet: MetadataCall, accepted: u64 }
+
+fn metadata_length(n: &Word) -> bool {
+    fits_u64(n) && n.a > 0 && n.a <= 2048
+}
+
+// 1 initialize with supplied metadata, 2 set name, 3 set symbol.
+pub fn metadata(packet: MetadataCall, op: u64) -> MetadataResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if op == 1 && metadata_length(&t.name_len) && metadata_length(&t.symbol_len)
+        && fits_u64(&t.decimals) && t.decimals.a <= 255 { status = 1; }
+    if (op == 2 || op == 3) && metadata_length(&t.replacement_len) {
+        if op == 2 {
+            let previous = t.name;
+            t.name = t.replacement;
+            t.replacement = previous;
+            let length = t.name_len;
+            t.name_len = t.replacement_len;
+            t.replacement_len = length;
+        } else {
+            let previous = t.symbol;
+            t.symbol = t.replacement;
+            t.replacement = previous;
+            let length = t.symbol_len;
+            t.symbol_len = t.replacement_len;
+            t.replacement_len = length;
+        }
+        status = 1;
+    }
+    MetadataResult { packet: t, accepted: status }
+}

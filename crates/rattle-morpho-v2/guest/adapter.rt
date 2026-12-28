@@ -1,0 +1,62 @@
+fn penalty_ok(value: &Word) -> bool {
+    fits_u64(value) && value.a <= 20_000_000_000_000_000
+}
+
+// Caller supplies the selected slot and the last occupied slot for swap-remove.
+pub struct AdapterCall {
+    address: Word,
+    member: Word,
+    count: Word,
+    index: Word,
+    slot: Word,
+    last: Word,
+    registry: Word,
+    registered: Word,
+    penalty: Word,
+    liquidity: Word,
+    value: Word,
+}
+
+pub struct AdapterResult { packet: AdapterCall, accepted: u64 }
+
+fn adapter_apply(t: &mut AdapterCall, op: u64) -> bool {
+    if !valid_address(&t.address) || !bool_word(&t.member) || !fits_u64(&t.count) || t.count.a > 64 { return false; }
+    if op == 1 {
+        if t.member.a != 0 || t.count.a == 64 { return false; }
+        main_set(&mut t.slot, &t.address);
+        t.index.a = t.count.a;
+        t.index.b = 0;
+        t.index.c = 0;
+        t.index.d = 0;
+        t.count.a = t.count.a + 1;
+        t.member.a = 1;
+        return true;
+    }
+    if op == 2 {
+        if t.member.a == 0 || !main_lt(&t.index, &t.count) || !main_eq(&t.slot, &t.address)
+            || !valid_address(&t.last) { return false; }
+        let zero = main_n(0);
+        t.count.a = t.count.a - 1;
+        if t.index.a == t.count.a { main_set(&mut t.slot, &zero); }
+        else { main_set(&mut t.slot, &t.last); }
+        main_set(&mut t.last, &zero);
+        main_drop(zero);
+        t.member.a = 0;
+        return true;
+    }
+    if op == 3 { main_set(&mut t.registry, &t.address); return true; }
+    if op == 4 { return t.member.a == 1 && (main_small(&t.registry, 0) || main_small(&t.registered, 1)); }
+    if op == 5 && penalty_ok(&t.value) { main_set(&mut t.penalty, &t.value); return true; }
+    if op == 6 && fits_u64(&t.value) && t.value.a <= 2048 {
+        main_set(&mut t.liquidity, &t.address);
+        return true;
+    }
+    false
+}
+
+pub fn adapter(packet: AdapterCall, op: u64) -> AdapterResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if adapter_apply(&mut t, op) { status = 1; }
+    AdapterResult { packet: t, accepted: status }
+}

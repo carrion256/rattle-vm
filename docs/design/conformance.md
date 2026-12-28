@@ -213,6 +213,12 @@ preview, not security audited (`rattle: README.md`).
 
 Implemented Rattle-free in `vm-conformance` where noted; the remaining Phase-1 oracle comparison is covered in §(b):
 
+- **Morpho guest kernels** (`tests/morpho_source.rs`, `blue-sweep`):
+  compile the [guest sources](../../crates/rattle-morpho-v2/README.md) with
+  `rattle bodies`. Select existing function IDs as roots, lower each image,
+  then run typed packets in fresh VMs. Check results against Rust reference
+  transitions and fixed vectors; require unchanged packet bytes on rejection.
+  This checks neither the NEAR storage ABI nor full router equivalence.
 - **Morpho Blue histories** (`src/differential/blue_history.rs`): default
   tests check seeded U256 reference transitions and rollback. With
   `blue-sweep`, the harness runs each history through §(b) under 5,000,000

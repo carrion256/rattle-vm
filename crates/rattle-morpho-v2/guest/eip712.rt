@@ -1,0 +1,49 @@
+// Prepare requests for the trusted Keccak and recovery ports, never calldata.
+// Serialize the domain and message as big-endian ABI words. Hash the final
+// 66 bytes of (prefix, domain_hash, message_hash) for EIP-712 recovery.
+pub struct SignatureCall {
+    chain: Word, contract: Word, signer: Word, subject: Word,
+    value: Word, nonce: Word, deadline: Word, now: Word,
+    domain_type: Word, domain_chain: Word, domain_contract: Word,
+    kind: Word, author: Word, target: Word, signed_value: Word,
+    signed_nonce: Word, signed_deadline: Word, prefix: Word,
+}
+
+pub struct SignatureResult { packet: SignatureCall, accepted: u64 }
+
+fn signature_words(t: &mut SignatureCall, op: u64) -> bool {
+    if (op != 1 && op != 2) || !valid_address(&t.contract) || !nonzero_address(&t.signer)
+        || !valid_address(&t.subject) || main_lt(&t.deadline, &t.now)
+        || (op == 2 && !bool_word(&t.value)) || token_unlimited(&t.nonce) { return false; }
+    let domain = Word { a: 0x03afb92a79469218, b: 0xd9ea9fa8c573f3d8,
+                        c: 0x8b16893a336b85a3, d: 0x47e79534a245952e };
+    let kind = if op == 1 {
+        Word { a: 0x169c64845d6126c9, b: 0x5fa2faae0126114a,
+               c: 0x4d1f60370fef1010, d: 0x6e71edae12b1b97f }
+    } else {
+        Word { a: 0x8fe8e7c9473a7b81, b: 0xde6ed5e197443110,
+               c: 0xb1d5697a5c6e973b, d: 0x885e4103ed9e01f4 }
+    };
+    let prefix = main_n(0x1901);
+    main_set(&mut t.domain_type, &domain);
+    main_set(&mut t.domain_chain, &t.chain);
+    main_set(&mut t.domain_contract, &t.contract);
+    main_set(&mut t.kind, &kind);
+    main_set(&mut t.author, &t.signer);
+    main_set(&mut t.target, &t.subject);
+    main_set(&mut t.signed_value, &t.value);
+    main_set(&mut t.signed_nonce, &t.nonce);
+    main_set(&mut t.signed_deadline, &t.deadline);
+    main_set(&mut t.prefix, &prefix);
+    main_drop(domain);
+    main_drop(kind);
+    main_drop(prefix);
+    true
+}
+
+pub fn eip712(packet: SignatureCall, op: u64) -> SignatureResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if signature_words(&mut t, op) { status = 1; }
+    SignatureResult { packet: t, accepted: status }
+}

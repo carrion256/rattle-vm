@@ -1,0 +1,11 @@
+// By-value conformance entry: status follows the thirteen input words.
+pub struct TokenResult { packet: TokenCall, accepted: u64 }
+
+pub fn share_token(packet: TokenCall, op: u64) -> TokenResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if token_call(&mut t, op) { status = 1; }
+    TokenResult { packet: t, accepted: status }
+}
+
+fn main() -> u8 { 0 }

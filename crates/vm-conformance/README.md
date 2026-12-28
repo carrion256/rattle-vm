@@ -54,6 +54,10 @@ pinned interpreter exposes no snapshot. Default runner tests use a mock
 `docs/design/conformance.md` §(b)). Vectors pin exit/gas and expected
 return/host-event/log values where set. See the design doc.
 
+The [Morpho source test](../rattle-morpho-v2/README.md) compiles Rattle
+guest entries with OpenRattle and compares VM results with the Rust reference
+and fixed vectors. Run it explicitly with `--features blue-sweep --test morpho_source`.
+
 The [Morpho Blue history test](../../examples/morpho_blue/README.md#reproduce-the-guest-checks)
 uses the local `rattle-morpho-v2` dev-dependency for expected state.
 Default tests check the seeded reference paths. Enable `blue-sweep` with

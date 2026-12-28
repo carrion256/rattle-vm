@@ -5,7 +5,7 @@ bytecode and executed by a `no_std` WASM interpreter that can run as a NEAR smar
 contract (or any WASM chain, given a host adapter).
 
 > **Status: core VM, packed MIR decoding, lowering and differential runner
-> implemented; no built Rattle binary is available here for a real sweep.**
+> implemented. Use pinned OpenRattle for real sweeps.**
 > The interpreter/executor, typed validator, gas/memory/syscall boundaries and
 > conformance vectors are implemented and tested. `rattle-near` is a deployable
 > cdylib with state-mode `call`, `view`, `__vm_install`, `__vm_validate` and
@@ -15,8 +15,8 @@ contract (or any WASM chain, given a host adapter).
 > `rattle-mir-lower` decodes packed Rattle `MirFile`/`bodies` files and lowers
 > the resulting `MirProgram` through layout resolution and canonical section
 > emission (tested against `vm-validate`); `vm-conformance::differential`
-> implements the bounded `rattle interpret` vs `vm-interp` seed sweep (tested
-> with a mock `rattle`, not with a built binary in this workspace). Phase 2
+> implements the bounded `rattle interpret` vs `vm-interp` seed sweep
+> (see [evidence](docs/design/conformance.md)). Phase 2
 > proofs and `VerifiedRuntime` are also absent. Treat
 > each manifest's `proof_status` as the honest label: the default `Unproven` is
 > "unverified source, unverified runtime".
@@ -118,7 +118,12 @@ Run `bash scripts/near_sandbox_smoke.sh keccak` with Git history through
 `eabe594` to compare five calls per Keccak vector against that baseline and
 `return42`. See `target/near-sandbox-tools/keccak/results.json` for samples.
 
-### Morpho fixtures (local only)
+### Morpho guest kernels
+
+Build and test the [Rattle sources](crates/rattle-morpho-v2/README.md) with
+pinned OpenRattle. These typed VM tests do not use the MIR fixtures below.
+
+### Legacy Morpho MIR fixtures (local only)
 
 From the workspace root, build the 15 independent hand-written MIR fixtures and
 run the disk-install regression with:

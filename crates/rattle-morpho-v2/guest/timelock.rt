@@ -1,0 +1,34 @@
+// Select slots by action digest; use the target delay for decreaseTimelock.
+struct Pending { active: bool, at: Word }
+
+fn timelock_change(delay: &mut Word, selector: u64, next: &Word, increase: bool) -> bool {
+    if selector == 0x5c1a1a4f || selector > 0xffff_ffff { return false; }
+    if increase && main_lt(next, delay) { return false; }
+    if !increase && main_lt(delay, next) { return false; }
+    main_set(delay, next);
+    true
+}
+
+fn timelock_submit(p: &mut Pending, now: &Word, delay: &Word, target_delay: &Word,
+                   selector: u64, size: u64) -> bool {
+    if p.active || size < 4 || size > 2048 || selector > 0xffff_ffff { return false; }
+    let mut at = main_copy(now);
+    let ok = if selector == 0x5c1a1a4f {
+        size >= 8 && main_add(&mut at, target_delay) == 0
+    } else { main_add(&mut at, delay) == 0 };
+    if ok {
+        main_set(&mut p.at, &at);
+        p.active = true;
+    }
+    main_drop(at);
+    ok
+}
+
+fn timelock_finish(p: &mut Pending, now: &Word, abdicated: bool, revoke: bool) -> bool {
+    if !p.active || (!revoke && (abdicated || main_lt(now, &p.at))) { return false; }
+    let zero = main_n(0);
+    main_set(&mut p.at, &zero);
+    main_drop(zero);
+    p.active = false;
+    true
+}

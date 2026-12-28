@@ -1,0 +1,10 @@
+// Select the role and membership slots by gate kind, signer and account.
+fn whitelist_signed(listed: &mut bool, nonce: &mut Word, signed_nonce: &Word,
+                    value: bool, whitelister: &Word, authorized: bool,
+                    recovered: &Word, now: &Word, deadline: &Word) -> bool {
+    if !authorized || main_small(whitelister, 0) || !valid_address(whitelister)
+        || !main_eq(whitelister, recovered) || main_lt(deadline, now)
+        || !main_eq(nonce, signed_nonce) || !token_next_nonce(nonce) { return false; }
+    *listed = value;
+    true
+}

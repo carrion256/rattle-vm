@@ -1,0 +1,170 @@
+// Select role flags by subject. Access checks use the current caller's flags.
+fn bool_word(x: &Word) -> bool {
+    main_small(x, 0) || main_small(x, 1)
+}
+
+pub struct AuthorityCall {
+    owner: Word,
+    curator: Word,
+    initialized: Word,
+    caller: Word,
+    value: Word,
+    other: Word,
+    allocator: Word,
+    sentinel: Word,
+}
+
+pub struct AuthorityResult { packet: AuthorityCall, accepted: u64 }
+
+fn authority_apply(t: &mut AuthorityCall, op: u64) -> bool {
+    if !bool_word(&t.initialized) || !bool_word(&t.allocator) || !bool_word(&t.sentinel) { return false; }
+    let mut a = Authority { owner: main_copy(&t.owner), curator: main_copy(&t.curator),
+                            initialized: t.initialized.a == 1 };
+    let mut ok = false;
+    if op == 1 { ok = authority_init(&mut a, &t.value, &t.other); }
+    if op == 2 || op == 3 { ok = authority_set(&mut a, &t.caller, &t.value, op == 2); }
+    if op == 4 || op == 5 {
+        let mut flag = false;
+        ok = bool_word(&t.value) && authority_role(&a, &t.caller, op == 4, &mut flag, t.value.a == 1);
+        if ok {
+            if op == 4 { t.allocator.a = t.value.a; } else { t.sentinel.a = t.value.a; }
+        }
+    }
+    if op >= 6 && op <= 9 {
+        ok = authority_require(&a, &t.caller, op - 6, t.allocator.a == 1, t.sentinel.a == 1);
+    }
+    if ok {
+        main_set(&mut t.owner, &a.owner);
+        main_set(&mut t.curator, &a.curator);
+        if a.initialized { t.initialized.a = 1; }
+    }
+    let Authority { owner, curator, initialized: _ } = a;
+    main_drop(owner);
+    main_drop(curator);
+    ok
+}
+
+pub fn authority(packet: AuthorityCall, op: u64) -> AuthorityResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if authority_apply(&mut t, op) { status = 1; }
+    AuthorityResult { packet: t, accepted: status }
+}
+
+pub struct TimelockCall {
+    delay: Word,
+    target_delay: Word,
+    selector: Word,
+    size: Word,
+    now: Word,
+    active: Word,
+    at: Word,
+    abdicated: Word,
+    value: Word,
+}
+
+pub struct TimelockResult { packet: TimelockCall, accepted: u64 }
+
+fn timelock_apply(t: &mut TimelockCall, op: u64) -> bool {
+    if !bool_word(&t.active) || !bool_word(&t.abdicated)
+        || (t.selector.b | t.selector.c | t.selector.d | t.size.b | t.size.c | t.size.d) != 0 { return false; }
+    if op == 1 || op == 2 { return timelock_change(&mut t.delay, t.selector.a, &t.value, op == 1); }
+    if op == 6 { t.abdicated.a = 1; return true; }
+    let mut p = Pending { active: t.active.a == 1, at: main_copy(&t.at) };
+    let mut ok = false;
+    if op == 3 {
+        ok = timelock_submit(&mut p, &t.now, &t.delay, &t.target_delay, t.selector.a, t.size.a);
+    }
+    if op == 4 || op == 5 {
+        ok = t.size.a <= 2048 && (op == 5 || t.size.a >= 4)
+            && timelock_finish(&mut p, &t.now, t.abdicated.a == 1, op == 5);
+    }
+    if ok {
+        if p.active { t.active.a = 1; } else { t.active.a = 0; }
+        main_set(&mut t.at, &p.at);
+    }
+    let Pending { at, active: _ } = p;
+    main_drop(at);
+    ok
+}
+
+pub fn timelock(packet: TimelockCall, op: u64) -> TimelockResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if timelock_apply(&mut t, op) { status = 1; }
+    TimelockResult { packet: t, accepted: status }
+}
+
+pub struct GatesCall {
+    gate: Word,
+    account: Word,
+    vault: Word,
+    predicate: Word,
+}
+
+pub struct GatesResult { packet: GatesCall, accepted: u64 }
+
+fn gates_apply(t: &mut GatesCall, op: u64) -> bool {
+    if !valid_address(&t.gate) || !valid_address(&t.account) || !valid_address(&t.vault) { return false; }
+    if op == 4 { main_set(&mut t.gate, &t.account); return true; }
+    bool_word(&t.predicate) && gate_allows(op, &t.gate, &t.account, &t.vault, t.predicate.a == 1)
+}
+
+pub fn gates(packet: GatesCall, op: u64) -> GatesResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if gates_apply(&mut t, op) { status = 1; }
+    GatesResult { packet: t, accepted: status }
+}
+
+pub struct WhitelistCall {
+    setter: Word,
+    caller: Word,
+    value: Word,
+    authorized: Word,
+    listed: Word,
+    intermediary: Word,
+    resolved: Word,
+    initiator_listed: Word,
+    nonce: Word,
+    signed_nonce: Word,
+    recovered: Word,
+    now: Word,
+    deadline: Word,
+}
+
+pub struct WhitelistResult { packet: WhitelistCall, accepted: u64 }
+
+fn whitelist_apply(t: &mut WhitelistCall, op: u64) -> bool {
+    if !bool_word(&t.authorized) || !bool_word(&t.listed) || !bool_word(&t.intermediary)
+        || !bool_word(&t.resolved) || !bool_word(&t.initiator_listed) { return false; }
+    if op == 1 { return whitelist_setter(&mut t.setter, &t.caller, &t.value); }
+    if op == 2 || op == 3 {
+        if !nonzero_address(&t.caller) || !main_eq(&t.caller, &t.setter) || !bool_word(&t.value) { return false; }
+        if op == 2 { t.authorized.a = t.value.a; } else { t.intermediary.a = t.value.a; }
+        return true;
+    }
+    let mut listed = t.listed.a == 1;
+    if op == 6 { return listed; }
+    if op == 7 {
+        return whitelist_send_assets(t.intermediary.a == 1, listed, t.resolved.a == 1, t.initiator_listed.a == 1);
+    }
+    if !bool_word(&t.value) || !valid_address(&t.caller) { return false; }
+    let mut ok = false;
+    if op == 4 {
+        ok = whitelist_update(&mut listed, &t.caller, t.authorized.a == 1, t.value.a == 1);
+    }
+    if op == 5 {
+        ok = whitelist_signed(&mut listed, &mut t.nonce, &t.signed_nonce, t.value.a == 1,
+            &t.caller, t.authorized.a == 1, &t.recovered, &t.now, &t.deadline);
+    }
+    if ok { t.listed.a = t.value.a; }
+    ok
+}
+
+pub fn whitelist(packet: WhitelistCall, op: u64) -> WhitelistResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if whitelist_apply(&mut t, op) { status = 1; }
+    WhitelistResult { packet: t, accepted: status }
+}
