@@ -16,7 +16,8 @@ Stable **syscall ABI v1** host boundary for rattle-vm (`docs/design/CONVENTIONS.
   `TestSyscallMode::{Reference, RejectAll, DeterministicTestHost}`, records the last call and a
   call trace) are available for tests and conformance harnesses. Deterministic mode validates,
   charges, and serves a state-backed in-memory KV/context/log mock matching `syscalls-v1`
-  §4.2–§4.6.
+  §4.2–§4.6. For multi-call tests, `next_call` carries only the mode and KV ledger
+  forward; each invocation starts with fresh budgets, cold keys and an empty trace.
 
 What is trusted here: nothing executes and no concrete chain is implemented; the trait is the
 boundary the interpreter calls and a host adapter implements. `no_std`, `forbid(unsafe_code)`,

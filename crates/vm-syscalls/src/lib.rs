@@ -907,6 +907,14 @@ impl TestSyscallHandler {
         }
     }
 
+    /// Start a fresh invocation with the same mode and only the persisted ledger.
+    pub fn next_call(self) -> Self {
+        Self {
+            storage: self.storage,
+            ..Self::new_with_mode(self.mode)
+        }
+    }
+
     /// Every recorded syscall call so far, in order.
     pub fn trace(&self) -> &[TestSyscallCall] {
         self.trace.as_slice()

@@ -16,12 +16,13 @@ const GAS: u64 = 5_000_000;
 #[derive(Clone, Copy, Debug)]
 enum Call {
     User(usize, Order),
-    Blue(Op, u64),
+    Blue(Op, U256, bool),
 }
 
 struct Row {
     call: Call,
     now: u64,
+    rate: U256,
     accepted: bool,
     after: Vault,
 }
@@ -29,60 +30,150 @@ struct Row {
 const RATE: u64 = 10_000_000_000_000_000;
 
 fn history() -> Vec<Row> {
-    use Call::*;
+    use Call::User;
     use Order::*;
     let n = U256::from_u64;
-    let mut v = Vault::default();
-    v.market.price = PRICE_SCALE;
-    v.market.fee_wad = FEE.into();
-    v.market.lltv = LLTV.into();
+    let blue = |op, amount| Call::Blue(op, n(amount), false);
+    let mut v = initial_vault();
     [
         (1, User(0, Deposit(n(10_000))), true),
-        (1, Blue(Op::Pledge, 10_000), true),
-        (1, Blue(Op::Borrow, 8000), true),
-        (1, Blue(Op::Borrow, 1), false),
-        (1, Blue(Op::Unpledge, 1), false),
+        (1, blue(Op::Pledge, 10_000), true),
+        (1, blue(Op::Borrow, 8000), true),
+        (1, blue(Op::Borrow, 1), false),
+        (1, blue(Op::Unpledge, 1), false),
         (11, User(0, Withdraw(n(3000))), false),
         (11, User(1, Deposit(n(1000))), true),
         (11, User(0, Withdraw(n(100))), true),
         (11, User(1, Redeem(n(100))), true),
         (12, User(1, Redeem(n(830))), false),
         (12, User(0, Deposit(n(1))), false),
-        (12, Blue(Op::Repay, 2000), true),
-        (12, Blue(Op::Unpledge, 1), true),
+        (12, blue(Op::Repay, 2000), true),
+        (12, blue(Op::Unpledge, 1), true),
         (12, User(1, Withdraw(n(101))), true),
         (12, User(0, Redeem(n(113))), true),
     ]
     .into_iter()
     .map(|(now, call, accepted)| {
-        let before = v;
-        let rate = RATE.into();
-        let result = match call {
-            User(user, order) => v.execute(user, order, now, rate).map(|_| ()),
-            Blue(op, amount) => transition(
-                &mut v.market,
-                &mut v.position,
-                Step {
-                    op,
-                    amount: n(amount),
-                    shares: false,
-                    now,
-                    rate,
-                },
-            ),
-        };
-        assert_eq!(result.is_ok(), accepted, "{call:?} {result:?}");
-        if !accepted {
-            assert_eq!(before, v, "Rust rollback {call:?}");
-        }
-        Row {
-            call,
-            now,
-            accepted,
-            after: v,
-        }
+        let row = apply(&mut v, call, now, RATE.into());
+        assert_eq!(row.accepted, accepted, "{call:?}");
+        row
     })
     .collect()
+}
+
+fn initial_vault() -> Vault {
+    let mut v = Vault::default();
+    v.market.price = PRICE_SCALE;
+    v.market.fee_wad = FEE.into();
+    v.market.lltv = LLTV.into();
+    v
+}
+
+fn apply(v: &mut Vault, call: Call, now: u64, rate: U256) -> Row {
+    let before = *v;
+    let accepted = match call {
+        Call::User(user, order) => v.execute(user, order, now, rate).map(|_| ()),
+        Call::Blue(op, amount, shares) => transition(
+            &mut v.market,
+            &mut v.position,
+            Step {
+                op,
+                amount,
+                shares,
+                now,
+                rate,
+            },
+        ),
+    }
+    .is_ok();
+    if !accepted {
+        assert_eq!(*v, before, "Rust rollback {call:?}");
+    }
+    Row {
+        call,
+        now,
+        rate,
+        accepted,
+        after: *v,
+    }
+}
+
+// Route all supplier activity through the vault. Scale Blue share inputs
+// by the initial 1,000,000:1 ratio to get vault-sized order amounts.
+fn vault_call(step: Step, user: usize) -> Call {
+    let Step {
+        op, amount, shares, ..
+    } = step;
+    if !matches!(op, Op::Supply | Op::Withdraw) {
+        return Call::Blue(op, amount, shares);
+    }
+    let n = if shares {
+        amount.checked_div(1_000_000u64.into()).unwrap()
+    } else {
+        amount
+    };
+    let order = match op {
+        Op::Supply => Order::Deposit(n),
+        _ if shares => Order::Redeem(n),
+        _ => Order::Withdraw(n),
+    };
+    Call::User(user, order)
+}
+
+fn seeded_history(seed: u64) -> Vec<Row> {
+    use Call::User;
+    use Order::*;
+    let mut rng = SplitMix64::new(!seed);
+    let first = rng.pick(2);
+    let second = 1 - first;
+    let mut v = initial_vault();
+    let mut rows = Vec::new();
+    for (i, step) in super::history(seed).into_iter().enumerate() {
+        let mut push = |call| rows.push(apply(&mut v, call, step.now, step.rate));
+        let user = if i == 0 { first } else { rng.pick(2) };
+        push(vault_call(step, user));
+        match i {
+            3 => push(User(second, Deposit(rng.range_u64(400, 800).into()))),
+            // Reject after staging accrual, then let liquidation use the same time.
+            6 => push(User(second, Redeem(rng.range_u64(900, 1200).into()))),
+            9 => {
+                push(User(first, Withdraw(rng.range_u64(1, 100).into())));
+                push(User(second, Redeem(rng.range_u64(1, 100).into())));
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+fn guest_action(row: &Row) -> (String, U256) {
+    match row.call {
+        Call::Blue(Op::Price, price, _) => (
+            "main_set(&mut v.market.price, &amount); let ok = true;".into(),
+            price,
+        ),
+        Call::Blue(op, n, shares) => (
+            format!(
+                "let ok = main_apply(&mut v.market, {}, &amount, {shares}, {}, &rate);",
+                op as u8, row.now
+            ),
+            n,
+        ),
+        Call::User(user, order) => {
+            let (op, n) = match order {
+                Order::Deposit(n) => (1, n),
+                Order::Withdraw(n) => (2, n),
+                Order::Redeem(n) => (3, n),
+            };
+            (
+                format!(
+                    "let ok = main_order(v, {user}, {op}, &amount, {}, &rate);",
+                    row.now
+                ),
+                n,
+            )
+        }
+    }
 }
 
 // Both paths run the same dispatch. Only the in-memory oracle reads checkpoints.
@@ -97,32 +188,19 @@ fn source(rows: &[Row]) -> String {
     let mut calls = String::new();
     for (i, row) in rows.iter().enumerate() {
         let id = i + 1;
-        let (action, amount) = match row.call {
-            Call::Blue(op, n) => (
-                format!("main_apply(&mut v.market, {}, &amount, false", op as u8),
-                n.into(),
-            ),
-            Call::User(user, order) => {
-                let (op, n) = match order {
-                    Order::Deposit(n) => (1, n),
-                    Order::Withdraw(n) => (2, n),
-                    Order::Redeem(n) => (3, n),
-                };
-                (format!("main_order(v, {user}, {op}, &amount"), n)
-            }
-        };
+        let (action, amount) = guest_action(row);
         writeln!(
             src,
             "if id == {id} {{
             let amount = {};
-            let rate = main_n({RATE});
-            let ok = {action}, {}, &rate);
+            let rate = {};
+            {action}
             main_drop(rate);
             main_drop(amount);
             return ok;
         }}",
             word(amount),
-            row.now
+            word(row.rate)
         )
         .unwrap();
         let v = row.after;
@@ -170,15 +248,39 @@ fn source(rows: &[Row]) -> String {
 
 #[test]
 fn combined_vault_history() {
-    let rows = history();
+    check_history(0, &history());
+}
+
+#[test]
+fn seeded_vault_histories() {
+    for seed in SEEDS {
+        let rows = seeded_history(seed);
+        assert_eq!(rows.len(), 22);
+        assert!(rows[4].accepted, "second depositor seed {seed}");
+        assert!(rows[4].after.market.fee_shares > U256::ZERO);
+        assert!(!rows[8].accepted, "excess redemption seed {seed}");
+        assert!(rows[8].after.market.last_update < rows[8].now);
+        assert!(rows[9].accepted, "liquidation seed {seed}");
+        assert!(rows[12].accepted, "withdrawal seed {seed}");
+        assert!(rows[13].accepted, "redemption seed {seed}");
+        let rejected = rows.iter().filter(|r| !r.accepted).count();
+        eprintln!(
+            "vault seed {seed}: {} accepted, {rejected} rejected",
+            rows.len() - rejected
+        );
+        check_history(seed, &rows);
+    }
+}
+
+fn check_history(seed: u64, rows: &[Row]) {
     let work = WorkDir::new().unwrap();
     let root = work.path.join("blue_vault");
     fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(root.join("src/main.rt"), source(&rows)).unwrap();
+    fs::write(root.join("src/main.rt"), source(rows)).unwrap();
     let cfg = SweepConfig {
         rattle_bin: rattle_bin_from_env().unwrap(),
         source_crate: root,
-        seed_start: 0,
+        seed_start: seed,
         seed_count: 1,
         max_interpreted_steps: None,
         vm_gas_limit: GAS,
@@ -187,7 +289,11 @@ fn combined_vault_history() {
     let result = &report.seeds[0];
     assert!(report.is_clean(), "{result:?}");
     assert_eq!(result.oracle.fault_class, FaultClass::Completed);
-    assert_eq!(result.oracle.returned, Some(0), "one-based failing call");
+    assert_eq!(
+        result.oracle.returned,
+        Some(0),
+        "seed {seed}, one-based failing call"
+    );
     assert_eq!(result.vm.as_ref().unwrap().returned, Some(0));
     storage::replay(&cfg, &work, rows.iter().map(|r| (r.accepted, r.after)));
 }

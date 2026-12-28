@@ -81,7 +81,7 @@ With the pinned `RATTLE_BIN` above, run:
 
 ```sh
 cargo test --locked -p rattle-morpho-v2 --lib blue::
-cargo test --locked -p vm-conformance --lib --features blue-sweep combined_vault_history
+cargo test --locked -p vm-conformance --lib --features blue-sweep blue_history::vault -- --nocapture
 ```
 
 The [Rust vault](../../crates/rattle-morpho-v2/src/blue/vault.rs) and
@@ -101,10 +101,19 @@ Five rejections cover excess debt, collateral removal at LLTV, insufficient
 liquidity, excess redemption and a dust deposit. Each must preserve both
 balances, market totals, borrower state, fee shares and timestamp.
 
-OpenRattle and the VM check the whole history against Rust in memory.
-A second pass starts a fresh VM per call and checks one 400-byte ledger
-in the local test host. The MIR entry reads the ledger and writes only on
-success. Raw input length selects a fixture command. The test pins the
+The seeded test reuses Blue histories 0–7. It routes supplier actions
+through vault orders, varies user slots and amounts, and inserts a second
+deposit, an excessive redemption, a withdrawal and a redemption. Each
+22-call history also exercises accrual, price changes and liquidation.
+Across 176 calls, Rust accepted 144 and rejected 32.
+
+OpenRattle and the VM check each history against Rust in memory.
+A second pass starts a fresh VM per call with fresh test-host budgets.
+Only the 400-byte ledger persists. Each call reads it, and only successful
+calls write it. The test compares both balances, both books, position,
+collateral, price, LLTV, fees and timestamp against Rust after every call.
+Rejections must also preserve the prior bytes exactly.
+Raw input length selects a fixture command. The test pins the
 compiler's layout, not a portable storage ABI. Trusted user slots and
 simulated cash flows do not provide authentication or token custody.
 

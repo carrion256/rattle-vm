@@ -6,7 +6,7 @@ use rattle_mir_lower::{decode_file_bytes, lower, mir::*};
 use rattle_morpho_v2::blue::vault::Vault;
 use vm_exec_core::ExitReason;
 use vm_interp::Interpreter;
-use vm_syscalls::{storage_read_result, TestSyscallHandler, TestSyscallMode};
+use vm_syscalls::{storage_read_result, v1, TestSyscallHandler, TestSyscallMode};
 
 // Twelve four-limb words plus LLTV and timestamp, all u64-aligned.
 const SIZE: u64 = 12 * 32 + 16;
@@ -143,18 +143,20 @@ pub(super) fn replay(cfg: &SweepConfig, work: &WorkDir, rows: impl Iterator<Item
             &vec![0; step],
         )
         .unwrap();
-        let calls = host.trace().len();
-        let ExitReason::Return(ok) = vm.run(&mut host, DEFAULT_MAX_STEPS).unwrap();
-        assert_eq!(ok, u64::from(accepted), "step {step}");
-        assert_eq!(
-            host.trace().len() - calls,
-            1 + usize::from(accepted),
-            "step {step}"
-        );
-        assert_eq!(
-            host.storage(),
-            &[(vec![KEY], bytes(expected))],
-            "step {step}"
-        );
+        let before = host.storage().to_vec();
+        host = host.next_call();
+        let at = format!("seed {} step {step}", cfg.seed_start);
+        let ExitReason::Return(ok) = vm
+            .run(&mut host, DEFAULT_MAX_STEPS)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert_eq!(ok, u64::from(accepted), "{at}");
+        let trace: Vec<_> = host.trace().iter().map(|c| c.id).collect();
+        if accepted {
+            assert_eq!(trace, [v1::STORAGE_READ, v1::STORAGE_WRITE], "{at}");
+        } else {
+            assert_eq!(trace, [v1::STORAGE_READ], "{at}");
+            assert_eq!(host.storage(), before, "rollback {at}");
+        }
+        assert_eq!(host.storage(), &[(vec![KEY], bytes(expected))], "{at}");
     }
 }
