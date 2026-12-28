@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod types;
 pub mod u256;
+pub mod blue;
 pub mod storage_codec;
 pub mod crypto;
 pub mod abi;
