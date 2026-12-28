@@ -59,7 +59,9 @@ uses the local `rattle-morpho-v2` dev-dependency for expected state.
 Default tests check the seeded reference paths. Enable `blue-sweep` with
 `RATTLE_BIN` set to replay those paths against OpenRattle and the VM.
 The same feature runs the [two-user vault](../../examples/morpho_blue/README.md#two-user-vault-over-one-blue-market)
-on fixed and seeded histories, checking the full ledger and rejection rollback across fresh VM calls.
+on fixed and seeded histories, checking the full ledger and rejection rollback
+across fresh VM calls. Each final `user_shares` and `total_assets` query must
+match Rust without changing storage.
 
 ## Reconciliation notes (concurrent crates)
 

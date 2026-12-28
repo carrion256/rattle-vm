@@ -230,20 +230,46 @@ fn source(rows: &[Row]) -> String {
         )
         .unwrap();
     }
+    let views = view_checks(rows.last().unwrap().after);
     writeln!(
         src,
         "false
     }}
     {checks}
+{views}
     fn main() -> u8 {{
         let mut v = main_vault();
         {calls}
+        let ok = main_check_views(&v);
         main_drop_vault(v);
+        if !ok {{ return 255; }}
         0
     }}"
     )
     .unwrap();
     src
+}
+
+fn view_checks(last: Vault) -> String {
+    format!(
+        "    fn main_check_views(v: &Vault) -> bool {{
+        let mut out = main_n(0);
+        let alice = {};
+        let bob = {};
+        let assets = {};
+        let ok = main_user_shares(v, 32, &mut out) && main_eq(&out, &alice)
+            && main_user_shares(v, 33, &mut out) && main_eq(&out, &bob)
+            && main_total_assets(v, 32, &mut out) && main_eq(&out, &assets);
+        main_drop(out);
+        main_drop(alice);
+        main_drop(bob);
+        main_drop(assets);
+        ok
+    }}",
+        word(last.balances[0]),
+        word(last.balances[1]),
+        word(last.invested().unwrap())
+    )
 }
 
 #[test]
@@ -292,7 +318,7 @@ fn check_history(seed: u64, rows: &[Row]) {
     assert_eq!(
         result.oracle.returned,
         Some(0),
-        "seed {seed}, one-based failing call"
+        "seed {seed}, one-based failing call (255 for final views)"
     );
     assert_eq!(result.vm.as_ref().unwrap().returned, Some(0));
     storage::replay(&cfg, &work, rows.iter().map(|r| (r.accepted, r.after)));

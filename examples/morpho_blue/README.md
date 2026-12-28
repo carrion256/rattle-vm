@@ -113,6 +113,24 @@ Only the 400-byte ledger persists. Each call reads it, and only successful
 calls write it. The test compares both balances, both books, position,
 collateral, price, LLTV, fees and timestamp against Rust after every call.
 Rejections must also preserve the prior bytes exactly.
+
+### Read-only fixture exports
+
+After each fixed or seeded history, the sweep compares both user balances
+and the vault's assets with Rust. The VM also reloads the same ledger in
+a fresh invocation for each query. Both exports carry the v1 view flag.
+
+| Selector | Export | Raw input length | Result |
+|---|---|---|---|
+| 1 | `total_assets` | 32 | Vault's Blue supply claim, rounded down |
+| 2 | `user_shares` | 32 / 33 | Alice's / Bob's vault shares |
+
+Each query returns a descriptor for 32 little-endian bytes at the input
+buffer. Invalid lengths return an empty descriptor. The tests require
+one storage read, no writes and byte-identical storage even for invalid
+requests. Total assets use the stored timestamp and exclude fee-recipient
+shares, matching Rust's `Vault::invested()` without accruing interest.
+
 Raw input length selects a fixture command. The test pins the
 compiler's layout, not a portable storage ABI. Trusted user slots and
 simulated cash flows do not provide authentication or token custody.

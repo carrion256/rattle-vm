@@ -24,6 +24,18 @@ fn main_drop_vault(v: Vault) {
     main_drop(bob);
 }
 
+// Reserve 32 input bytes for the result. Extra length selects the user slot.
+fn main_user_shares(v: &Vault, len: u64, out: &mut Word) -> bool {
+    if len == 32 { main_set(out, &v.alice); return true; }
+    if len == 33 { main_set(out, &v.bob); return true; }
+    false
+}
+
+// At the persisted timestamp, only the vault's supply shares back user assets.
+fn main_total_assets(v: &Vault, len: u64, out: &mut Word) -> bool {
+    len == 32 && main_quote(out, &v.market.supply, &v.market.supply.balance, true, false)
+}
+
 // 1 deposit assets, 2 withdraw assets, 3 redeem shares. Stage both ledgers.
 fn main_order(v: &mut Vault, user: u64, op: u64, amount: &Word, now: u64, rate: &Word) -> bool {
     if user > 1 || op < 1 || op > 3 || main_small(amount, 0) { return false; }

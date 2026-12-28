@@ -224,8 +224,10 @@ Implemented Rattle-free in `vm-conformance` where noted; the remaining Phase-1 o
   the same sweep limit. Replay each call in a fresh VM, carrying only
   storage across test-host invocations. Compare all ledger bytes with Rust
   after each call. Require a read and no write on rejection, plus byte
-  equality with the prior ledger. Only the VM pass
-  covers storage; OpenRattle checks the in-memory history.
+  equality with the prior ledger. Check final user shares and invested
+  assets against Rust in both engines. For each VM view, check the raw
+  return descriptor, exact U256 bytes, a single read and unchanged storage.
+  Only the VM pass covers storage; OpenRattle checks the in-memory history.
 - **Random valid bytecode** (`src/generator.rs`, `tests/generator_sweep.rs`): a deterministic seeded generator that builds structurally valid
   containers (header/directory/sections, valid opcodes, in-range indices, real
   branch targets) from a grammar matching `docs/design/bytecode-v1.md`;
