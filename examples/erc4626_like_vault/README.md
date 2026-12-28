@@ -62,7 +62,7 @@ cargo test --locked -p vm-conformance --features blue-sweep --test erc4626_math_
 
 `crates/rattle-near/tests/lifecycle_replay.rs` builds on the compiled
 arithmetic functions in `tests/fixtures/erc4626_math.bodies` and lowers a
-six-entry vault fixture: `deposit`, `withdraw`, `redeem`, plus view entrypoints
+seven-entry fixture: `deposit`, `withdraw`, `redeem`, `mint`, plus view entrypoints
 for `total_assets`, `total_supply`, and `user_shares`.
 
 ```sh
@@ -72,25 +72,38 @@ cargo test --locked -p rattle-near --test lifecycle_replay erc4626
 The replays validate and install the fixture, then check:
 - exact writes to all three ledgers and the last quote, plus one structured log;
 - floor rounding for deposits and redemptions and ceiling rounding for
-  withdrawals, including products wider than 64 bits at a starting 3:2 ratio;
+  withdrawals and mints, including products wider than 64 bits at a starting 3:2 ratio;
 - read-only views with empty change sets and rejection of wrong-mode selectors;
 - discard of a staged quote and log on `UserAbort`, then a successful redemption.
 
 Shared Word division skips leading zero quotient bytes when appending any
 byte would keep the remainder below the divisor. The replay checks each
-successful mutation against 340,000 VM gas and each view against 60,000.
+successful mint against 360,000 VM gas, other successful mutations against
+340,000 and each view against 60,000.
+
+`mint(shares)` (call selector `0x4626_0007`) credits exactly the requested
+shares to supply and the user. It adds
+`ceil(shares * (total_assets + 1) / (total_supply + 1))` to total assets,
+using `main_withdraw_shares` with reversed totals. The replay stages that
+asset quote and one log before checking balance headroom. Zero shares cost
+zero; positive dust costs at least one asset.
+
+Mint limits the request and each resulting balance to `2^63 - 2` so both
+virtual-offset divisors stay below `2^63`. A cap failure triggers
+`UserAbort`; an unrepresentable quote traps in the shared bounded helper.
+Neither failure commits writes or logs.
 
 The vault keeps the [v1 raw ABI](../../docs/design/abi-and-lifecycle.md#5-entry-point-abi-raw-input-bytes-and-ptr-len-return-descriptor).
 The [guest MIR helpers](../../crates/rattle-near/tests/support/typed_args.rs)
 check the exact payload length before any storage access:
 
-- `deposit` and `withdraw` take assets, and `redeem` takes shares. Send exactly
+- `deposit` and `withdraw` take assets; `mint` and `redeem` take shares. Send exactly
   one little-endian `u64` (8 bytes, no prefix). Successful calls return no bytes.
 - All three views take zero bytes and return one little-endian `u64` from
-  the fresh heap base. Omit the old 8-byte placeholder.
-- Missing, short or trailing argument bytes trigger `UserAbort` without
-  writes or logs. Migrate callers together: eight zero bytes now encode
-  zero, not eight.
+  the fresh heap base.
+- Within the 64 KiB ABI limit, missing, short or trailing argument bytes
+  trigger `UserAbort` before storage access. Larger inputs fail at the host
+  with `BadRequest`. Eight zero bytes encode zero, not eight.
 
 The standalone `.rt` crate checks integer arithmetic; persistent
 multi-user vault entrypoints and real token custody still require a wider

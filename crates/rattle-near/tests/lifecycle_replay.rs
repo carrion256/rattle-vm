@@ -1072,109 +1072,157 @@ fn vault_log_u64(src: u32, scratch: u32, desc: u32) -> Vec<Statement> {
     ]
 }
 
-fn vault_mutation_fn(
-    id: u64,
-    name: &str,
-    action: u8,
-    callee_id: u64,
-    key_ids: &[u64; 4],
-) -> Function {
-    // Locals: 0 ptr (u32), 1 len (u32), 2 scratch, 3 keyptr, 4 desc,
-    // 5 arg, 6 total_assets, 7 total_supply, 8 user_shares, 9 result,
-    // 10 new_assets, 11 new_supply, 12 new_shares, 13 cond.
-    let mut inner = typed_args::one_u64(5, 3, 13);
-    inner.extend(vault_read_u64(key_ids[0], 6, 3, 2, 4, 13));
-    inner.extend(vault_read_u64(key_ids[1], 7, 3, 2, 4, 13));
-    inner.extend(vault_read_u64(key_ids[2], 8, 3, 2, 4, 13));
-    inner.push(Statement::Call(
-        9,
-        FunctionRef::Function(callee_id, Vec::new()),
-        vec![Operand::Copy(5), Operand::Copy(6), Operand::Copy(7)],
-    ));
-    // Stage the quote before the balance check so UserAbort must discard both effects.
-    inner.extend(vault_write_u64(key_ids[3], 9, 3, 2, 4));
-    inner.extend(vault_log_u64(9, 2, 4));
-    let sub = |dst: u32, lhs: u32, rhs: u32| {
-        Statement::Assign(
-            dst,
-            Rvalue::Binary(
-                BinaryOp::Sub(Mode::Strict),
-                Ty::Int(IntTy::U64),
-                Operand::Copy(lhs),
-                Operand::Copy(rhs),
+// Keep both virtual-offset divisors below 2^63 after a mint.
+const MINT_CAP: u64 = (1 << 63) - 2;
+
+fn vault_require_at_most(value: u32, limit: Operand) -> [Statement; 2] {
+    typed_args::abort_if(
+        13,
+        Rvalue::Binary(
+            BinaryOp::Gt,
+            Ty::Int(IntTy::U64),
+            Operand::Copy(value),
+            limit,
+        ),
+    )
+}
+
+fn vault_mutation_fn(id: u64, name: &str, selector: u32, mutate: u64) -> Function {
+    raw_entry_fn(
+        id,
+        name,
+        vec![Ty::Int(IntTy::U64)],
+        vec![
+            Statement::Call(
+                2,
+                FunctionRef::Function(mutate, Vec::new()),
+                vec![
+                    Operand::Copy(0),
+                    Operand::Copy(1),
+                    Operand::Constant(Ty::Int(IntTy::U32), selector.into()),
+                ],
             ),
-        )
+            Statement::Return(Operand::Copy(2)),
+        ],
+    )
+}
+
+fn vault_balance_updates(selector: u32) -> Vec<Statement> {
+    let mut inner = Vec::new();
+    let cap = || Operand::Constant(Ty::Int(IntTy::U64), MINT_CAP);
+    let (assets, shares) = match selector {
+        DEPOSIT | WITHDRAW => (5, 9),
+        REDEEM | MINT => (9, 5),
+        _ => unreachable!("unknown vault mutation"),
     };
-    let add = |dst: u32, lhs: u32, rhs: u32| {
-        Statement::Assign(
-            dst,
-            Rvalue::Binary(
-                BinaryOp::Add(Mode::Strict),
-                Ty::Int(IntTy::U64),
-                Operand::Copy(lhs),
-                Operand::Copy(rhs),
-            ),
-        )
+    let op = if matches!(selector, WITHDRAW | REDEEM) {
+        inner.extend(vault_require_at_most(shares, Operand::Copy(8)));
+        BinaryOp::Sub(Mode::Strict)
+    } else {
+        BinaryOp::Add(Mode::Strict)
     };
-    match action {
-        0 => {
-            inner.push(add(10, 6, 5));
-            inner.push(add(11, 7, 9));
-            inner.push(add(12, 8, 9));
-        }
-        1 => {
+    for (dst, balance, delta) in [(10, 6, assets), (11, 7, shares), (12, 8, shares)] {
+        if selector == MINT {
+            // Check headroom before adding, even for a full-width quote.
+            if balance == 8 {
+                inner.extend(vault_require_at_most(balance, cap()));
+            }
             inner.push(Statement::Assign(
-                13,
+                dst,
                 Rvalue::Binary(
-                    BinaryOp::Gt,
+                    BinaryOp::Sub(Mode::Strict),
                     Ty::Int(IntTy::U64),
-                    Operand::Copy(9),
-                    Operand::Copy(8),
+                    cap(),
+                    Operand::Copy(balance),
                 ),
             ));
-            inner.push(Statement::Cond(
-                Operand::Copy(13),
-                vec![Statement::Abort(AbortKind::UserAbort)],
-                Vec::new(),
-            ));
-            inner.push(sub(10, 6, 5));
-            inner.push(sub(11, 7, 9));
-            inner.push(sub(12, 8, 9));
+            inner.extend(vault_require_at_most(delta, Operand::Copy(dst)));
         }
-        _ => {
-            inner.push(Statement::Assign(
-                13,
-                Rvalue::Binary(
-                    BinaryOp::Gt,
-                    Ty::Int(IntTy::U64),
-                    Operand::Copy(5),
-                    Operand::Copy(8),
-                ),
-            ));
-            inner.push(Statement::Cond(
-                Operand::Copy(13),
-                vec![Statement::Abort(AbortKind::UserAbort)],
-                Vec::new(),
-            ));
-            inner.push(sub(10, 6, 9));
-            inner.push(sub(11, 7, 5));
-            inner.push(sub(12, 8, 5));
-        }
+        inner.push(Statement::Assign(
+            dst,
+            Rvalue::Binary(
+                op,
+                Ty::Int(IntTy::U64),
+                Operand::Copy(balance),
+                Operand::Copy(delta),
+            ),
+        ));
     }
-    inner.extend(vault_write_u64(key_ids[0], 10, 3, 2, 4));
-    inner.extend(vault_write_u64(key_ids[1], 11, 3, 2, 4));
-    inner.extend(vault_write_u64(key_ids[2], 12, 3, 2, 4));
+    inner
+}
+
+fn vault_quote(selector: u32, callee: u64) -> Vec<Statement> {
+    let mut body = Vec::new();
+    // Swapping withdraw's totals gives ceil(shares * (assets + 1) / (supply + 1)).
+    let (a, b) = if selector == MINT {
+        for local in 5..=7 {
+            body.extend(vault_require_at_most(
+                local,
+                Operand::Constant(Ty::Int(IntTy::U64), MINT_CAP),
+            ));
+        }
+        (7, 6)
+    } else {
+        (6, 7)
+    };
+    body.push(Statement::Call(
+        9,
+        FunctionRef::Function(callee, Vec::new()),
+        vec![Operand::Copy(5), Operand::Copy(a), Operand::Copy(b)],
+    ));
+    body
+}
+
+// Share the storage path: every call pays to load the entire image.
+fn vault_mutate(id: u64, key_ids: &[u64; 4], deposit: u64, withdraw: u64, redeem: u64) -> Function {
+    // 0 ptr, 1 len, 2 fixed selector, 3 keyptr, 4 desc, 5 amount, 6..8 balances,
+    // 9 quote, 10..12 updated balances, 13 condition, 14 scratch.
+    let mut inner = typed_args::one_u64(5, 3, 13);
+    for (key, dst) in key_ids.iter().zip(6..=8) {
+        inner.extend(vault_read_u64(*key, dst, 3, 14, 4, 13));
+    }
+    let mut quotes = Vec::new();
+    let mut updates = Vec::new();
+    for (selector, callee) in [
+        (DEPOSIT, deposit),
+        (WITHDRAW, withdraw),
+        (REDEEM, redeem),
+        (MINT, withdraw),
+    ] {
+        quotes.push(Arm {
+            keys: vec![selector.into()],
+            body: vault_quote(selector, callee),
+        });
+        updates.push(Arm {
+            keys: vec![selector.into()],
+            body: vault_balance_updates(selector),
+        });
+    }
+    let dispatch = |arms| {
+        Statement::Switch(
+            Operand::Copy(2),
+            arms,
+            vec![Statement::Abort(AbortKind::UserAbort)],
+        )
+    };
+    inner.push(dispatch(quotes));
+    // Stage both effects before checking balance headroom.
+    inner.extend(vault_write_u64(key_ids[3], 9, 3, 14, 4));
+    inner.extend(vault_log_u64(9, 14, 4));
+    inner.push(dispatch(updates));
+    inner.extend(vault_write_u64(key_ids[0], 10, 3, 14, 4));
+    inner.extend(vault_write_u64(key_ids[1], 11, 3, 14, 4));
+    inner.extend(vault_write_u64(key_ids[2], 12, 3, 14, 4));
     Function {
         id,
-        name: name.to_string(),
+        name: "erc4626_like_vault::mutate".to_string(),
         generics: Generics {
             parameter_count: 0,
             terms: vec![Term::FixedArray(Ty::Int(IntTy::U64), 1)],
         },
-        parameters: vec![Ty::Int(IntTy::U32), Ty::Int(IntTy::U32)],
+        parameters: vec![Ty::Int(IntTy::U32); 3],
         result: Ty::Int(IntTy::U64),
         variables: vec![
-            Ty::RawPointer,
             Ty::RawPointer,
             Ty::Int(IntTy::U64),
             Ty::Int(IntTy::U64),
@@ -1186,10 +1234,11 @@ fn vault_mutation_fn(
             Ty::Int(IntTy::U64),
             Ty::Int(IntTy::U64),
             Ty::Bool,
+            Ty::RawPointer,
         ],
         entry: Entry::Start,
         body: vec![
-            Statement::WithStorage(2, Ty::Term(0), inner),
+            Statement::WithStorage(14, Ty::Term(0), inner),
             Statement::Return(Operand::Constant(Ty::Int(IntTy::U64), 0)),
         ],
     }
@@ -1272,26 +1321,26 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
             }),
         });
     }
-    let deposit = vault_mutation_fn(
-        entry_base,
-        "erc4626_like_vault::a_deposit",
-        0,
-        deposit_id,
+    let mutate = entry_base + 7;
+    program.functions.push(vault_mutate(
+        mutate,
         &key_ids,
-    );
+        deposit_id,
+        withdraw_id,
+        redeem_id,
+    ));
+    let deposit = vault_mutation_fn(entry_base, "erc4626_like_vault::a_deposit", DEPOSIT, mutate);
     let withdraw = vault_mutation_fn(
         entry_base + 1,
         "erc4626_like_vault::b_withdraw",
-        1,
-        withdraw_id,
-        &key_ids,
+        WITHDRAW,
+        mutate,
     );
     let redeem = vault_mutation_fn(
         entry_base + 2,
         "erc4626_like_vault::c_redeem",
-        2,
-        redeem_id,
-        &key_ids,
+        REDEEM,
+        mutate,
     );
     let view_assets = vault_view_fn(
         entry_base + 3,
@@ -1308,6 +1357,7 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
         "erc4626_like_vault::f_view_shares",
         key_ids[2],
     );
+    let mint = vault_mutation_fn(entry_base + 6, "erc4626_like_vault::g_mint", MINT, mutate);
     let roots = vec![
         entry_base,
         entry_base + 1,
@@ -1315,6 +1365,7 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
         entry_base + 3,
         entry_base + 4,
         entry_base + 5,
+        entry_base + 6,
     ];
     program.functions.extend([
         deposit,
@@ -1323,18 +1374,28 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
         view_assets,
         view_supply,
         view_shares,
+        mint,
     ]);
     program.roots = roots;
     let mut lowered = lower(&program).expect("vault lowers");
-    assert_eq!(lowered.entry_points, (0u32..6).collect::<Vec<_>>());
-    let selectors = [DEPOSIT, WITHDRAW, REDEEM, VIEWS[0], VIEWS[1], VIEWS[2]];
+    let selectors = [
+        DEPOSIT, WITHDRAW, REDEEM, VIEWS[0], VIEWS[1], VIEWS[2], MINT,
+    ];
+    assert_eq!(
+        lowered.entry_points,
+        (0..selectors.len() as u32).collect::<Vec<_>>()
+    );
     lowered.image.exports = selectors
         .iter()
         .enumerate()
         .map(|(i, selector_id)| ExportEntry {
             selector_id: *selector_id,
             func_idx: i as u32,
-            flags: if i >= 3 { EXPORT_FLAG_VIEW_V1 } else { 0 },
+            flags: if VIEWS.contains(selector_id) {
+                EXPORT_FLAG_VIEW_V1
+            } else {
+                0
+            },
         })
         .collect();
     let bytecode = lowered.encode();
@@ -1343,7 +1404,7 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
         rattle_commit: TEST_COMMIT.to_string(),
         mir_encoding: 1,
         bytecode_hash: digest,
-        entry_points: (0u32..6).collect(),
+        entry_points: lowered.entry_points,
         ..ContractDeployManifestV1::default()
     };
     assert_eq!(
@@ -1358,6 +1419,7 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
 const DEPOSIT: u32 = 0x4626_0001;
 const WITHDRAW: u32 = 0x4626_0002;
 const REDEEM: u32 = 0x4626_0003;
+const MINT: u32 = 0x4626_0007;
 const VIEWS: [u32; 3] = [0x4626_0004, 0x4626_0005, 0x4626_0006];
 
 struct VaultReplay {
@@ -1373,12 +1435,30 @@ impl VaultReplay {
         handle_validate(&request).expect("validate vault");
         let mut store = RecordingStore::default();
         handle_install(&mut store, &request).expect("install vault");
+        assert_eq!(
+            handle_program_info(&store, &encode_info_req(manifest.bytecode_hash)),
+            Ok(manifest.clone())
+        );
         let (_, state) = ReplayBackend::new(sample_context(), false);
         Self {
             store,
             digest: manifest.bytecode_hash,
             state,
         }
+    }
+
+    fn seeded(initial: [u64; 3]) -> Self {
+        let vault = Self::install();
+        for (slot, n) in VAULT_KEYS.into_iter().zip(initial) {
+            let key = guest_storage_key(&vault.digest, &[slot]);
+            vault
+                .state
+                .borrow_mut()
+                .storage
+                .push((key, n.to_le_bytes().to_vec()));
+        }
+        vault.check_views(initial);
+        vault
     }
 
     fn invoke(&self, selector: u32, args: &[u8], view: bool) -> Result<CallResultV1, CallFailure> {
@@ -1415,8 +1495,9 @@ impl VaultReplay {
             .invoke(selector, &amount.to_le_bytes(), false)
             .expect("vault call");
         assert!(result.returned.is_empty());
+        let ceiling = if selector == MINT { 360_000 } else { 340_000 };
         assert!(
-            result.gas_used <= 340_000,
+            result.gas_used <= ceiling,
             "selector {selector:x} amount {amount} gas {}",
             result.gas_used
         );
@@ -1453,16 +1534,20 @@ impl VaultReplay {
     }
 
     fn assert_user_abort(&self, selector: u32, args: &[u8], view: bool) {
+        self.assert_atomic_failure(selector, args, view, CallFailure::Vm(ErrorCode::UserAbort));
+    }
+
+    fn assert_atomic_failure(&self, selector: u32, args: &[u8], view: bool, failure: CallFailure) {
         let storage = self.state.borrow().storage.clone();
         let writes = self.state.borrow().storage_writes;
         let logs = self.state.borrow().logs.clone();
-        assert_eq!(
-            self.invoke(selector, args, view),
-            Err(CallFailure::Vm(ErrorCode::UserAbort))
-        );
+        assert_eq!(self.invoke(selector, args, view), Err(failure));
         let state = self.state.borrow();
         assert!(state.returned.is_none());
-        let expected = encode_vm_error_message(ErrorCode::UserAbort);
+        let expected = match failure {
+            CallFailure::Vm(code) => encode_vm_error_message(code),
+            CallFailure::Host(code) => encode_host_error_message(code),
+        };
         assert_eq!(state.failure.as_deref(), Some(&expected.0[..expected.1]));
         assert_eq!(state.storage, storage);
         assert_eq!(state.storage_writes, writes);
@@ -1497,11 +1582,19 @@ fn erc4626_vault_rejects_malformed_arguments_before_storage() {
     let vault = VaultReplay::install();
     vault.commit(DEPOSIT, 20, [20; 3], 20);
     let reads = vault.state.borrow().storage_reads;
-    for selector in [DEPOSIT, WITHDRAW, REDEEM] {
-        for len in [0, 1, 7, 9, 16] {
+    for selector in [DEPOSIT, WITHDRAW, REDEEM, MINT] {
+        for len in [0, 1, 2, 3, 4, 5, 6, 7, 9, 16] {
             vault.assert_user_abort(selector, &[0; 16][..len], false);
         }
     }
+    let limit = vm_spec::limits::MAX_CALL_ARGS_BYTES_V1 as usize;
+    vault.assert_user_abort(MINT, &vec![0; limit], false);
+    vault.assert_atomic_failure(
+        MINT,
+        &vec![0; limit + 1],
+        false,
+        CallFailure::Host(HostCode::BadRequest),
+    );
     for selector in VIEWS {
         vault.assert_user_abort(selector, &[1], true);
         vault.assert_user_abort(selector, &[0; 8], true);
@@ -1512,33 +1605,103 @@ fn erc4626_vault_rejects_malformed_arguments_before_storage() {
 }
 
 #[test]
-fn erc4626_vault_rounds_wide_products_and_recovers_after_abort() {
+fn erc4626_vault_mint_exact_shares_and_round_up_dust() {
     let vault = VaultReplay::install();
+    vault.check_views([0; 3]);
+    vault.commit(MINT, 0, [0; 3], 0);
+    vault.commit(MINT, 1, [1; 3], 1);
+    vault.commit(MINT, 0x102, [259; 3], 258);
+    let amount = 0x0102_0304_0506_0708;
+    let vault = VaultReplay::install();
+    vault.commit(MINT, amount, [amount; 3], amount);
+
+    // A fractional asset still costs one; exact division does not round up.
+    let vault = VaultReplay::seeded([1, 4, 2]);
+    vault.commit(MINT, 0, [1, 4, 2], 0);
+    vault.commit(MINT, 1, [2, 5, 3], 1);
+    vault.commit(MINT, 5, [5, 10, 8], 3);
+    vault.commit(MINT, 11, [11, 21, 19], 6);
+    vault.commit(REDEEM, 11, [5, 10, 8], 6);
+    vault.commit(REDEEM, 5, [3, 5, 3], 2);
+}
+
+#[test]
+fn erc4626_vault_mint_wide_ceil_and_last_available_share() {
+    let unit = 1u64 << 60;
+    let [assets, supply] = [3 * unit - 1, 2 * unit - 1];
+    let vault = VaultReplay::seeded([assets, supply, 15]);
+    vault.commit(MINT, 10, [assets + 15, supply + 10, 25], 15);
+    vault.commit(MINT, 11, [assets + 32, supply + 21, 36], 17);
+
+    let half = MINT_CAP / 2;
+    let vault = VaultReplay::seeded([half; 3]);
+    vault.commit(MINT, half, [MINT_CAP; 3], half);
+    vault.commit(MINT, 0, [MINT_CAP; 3], 0);
+    vault.check_abort(MINT, 1, [MINT_CAP; 3]);
+    vault.commit(REDEEM, 1, [MINT_CAP - 1; 3], 1);
+    vault.commit(MINT, 1, [MINT_CAP; 3], 1);
+}
+
+#[test]
+fn erc4626_vault_mint_caps_discard_quote_and_log() {
+    let vault = VaultReplay::install();
+    vault.commit(MINT, 7, [7; 3], 7);
+    vault.check_abort(MINT, u64::MAX, [7; 3]);
+    vault.check_abort(MINT, MINT_CAP + 1, [7; 3]);
+    vault.check_abort(MINT, MINT_CAP - 6, [7; 3]);
+    vault.commit(MINT, 1, [8; 3], 1);
+
+    // A full-width u64 quote aborts on headroom rather than overflowing;
+    // a quote wider than u64 traps in the bounded helper without wrapping.
+    let vault = VaultReplay::seeded([MINT_CAP, 0, 0]);
+    vault.check_abort(MINT, 2, [MINT_CAP, 0, 0]);
+    vault.assert_atomic_failure(
+        MINT,
+        &3u64.to_le_bytes(),
+        false,
+        CallFailure::Vm(ErrorCode::DivisionByZero),
+    );
+    vault.check_views([MINT_CAP, 0, 0]);
+
+    // Isolate each headroom guard, including inconsistent user storage.
+    for totals in [
+        [MINT_CAP, 1, 0],
+        [1, MINT_CAP, 0],
+        [1, 1, MINT_CAP],
+        [u64::MAX, 1, 0],
+        [1, u64::MAX, 0],
+        [1, 1, u64::MAX],
+    ] {
+        let vault = VaultReplay::seeded(totals);
+        vault.check_abort(MINT, 1, totals);
+    }
+    let vault = VaultReplay::seeded([1, 1, u64::MAX]);
+    vault.check_abort(MINT, 0, [1, 1, u64::MAX]);
+}
+
+#[test]
+fn erc4626_vault_rounds_wide_products_and_recovers_after_abort() {
     // Including virtual offsets, start at 3 assets per 2 shares.
     // Multiplying either total by 10 exceeds u64::MAX.
     let unit = 1u64 << 60;
     let assets = 3 * unit - 1;
     let supply = 2 * unit - 1;
     let initial = [assets, supply, 15];
-    for (slot, n) in VAULT_KEYS.into_iter().zip(initial) {
-        let key = guest_storage_key(&vault.digest, &[slot]);
-        vault
-            .state
-            .borrow_mut()
-            .storage
-            .push((key, n.to_le_bytes().to_vec()));
-    }
-    vault.check_views(initial);
-    for selector in [DEPOSIT, WITHDRAW, REDEEM] {
-        assert_eq!(
-            vault.invoke(selector, &10u64.to_le_bytes(), true),
-            Err(CallFailure::Host(HostCode::BadSelector))
+    let vault = VaultReplay::seeded(initial);
+    for selector in [DEPOSIT, WITHDRAW, REDEEM, MINT] {
+        vault.assert_atomic_failure(
+            selector,
+            &10u64.to_le_bytes(),
+            true,
+            CallFailure::Host(HostCode::BadSelector),
         );
     }
     for selector in VIEWS {
-        assert_eq!(
-            vault.invoke(selector, &[], false),
-            Err(CallFailure::Host(HostCode::BadSelector))
+        vault.assert_atomic_failure(
+            selector,
+            &[],
+            false,
+            CallFailure::Host(HostCode::BadSelector),
         );
     }
     vault.commit(DEPOSIT, 10, [assets + 10, supply + 6, 21], 6);

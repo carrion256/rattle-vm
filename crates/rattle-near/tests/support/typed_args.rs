@@ -5,23 +5,29 @@ use rattle_mir_lower::mir::{
     AbortKind, BinaryOp, IntTy, Operand, Place, Projection, Rvalue, Statement, Ty,
 };
 
-fn exact_len(expected: u64, bad_len: u32) -> Vec<Statement> {
-    vec![
-        Statement::Assign(
-            bad_len,
-            Rvalue::Binary(
-                BinaryOp::Ne,
-                Ty::Int(IntTy::U32),
-                Operand::Copy(1),
-                Operand::Constant(Ty::Int(IntTy::U32), expected),
-            ),
-        ),
+/// Evaluate a guest guard into a bool scratch local and reject on true.
+pub(super) fn abort_if(cond: u32, predicate: Rvalue) -> [Statement; 2] {
+    [
+        Statement::Assign(cond, predicate),
         Statement::Cond(
-            Operand::Copy(bad_len),
+            Operand::Copy(cond),
             vec![Statement::Abort(AbortKind::UserAbort)],
             Vec::new(),
         ),
     ]
+}
+
+fn exact_len(expected: u64, bad_len: u32) -> Vec<Statement> {
+    abort_if(
+        bad_len,
+        Rvalue::Binary(
+            BinaryOp::Ne,
+            Ty::Int(IntTy::U32),
+            Operand::Copy(1),
+            Operand::Constant(Ty::Int(IntTy::U32), expected),
+        ),
+    )
+    .into()
 }
 
 /// Require unit input, using a bool scratch local.
