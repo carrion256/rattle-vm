@@ -125,6 +125,12 @@ fn main_half(out: &mut Word, x: u64, y: u64, d: u64, up: bool) -> bool {
     let low = p % base + (mid % base) * base;
     let mut result: u64 = 0;
     let mut i: u64 = 64;
+    // Skip zero quotient bytes only when even appending 255 keeps rem below d.
+    let limit = d / 256;
+    while i >= 8 && rem < limit {
+        i = i - 8;
+        rem = rem * 256 + ((low >> i) & 255);
+    }
     while i > 0 {
         i = i - 1;
         rem = rem * 2 + ((low >> i) & 1);

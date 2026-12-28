@@ -56,7 +56,7 @@ cargo test --locked -p vm-conformance --features blue-sweep --test erc4626_math_
 - systematic zero/one/dust/max rounding checks for deposit/withdraw/redeem,
   WAD fee paths, and RAY two-limb conversion;
 - the lowered guest math fixture under a gas ceiling: all 38 vectors consume
-  **103,222 gas** (asserted <= 180,000).
+  **90,895 gas** (asserted <= 180,000).
 
 ## Storage-backed vault replay
 
@@ -65,12 +65,20 @@ arithmetic functions in `tests/fixtures/erc4626_math.bodies` and lowers a
 six-entry vault fixture: `deposit`, `withdraw`, `redeem`, plus view entrypoints
 for `total_assets`, `total_supply`, and `user_shares`.
 
-The replay test in that module proves:
-- storage-backed ledger updates and proportional share math,
-- structured logs emitted only on successful returns,
-- manifest validation and install/validate ordering,
-- view-mode storage reads with packed return descriptors,
-- `UserAbort` rollback leaving all ledger keys unchanged.
+```sh
+cargo test --locked -p rattle-near --test lifecycle_replay erc4626
+```
+
+The replays validate and install the fixture, then check:
+- exact writes to all three ledgers and the last quote, plus one structured log;
+- floor rounding for deposits and redemptions and ceiling rounding for
+  withdrawals, including products wider than 64 bits at a starting 3:2 ratio;
+- read-only views with empty change sets and rejection of wrong-mode selectors;
+- discard of a staged quote and log on `UserAbort`, then a successful redemption.
+
+Shared Word division skips leading zero quotient bytes when appending any
+byte would keep the remainder below the divisor. The replay checks each
+successful mutation against 340,000 VM gas and each view against 60,000.
 
 v1 root entry parameters are `(ptr, len)` U32 scalars, while `Place` loads
 require a Ref slot and cross-type Ref casts are rejected by the subset gate.

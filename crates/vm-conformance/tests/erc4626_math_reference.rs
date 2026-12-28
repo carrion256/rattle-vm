@@ -263,6 +263,9 @@ fn native_word_rounding_and_traps() {
         (7, 5, 3),
         (6, 7, 3),
         (u64::MAX, 2, 7),
+        // Wide products on either side of the first nonzero quotient byte.
+        (u64::MAX, 127, MAX_DENOM),
+        (u64::MAX, 128, MAX_DENOM),
         (u64::MAX, MAX_DENOM, MAX_DENOM),
         (0, 1, 1),
         (7, 0, 1),

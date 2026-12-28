@@ -14,9 +14,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rattle_mir_lower::mir::{
-    AbortKind, Arm, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function,
-    FunctionRef, Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr,
-    Rvalue, Statement, Static, TargetProfile, Term, Ty, TypeDefinition,
+    AbortKind, Arm, BinaryOp, Constant, Declaration, DeclarationKind, Entry, Function, FunctionRef,
+    Generics, IntTy, Intrinsic, MirProgram, Mode, Operand, Place, Projection, Repr, Rvalue,
+    Statement, Static, TargetProfile, Term, Ty, TypeDefinition,
 };
 use rattle_mir_lower::{decode_file_bytes, lower, LoweredProgram};
 use rattle_near::abi_wire::{
@@ -24,11 +24,11 @@ use rattle_near::abi_wire::{
 };
 use rattle_near::lifecycle::{
     handle_call, handle_call_result, handle_install, handle_program_info, handle_validate,
-    CallFailure,
+    CallFailure, CallResultV1,
 };
-use rattle_near::near_host::{encode_log_frame, NearHostBackend};
+use rattle_near::near_host::{encode_log_frame, NearHostBackend, StorageChangeV1};
 use rattle_near::state_store::StateStore;
-use rattle_near::storage_keys::{manifest_record_key, program_record_key};
+use rattle_near::storage_keys::{guest_storage_key, manifest_record_key, program_record_key};
 use rattle_near::VIEW_VM_BUDGET_V1;
 use vm_interp::abi::HostCode;
 use vm_spec::bytecode::{ExportEntry, EXPORT_FLAG_VIEW_V1};
@@ -1022,13 +1022,7 @@ fn vault_read_u64(
     ]
 }
 
-fn vault_write_u64(
-    key_id: u64,
-    src: u32,
-    keyptr: u32,
-    scratch: u32,
-    desc: u32,
-) -> Vec<Statement> {
+fn vault_write_u64(key_id: u64, src: u32, keyptr: u32, scratch: u32, desc: u32) -> Vec<Statement> {
     vec![
         Statement::Store(
             Place {
@@ -1089,39 +1083,38 @@ fn vault_mutation_fn(
     inner.extend(vault_read_u64(key_ids[2], 8, 3, 2, 4, 13));
     inner.push(Statement::Assign(
         5,
-        Rvalue::Cast(
-            Ty::Int(IntTy::U32),
-            Ty::Int(IntTy::U64),
-            Operand::Copy(1),
-        ),
+        Rvalue::Cast(Ty::Int(IntTy::U32), Ty::Int(IntTy::U64), Operand::Copy(1)),
     ));
     inner.push(Statement::Call(
         9,
         FunctionRef::Function(callee_id, Vec::new()),
-        vec![
-            Operand::Copy(5),
-            Operand::Copy(6),
-            Operand::Copy(7),
-        ],
+        vec![Operand::Copy(5), Operand::Copy(6), Operand::Copy(7)],
     ));
-    let sub = |dst: u32, lhs: u32, rhs: u32| Statement::Assign(
-        dst,
-        Rvalue::Binary(
-            BinaryOp::Sub(Mode::Strict),
-            Ty::Int(IntTy::U64),
-            Operand::Copy(lhs),
-            Operand::Copy(rhs),
-        ),
-    );
-    let add = |dst: u32, lhs: u32, rhs: u32| Statement::Assign(
-        dst,
-        Rvalue::Binary(
-            BinaryOp::Add(Mode::Strict),
-            Ty::Int(IntTy::U64),
-            Operand::Copy(lhs),
-            Operand::Copy(rhs),
-        ),
-    );
+    // Stage the quote before the balance check so UserAbort must discard both effects.
+    inner.extend(vault_write_u64(key_ids[3], 9, 3, 2, 4));
+    inner.extend(vault_log_u64(9, 2, 4));
+    let sub = |dst: u32, lhs: u32, rhs: u32| {
+        Statement::Assign(
+            dst,
+            Rvalue::Binary(
+                BinaryOp::Sub(Mode::Strict),
+                Ty::Int(IntTy::U64),
+                Operand::Copy(lhs),
+                Operand::Copy(rhs),
+            ),
+        )
+    };
+    let add = |dst: u32, lhs: u32, rhs: u32| {
+        Statement::Assign(
+            dst,
+            Rvalue::Binary(
+                BinaryOp::Add(Mode::Strict),
+                Ty::Int(IntTy::U64),
+                Operand::Copy(lhs),
+                Operand::Copy(rhs),
+            ),
+        )
+    };
     match action {
         0 => {
             inner.push(add(10, 6, 5));
@@ -1170,8 +1163,6 @@ fn vault_mutation_fn(
     inner.extend(vault_write_u64(key_ids[0], 10, 3, 2, 4));
     inner.extend(vault_write_u64(key_ids[1], 11, 3, 2, 4));
     inner.extend(vault_write_u64(key_ids[2], 12, 3, 2, 4));
-    inner.extend(vault_write_u64(key_ids[3], 9, 3, 2, 4));
-    inner.extend(vault_log_u64(9, 2, 4));
     Function {
         id,
         name: name.to_string(),
@@ -1260,12 +1251,7 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
         .unwrap_or(0);
     let entry_base = max_id.saturating_add(0x1000);
     let key_base = max_id.saturating_add(0x2000);
-    let key_ids = [
-        key_base,
-        key_base + 1,
-        key_base + 2,
-        key_base + 3,
-    ];
+    let key_ids = [key_base, key_base + 1, key_base + 2, key_base + 3];
     let key_names = ["K_TA", "K_TS", "K_US", "K_LR"];
     for i in 0..4 {
         let name = key_names[i];
@@ -1337,7 +1323,7 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
     program.roots = roots;
     let mut lowered = lower(&program).expect("vault lowers");
     assert_eq!(lowered.entry_points, (0u32..6).collect::<Vec<_>>());
-    let selectors = [0x4626_0001u32, 0x4626_0002, 0x4626_0003, 0x4626_0004, 0x4626_0005, 0x4626_0006];
+    let selectors = [DEPOSIT, WITHDRAW, REDEEM, VIEWS[0], VIEWS[1], VIEWS[2]];
     lowered.image.exports = selectors
         .iter()
         .enumerate()
@@ -1365,107 +1351,165 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
     (bytecode, manifest)
 }
 
+const DEPOSIT: u32 = 0x4626_0001;
+const WITHDRAW: u32 = 0x4626_0002;
+const REDEEM: u32 = 0x4626_0003;
+const VIEWS: [u32; 3] = [0x4626_0004, 0x4626_0005, 0x4626_0006];
+
+struct VaultReplay {
+    store: RecordingStore,
+    digest: [u8; 32],
+    state: Rc<RefCell<ReplayHostState>>,
+}
+
+impl VaultReplay {
+    fn install() -> Self {
+        let (bytecode, manifest) = build_erc4626_vault_program();
+        let request = encode_install_req(&bytecode, &manifest.encode().unwrap());
+        handle_validate(&request).expect("validate vault");
+        let mut store = RecordingStore::default();
+        handle_install(&mut store, &request).expect("install vault");
+        let (_, state) = ReplayBackend::new(sample_context(), false);
+        Self {
+            store,
+            digest: manifest.bytecode_hash,
+            state,
+        }
+    }
+
+    fn invoke(&self, selector: u32, len: usize, view: bool) -> Result<CallResultV1, CallFailure> {
+        let backend = ReplayBackend {
+            state: Rc::clone(&self.state),
+            view_mode_guard: view,
+        };
+        // The legacy raw entry takes its numeric amount from the payload length.
+        let req = encode_call_req(self.digest, selector, &vec![0; len]);
+        self.state.borrow_mut().returned = None;
+        self.state.borrow_mut().failure = None;
+        handle_call_result(&self.store, backend, &req, view, VIEW_VM_BUDGET_V1)
+    }
+
+    fn check_views(&self, totals: [u64; 3]) {
+        let logs = self.state.borrow().logs.len();
+        for (selector, expected) in VIEWS.into_iter().zip(totals) {
+            let result = self.invoke(selector, 8, true).expect("vault view");
+            assert_eq!(result.returned, expected.to_le_bytes());
+            assert_eq!(
+                self.state.borrow().returned.as_ref(),
+                Some(&result.returned)
+            );
+            assert!(result.change_set.storage_changes.is_empty());
+            assert!(result.change_set.logs.is_empty());
+            assert!(result.gas_used <= 60_000, "view gas {}", result.gas_used);
+        }
+        assert_eq!(self.state.borrow().logs.len(), logs);
+    }
+
+    fn commit(&self, selector: u32, amount: usize, totals: [u64; 3], quote: u64) {
+        let writes = self.state.borrow().storage_writes;
+        let logs = self.state.borrow().logs.len();
+        let result = self.invoke(selector, amount, false).expect("vault call");
+        assert!(result.returned.is_empty());
+        assert!(
+            result.gas_used <= 340_000,
+            "selector {selector:x} amount {amount} gas {}",
+            result.gas_used
+        );
+        let changes = result.change_set;
+        assert_eq!(changes.storage_changes.len(), 4);
+        assert_eq!(changes.logs.len(), 1);
+        let state = self.state.borrow();
+        assert_eq!(state.returned.as_ref(), Some(&result.returned));
+        assert_eq!(state.storage_writes, writes + 4);
+        assert_eq!(state.storage_removes, 0);
+        assert_eq!(state.logs.len(), logs + 1);
+        assert_eq!(
+            state.logs[logs],
+            encode_log_frame(&[], &quote.to_le_bytes())
+        );
+        for (slot, n) in VAULT_KEYS
+            .into_iter()
+            .zip(totals.into_iter().chain([quote]))
+        {
+            let key = guest_storage_key(&self.digest, &[slot]);
+            let value = n.to_le_bytes().to_vec();
+            assert!(state.storage.contains(&(key.clone(), value.clone())));
+            assert!(changes
+                .storage_changes
+                .contains(&StorageChangeV1::Write { key, value }));
+        }
+        drop(state);
+        self.check_views(totals);
+    }
+
+    fn check_abort(&self, selector: u32, amount: usize, totals: [u64; 3]) {
+        let storage = self.state.borrow().storage.clone();
+        let writes = self.state.borrow().storage_writes;
+        let logs = self.state.borrow().logs.clone();
+        assert_eq!(
+            self.invoke(selector, amount, false),
+            Err(CallFailure::Vm(ErrorCode::UserAbort))
+        );
+        let state = self.state.borrow();
+        assert!(state.returned.is_none());
+        let expected = encode_vm_error_message(ErrorCode::UserAbort);
+        assert_eq!(state.failure.as_deref(), Some(&expected.0[..expected.1]));
+        assert_eq!(state.storage, storage);
+        assert_eq!(state.storage_writes, writes);
+        assert_eq!(state.storage_removes, 0);
+        assert_eq!(state.logs, logs);
+        drop(state);
+        self.check_views(totals);
+    }
+}
+
 #[test]
 fn erc4626_vault_replays_storage_ledgers_logs_views_and_rollback() {
-    let (bytecode, manifest) = build_erc4626_vault_program();
-    let manifest_bytes = manifest.encode().expect("manifest encode");
-    let mut store = RecordingStore::default();
-    handle_install(
-        &mut store,
-        &encode_install_req(&bytecode, &manifest_bytes),
-    )
-    .expect("install vault");
-    let digest = manifest.bytecode_hash;
-    let state = Rc::new(RefCell::new(ReplayHostState {
-        context: Some(sample_context()),
-        ..Default::default()
-    }));
-    let call_mut = |selector: u32, arg: u64, state: &Rc<RefCell<ReplayHostState>>| {
-        let backend = ReplayBackend {
-            state: Rc::clone(state),
-            view_mode_guard: false,
-        };
-        // Root input bytes cannot be dereferenced under the v1 subset; the
-        // standard raw-entry length field carries the numeric amount.
-        let payload = vec![0u8; arg as usize];
-        handle_call_result(
-            &store,
-            backend,
-            &encode_call_req(digest, selector, &payload),
-            false,
-            100_000_000,
-        )
-    };
-    let view = |selector: u32, state: &Rc<RefCell<ReplayHostState>>| {
-        let backend = ReplayBackend {
-            state: Rc::clone(state),
-            view_mode_guard: true,
-        };
-        let result = handle_call_result(
-            &store,
-            backend,
-            &encode_call_req(digest, selector, &[0u8; 8]),
-            true,
-            10_000_000,
-        )
-        .expect("view succeeds");
-        let value = u64::from_le_bytes(
-            result
-                .returned
-                .as_slice()
-                .try_into()
-                .expect("8-byte view"),
+    let vault = VaultReplay::install();
+    vault.check_views([0; 3]);
+    vault.commit(DEPOSIT, 1_000, [1_000; 3], 1_000);
+    vault.commit(DEPOSIT, 250, [1_250; 3], 250);
+    vault.commit(WITHDRAW, 400, [850; 3], 400);
+    vault.commit(REDEEM, 100, [750; 3], 100);
+    vault.check_abort(WITHDRAW, 10_000, [750; 3]);
+    vault.check_abort(REDEEM, 751, [750; 3]);
+}
+
+#[test]
+fn erc4626_vault_rounds_wide_products_and_recovers_after_abort() {
+    let vault = VaultReplay::install();
+    // Including virtual offsets, start at 3 assets per 2 shares.
+    // Multiplying either total by 10 exceeds u64::MAX.
+    let unit = 1u64 << 60;
+    let assets = 3 * unit - 1;
+    let supply = 2 * unit - 1;
+    let initial = [assets, supply, 15];
+    for (slot, n) in VAULT_KEYS.into_iter().zip(initial) {
+        let key = guest_storage_key(&vault.digest, &[slot]);
+        vault
+            .state
+            .borrow_mut()
+            .storage
+            .push((key, n.to_le_bytes().to_vec()));
+    }
+    vault.check_views(initial);
+    for selector in [DEPOSIT, WITHDRAW, REDEEM] {
+        assert_eq!(
+            vault.invoke(selector, 10, true),
+            Err(CallFailure::Host(HostCode::BadSelector))
         );
-        (value, result.gas_used)
-    };
-    let assert_totals = |state: &Rc<RefCell<ReplayHostState>>, assets: u64, supply: u64, shares: u64| {
-        assert_eq!(view(0x4626_0004, state).0, assets);
-        assert_eq!(view(0x4626_0005, state).0, supply);
-        assert_eq!(view(0x4626_0006, state).0, shares);
-    };
-
-    assert_totals(&state, 0, 0, 0);
-    let deposit = call_mut(0x4626_0001, 1_000, &state).expect("deposit");
-    assert!(deposit.returned.is_empty());
-    assert!(deposit.gas_used <= 340_000, "deposit gas {}", deposit.gas_used);
-    assert_eq!(state.borrow().logs.last().expect("deposit log"),
-        &encode_log_frame(&[], &1_000u64.to_le_bytes()));
-    assert_totals(&state, 1_000, 1_000, 1_000);
-
-    let deposit2 = call_mut(0x4626_0001, 250, &state).expect("deposit2");
-    assert!(deposit2.returned.is_empty());
-    assert!(deposit2.gas_used <= 340_000, "deposit2 gas {}", deposit2.gas_used);
-    assert_eq!(state.borrow().logs.last().expect("deposit log"),
-        &encode_log_frame(&[], &250u64.to_le_bytes()));
-    assert_totals(&state, 1_250, 1_250, 1_250);
-
-    let withdraw = call_mut(0x4626_0002, 400, &state).expect("withdraw");
-    assert!(withdraw.returned.is_empty());
-    assert!(withdraw.gas_used <= 340_000, "withdraw gas {}", withdraw.gas_used);
-    assert_eq!(state.borrow().logs.last().expect("withdraw log"),
-        &encode_log_frame(&[], &400u64.to_le_bytes()));
-    assert_totals(&state, 850, 850, 850);
-
-    let redeem = call_mut(0x4626_0003, 100, &state).expect("redeem");
-    assert!(redeem.returned.is_empty());
-    assert!(redeem.gas_used <= 340_000, "redeem gas {}", redeem.gas_used);
-    assert_eq!(state.borrow().logs.last().expect("redeem log"),
-        &encode_log_frame(&[], &100u64.to_le_bytes()));
-    assert_totals(&state, 750, 750, 750);
-
-    let logs_before = state.borrow().logs.len();
-    assert_eq!(
-        call_mut(0x4626_0002, 10_000, &state),
-        Err(CallFailure::Vm(ErrorCode::UserAbort))
-    );
-    assert_eq!(state.borrow().logs.len(), logs_before);
-    assert_totals(&state, 750, 750, 750);
-
-    assert_eq!(
-        call_mut(0x4626_0003, 751, &state),
-        Err(CallFailure::Vm(ErrorCode::UserAbort))
-    );
-    assert_totals(&state, 750, 750, 750);
-    let view_gas = view(0x4626_0004, &state).1;
-    assert!(view_gas <= 60_000, "view gas {}", view_gas);
+    }
+    for selector in VIEWS {
+        assert_eq!(
+            vault.invoke(selector, 8, false),
+            Err(CallFailure::Host(HostCode::BadSelector))
+        );
+    }
+    vault.commit(DEPOSIT, 10, [assets + 10, supply + 6, 21], 6);
+    vault.commit(WITHDRAW, 10, [assets, supply - 1, 14], 7);
+    let remaining = [assets - 16, supply - 12, 3];
+    vault.commit(REDEEM, 11, remaining, 16);
+    vault.check_abort(WITHDRAW, 10, remaining);
+    vault.check_abort(REDEEM, 4, remaining);
+    vault.commit(REDEEM, 3, [assets - 20, supply - 15, 0], 4);
 }
