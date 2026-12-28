@@ -36,7 +36,7 @@ fn reference_ceil(a: u64, b: u64, d: u64) -> Option<u64> {
     u64::try_from(q).ok()
 }
 
-/// Mirrors the guest limb decomposition and 128-step bounded division loop.
+/// Independent model of the legacy bounded product.
 fn software_parts(a: u64, b: u64) -> (u64, u64) {
     let a0 = u128::from(a & 0xFFFF_FFFF);
     let a1 = u128::from(a >> 32);
@@ -61,7 +61,11 @@ fn software_div128(lo: u64, hi: u64, d: u64, ceil: bool) -> Option<u64> {
     let mut pos = 128u64;
     while pos > 0 {
         pos -= 1;
-        let bit = if pos < 64 { (lo >> pos) & 1 } else { (hi >> (pos - 64)) & 1 };
+        let bit = if pos < 64 {
+            (lo >> pos) & 1
+        } else {
+            (hi >> (pos - 64)) & 1
+        };
         r = (r << 1) | bit;
         if r >= d {
             r -= d;
@@ -89,15 +93,27 @@ fn software_ceil(a: u64, b: u64, d: u64) -> Option<u64> {
 }
 
 fn deposit_shares(assets: u64, total_assets: u64, total_supply: u64) -> Option<u64> {
-    software_floor(assets, total_supply.checked_add(1)?, total_assets.checked_add(1)?)
+    software_floor(
+        assets,
+        total_supply.checked_add(1)?,
+        total_assets.checked_add(1)?,
+    )
 }
 
 fn withdraw_shares(assets: u64, total_assets: u64, total_supply: u64) -> Option<u64> {
-    software_ceil(assets, total_supply.checked_add(1)?, total_assets.checked_add(1)?)
+    software_ceil(
+        assets,
+        total_supply.checked_add(1)?,
+        total_assets.checked_add(1)?,
+    )
 }
 
 fn redeem_assets(shares: u64, total_assets: u64, total_supply: u64) -> Option<u64> {
-    software_floor(shares, total_assets.checked_add(1)?, total_supply.checked_add(1)?)
+    software_floor(
+        shares,
+        total_assets.checked_add(1)?,
+        total_supply.checked_add(1)?,
+    )
 }
 
 fn wad_to_ray(wad: u64) -> u128 {
@@ -158,15 +174,27 @@ fn systematic_rounding_and_wad_ray_invariants_hold() {
     assert_eq!(software_floor(u64::MAX, u64::MAX, 1), None);
     assert_eq!(software_ceil(u64::MAX, 1, 1), Some(u64::MAX));
     assert_eq!(software_ceil(u64::MAX, 1, 2), Some(1 << 63));
-    assert_eq!(software_floor(MAX_DENOM, MAX_DENOM, MAX_DENOM), Some(MAX_DENOM));
+    assert_eq!(
+        software_floor(MAX_DENOM, MAX_DENOM, MAX_DENOM),
+        Some(MAX_DENOM)
+    );
     assert_eq!(software_floor(1, 1, 0), None);
     assert_eq!(software_floor(1, 1, MAX_DENOM + 1), None);
     // WAD scaling and fee rounding.
-    assert_eq!(software_floor(WAD as u64, WAD as u64, WAD as u64), Some(WAD as u64));
+    assert_eq!(
+        software_floor(WAD as u64, WAD as u64, WAD as u64),
+        Some(WAD as u64)
+    );
     assert_eq!(software_floor(1, 1, WAD as u64), Some(0));
     assert_eq!(software_ceil(1, 1, WAD as u64), Some(1));
-    assert_eq!(software_floor(1001, 1_000_000_000_000_000, WAD as u64), Some(1));
-    assert_eq!(software_ceil(1001, 1_000_000_000_000_000, WAD as u64), Some(2));
+    assert_eq!(
+        software_floor(1001, 1_000_000_000_000_000, WAD as u64),
+        Some(1)
+    );
+    assert_eq!(
+        software_ceil(1001, 1_000_000_000_000_000, WAD as u64),
+        Some(2)
+    );
     // RAY pair round-trips WAD values and rounds dust explicitly.
     for value in [0u64, 1, 2_000_000_000_000_000_000, u64::MAX / 2] {
         let ray = wad_to_ray(value);
@@ -178,6 +206,89 @@ fn systematic_rounding_and_wad_ray_invariants_hold() {
     assert_eq!(ray_to_wad_floor(1, 0), Some(0));
     assert_eq!(ray_to_wad_ceil(1, 0), Some(1));
     assert_eq!(ray_to_wad_floor(999_999_999, 0), Some(0));
+}
+
+#[cfg(feature = "blue-sweep")]
+fn compile_vault() -> rattle_mir_lower::MirProgram {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/erc4626_like_vault/src/main.rt");
+    let dir = std::env::temp_dir().join(format!("vault-math-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let out = dir.join("vault.bodies");
+    let status =
+        std::process::Command::new(vm_conformance::differential::rattle_bin_from_env().unwrap())
+            .arg("bodies")
+            .arg(src)
+            .args(["--crate-name", "erc4626_like_vault", "--output"])
+            .arg(&out)
+            .status()
+            .unwrap();
+    assert!(status.success());
+    let bytes = std::fs::read(&out).unwrap();
+    std::fs::remove_file(out).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    let program = decode_file_bytes(&bytes).unwrap();
+    let fixture = include_bytes!("../../rattle-near/tests/fixtures/erc4626_math.bodies");
+    assert_eq!(
+        program.functions,
+        decode_file_bytes(fixture).unwrap().functions,
+        "stale guest fixture"
+    );
+    assert!(program
+        .functions
+        .iter()
+        .any(|f| f.name.ends_with("::word::main_mul_div_u64")));
+    program
+}
+
+#[cfg(feature = "blue-sweep")]
+#[test]
+fn native_word_rounding_and_traps() {
+    use vm_exec_core::{ExitReason, VmState};
+    use vm_interp::{Interpreter, RunError};
+    use vm_syscalls::NullSyscallHandler;
+
+    let mut program = compile_vault();
+    let entry = program
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("::main_bounded_mul_div"))
+        .unwrap();
+    program.roots = vec![entry.id];
+    let image = lower(&program).unwrap();
+    let code = image.encode();
+    // (2^65 - 1) / 2 rounds down to MAX but up to MAX + 1.
+    let carry = (((1u128 << 65) - 1) / 31) as u64;
+    for (a, b, d) in [
+        (7, 5, 3),
+        (6, 7, 3),
+        (u64::MAX, 2, 7),
+        (u64::MAX, MAX_DENOM, MAX_DENOM),
+        (0, 1, 1),
+        (7, 0, 1),
+        (carry, 31, 2),
+        (u64::MAX, 2, 1),
+        (0, 1, 0),
+        (1, 1, MAX_DENOM + 1),
+    ] {
+        for (up, expected) in [
+            (false, reference_floor(a, b, d)),
+            (true, reference_ceil(a, b, d)),
+        ] {
+            let mut vm = Interpreter::new(&code, DEFAULT_MEMORY_SIZE, 5_000_000).unwrap();
+            vm.state =
+                VmState::new(vm.state.program, image.entry_points[0], vm.state.layout).unwrap();
+            vm.state.locals[..4].copy_from_slice(&[a, b, d, u64::from(up)]);
+            let result = vm.run(&mut NullSyscallHandler, 1_000_000);
+            match (result, expected) {
+                (Ok(ExitReason::Return(n)), Some(q)) => assert_eq!(n, q),
+                (Err(RunError::Trap(err)), None) => {
+                    assert_eq!(err.code(), vm_spec::ErrorCode::DivisionByZero)
+                }
+                _ => panic!("{a} * {b} / {d}, up={up}: {result:?}, expected {expected:?}"),
+            }
+        }
+    }
 }
 
 #[test]
@@ -214,5 +325,8 @@ fn guest_math_fixture_runs_within_gas_ceiling() {
     let consumed = gas_limit - result.gas_remaining;
     eprintln!("guest math consumed {consumed} gas");
     assert!(consumed > 0);
-    assert!(consumed <= 180_000, "guest math gas {consumed} exceeds ceiling");
+    assert!(
+        consumed <= 180_000,
+        "guest math gas {consumed} exceeds ceiling"
+    );
 }

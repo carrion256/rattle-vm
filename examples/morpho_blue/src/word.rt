@@ -145,42 +145,44 @@ fn main_half(out: &mut Word, x: u64, y: u64, d: u64, up: bool) -> bool {
     true
 }
 
-// Cancel decimal scale factors exactly, never truncate an oracle price.
-// Long division in base 2^32 keeps each remainder times base within u64.
-fn main_cancel_billion(x: &mut Word) -> bool {
+// Divide the low 128 bits by 1e9 in base 2^32; return the remainder.
+pub(crate) fn main_div_billion(x: &mut Word) -> u64 {
     let base: u64 = 4294967296;
     let d: u64 = 1_000_000_000;
     let mid = (x.b % d) * base + x.a / base;
     let low = (mid % d) * base + x.a % base;
-    if low % d != 0 { return false; }
     x.b = x.b / d;
     x.a = (mid / d) * base + low / d;
-    true
+    low % d
+}
+
+// Try the single-limb path. Wide callers can retry with the full product.
+pub(crate) fn main_mul_div_u64(out: &mut Word, x: u64, y: u64, d: u64, up: bool) -> bool {
+    if d == 0 { return false; }
+    if y == 0 || x <= 0xffff_ffff_ffff_ffff / y {
+        let product = x * y;
+        out.a = product / d;
+        if up && product % d != 0 { out.a = out.a + 1; }
+        out.b = 0;
+        out.c = 0;
+        out.d = 0;
+        return true;
+    }
+    d < 0x8000_0000_0000_0000 && main_half(out, x, y, d, up)
 }
 
 pub(crate) fn main_mul_div(out: &mut Word, x: &Word, y: &Word, den: &Word, up: bool) -> bool {
     if main_small(den, 0) { return false; }
     if main_eq(x, den) { main_set(out, y); return true; }
     if main_eq(y, den) { main_set(out, x); return true; }
-    if (x.b | x.c | x.d | y.b | y.c | y.d | den.b | den.c | den.d) == 0 {
-        if y.a == 0 || x.a <= 0xffff_ffff_ffff_ffff / y.a {
-            let product = x.a * y.a;
-            out.a = product / den.a;
-            if up && product % den.a != 0 { out.a = out.a + 1; }
-            out.b = 0;
-            out.c = 0;
-            out.d = 0;
-            return true;
-        }
-        if den.a < 0x8000_0000_0000_0000 && main_half(out, x.a, y.a, den.a, up) {
-            return true;
-        }
-    }
+    if (x.b | x.c | x.d | y.b | y.c | y.d | den.b | den.c | den.d) == 0
+        && main_mul_div_u64(out, x.a, y.a, den.a, up) { return true; }
     if (y.c | y.d | den.c | den.d) == 0 && (y.b | den.b) != 0 {
         let mut num = main_copy(y);
         let mut div = main_copy(den);
-        let reduced = main_cancel_billion(&mut num) && main_cancel_billion(&mut div)
-            && main_cancel_billion(&mut num) && main_cancel_billion(&mut div);
+        // Cancel only exact factors; discard both scratch words on any remainder.
+        let reduced = main_div_billion(&mut num) == 0 && main_div_billion(&mut div) == 0
+            && main_div_billion(&mut num) == 0 && main_div_billion(&mut div) == 0;
         if reduced && (x.b | x.c | x.d | num.b | div.b) == 0
             && div.a < 0x8000_0000_0000_0000 && main_half(out, x.a, num.a, div.a, up) {
             main_drop(num);

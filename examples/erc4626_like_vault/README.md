@@ -1,20 +1,20 @@
 # ERC-4626-like vault arithmetic core and storage replay (v1)
 
-Standalone Rattle source grading the v1 integer math needed by a
-protocol-favored vault. It is **not literal ERC-4626** (no EVM ABI, u256, or
-ERC-20 cross-contract calls).
+This bounded u64 example exercises vault arithmetic, not the EVM ABI,
+token custody or Vault V2 conformance.
 
-- `main_mul_div_floor` / `main_mul_div_ceil`: 64x64 -> 128-bit limb product,
-  a native u64 multiply/divide fast path when the product high limb is zero,
-  and a 64-step bounded long-division fallback when the high limb fits below
-  the divisor.
+- `mod word;` resolves [src/word.rt](src/word.rt), a relative symlink to
+  [Blue's shared Word arithmetic](../morpho_blue/src/word.rt). Preserve
+  symlinks when checking out the repository. `main_bounded_mul_div`
+  calls `word::main_mul_div_u64`, the single-limb path of `word::main_mul_div`.
+  The bounded caller traps instead of falling back to wider arithmetic.
 - `main_deposit_shares` / `main_withdraw_shares` / `main_redeem_assets`:
   virtual-offset share accounting; deposits and redemptions round down,
   withdrawals up.
 - Bounded u64/u128 policy: divisor must be non-zero and below `2^63`; quotient
   overflow (including the ceil carry from `u64::MAX`) is rejected with a trap
   rather than wrapping.
-- WAD (`1e18`) scaling and fee paths use `mul_div_floor`/`mul_div_ceil`.
+- WAD (`1e18`) scaling and fee paths use the same bounded adapter.
   RAY (`1e27`) values exceed u64 and use explicit two-limb (lo/hi) conversion
   helpers with checked 128-bit division and floor/ceil rounding.
 - Helpers use the `main_` prefix so canonical function-name ordering keeps
@@ -23,12 +23,12 @@ ERC-20 cross-contract calls).
 ## Real pipeline
 
 ```sh
-RATTLE_BIN=/tmp/rattle-lowpower-result/bin/rattle \
-  cargo run -q -p vm-conformance --example differential_sweep -- \
+# Set RATTLE_BIN to OpenRattle 163b039 first.
+cargo run -q --locked -p vm-conformance --example differential_sweep -- \
   examples/erc4626_like_vault 0 2
 ```
 
-Observed result against the local stage-2 Rattle binary (OpenRattle 163b039):
+OpenRattle 163b039 sweep:
 
 ```text
 seed 0: divergences=0 oracle=Completed vm_returned=Some(0)
@@ -44,14 +44,19 @@ check vector (including 128-bit-product and protocol-favored rounding cases).
 
 ## Hardened math verification
 
-`cargo test -p vm-conformance --test erc4626_math_reference -- --nocapture`
-runs:
-- 20,000 deterministic fuzz cases comparing the limb/bounded-division algorithm
+```sh
+cargo test --locked -p vm-conformance --features blue-sweep --test erc4626_math_reference -- --nocapture
+```
+
+- Native module regression: recompile the guest, compare decoded functions
+  with the storage fixture, and run both rounding modes in the VM against
+  u128 expectations, including invalid divisors and ceil overflow.
+- 20,000 deterministic cases comparing a Rust model of the legacy algorithm
   against a wide u128 reference, including overflow and rounding direction;
 - systematic zero/one/dust/max rounding checks for deposit/withdraw/redeem,
   WAD fee paths, and RAY two-limb conversion;
 - the lowered guest math fixture under a gas ceiling: all 38 vectors consume
-  **169,813 gas** (asserted <= 180,000).
+  **103,222 gas** (asserted <= 180,000).
 
 ## Storage-backed vault replay
 
@@ -74,6 +79,6 @@ the raw input length (bounded by the call-args cap) and view entrypoints write
 their 8-byte result into the rattle input buffer. Full typed argument decoding
 needs a future ABI/profile change.
 
-The standalone `.rt` crate remains the verified integer-math core; persistent
+The standalone `.rt` crate checks integer arithmetic; persistent
 multi-user vault entrypoints and real token custody still require a wider
 typed-argument ABI and cross-contract call support.
