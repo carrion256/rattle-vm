@@ -275,6 +275,33 @@ pub fn write_guest_bytes(
     Ok(())
 }
 
+/// Write after [`validate_guest_output_capacity`] and a successful charge.
+/// The caller must keep the same memory mapping, pointer and capacity throughout.
+pub fn write_prevalidated_guest_bytes(
+    memory: &mut LinearMemory,
+    addr: u32,
+    capacity: u64,
+    bytes: &[u8],
+) -> Result<(), ErrorCode> {
+    if bytes.len() as u64 > capacity {
+        return Err(ErrorCode::BadSyscallArgument);
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let last = addr
+        .checked_add(u32::try_from(bytes.len() - 1).map_err(|_| ErrorCode::BadSyscallArgument)?)
+        .ok_or(ErrorCode::BadSyscallArgument)?;
+    memory
+        .copy_into(addr, bytes)
+        .map_err(|_| ErrorCode::BadSyscallArgument)?;
+    for page in memory.logical_page(addr)..=memory.logical_page(last) {
+        memory.mark_warm(page);
+        memory.mark_dirty(page);
+    }
+    Ok(())
+}
+
 /// Validate an output-buffer argument pair without writing it.
 ///
 /// Same rules as [`write_guest_bytes`]: `ptr`/`len` must fit `u32`, writable
@@ -1842,6 +1869,28 @@ mod tests {
         assert_eq!(decode_storage_read_result(1), None);
         assert_eq!(decode_storage_read_result(1 << 40), None);
         assert_eq!(decode_storage_read_result(u64::MAX), None);
+    }
+
+    #[test]
+    fn prevalidated_write_respects_capacity_and_marks_only_result_pages() {
+        for len in [0, 2, 3, 5] {
+            let mut memory = LinearMemory::new(8192);
+            memory.copy_into(4093, &[0xaa; 7]).unwrap();
+            validate_guest_output_capacity(&memory, 4094, 4).unwrap();
+            let result = write_prevalidated_guest_bytes(&mut memory, 4094, 4, &[7; 5][..len]);
+            let mut expected = [0xaa; 7];
+            if len > 4 {
+                assert_eq!(result, Err(ErrorCode::BadSyscallArgument));
+            } else {
+                result.unwrap();
+                expected[1..1 + len].fill(7);
+            }
+            assert_eq!(memory.slice(4093, 7).unwrap(), expected);
+            for (page, touched) in [(0, matches!(len, 2 | 3)), (1, len == 3)] {
+                assert_eq!(memory.is_warm(page), touched);
+                assert_eq!(memory.is_dirty(page), touched);
+            }
+        }
     }
 
     #[test]

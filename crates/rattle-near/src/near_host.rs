@@ -1237,7 +1237,13 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                     }
                     _ => 0,
                 };
-                write_guest_bytes(memory, out_ptr, v1::ECRECOVER_OUTPUT_BYTES_V1, &out)?;
+                // The backend cannot change guest memory after capacity validation.
+                vm_syscalls::write_prevalidated_guest_bytes(
+                    memory,
+                    out_ptr as u32,
+                    v1::ECRECOVER_OUTPUT_BYTES_V1,
+                    &out,
+                )?;
                 Ok(status)
             }
             v1::MULDIV256 => {

@@ -810,6 +810,37 @@ fn ecrecover_malformed_pointers_trap_501_without_charge_or_page_touch() {
 }
 
 #[test]
+fn ecrecover_checks_last_output_byte_before_charging_or_writing() {
+    let schedule = GasSchedule::v1();
+    let cost = expected_syscall_charge(schedule, v1::ECRECOVER, 128, 32);
+    let mut host = make_host(false);
+    let mut memory = make_memory();
+    let out = STACK_BASE - 32;
+    memory.copy_into(out, &[0xa5; 32]).unwrap();
+    // Only 31 bytes writable, then exactly 32 but one cycle short.
+    for (ptr, error) in [
+        (out + 1, ErrorCode::BadSyscallArgument),
+        (out, ErrorCode::OutOfGas),
+    ] {
+        let mut gas = GasMeter::new(cost - 1);
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[u64::from(HEAP_BASE), 128, u64::from(ptr)],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Err(error)
+        );
+        assert_eq!(gas.remaining(), cost - 1);
+        assert_eq!(host.backend().ecrecover_calls, 0);
+        assert_eq!(memory.slice(out, 32).unwrap(), [0xa5; 32]);
+        assert_all_pages_cold_and_clean(&memory);
+    }
+}
+
+#[test]
 fn ecrecover_oog_leaves_meter_output_pages_and_backend_untouched() {
     let schedule = GasSchedule::v1();
     let ecrecover_cost = expected_syscall_charge(schedule, v1::ECRECOVER, 128, 32);

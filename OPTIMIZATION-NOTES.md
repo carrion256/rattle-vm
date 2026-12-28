@@ -551,3 +551,52 @@ strict gate. Both artifacts stayed below 4,000,000 bytes. The host still
 checks the header, static mode, output capacity and pending dispatch before
 charging. Only the second request permission walk changed; gas-v1 pricing
 and dispatch order stayed unchanged.
+
+## ECRECOVER: reuse pre-charge output validation
+
+**Keep.** All ten matched calls saved 53,233,097 NEAR gas each against
+`8c143ade866868ac4d3200b53ad607dc73c23075`. Normalized Wasm grew from
+344,774 to 344,991 bytes (+217). Only NearHost ECRECOVER uses
+`write_prevalidated_guest_bytes`: the host still checks all 32 output bytes
+before charging, and the backend cannot change the guest mapping. The helper
+checks result length, copies via `LinearMemory::copy_into` and marks only
+pages containing copied bytes. No general writer or gas-v1 change.
+
+Fresh locked release builds used the same MVP/wabt recipe and compiler
+profile, separate target directories and fresh local Sandboxes at
+`recovery.test.near`. Each call used 300 Tgas prepaid. Samples include
+transaction and receipt gas, excluding deployment and installation.
+
+| Case | Run | 8c143ad gas | Candidate gas |
+|---|---:|---:|---:|
+| large | 1 | 12076791574154 | 12076738341057 |
+| large | 2 | 12076791574154 | 12076738341057 |
+| large | 3 | 12076791574154 | 12076738341057 |
+| large | 4 | 12076791574154 | 12076738341057 |
+| large | 5 | 12076791574154 | 12076738341057 |
+| invalid | 1 | 2437940514062 | 2437887280965 |
+| invalid | 2 | 2437940514062 | 2437887280965 |
+| invalid | 3 | 2437940514062 | 2437887280965 |
+| invalid | 4 | 2437940514062 | 2437887280965 |
+| invalid | 5 | 2437940514062 | 2437887280965 |
+
+An isolated copy of the lifecycle fixture generator produced one shared
+`calls_with_large_input_ecrecover_report` guest. It recovers in place on
+the first 128 bytes, logs status and GAS_LEFT as little-endian u64s, and
+returns all 32 output bytes. Both builds matched on every call:
+
+- **large:** 16,384 bytes (`known_eth_vector` plus 16,256 bytes of 0x42);
+  status 1, twelve zero bytes followed by `2c7536e3605d9c16a7a3d7b1898e529396a65c23`.
+- **invalid:** 128 bytes (same vector with r zeroed); status 0, 32 zero bytes.
+- Both cases reported 741,232 guest cycles remaining.
+
+Request SHA-256 fingerprints:
+- install: `02e6e84c14828e487bbe10852efe49e2e22fd4bf772fba17ff2e05312309c81c`
+- large: `7fe233ab52bcc347f6a0e49aa570e4f1f847a90c03cf42f8c1db9d0bcc5129dc`
+- invalid: `5b79654d84724a5252b83d91910f859c30f2f3a04baea649e58ff13ec523263a`
+
+The focused helper test and seven ECRECOVER replay tests passed, including
+oversized and empty results, exact page boundaries, a 31-byte writable
+buffer and a failed charge one cycle short. Workspace checks passed;
+`cargo test --locked --workspace --no-fail-fast` reported 905 passed,
+0 failed, 0 ignored. Clippy completed with warnings.
