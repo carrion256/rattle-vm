@@ -452,3 +452,28 @@ Each group produced five identical transaction-plus-receipt readings
 Normalized Wasm shrank from 344,755 to 344,754 bytes. The change skips only
 the redundant guest key permission check after charging and committing I/O.
 It leaves gas-v1 prices, buffer validation and storage-slot warmth unchanged.
+
+## STORAGE_WRITE: warm validated key and value ranges after charging
+
+Run `bash scripts/near_sandbox_smoke.sh storage-write` with `3957194` available
+locally. The runner builds that baseline and the working tree with the same
+MVP/wabt recipe. Each build gets a fresh Sandbox, the same account name and
+the same key sequence. Random account paths skewed the first control; with
+matched accounts, identical Wasm tied on all 15 calls and failed the strict gate.
+
+Each call uses lifecycle selector `0x66778899` with a four-byte guest key.
+The runner checks persisted bytes before and after each call, including
+presence of a zero-length value. Setup and overwrite seeding fall outside
+the measured transaction-plus-receipt gas. Both the five-call median and
+each matched sample must improve in every case.
+
+| Write | 3957194 median gas | Candidate median gas | Saved per call |
+|---|---:|---:|---:|
+| Fresh, 8 bytes | 2,859,802,532,919 | 2,859,667,554,657 | 134,978,262 |
+| Replace 8 bytes with 8 different bytes | 2,927,363,230,077 | 2,927,228,251,815 | 134,978,262 |
+| Fresh, empty | 2,890,560,562,455 | 2,890,475,772,309 | 84,790,146 |
+
+Normalized Wasm grew from 344,754 to 344,760 bytes. Only the post-charge
+permission rechecks changed. The host still validates both inputs before
+charging, commits I/O before warming pages, and skips empty value ranges.
+Guest gas-v1 pricing, buffered writes and storage-key warmth stay unchanged.

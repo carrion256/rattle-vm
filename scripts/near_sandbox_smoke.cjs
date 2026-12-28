@@ -4,7 +4,8 @@ const path = require('path');
 const { Worker } = require('near-workspaces');
 
 const wasmPath = process.env.RATTLE_NEAR_WASM;
-const storageDir = process.argv[2] === 'storage-read' ? process.argv[3] : undefined;
+const write = process.argv[2] === 'storage-write';
+const storageDir = write || process.argv[2] === 'storage-read' ? process.argv[3] : undefined;
 if (!storageDir && !wasmPath) {
   throw new Error('RATTLE_NEAR_WASM is required');
 }
@@ -71,16 +72,46 @@ async function expectError(fn, expectedSubstring, label) {
 
 const expectedOutput = Buffer.from([42, 0, 0, 0, 0, 0, 0, 0]); // return42 word, little-endian
 
-// lifecycle_lowered selector 0x8899aabb reads args[0..4] args.length times
-// with zero output capacity. Check actual storage since the loop returns no bytes.
-async function storageRead(root, build) {
+// Selector 0x66778899 writes args[4..] under the four-byte guest key.
+async function storageWrite(root, contract, opts, kind) {
+  const id = contract.accountId;
+  const samples = [];
+  for (let i = 0; i < 5; i++) {
+    const guest = Buffer.from(kind[0] + '00' + i);
+    const key = Buffer.concat([Buffer.from([1]), programId, guest]);
+    const value = Buffer.from(kind === 'empty' ? '' : 'abcdefgh');
+    const before = kind === 'overwrite' ? [{ key, value: Buffer.from('12345678') }] : [];
+    if (before.length) await contract.updateData(key, before[0].value);
+    assert.deepStrictEqual(await contract.provider.viewState(id, key), before);
+    const args = encodeCall(0x66778899, Buffer.concat([guest, value]));
+    const call = await root.callRaw(id, 'call', args, opts);
+    assert.strictEqual(successValue(call, kind).length, 0);
+    assert.deepStrictEqual(await contract.provider.viewState(id, key), [{ key, value }]);
+    const gas = Number(call.gas_burnt);
+    assert(Number.isSafeInteger(gas) && gas > 0);
+    samples.push(gas);
+  }
+  return { samples, median: [...samples].sort((a, b) => a - b)[2] };
+}
+
+const writeCases = ['fresh', 'overwrite', 'empty'];
+
+async function storageBenchmark(root, build) {
   const wasm = fs.readFileSync(path.join(storageDir, build, 'rattle_near.wasm'));
   assert(wasm.length > 0 && wasm.length <= 4_000_000, 'invalid Wasm size');
-  const contract = await root.devDeploy(wasm);
+  // Match the account path and initial trie: random accounts skew write gas.
+  const contract = await root.createSubAccount('storage');
+  successValue(await contract.deploy(wasm), 'deploy');
   const id = contract.accountId;
   const opts = { gas: 300_000_000_000_000n };
   const tx = await contract.callRaw(id, '__vm_install', install, opts);
   assert.strictEqual(successValue(tx, 'install').length, 0);
+  if (write) {
+    const result = { bytes: wasm.length };
+    for (const kind of writeCases) result[kind] = await storageWrite(root, contract, opts, kind);
+    return result;
+  }
+  // Selector 0x8899aabb reads args[0..4] args.length times with zero output capacity.
   const key = Buffer.concat([Buffer.from([1]), programId, Buffer.from('aaaa')]);
   const value = Buffer.from('abcdefgh');
   const args = encodeCall(0x8899aabb, Buffer.alloc(8, 0x61));
@@ -103,18 +134,31 @@ async function storageRead(root, build) {
   return result;
 }
 
-(async () => {
+async function measureStorage(build) {
   const worker = await Worker.init({ network: 'sandbox' });
   try {
-    if (storageDir) {
-      const baseline = await storageRead(worker.rootAccount, 'baseline');
-      const candidate = await storageRead(worker.rootAccount, 'candidate');
-      console.log(JSON.stringify({ run: path.basename(storageDir), baseline, candidate }, null, 2));
-      for (const kind of ['miss', 'hit']) {
-        assert(candidate[kind].median < baseline[kind].median, kind + ': no strict improvement');
+    return await storageBenchmark(worker.rootAccount, build);
+  } finally {
+    await worker.tearDown();
+  }
+}
+
+(async () => {
+  if (storageDir) {
+    const baseline = await measureStorage('baseline');
+    const candidate = await measureStorage('candidate');
+    console.log(JSON.stringify({ run: path.basename(storageDir), baseline, candidate }, null, 2));
+    for (const kind of write ? writeCases : ['miss', 'hit']) {
+      assert(candidate[kind].median < baseline[kind].median, kind + ': no strict improvement');
+      if (write) {
+        assert(candidate[kind].samples.every((gas, i) => gas < baseline[kind].samples[i]),
+          kind + ': a matched write did not improve');
       }
-      return;
     }
+    return;
+  }
+  const worker = await Worker.init({ network: 'sandbox' });
+  try {
     const contract = await worker.rootAccount.devDeploy(wasmPath);
 
     // 1. Smoke exports: smoke_view and rattle_run.

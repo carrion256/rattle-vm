@@ -22,15 +22,18 @@ build_wasm() {
   "$WABT/wat2wasm" "$dist/rattle_near.wat" -o "$dist/rattle_near.wasm"
 }
 
-if [ "${1:-}" = storage-read ]; then
-  OUT=$(mktemp -d "$TOOLS/storage-read.XXXXXXXX")
+if [ "${1:-}" = storage-read ] || [ "${1:-}" = storage-write ]; then
+  OUT=$(mktemp -d "$TOOLS/$1.XXXXXXXX")
   BASE=$(mktemp -d)
   trap 'rm -rf "$BASE"' EXIT
-  git archive 768cc4eafee9eed72f22e550434880d37d89eda3 | tar -x -C "$BASE"
-  (cd "$BASE" && build_wasm "$TOOLS/storage-base-target" "$OUT/baseline")
+  revision=768cc4eafee9eed72f22e550434880d37d89eda3
+  if [ "$1" = storage-write ]; then revision=3957194dff917d371adc6d04cbe6768cbb9a9a4c; fi
+  git archive "$revision" | tar -x -C "$BASE"
+  # Cargo can reuse a newer archive's output when switching to an older revision.
+  (cd "$BASE" && build_wasm "$TOOLS/storage-base-$revision" "$OUT/baseline")
   build_wasm "$TOOLS/storage-candidate-target" "$OUT/candidate"
   echo "Samples: $OUT/results.json" >&2
-  NODE_PATH="$TOOLS/node_modules" node "$ROOT/scripts/near_sandbox_smoke.cjs" storage-read "$OUT" | tee "$OUT/results.json"
+  NODE_PATH="$TOOLS/node_modules" node "$ROOT/scripts/near_sandbox_smoke.cjs" "$1" "$OUT" | tee "$OUT/results.json"
   exit 0
 fi
 
