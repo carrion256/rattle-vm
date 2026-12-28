@@ -600,3 +600,41 @@ oversized and empty results, exact page boundaries, a 31-byte writable
 buffer and a failed charge one cycle short. Workspace checks passed;
 `cargo test --locked --workspace --no-fail-fast` reported 905 passed,
 0 failed, 0 ignored. Clippy completed with warnings.
+
+## MULDIV256: reuse pre-charge output validation
+
+**Keep.** All 20 matched calls used less gas than `2e87e29f1fdd2c014d1bb4a2007648f72f2b24e1`.
+Normalized Wasm shrank from 344991 to 344969 bytes (−22).
+
+NearHost validates all 32 output bytes before charging. Input warming only
+sets page bits. The backend receives references to three local copies and
+a rounding flag, never the guest memory borrowed by `ecall`. The Wasm
+implementation calls `compute_mul_div_u256` on those values alone. Neither
+step can change the output mapping. Only status 0 writes the quotient;
+1 and 2 return without writing, and unknown statuses trap with HostError.
+
+Used the locked release MVP/wabt recipe in `scripts/near_sandbox_smoke.sh`
+with separate targets and one shared `--muldiv` fixture set. An isolated
+copy of `scripts/near_muldiv_benchmark.cjs` ran each build in a fresh local
+Sandbox at `muldiv.test.near` with 300 Tgas prepaid. The stock script pins
+an older baseline. Each row gives the exact transaction-plus-receipt gas
+for **each of five identical readings** per build, excluding setup. The
+runner checked the quotient or unchanged input prefix and status length.
+
+| Case | Status | 2e87e29 gas | Candidate gas | Saved per call |
+|---|---:|---:|---:|---:|
+| floor | 0 | 2404549321348 | 2404239860526 | 309460822 |
+| ceil | 0 | 2404547675836 | 2404238215014 | 309460822 |
+| divZero | 1 | 2369602447801 | 2369585065359 | 17382442 |
+| overflow | 2 | 2369685233710 | 2369666205756 | 19027954 |
+
+The writer swap alone added one Wasm byte and cost 1,089,295 extra gas
+on both failure cases. Combining the two nonzero match arms still lost
+on division by zero. The retained version rejects statuses above 2,
+writes on zero, then returns the status directly.
+
+Five focused MULDIV256 replays passed, including exact writable boundaries,
+one-byte overruns, failed charges, partial overlap and backend errors.
+`cargo check --locked --workspace` passed. `cargo test --locked --workspace
+--no-fail-fast` reported 907 passed, 0 failed, 0 ignored, including the
+gas-v1 snapshot. Clippy completed with warnings.

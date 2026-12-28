@@ -1424,3 +1424,110 @@ fn muldiv256_exact_charge_cross_page_overlay_on_success_and_statuses() {
         }
     }
 }
+
+fn muldiv_nonzero_vector() -> ([u8; 96], [u8; 32], [u8; 32]) {
+    let q_floor: [u8; 32] = core::array::from_fn(|i| 0x10u8 + i as u8);
+    let mut q_ceil = q_floor;
+    q_ceil[31] += 1;
+    let mut max_minus_one = [0xffu8; 32];
+    max_minus_one[31] = 0xfe;
+    let payload = pack_muldiv_input(
+        U256::MAX,
+        U256::from_be_bytes(q_floor),
+        U256::from_be_bytes(max_minus_one),
+    );
+    (payload, q_floor, q_ceil)
+}
+
+#[test]
+fn muldiv256_output_last_byte_boundary_exact_and_oog() {
+    let schedule = GasSchedule::v1();
+    let cost = expected_syscall_charge(schedule, v1::MULDIV256, 96, 32);
+    let (input, _, ceil) = muldiv_nonzero_vector();
+    for end in [STORAGE_STACK_BASE, STACK_BASE] {
+        let mut host = make_host(false);
+        let mut memory = make_memory();
+        memory.copy_into(HEAP_BASE, &input).unwrap();
+        memory.copy_into(end - 33, &[0xa5; 33]).unwrap();
+        memory.internal_copy_into(end, &[0x5a]).unwrap();
+        for (offset, budget, error) in [
+            (31, cost, ErrorCode::BadSyscallArgument),
+            (31, 0, ErrorCode::BadSyscallArgument),
+            (32, cost - 1, ErrorCode::OutOfGas),
+        ] {
+            let mut gas = GasMeter::new(budget);
+            let args = [u64::from(HEAP_BASE), 96, u64::from(end - offset), 1];
+            assert_eq!(
+                host.ecall(v1::MULDIV256, &args, &mut memory, &mut gas, schedule),
+                Err(error)
+            );
+            assert_eq!((gas.remaining(), host.backend().muldiv_calls), (budget, 0));
+            assert_eq!(memory.slice(end - 33, 33).unwrap(), [0xa5; 33]);
+            assert_eq!(memory.internal_slice(end, 1).unwrap(), [0x5a]);
+            assert_all_pages_cold_and_clean(&memory);
+        }
+        let mut gas = GasMeter::new(cost);
+        let args = [u64::from(HEAP_BASE), 96, u64::from(end - 32), 1];
+        assert_eq!(
+            host.ecall(v1::MULDIV256, &args, &mut memory, &mut gas, schedule),
+            Ok(0)
+        );
+        assert_eq!((gas.remaining(), host.backend().muldiv_calls), (0, 1));
+        assert_eq!(memory.slice(end - 32, 32).unwrap(), ceil);
+        assert_eq!(memory.slice(end - 33, 1).unwrap(), [0xa5]);
+        assert_eq!(memory.internal_slice(end, 1).unwrap(), [0x5a]);
+        assert!(memory.is_dirty(memory.logical_page(end - 1)));
+        assert!(!memory.is_warm(memory.logical_page(end)));
+        assert!(!memory.is_dirty(memory.logical_page(end)));
+    }
+}
+
+#[test]
+fn muldiv256_partial_overlap_writes_only_on_success() {
+    let schedule = GasSchedule::v1();
+    let cost = expected_syscall_charge(schedule, v1::MULDIV256, 96, 32);
+    let (valid, floor, ceil) = muldiv_nonzero_vector();
+    let zero = pack_muldiv_input(U256::MAX, U256::from_u64(2), U256::ZERO);
+    let overflow = pack_muldiv_input(U256::MAX, U256::from_u64(2), U256::ONE);
+    let input = HEAP_BASE + 4096;
+    let out = input - 16;
+    for (payload, round, result, quotient) in [
+        (valid, 0, Ok(0), Some(floor)),
+        (valid, 1, Ok(0), Some(ceil)),
+        (zero, 0, Ok(1), None),
+        (overflow, 1, Ok(2), None),
+        (valid, 0, Err(ErrorCode::HostError), None),
+    ] {
+        let mut host = if result.is_err() {
+            NearHost::new(
+                SoftwarePrecompileBackend::with_error(HostCode::BadRequest),
+                [0x13; 32],
+                false,
+            )
+        } else {
+            make_host(false)
+        };
+        let mut memory = make_memory();
+        let mut expected = [0xc7; 113];
+        expected[17..].copy_from_slice(&payload);
+        memory.copy_into(out - 1, &expected).unwrap();
+        let mut gas = GasMeter::new(cost);
+        let args = [u64::from(input), 96, u64::from(out), round];
+        assert_eq!(
+            host.ecall(v1::MULDIV256, &args, &mut memory, &mut gas, schedule),
+            result
+        );
+        assert_eq!((gas.remaining(), host.backend().muldiv_calls), (0, 1));
+        if let Some(q) = quotient {
+            expected[1..33].copy_from_slice(&q);
+        }
+        assert_eq!(memory.slice(out - 1, expected.len()).unwrap(), expected);
+        let first = memory.logical_page(out);
+        let second = memory.logical_page(input);
+        assert_eq!(memory.is_warm(first), quotient.is_some());
+        assert!(memory.is_warm(second));
+        for page in [first, second] {
+            assert_eq!(memory.is_dirty(page), quotient.is_some());
+        }
+    }
+}

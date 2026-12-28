@@ -1277,20 +1277,19 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                     .backend
                     .mul_div_u256(&a, &y, &d, round_up_bool)
                     .map_err(map_precompile_host_error)?;
-                match status {
-                    0 => {
-                        write_guest_bytes(
-                            memory,
-                            out_ptr,
-                            v1::MULDIV256_OUTPUT_BYTES_V1,
-                            &quotient,
-                        )?;
-                        Ok(0)
-                    }
-                    1 => Ok(1),
-                    2 => Ok(2),
-                    _ => Err(ErrorCode::HostError),
+                if status > 2 {
+                    return Err(ErrorCode::HostError);
                 }
+                if status == 0 {
+                    // The backend receives copied operands, not guest memory.
+                    vm_syscalls::write_prevalidated_guest_bytes(
+                        memory,
+                        out_ptr as u32,
+                        v1::MULDIV256_OUTPUT_BYTES_V1,
+                        &quotient,
+                    )?;
+                }
+                Ok(u64::from(status))
             }
             _ => Err(ErrorCode::IllegalSyscall),
         }
