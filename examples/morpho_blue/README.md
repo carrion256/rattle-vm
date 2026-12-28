@@ -1,10 +1,30 @@
 # Morpho Blue market
 
-## Packed Rattle baseline
+## U256 Rattle guest
 
-At `2d0667c`, [src/main.rt](src/main.rt) models one supplier and borrower
-with 16-bit supply, debt and collateral lanes in a u64. It checks rounding,
-liquidity, collateral and liquidation examples, without interest.
+[src/main.rt](src/main.rt) stores each amount in four little-endian u64
+limbs. Multiply/divide keeps both halves of the 512-bit product, rejects
+quotient overflow and rounds up only on a nonzero remainder. The guest
+stages both books, active position balances, fee shares and timestamp
+together. Only a successful operation commits the staged state.
+
+`main` returns 0 on success or the first failing check number:
+
+- **1:** accrue 525,833 assets on 5,000,000 borrowed over ten seconds
+  at 1% per second. Mint 50,206,956,042 fee shares at a 10% fee.
+- **2:** compare every field after insufficient liquidity following
+  accrual, excess repayment, backwards time and overflow during accrual.
+- **3–10:** supply, withdraw, borrow and repay by assets and by shares
+  at a nonintegral exchange rate, checking totals and position balances.
+- **11:** supply 2^200 assets and withdraw by shares, exercising a
+  420-bit intermediate product.
+
+The original packed example (`2d0667c`, 9,273 bytes of MIR) also modeled
+collateral and liquidation with 16-bit lanes. Recover that version with
+`git show 2d0667c:examples/morpho_blue/src/main.rt`. The wide guest follows
+the accounting scope of the Rust reference instead.
+
+## Reproduce the guest checks
 
 From the repository root with OpenRattle
 `163b03906d4975a2dda42ca4547afa9171dc39f6` on PATH:
@@ -15,9 +35,8 @@ export RATTLE_BIN="$(command -v rattle)"
 cargo run -q --locked -p vm-conformance --example differential_sweep -- examples/morpho_blue 0 2
 ```
 
-The compiler produced 9,273 bytes of packed MIR. The same sweep as
-[erc4626_like_vault](../erc4626_like_vault/README.md) completed without
-compiler or lowering changes:
+The compiler produced 27,051 bytes of packed MIR. The same sweep as
+[erc4626_like_vault](../erc4626_like_vault/README.md) gave:
 
 ```text
 seed 0: divergences=0 oracle=Completed vm_returned=Some(0)
@@ -25,12 +44,13 @@ seed 1: divergences=0 oracle=Completed vm_returned=Some(0)
 2 seeds: 2 clean, 0 divergent
 ```
 
-These seeds exercise the same built-in checks, not random market histories.
+Both seeds exercise the same built-in checks. The sweep compares the
+OpenRattle interpreter with the VM, not random histories against Rust.
 
 ## Wide reference kernel
 
 [blue.rs](../../crates/rattle-morpho-v2/src/blue.rs) runs separately from
-the packed guest. It uses the vault suite's checked U256 values and exact
+the guest. It uses the vault suite's checked U256 values and exact
 512-bit multiply/divide intermediates. Unlike the Solidity storage layout,
 it does not narrow market totals to 128 bits.
 
@@ -54,9 +74,9 @@ Rounding reference: [Morpho Blue v1.0.0](https://github.com/morpho-org/morpho-bl
 `Morpho.sol`, `libraries/MathLib.sol` and `libraries/SharesMathLib.sol`.
 The caller supplies authenticated state and the pre-action rate and must
 enforce collateral health. This slice does not implement an IRM, transfers,
-liquidation or a deployable wide guest.
+liquidation or a storage-backed deployment.
 
-Run the accounting and accrual tests with:
+All eight focused reference tests passed (zero failed or ignored):
 
 ```sh
 cargo test --locked -p rattle-morpho-v2 --lib blue::

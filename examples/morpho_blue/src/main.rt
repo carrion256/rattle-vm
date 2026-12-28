@@ -1,222 +1,463 @@
-// Reuse bounded wide multiplication and division from examples/erc4626_like_vault.
-fn main_shr64(a: u64, n: u64) -> u64 {
-    a >> n
+// Little-endian U256. Only scratch values can wrap; callers discard a failed stage.
+struct Word { a: u64, b: u64, c: u64, d: u64 }
+
+fn main_n(a: u64) -> Word {
+    Word { a: a, b: 0, c: 0, d: 0 }
 }
 
-fn main_shl64(a: u64, n: u64) -> u64 {
-    a << n
+fn main_copy(x: &Word) -> Word {
+    Word { a: x.a, b: x.b, c: x.c, d: x.d }
 }
 
-fn main_reject(d: u64) -> u64 {
-    let zero: u64 = d - d;
-    1 / zero
+fn main_drop(x: Word) {
+    let Word { a: _, b: _, c: _, d: _ } = x;
 }
 
-// Bounded u64/u128 policy: d in [1, 2^63), and the exact quotient fits u64.
-// Quotient overflow, d == 0, and d >= 2^63 are rejected by a runtime trap.
-fn main_mul_div_floor(a: u64, b: u64, d: u64) -> u64 {
-    if d == 0 {
-        return main_reject(d);
-    }
-    if main_shr64(d, 63) != 0 {
-        return main_reject(d);
-    }
-    let a0: u64 = a & 0xFFFF_FFFF;
-    let a1: u64 = main_shr64(a, 32);
-    let b0: u64 = b & 0xFFFF_FFFF;
-    let b1: u64 = main_shr64(b, 32);
-    let p00: u64 = a0 * b0;
-    let p01: u64 = a0 * b1;
-    let p10: u64 = a1 * b0;
-    let p11: u64 = a1 * b1;
-    let mid: u64 = main_shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
-    let hi: u64 = p11 + main_shr64(p01, 32) + main_shr64(p10, 32) + main_shr64(mid, 32);
-    let lo: u64 = (p00 & 0xFFFF_FFFF) | main_shl64(mid, 32);
-    if hi == 0 {
-        return lo / d;
-    }
-    // A quotient that fits u64 requires hi < d; then r starts at hi.
-    if hi >= d {
-        return main_reject(d);
-    }
-    let mut q: u64 = 0;
-    let mut r: u64 = hi;
-    let mut pos: u64 = 64;
-    while pos > 0 {
-        pos = pos - 1;
-        let bit: u64 = main_shr64(lo, pos) & 1;
-        r = main_shl64(r, 1) | bit;
-        if r >= d {
-            r = r - d;
-            q = q | main_shl64(1, pos);
-        }
-    }
-    q
+fn main_set(x: &mut Word, y: &Word) {
+    x.a = y.a;
+    x.b = y.b;
+    x.c = y.c;
+    x.d = y.d;
 }
 
-fn main_mul_div_ceil(a: u64, b: u64, d: u64) -> u64 {
-    if d == 0 {
-        return main_reject(d);
+fn main_eq(x: &Word, y: &Word) -> bool {
+    x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d
+}
+
+fn main_small(x: &Word, n: u64) -> bool {
+    x.a == n && (x.b | x.c | x.d) == 0
+}
+
+fn main_lt(x: &Word, y: &Word) -> bool {
+    if x.d != y.d { return x.d < y.d; }
+    if x.c != y.c { return x.c < y.c; }
+    if x.b != y.b { return x.b < y.b; }
+    x.a < y.a
+}
+
+// Add one limb with carry without overflowing a Rattle scalar.
+fn main_adc(x: &mut u64, y: u64, carry: u64) -> u64 {
+    let room = 0xffff_ffff_ffff_ffff - y;
+    if *x > room {
+        *x = *x - room - 1 + carry;
+        return 1;
     }
-    if main_shr64(d, 63) != 0 {
-        return main_reject(d);
+    if *x == room && carry == 1 {
+        *x = 0;
+        return 1;
     }
-    let a0: u64 = a & 0xFFFF_FFFF;
-    let a1: u64 = main_shr64(a, 32);
-    let b0: u64 = b & 0xFFFF_FFFF;
-    let b1: u64 = main_shr64(b, 32);
-    let p00: u64 = a0 * b0;
-    let p01: u64 = a0 * b1;
-    let p10: u64 = a1 * b0;
-    let p11: u64 = a1 * b1;
-    let mid: u64 = main_shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
-    let hi: u64 = p11 + main_shr64(p01, 32) + main_shr64(p10, 32) + main_shr64(mid, 32);
-    let lo: u64 = (p00 & 0xFFFF_FFFF) | main_shl64(mid, 32);
-    if hi == 0 {
-        let q: u64 = lo / d;
-        let r: u64 = lo % d;
-        if r == 0 {
-            return q;
+    *x = *x + y + carry;
+    0
+}
+
+fn main_add(x: &mut Word, y: &Word) -> u64 {
+    let p = main_adc(&mut x.a, y.a, 0);
+    let q = main_adc(&mut x.b, y.b, p);
+    let r = main_adc(&mut x.c, y.c, q);
+    main_adc(&mut x.d, y.d, r)
+}
+
+// x + complement(y) + 1; a final carry means no underflow.
+fn main_sub(x: &mut Word, y: &Word) -> bool {
+    let max: u64 = 0xffff_ffff_ffff_ffff;
+    let p = main_adc(&mut x.a, max - y.a, 1);
+    let q = main_adc(&mut x.b, max - y.b, p);
+    let r = main_adc(&mut x.c, max - y.c, q);
+    main_adc(&mut x.d, max - y.d, r) == 1
+}
+
+fn main_shift(x: &mut Word, bit: u64) -> u64 {
+    let top = x.d / 0x8000_0000_0000_0000;
+    x.d = (x.d & 0x7fff_ffff_ffff_ffff) * 2 + x.c / 0x8000_0000_0000_0000;
+    x.c = (x.c & 0x7fff_ffff_ffff_ffff) * 2 + x.b / 0x8000_0000_0000_0000;
+    x.b = (x.b & 0x7fff_ffff_ffff_ffff) * 2 + x.a / 0x8000_0000_0000_0000;
+    x.a = (x.a & 0x7fff_ffff_ffff_ffff) * 2 + bit;
+    top
+}
+
+// Shift a 512-bit product into a restoring divider. Reuse lo for the quotient.
+fn main_div(hi: &mut Word, lo: &mut Word, den: &Word, up: bool) -> bool {
+    if !main_lt(hi, den) { return false; }
+    let mut i: u64 = 0;
+    while i < 256 {
+        let bit = main_shift(lo, 0);
+        let carry = main_shift(hi, bit);
+        if carry != 0 || !main_lt(hi, den) {
+            main_sub(hi, den);
+            lo.a = lo.a + 1;
         }
-        if q == 0xFFFF_FFFF_FFFF_FFFF {
-            return main_reject(d);
+        i = i + 1;
+    }
+    if up && !main_small(hi, 0) {
+        let one = main_n(1);
+        let ok = main_add(lo, &one) == 0;
+        main_drop(one);
+        return ok;
+    }
+    true
+}
+
+// Divide a 64x64 product one bit at a time when the high half fits below d.
+// The caller guards d < 2^63 so doubling the remainder cannot overflow.
+fn main_half(out: &mut Word, x: u64, y: u64, d: u64, up: bool) -> bool {
+    let base: u64 = 4294967296;
+    let p = (x % base) * (y % base);
+    let q = (x % base) * (y / base);
+    let r = (x / base) * (y % base);
+    let mid = p / base + q % base + r % base;
+    let mut rem = (x / base) * (y / base) + q / base + r / base + mid / base;
+    if rem >= d { return false; }
+    let low = p % base + (mid % base) * base;
+    let mut result: u64 = 0;
+    let mut i: u64 = 64;
+    while i > 0 {
+        i = i - 1;
+        rem = rem * 2 + ((low >> i) & 1);
+        result = result * 2;
+        if rem >= d {
+            rem = rem - d;
+            result = result + 1;
         }
-        return q + 1;
     }
-    if hi >= d {
-        return main_reject(d);
+    if up && rem != 0 {
+        if result == 0xffff_ffff_ffff_ffff { return false; }
+        result = result + 1;
     }
-    let mut q: u64 = 0;
-    let mut r: u64 = hi;
-    let mut pos: u64 = 64;
-    while pos > 0 {
-        pos = pos - 1;
-        let bit: u64 = main_shr64(lo, pos) & 1;
-        r = main_shl64(r, 1) | bit;
-        if r >= d {
-            r = r - d;
-            q = q | main_shl64(1, pos);
+    out.a = result;
+    out.b = 0;
+    out.c = 0;
+    out.d = 0;
+    true
+}
+
+fn main_mul_div(out: &mut Word, x: &Word, y: &Word, den: &Word, up: bool) -> bool {
+    if main_small(den, 0) { return false; }
+    if main_eq(x, den) { main_set(out, y); return true; }
+    if main_eq(y, den) { main_set(out, x); return true; }
+    if (x.b | x.c | x.d | y.b | y.c | y.d | den.b | den.c | den.d) == 0 {
+        if y.a == 0 || x.a <= 0xffff_ffff_ffff_ffff / y.a {
+            let product = x.a * y.a;
+            out.a = product / den.a;
+            if up && product % den.a != 0 { out.a = out.a + 1; }
+            out.b = 0;
+            out.c = 0;
+            out.d = 0;
+            return true;
+        }
+        if den.a < 0x8000_0000_0000_0000 && main_half(out, x.a, y.a, den.a, up) {
+            return true;
         }
     }
-    if r == 0 {
-        q
-    } else if q == 0xFFFF_FFFF_FFFF_FFFF {
-        main_reject(d)
+    let mut bits = main_copy(x);
+    let mut hi = main_n(0);
+    let mut lo = main_n(0);
+    let mut i: u64 = 0;
+    while i < 256 {
+        let bit = main_shift(&mut bits, 0);
+        let carry = main_shift(&mut lo, 0);
+        main_shift(&mut hi, carry);
+        if bit != 0 && main_add(&mut lo, y) != 0 {
+            let one = main_n(1);
+            main_add(&mut hi, &one);
+            main_drop(one);
+        }
+        i = i + 1;
+    }
+    let ok = main_div(&mut hi, &mut lo, den, up);
+    if ok { main_set(out, &lo); }
+    main_drop(bits);
+    main_drop(hi);
+    main_drop(lo);
+    ok
+}
+
+
+// Include the active position in the staged snapshot, separate from book totals.
+struct Book { assets: Word, shares: Word, balance: Word }
+struct Market {
+    supply: Book, borrow: Book,
+    fee_wad: Word, fee_shares: Word, last_update: u64,
+}
+
+fn main_book(assets: u64, shares: u64) -> Book {
+    Book { assets: main_n(assets), shares: main_n(shares), balance: main_n(shares) }
+}
+
+fn main_empty() -> Market {
+    Market {
+        supply: main_book(0, 0), borrow: main_book(0, 0),
+        fee_wad: main_n(0), fee_shares: main_n(0), last_update: 0,
+    }
+}
+
+fn main_copy_book(dst: &mut Book, src: &Book) {
+    main_set(&mut dst.assets, &src.assets);
+    main_set(&mut dst.shares, &src.shares);
+    main_set(&mut dst.balance, &src.balance);
+}
+
+fn main_snapshot(dst: &mut Market, src: &Market) {
+    main_copy_book(&mut dst.supply, &src.supply);
+    main_copy_book(&mut dst.borrow, &src.borrow);
+    main_set(&mut dst.fee_wad, &src.fee_wad);
+    main_set(&mut dst.fee_shares, &src.fee_shares);
+    dst.last_update = src.last_update;
+}
+
+fn main_drop_book(book: Book) {
+    let Book { assets, shares, balance } = book;
+    main_drop(assets);
+    main_drop(shares);
+    main_drop(balance);
+}
+
+fn main_drop_market(m: Market) {
+    let Market { supply, borrow, fee_wad, fee_shares, last_update: _ } = m;
+    main_drop_book(supply);
+    main_drop_book(borrow);
+    main_drop(fee_wad);
+    main_drop(fee_shares);
+}
+
+fn main_interest(interest: &mut Word, debt: &Word, rate: &Word, elapsed: u64) -> bool {
+    let one = main_n(1);
+    let time = main_n(elapsed);
+    let wad = main_n(1_000_000_000_000_000_000);
+    let twice = main_n(2_000_000_000_000_000_000);
+    let triple = main_n(3_000_000_000_000_000_000);
+    let mut x = main_n(0);
+    let mut y = main_n(0);
+    let mut z = main_n(0);
+    // Blue floors the second Taylor term before using it in the third.
+    let ok = main_mul_div(&mut x, rate, &time, &one, false)
+        && main_mul_div(&mut y, &x, &x, &twice, false)
+        && main_mul_div(&mut z, &y, &x, &triple, false)
+        && main_add(&mut x, &y) == 0 && main_add(&mut x, &z) == 0
+        && main_mul_div(interest, debt, &x, &wad, false);
+    main_drop(one);
+    main_drop(time);
+    main_drop(wad);
+    main_drop(twice);
+    main_drop(triple);
+    main_drop(x);
+    main_drop(y);
+    main_drop(z);
+    ok
+}
+
+fn main_fee(m: &mut Market, interest: &Word) -> bool {
+    let wad = main_n(1_000_000_000_000_000_000);
+    let mut fee = main_n(0);
+    let mut ok = main_mul_div(&mut fee, interest, &m.fee_wad, &wad, false);
+    if ok && !main_small(&fee, 0) {
+        let mut net = main_copy(&m.supply.assets);
+        let mut shares = main_copy(&m.supply.shares);
+        let one = main_n(1);
+        let virtuals = main_n(1_000_000);
+        let mut minted = main_n(0);
+        ok = main_sub(&mut net, &fee) && main_add(&mut net, &one) == 0
+            && main_add(&mut shares, &virtuals) == 0
+            && main_mul_div(&mut minted, &fee, &shares, &net, false)
+            && main_add(&mut m.fee_shares, &minted) == 0
+            && main_add(&mut m.supply.shares, &minted) == 0;
+        main_drop(net);
+        main_drop(shares);
+        main_drop(one);
+        main_drop(virtuals);
+        main_drop(minted);
+    }
+    main_drop(fee);
+    main_drop(wad);
+    ok
+}
+
+fn main_accrue_stage(m: &mut Market, now: u64, rate: &Word) -> bool {
+    if now < m.last_update || (m.fee_wad.b | m.fee_wad.c | m.fee_wad.d) != 0
+        || m.fee_wad.a > 250_000_000_000_000_000 { return false; }
+    if now == m.last_update { return true; }
+    let mut interest = main_n(0);
+    let ok = main_interest(&mut interest, &m.borrow.assets, rate, now - m.last_update)
+        && main_add(&mut m.borrow.assets, &interest) == 0
+        && main_add(&mut m.supply.assets, &interest) == 0
+        && main_fee(m, &interest);
+    main_drop(interest);
+    m.last_update = now;
+    ok
+}
+
+fn main_update(book: &mut Book, amount: &Word, by_shares: bool, grow: bool, debt: bool) -> bool {
+    let mut a = main_copy(&book.assets);
+    let mut s = main_copy(&book.shares);
+    let one = main_n(1);
+    let virtuals = main_n(1_000_000);
+    let mut assets = main_copy(amount);
+    let mut shares = main_copy(amount);
+    let mut ok = main_add(&mut a, &one) == 0 && main_add(&mut s, &virtuals) == 0;
+    // Withdraw and borrow round shares up; the inverse rounds assets down.
+    let shares_up = grow == debt;
+    if by_shares {
+        ok = ok && main_mul_div(&mut assets, amount, &a, &s, !shares_up);
     } else {
-        q + 1
+        ok = ok && main_mul_div(&mut shares, amount, &s, &a, shares_up);
     }
-}
-
-// Blue virtual liquidity: one asset and one million shares.
-fn main_virtual_assets(total: u64) -> u64 {
-    if total >= 0x7FFF_FFFF_FFFF_FFFF { return main_reject(total); }
-    total + 1
-}
-
-fn main_virtual_shares(total: u64) -> u64 {
-    if total >= 0x7FFF_FFFF_FFF0_BDC0 { return main_reject(total); }
-    total + 1_000_000
-}
-
-// Supply and repay round shares down; withdraw and borrow round up.
-fn main_to_shares(amount: u64, assets: u64, shares: u64, up: bool) -> u64 {
-    let a = main_virtual_assets(assets);
-    let s = main_virtual_shares(shares);
-    if up { main_mul_div_ceil(amount, s, a) } else { main_mul_div_floor(amount, s, a) }
-}
-
-fn main_to_assets(amount: u64, assets: u64, shares: u64, up: bool) -> u64 {
-    let a = main_virtual_assets(assets);
-    let s = main_virtual_shares(shares);
-    if up { main_mul_div_ceil(amount, a, s) } else { main_mul_div_floor(amount, a, s) }
-}
-
-// One supplier and borrower per market. Pack supply, debt and collateral
-// in three 16-bit lanes. No interest yet: one asset = 1,000,000 shares.
-fn main_market(supply: u64, debt: u64, collateral: u64) -> u64 {
-    supply + debt * 65536 + collateral * 4294967296
-}
-
-// Price in basis points, fixed 80% LLTV. Reject by returning unchanged state.
-// 1 supply, 2 withdraw, 3 pledge, 4 unpledge, 5 borrow, 6 repay, 7 seize.
-fn main_step(state: u64, op: u64, amount: u64, price: u64) -> u64 {
-    if amount == 0 { return state; }
-    if amount > 65535 { return state; }
-    if price == 0 { return state; }
-    if price > 100000000 { return state; }
-    let supply = state & 65535;
-    let debt = main_shr64(state, 16) & 65535;
-    let collateral = main_shr64(state, 32);
-    let limit = collateral * price / 10000 * 8 / 10;
-    if op == 1 {
-        if supply + amount > 65535 { return state; }
-        return main_market(supply + amount, debt, collateral);
-    }
-    if op == 2 {
-        if amount > supply - debt { return state; }
-        return main_market(supply - amount, debt, collateral);
-    }
-    if op == 3 {
-        if collateral + amount > 65535 { return state; }
-        return main_market(supply, debt, collateral + amount);
-    }
-    if op == 4 {
-        if amount > collateral { return state; }
-        if debt > (collateral - amount) * price / 10000 * 8 / 10 { return state; }
-        return main_market(supply, debt, collateral - amount);
-    }
-    if op == 5 {
-        if debt + amount > supply { return state; }
-        if debt + amount > limit { return state; }
-        return main_market(supply, debt + amount, collateral);
-    }
-    if op == 6 {
-        if amount > debt { return state; }
-        return main_market(supply, debt - amount, collateral);
-    }
-    if op == 7 {
-        if debt <= limit { return state; }
-        if amount > collateral { return state; }
-        // Blue incentive 1 / (1 - 0.3 * (1 - 0.8)), rounded down to WAD.
-        let value = main_mul_div_ceil(amount, price, 10000);
-        let paid = main_mul_div_ceil(value, 1000000000000000000, 1063829787234042553);
-        if paid > debt { return state; }
-        let residual = debt - paid;
-        if amount == collateral {
-            return main_market(supply - residual, 0, 0);
+    if grow {
+        ok = ok && main_add(&mut book.assets, &assets) == 0
+            && main_add(&mut book.shares, &shares) == 0
+            && main_add(&mut book.balance, &shares) == 0;
+    } else {
+        if debt && main_lt(&book.assets, &assets) {
+            main_set(&mut assets, &book.assets);
         }
-        return main_market(supply, residual, collateral - amount);
+        ok = ok && main_sub(&mut book.assets, &assets)
+            && main_sub(&mut book.shares, &shares)
+            && main_sub(&mut book.balance, &shares);
     }
-    state
+    main_drop(a);
+    main_drop(s);
+    main_drop(one);
+    main_drop(virtuals);
+    main_drop(assets);
+    main_drop(shares);
+    ok
+}
+
+// 0 accrue only, 1 supply, 2 withdraw, 3 borrow, 4 repay.
+fn main_apply(m: &mut Market, op: u64, amount: &Word, by_shares: bool, now: u64, rate: &Word) -> bool {
+    if op > 4 || (op != 0 && main_small(amount, 0)) { return false; }
+    let mut next = main_empty();
+    main_snapshot(&mut next, m);
+    let mut ok = main_accrue_stage(&mut next, now, rate);
+    if op == 1 || op == 2 {
+        ok = ok && main_update(&mut next.supply, amount, by_shares, op == 1, false);
+    }
+    if op == 3 || op == 4 {
+        ok = ok && main_update(&mut next.borrow, amount, by_shares, op == 3, true);
+    }
+    if op != 0 && main_lt(&next.supply.assets, &next.borrow.assets) { ok = false; }
+    if ok { main_snapshot(m, &next); }
+    main_drop_market(next);
+    ok
+}
+
+
+fn main_check_accrual() -> bool {
+    let mut m = main_empty();
+    m.fee_wad.a = 100_000_000_000_000_000;
+    let supply = main_n(10_000_000);
+    let loan = main_n(5_000_000);
+    let rate = main_n(10_000_000_000_000_000);
+    let zero = main_n(0);
+    let ok = main_apply(&mut m, 1, &supply, false, 10, &zero)
+        && main_apply(&mut m, 3, &loan, false, 10, &zero)
+        && main_apply(&mut m, 0, &zero, false, 20, &rate)
+        && main_small(&m.supply.assets, 10_525_833)
+        && main_small(&m.borrow.assets, 5_525_833)
+        && main_small(&m.supply.shares, 10_050_206_956_042)
+        && main_small(&m.fee_shares, 50_206_956_042)
+        && main_small(&m.supply.balance, 10_000_000_000_000)
+        && main_small(&m.borrow.shares, 5_000_000_000_000)
+        && main_eq(&m.borrow.shares, &m.borrow.balance)
+        && m.last_update == 20;
+    main_drop(supply);
+    main_drop(loan);
+    main_drop(rate);
+    main_drop(zero);
+    main_drop_market(m);
+    ok
+}
+
+fn main_same_book(x: &Book, y: &Book) -> bool {
+    main_eq(&x.assets, &y.assets) && main_eq(&x.shares, &y.shares)
+        && main_eq(&x.balance, &y.balance)
+}
+
+fn main_same(x: &Market, y: &Market) -> bool {
+    main_same_book(&x.supply, &y.supply) && main_same_book(&x.borrow, &y.borrow)
+        && main_eq(&x.fee_wad, &y.fee_wad) && main_eq(&x.fee_shares, &y.fee_shares)
+        && x.last_update == y.last_update
+}
+
+fn main_check_rollback() -> bool {
+    let mut m = Market {
+        supply: main_book(10_000_000, 10_000_000_000_000),
+        borrow: main_book(5_000_000, 5_000_000_000_000),
+        fee_wad: main_n(100_000_000_000_000), fee_shares: main_n(0), last_update: 10,
+    };
+    let mut before = main_empty();
+    main_snapshot(&mut before, &m);
+    let rate = main_n(10_000_000_000_000_000);
+    let excess = main_n(5_000_001);
+    let overpay = main_n(5_000_000_000_001);
+    let ok = !main_apply(&mut m, 3, &excess, false, 20, &rate) && main_same(&m, &before)
+        && !main_apply(&mut m, 4, &overpay, true, 10, &rate) && main_same(&m, &before)
+        && !main_apply(&mut m, 0, &excess, false, 9, &rate) && main_same(&m, &before);
+    // Force overflow after staging the debt increase.
+    let max: u64 = 0xffff_ffff_ffff_ffff;
+    let full = Word { a: max, b: max, c: max, d: max };
+    main_set(&mut m.supply.assets, &full);
+    main_snapshot(&mut before, &m);
+    let unchanged = !main_apply(&mut m, 0, &excess, false, 20, &rate) && main_same(&m, &before);
+    main_drop(full);
+    main_drop(rate);
+    main_drop(excess);
+    main_drop(overpay);
+    main_drop_market(before);
+    main_drop_market(m);
+    ok && unchanged
+}
+
+// Each virtualized book starts with 2,000,000 shares per three assets.
+fn main_check_quote(op: u64, by_shares: bool, assets: u64, shares: u64) -> bool {
+    let mut m = Market {
+        supply: main_book(20, 13_000_000), borrow: main_book(8, 5_000_000),
+        fee_wad: main_n(0), fee_shares: main_n(0), last_update: 0,
+    };
+    let amount = main_n(if by_shares { 1_000_000 } else { 1 });
+    let zero = main_n(0);
+    let mut ok = main_apply(&mut m, op, &amount, by_shares, 0, &zero);
+    if op <= 2 {
+        ok = ok && main_small(&m.supply.assets, assets) && main_small(&m.supply.shares, shares)
+            && main_small(&m.supply.balance, shares);
+    } else {
+        ok = ok && main_small(&m.borrow.assets, assets) && main_small(&m.borrow.shares, shares)
+            && main_small(&m.borrow.balance, shares);
+    }
+    main_drop(zero);
+    main_drop(amount);
+    main_drop_market(m);
+    ok
+}
+
+fn main_check_wide() -> bool {
+    let mut m = main_empty();
+    let assets = Word { a: 0, b: 0, c: 0, d: 256 };
+    let shares = Word { a: 0, b: 0, c: 0, d: 256_000_000 };
+    let zero = main_n(0);
+    let ok = main_apply(&mut m, 1, &assets, false, 0, &zero)
+        && main_eq(&m.supply.assets, &assets) && main_eq(&m.supply.shares, &shares)
+        && main_eq(&m.supply.balance, &shares)
+        // The inverse conversion needs the high half of a 420-bit product.
+        && main_apply(&mut m, 2, &shares, true, 0, &zero)
+        && main_small(&m.supply.assets, 0) && main_small(&m.supply.shares, 0)
+        && main_small(&m.supply.balance, 0);
+    main_drop(assets);
+    main_drop(shares);
+    main_drop(zero);
+    main_drop_market(m);
+    ok
 }
 
 fn main() -> u8 {
-    if main_to_shares(1, 0, 0, false) != 1_000_000 { return 1; }
-    if main_to_assets(1_000_000, 0, 0, true) != 1 { return 2; }
-    if main_to_shares(1, 2, 1_000_000, false) != 666_666 { return 3; }
-    if main_to_shares(1, 2, 1_000_000, true) != 666_667 { return 4; }
-    if main_to_assets(1, 2, 1_000_000, false) != 0 { return 5; }
-    if main_to_assets(1, 2, 1_000_000, true) != 1 { return 6; }
-    let a = main_step(0, 1, 100, 10000);
-    let b = main_step(0, 3, 200, 10000);
-    if main_step(a, 5, 1, 10000) != a { return 7; }
-    if main_step(b, 5, 1, 10000) != b { return 8; }
-    let funded = main_step(a, 3, 100, 10000);
-    if main_step(funded, 5, 81, 10000) != funded { return 9; }
-    let loan = main_step(funded, 5, 80, 10000);
-    if loan != main_market(100, 80, 100) { return 10; }
-    if main_step(loan, 2, 21, 10000) != loan { return 11; }
-    if main_step(loan, 4, 1, 10000) != loan { return 12; }
-    if main_step(loan, 6, 81, 10000) != loan { return 13; }
-    let repaid = main_step(loan, 6, 80, 10000);
-    if main_step(repaid, 4, 100, 10000) != a { return 14; }
-    if main_step(a, 2, 100, 10000) != 0 { return 15; }
-    if main_step(loan, 7, 10, 10000) != loan { return 16; }
-    if main_step(loan, 7, 101, 5000) != loan { return 17; }
-    if main_step(loan, 7, 40, 5000) != main_market(100, 61, 60) { return 18; }
-    if main_step(loan, 7, 100, 5000) != main_market(68, 0, 0) { return 19; }
-    if main_step(loan, 7, 100, 0) != loan { return 20; }
-    if main_step(a, 1, 65535, 10000) != a { return 21; }
-    if b != main_market(0, 0, 200) { return 22; }
+    if !main_check_accrual() { return 1; }
+    if !main_check_rollback() { return 2; }
+    if !main_check_quote(1, false, 21, 13_666_666) { return 3; }
+    if !main_check_quote(2, false, 19, 12_333_333) { return 4; }
+    if !main_check_quote(3, false, 9, 5_666_667) { return 5; }
+    if !main_check_quote(4, false, 7, 4_333_334) { return 6; }
+    if !main_check_quote(1, true, 22, 14_000_000) { return 7; }
+    if !main_check_quote(2, true, 19, 12_000_000) { return 8; }
+    if !main_check_quote(3, true, 9, 6_000_000) { return 9; }
+    if !main_check_quote(4, true, 6, 4_000_000) { return 10; }
+    if !main_check_wide() { return 11; }
     0
 }
