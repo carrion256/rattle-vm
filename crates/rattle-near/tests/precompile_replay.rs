@@ -1286,3 +1286,110 @@ fn vm_step_replay_muldiv256_through_near_host_and_native_default() {
     );
     assert_eq!(host.backend().muldiv_calls, 6);
 }
+
+#[test]
+fn muldiv256_failed_charge_output_capacity_and_rollback() {
+    let sched = GasSchedule::v1();
+    let cost = expected_syscall_charge(sched, v1::MULDIV256, 96, 32);
+    let ok_in = pack_muldiv_input(U256::from_u64(6), U256::from_u64(7), U256::from_u64(3));
+    for (in_p, out_p, tag) in [
+        (HEAP_BASE + 64, HEAP_BASE + 4_096, 0x88u8),
+        (HEAP_BASE + 4_096 - 48, HEAP_BASE + 3 * 4_096 - 16, 0x77),
+    ] {
+        for budget in [0, cost - 1] {
+            let (mut h, mut m, mut g) = (make_host(false), make_memory(), GasMeter::new(budget));
+            m.copy_into(in_p, &ok_in).unwrap();
+            m.copy_into(out_p, &[tag; 32]).unwrap();
+            assert_all_pages_cold_and_clean(&m);
+            let a = [u64::from(in_p), 96, u64::from(out_p), 0];
+            let r = h.ecall(v1::MULDIV256, &a, &mut m, &mut g, sched);
+            assert_eq!((r, g.remaining()), (Err(ErrorCode::OutOfGas), budget));
+            assert_eq!(h.backend().muldiv_calls, 0);
+            assert_eq!(m.slice(out_p, 32).unwrap(), [tag; 32]);
+            assert_eq!(m.slice(in_p, 96).unwrap(), ok_in);
+            assert_all_pages_cold_and_clean(&m);
+            if budget == cost - 1 {
+                m.copy_into(HEAP_BASE, b"keyval").unwrap();
+                let w = [u64::from(HEAP_BASE), 3, u64::from(HEAP_BASE + 3), 3];
+                let mut wg = GasMeter::new(1_000_000);
+                let wr = h.ecall(v1::STORAGE_WRITE, &w, &mut m, &mut wg, sched);
+                assert_eq!(wr, Ok(0));
+                let staged = h.savepoint();
+                let r2 = h.ecall(v1::MULDIV256, &a, &mut m, &mut g, sched);
+                assert_eq!((r2, g.remaining()), (Err(ErrorCode::OutOfGas), budget));
+                assert_eq!(m.slice(out_p, 32).unwrap(), [tag; 32]);
+                let _ = h.finish_vm_failure(ErrorCode::OutOfGas);
+                assert!(h.take_change_set(&[]).storage_changes.is_empty());
+                h.rollback_to(staged);
+                assert_eq!(h.take_change_set(&[]).storage_changes.len(), 1);
+            }
+        }
+    }
+    let (mut h, mut m, in_p) = (make_host(false), make_memory(), HEAP_BASE + 128);
+    m.copy_into(STORAGE_STACK_BASE - 16, &[0xD1; 16]).unwrap();
+    m.copy_into(STACK_BASE - 16, &[0xD3; 16]).unwrap();
+    let (s, st) = (u64::from(STORAGE_STACK_BASE), u64::from(STACK_BASE));
+    let bad = [s - 16, st - 16, u64::from(RO_BASE), st, 0];
+    let hi = [u64::from(u32::MAX - 16), s | (1 << 32)];
+    let dz = pack_muldiv_input(U256::from_u64(5), U256::from_u64(9), U256::ZERO);
+    let ovf = pack_muldiv_input(U256::MAX, U256::from_u64(2), U256::ONE);
+    for (payload, ru) in [(dz, 0u64), (ovf, 1)] {
+        m.copy_into(in_p, &payload).unwrap();
+        for out_p in bad.into_iter().chain(hi) {
+            for budget in [0, 1_000_000] {
+                let (mut g, a) = (GasMeter::new(budget), [u64::from(in_p), 96, out_p, ru]);
+                let r = h.ecall(v1::MULDIV256, &a, &mut m, &mut g, sched);
+                assert_eq!(r, Err(ErrorCode::BadSyscallArgument));
+                assert_eq!((g.remaining(), h.backend().muldiv_calls), (budget, 0));
+                assert_all_pages_cold_and_clean(&m);
+            }
+        }
+    }
+    assert_eq!(m.slice(STORAGE_STACK_BASE - 16, 16).unwrap(), [0xD1; 16]);
+    assert_eq!(m.slice(STACK_BASE - 16, 16).unwrap(), [0xD3; 16]);
+}
+
+#[test]
+fn muldiv256_exact_charge_cross_page_overlay_on_success_and_statuses() {
+    let (sched, bnd) = (GasSchedule::v1(), HEAP_BASE + 4_096);
+    let cost = expected_syscall_charge(sched, v1::MULDIV256, 96, 32);
+    let (in_p, disj, ov) = (bnd - 48, bnd + 2 * 4_096 - 16, bnd - 16);
+    let ok_in = pack_muldiv_input(U256::from_u64(6), U256::from_u64(7), U256::from_u64(3));
+    let dz_in = pack_muldiv_input(U256::from_u64(5), U256::from_u64(9), U256::ZERO);
+    let ovf_in = pack_muldiv_input(U256::MAX, U256::from_u64(2), U256::ONE);
+    let q14 = U256::from_u64(14).to_be_bytes();
+    for (payload, ru, out_p, status, tag) in [
+        (ok_in, 0u64, disj, 0u64, 0xA0u8),
+        (ok_in, 1, ov, 0, 0xA1),
+        (dz_in, 0, disj, 1, 0xB1),
+        (ovf_in, 1, disj, 2, 0xC2),
+        (ovf_in, 0, ov, 2, 0xC3),
+    ] {
+        let (mut h, mut m, mut g) = (make_host(false), make_memory(), GasMeter::new(cost));
+        m.copy_into(out_p, &[tag; 32]).unwrap();
+        m.copy_into(in_p, &payload).unwrap();
+        assert_all_pages_cold_and_clean(&m);
+        let a = [u64::from(in_p), 96, u64::from(out_p), ru];
+        let r = h.ecall(v1::MULDIV256, &a, &mut m, &mut g, sched);
+        assert_eq!((r, g.remaining(), g.consumed()), (Ok(status), 0, cost));
+        assert_eq!(h.backend().muldiv_calls, 1);
+        let (is_ov, mut want_in) = (out_p == ov, payload);
+        if !is_ov {
+            let want_out = if status == 0 { q14 } else { [tag; 32] };
+            assert_eq!(m.slice(out_p, 32).unwrap(), want_out);
+        } else if status == 0 {
+            want_in[32..64].copy_from_slice(&q14);
+        }
+        assert_eq!(m.slice(in_p, 96).unwrap(), want_in);
+        let p0 = m.logical_page(bnd) - 1;
+        let (warm, dirty): (&[u32], &[u32]) = match (status == 0, is_ov) {
+            (true, false) => (&[p0, p0 + 1, p0 + 2, p0 + 3], &[p0 + 2, p0 + 3]),
+            (true, true) => (&[p0, p0 + 1], &[p0, p0 + 1]),
+            (false, _) => (&[p0, p0 + 1], &[]),
+        };
+        for p in 0..m.page_count() {
+            assert_eq!(m.is_warm(p), warm.contains(&p));
+            assert_eq!(m.is_dirty(p), dirty.contains(&p));
+        }
+    }
+}

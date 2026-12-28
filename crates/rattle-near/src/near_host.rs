@@ -1254,7 +1254,8 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 let mut d = [0u8; 32];
                 d.copy_from_slice(&input[64..96]);
                 charge_syscall(gas, schedule, id, in_len, v1::MULDIV256_OUTPUT_BYTES_V1)?;
-                mark_guest_read_pages(memory, in_ptr as u32, in_len as usize)?;
+                // read_guest_bytes checked permissions before charging.
+                memory.mark_range_warm(in_ptr as u32, input.len())?;
                 let (quotient, status) = self
                     .backend
                     .mul_div_u256(&a, &y, &d, round_up_bool)

@@ -401,3 +401,32 @@ before charging and writes only after recovery. No gas-v1 price changes.
 Matched request SHA-256 fingerprints:
 - install: `68e733735426c51b004579427346cac400c8d3885091d6f45979cbf9340d6753`
 - call: `ed2b2b2d9a22bac3cb5e099a6b969817c9ada813c25fc184f3f14e0afdb0eb98`
+
+## MULDIV256: warm the validated input after charging
+
+Run `bash scripts/near_sandbox_smoke.sh muldiv` with commit `d74f879`
+available locally. The script builds that baseline and the current tree
+separately using the locked MVP/wabt recipe and prints a fresh results.json
+path. Local NEAR Sandbox, rustc 1.99.0, Node 22.23.4, 300 Tgas prepaid.
+Each median covers five identical transaction-plus-receipt gas readings
+for a state-mode call with one syscall 11, excluding deploy and install.
+Before the host edit, two baseline deployments matched exactly and the
+strict-gain check rejected the tie.
+
+| Case | Status | d74f879 gas | Candidate gas |
+|---|---:|---:|---:|
+| Floor | 0 | 2,404,363,827,500 | 2,404,292,247,728 |
+| Ceiling | 0 | 2,404,362,181,988 | 2,404,290,602,216 |
+| Division by zero | 1 | 2,369,416,953,953 | 2,369,345,374,181 |
+| Overflow | 2 | 2,369,499,739,862 | 2,369,428,160,090 |
+
+Both builds used 344,755 bytes of the 4,000,000-byte limit. The fixture
+divides `(2^256 - 1) * 2` by 7, 0 or 1. It returns 32 + status bytes from
+the input address. The runner checks the quotient against BigInt on success
+and the unchanged input prefix on arithmetic errors.
+
+Keep the edit: all four medians fell by **71,579,772 gas** (~0.003%).
+`read_guest_bytes` validates the 96-byte input before the output capacity
+check and the 5,054-cycle gas-v1 charge. Only after successful charging
+does `mark_range_warm` warm those pages without repeating the permission
+check. These local measurements cover only the listed inputs.

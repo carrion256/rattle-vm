@@ -547,6 +547,7 @@ enum Fixture {
     Recover,
     Keccak,
     KeccakEmpty,
+    MulDiv(bool),
 }
 
 fn precompile_program(selector: u32, fixture: Fixture) -> Vec<u8> {
@@ -554,34 +555,39 @@ fn precompile_program(selector: u32, fixture: Fixture) -> Vec<u8> {
     let (syscall, len) = match fixture {
         Fixture::Recover => ("rattle_ecrecover", Operand::Copy(1)),
         Fixture::Keccak => ("rattle_keccak256", Operand::Copy(1)),
+        Fixture::MulDiv(_) => ("rattle_muldiv256", Operand::Copy(1)),
         // Hold transaction and guest input size fixed but hash zero bytes.
         Fixture::KeccakEmpty => (
             "rattle_keccak256",
             Operand::Constant(Ty::Int(IntTy::U32), 0),
         ),
     };
+    let mut args = vec![Operand::Copy(0), len, Operand::Copy(0)];
+    let result_len = match fixture {
+        Fixture::MulDiv(round_up) => {
+            args.push(Operand::Constant(Ty::Int(IntTy::U32), u64::from(round_up)));
+            // Expose status via length: 32 quotient bytes or 33/34 unchanged input bytes.
+            Rvalue::Binary(
+                BinaryOp::Add(Mode::Wrapping),
+                word,
+                Operand::Copy(2),
+                Operand::Constant(word, 32),
+            )
+        }
+        Fixture::Recover => Rvalue::Binary(
+            BinaryOp::Shl(Mode::Wrapping),
+            word,
+            Operand::Copy(2),
+            Operand::Constant(word, 5),
+        ),
+        _ => Rvalue::Operand(Operand::Constant(word, 32)),
+    };
     let mut body = vec![
         Statement::Assign(
             2,
-            Rvalue::Intrinsic(
-                Intrinsic::SystemCall(syscall.as_bytes().to_vec()),
-                vec![Operand::Copy(0), len, Operand::Copy(0)],
-            ),
+            Rvalue::Intrinsic(Intrinsic::SystemCall(syscall.as_bytes().to_vec()), args),
         ),
-        Statement::Assign(
-            3,
-            if !matches!(fixture, Fixture::Recover) {
-                Rvalue::Operand(Operand::Constant(word, 32))
-            } else {
-                // ECRECOVER returns a success bit; on failure return no bytes.
-                Rvalue::Binary(
-                    BinaryOp::Shl(Mode::Wrapping),
-                    word,
-                    Operand::Copy(2),
-                    Operand::Constant(word, 5),
-                )
-            },
-        ),
+        Statement::Assign(3, result_len),
     ];
     body.extend(pack_desc(0, 3, 4, 5, 6));
     let mut lowered = lower(&MirProgram {
@@ -666,6 +672,16 @@ fn recovery_wire_matches_known_vector() {
 fn main() {
     let mut args = std::env::args_os().skip(1);
     if let Some(mode) = args.next() {
+        if mode == "--muldiv" {
+            let out = PathBuf::from(args.next().expect("--muldiv OUTPUT_DIR"));
+            fs::create_dir_all(&out).unwrap();
+            for (name, round_up) in [("floor", false), ("ceil", true)] {
+                let (install, header) = precompile_requests(Fixture::MulDiv(round_up));
+                fs::write(out.join(format!("{name}.install")), install).unwrap();
+                fs::write(out.join(format!("{name}.header")), header).unwrap();
+            }
+            return;
+        }
         if mode == "--keccak" {
             let out = PathBuf::from(args.next().expect("--keccak OUTPUT_DIR"));
             let (install, header) = precompile_requests(Fixture::Keccak);
