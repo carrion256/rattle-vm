@@ -359,3 +359,45 @@ Surprise in rattle bodies output: the local OpenRattle dev fixture header is
 "rattle a557fe8609490d52 bodies" (a vendored header hash distinct from the
 original 3237c149 baseline provenance documented in Q6); baseline
 compatibility remains unresolved and is tracked separately.
+
+## ECRECOVER input warming: calls_with_large_input_ecrecover_report
+
+Neither historical revision shipped this named fixture. For this experiment
+I extended the lifecycle recovery fixture in an isolated workspace. The
+state-mode call carries 16,384 bytes: the existing known_eth_vector payload
+(digest, v word, r, s), then 16,256 bytes of 0x42. The guest invokes syscall
+10 once on the first **128** bytes, overwrites the first 32 with the result,
+samples GAS_LEFT and logs [success, remaining gas] as two little-endian u64s.
+
+Matched local Sandbox runs used the MVP/wabt recipe above, 300 Tgas prepaid,
+five transactions per build, total transaction plus receipt gas, excluding
+deploy/install. Before editing the host, I measured:
+
+| Revision | Wasm bytes | Median outer gas |
+|---|---:|---:|
+| 75c8719 (requested ancestor) | 326,537 | 13,826,861,362,359 |
+| 642a4b8 (branch base) | 344,755 | 12,080,277,803,129 |
+
+The historical difference includes the intervening k256 profile change
+at eabe594. Only the comparison against 642a4b8 tests the warm-range edit.
+
+| Matched rerun | Wasm bytes | Median outer gas |
+|---|---:|---:|
+| 642a4b8 | 344,755 | 12,080,277,803,129 |
+| Skip the second input permission check | 344,755 | 12,080,206,223,357 |
+
+Keep the edit: **71,579,772 gas saved per call (0.000593%)**. Each group
+had five identical gas readings. All 20 transactions returned the same
+zero-padded address `2c7536e3605d9c16a7a3d7b1898e529396a65c23` and logged
+`RVM-LOG :0100000000000000414f0b0000000000` (success 1, 741,185 gas left).
+This guest log differs from the loop benchmark's 41-byte report.
+The single fixture and local gas model limit generalization.
+
+`read_guest_bytes` checks the complete input before charging. After a
+successful charge, `mark_range_warm` retains bounds and page accounting
+without repeating `check_read`. The host still validates output capacity
+before charging and writes only after recovery. No gas-v1 price changes.
+
+Matched request SHA-256 fingerprints:
+- install: `68e733735426c51b004579427346cac400c8d3885091d6f45979cbf9340d6753`
+- call: `ed2b2b2d9a22bac3cb5e099a6b969817c9ada813c25fc184f3f14e0afdb0eb98`

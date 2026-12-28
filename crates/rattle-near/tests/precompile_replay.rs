@@ -700,6 +700,234 @@ fn precompile_oog_leaves_gas_untouched_and_writes_no_output() {
     assert_eq!(memory.slice(out_ptr, 32).expect("untouched"), [0x88u8; 32]);
 }
 
+fn assert_all_pages_cold_and_clean(memory: &LinearMemory) {
+    for page in 0..memory.page_count() {
+        assert!(!memory.is_warm(page), "page {page} unexpectedly warm");
+        assert!(!memory.is_dirty(page), "page {page} unexpectedly dirty");
+    }
+}
+
+#[test]
+fn ecrecover_malformed_pointers_trap_501_without_charge_or_page_touch() {
+    let mut host = make_host(false);
+    let mut memory = make_memory();
+    let schedule = GasSchedule::v1();
+    let mut gas = GasMeter::new(1_000_000);
+    let start_gas = gas.remaining();
+
+    let (digest, v, r, s, _) = known_eth_vector();
+    let mut v_word = [0u8; 32];
+    v_word[31] = v;
+    let payload = pack_ecrecover_input(&digest, &v_word, &r, &s);
+
+    // Valid signature bytes across region boundaries isolate the permission check.
+    memory.set_region(RO_BASE, 4096, PageRegion::Heap).unwrap();
+    memory.copy_into(HEAP_BASE - 64, &payload[..64]).unwrap();
+    memory.copy_into(HEAP_BASE, &payload[64..]).unwrap();
+    memory
+        .set_region(RO_BASE, 4096, PageRegion::ReadOnly)
+        .unwrap();
+    memory
+        .copy_into(STORAGE_STACK_BASE - 64, &payload[..64])
+        .unwrap();
+    memory
+        .copy_into(STORAGE_STACK_BASE, &payload[64..])
+        .unwrap();
+
+    let valid_in = u64::from(HEAP_BASE + 128);
+    let valid_out = u64::from(HEAP_BASE + 512);
+    memory.copy_into(valid_in as u32, &payload).unwrap();
+    memory.copy_into(valid_out as u32, &[0xD5; 32]).unwrap();
+    assert_all_pages_cold_and_clean(&memory);
+
+    let end = memory.len() as u64;
+    let heap = u64::from(HEAP_BASE);
+    let storage = u64::from(STORAGE_STACK_BASE);
+    let stack = u64::from(STACK_BASE);
+    let ro = u64::from(RO_BASE);
+    let cases = [
+        ("oversized_in_hi_bit", valid_in | (1u64 << 32), valid_out),
+        ("oversized_out_hi_bit", valid_in, valid_out | (1u64 << 32)),
+        ("oversized_in_u64_max", u64::MAX, valid_out),
+        ("oversized_out_u64_max", valid_in, u64::MAX),
+        ("in_u32_wrap", u64::from(u32::MAX - 64), valid_out),
+        ("out_u32_wrap", valid_in, u64::from(u32::MAX - 16)),
+        ("in_past_mem_end", end, valid_out),
+        ("out_past_mem_end", valid_in, end),
+        ("in_cross_null_to_ro", ro - 64, valid_out),
+        ("in_cross_ro_to_heap", heap - 64, valid_out),
+        ("in_cross_heap_to_storage", storage - 64, valid_out),
+        ("in_cross_storage_to_stack", stack - 64, valid_out),
+        ("out_cross_ro_to_heap", valid_in, heap - 16),
+        ("out_cross_heap_to_storage", valid_in, storage - 16),
+        ("out_cross_storage_to_stack", valid_in, stack - 16),
+        ("out_cross_stack_to_null", valid_in, stack + 16_384 - 16),
+        ("in_null_zero", 0, valid_out),
+        ("out_null_zero", valid_in, 0),
+        ("in_stack", stack, valid_out),
+        ("out_stack", valid_in, stack),
+        ("out_readonly", valid_in, ro),
+    ];
+
+    for (label, in_ptr, out_ptr) in cases {
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[in_ptr, 128, out_ptr],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Err(ErrorCode::BadSyscallArgument),
+            "{label}"
+        );
+        assert_eq!(gas.remaining(), start_gas, "{label}: gas charged");
+        assert_eq!(host.backend().ecrecover_calls, 0, "{label}: backend called");
+        assert_eq!(
+            memory.slice(valid_out as u32, 32).expect("sentinel"),
+            [0xD5u8; 32],
+            "{label}: output mutated"
+        );
+        assert_all_pages_cold_and_clean(&memory);
+    }
+
+    assert_eq!(
+        memory.slice(HEAP_BASE, 64).expect("heap head"),
+        &payload[64..]
+    );
+    assert_eq!(
+        memory
+            .slice(STORAGE_STACK_BASE - 64, 64)
+            .expect("heap tail"),
+        &payload[..64]
+    );
+    assert_eq!(
+        memory
+            .slice(STORAGE_STACK_BASE, 64)
+            .expect("storage stack head"),
+        &payload[64..]
+    );
+}
+
+#[test]
+fn ecrecover_oog_leaves_meter_output_pages_and_backend_untouched() {
+    let schedule = GasSchedule::v1();
+    let ecrecover_cost = expected_syscall_charge(schedule, v1::ECRECOVER, 128, 32);
+
+    let (digest, v, r, s, _) = known_eth_vector();
+    let mut v_word = [0u8; 32];
+    v_word[31] = v;
+    let payload = pack_ecrecover_input(&digest, &v_word, &r, &s);
+
+    let layouts = [
+        ("single_page", HEAP_BASE, HEAP_BASE + 4_096, 0x88u8),
+        (
+            "cross_page",
+            HEAP_BASE + 4_096 - 64,
+            HEAP_BASE + 3 * 4_096 - 16,
+            0x77u8,
+        ),
+    ];
+
+    for (label, in_ptr, out_ptr, sentinel) in layouts {
+        for budget in [0, ecrecover_cost - 1] {
+            let mut host = make_host(false);
+            let mut memory = make_memory();
+            memory.copy_into(in_ptr, &payload).expect("in");
+            memory
+                .copy_into(out_ptr, &[sentinel; 32])
+                .expect("sentinel");
+            assert_all_pages_cold_and_clean(&memory);
+
+            let mut gas = GasMeter::new(budget);
+            assert_eq!(
+                host.ecall(
+                    v1::ECRECOVER,
+                    &[u64::from(in_ptr), 128, u64::from(out_ptr)],
+                    &mut memory,
+                    &mut gas,
+                    schedule,
+                ),
+                Err(ErrorCode::OutOfGas),
+                "{label} budget={budget}"
+            );
+            assert_eq!(gas.remaining(), budget, "{label} budget={budget}: meter");
+            assert_eq!(
+                host.backend().ecrecover_calls,
+                0,
+                "{label} budget={budget}: backend"
+            );
+            assert_eq!(
+                memory.slice(out_ptr, 32).expect("out"),
+                [sentinel; 32],
+                "{label} budget={budget}: output"
+            );
+            assert_eq!(
+                memory.slice(in_ptr, 128).expect("in"),
+                payload,
+                "{label} budget={budget}: input"
+            );
+            assert_all_pages_cold_and_clean(&memory);
+        }
+    }
+}
+
+#[test]
+fn ecrecover_exact_charge_cross_page_input_and_overlap_preserve_digest() {
+    let schedule = GasSchedule::v1();
+    let ecrecover_cost = expected_syscall_charge(schedule, v1::ECRECOVER, 128, 32);
+
+    let (digest, v, r, s, expected_addr) = known_eth_vector();
+    let mut v_word = [0u8; 32];
+    v_word[31] = v;
+    let payload = pack_ecrecover_input(&digest, &v_word, &r, &s);
+    let mut expected_out = [0u8; 32];
+    expected_out[12..32].copy_from_slice(&expected_addr);
+
+    // Straddle a page with the digest, then with an output overlapping v and r.
+    let boundary = HEAP_BASE + 4096;
+    for (in_ptr, out_ptr) in [
+        (boundary - 16, boundary + 4096),
+        (boundary - 64, boundary - 16),
+    ] {
+        let mut host = make_host(false);
+        let mut memory = make_memory();
+        memory.copy_into(in_ptr, &payload).unwrap();
+        assert_all_pages_cold_and_clean(&memory);
+        let mut gas = GasMeter::new(ecrecover_cost);
+        assert_eq!(
+            host.ecall(
+                v1::ECRECOVER,
+                &[u64::from(in_ptr), 128, u64::from(out_ptr)],
+                &mut memory,
+                &mut gas,
+                schedule,
+            ),
+            Ok(1)
+        );
+        assert_eq!(gas.remaining(), 0);
+        assert_eq!(gas.consumed(), ecrecover_cost);
+        assert_eq!(host.backend().ecrecover_calls, 1);
+        assert_eq!(memory.slice(out_ptr, 32).unwrap(), expected_out);
+        let mut expected = payload;
+        if out_ptr < in_ptr + 128 {
+            expected[48..80].copy_from_slice(&expected_out);
+        }
+        assert_eq!(memory.slice(in_ptr, 128).unwrap(), expected);
+
+        let first = memory.logical_page(boundary) - 1;
+        let (warm, dirty) = if out_ptr < boundary {
+            (first..=first + 1, first..=first + 1)
+        } else {
+            (first..=first + 2, first + 2..=first + 2)
+        };
+        for page in 0..memory.page_count() {
+            assert_eq!(memory.is_warm(page), warm.contains(&page));
+            assert_eq!(memory.is_dirty(page), dirty.contains(&page));
+        }
+    }
+}
+
 #[test]
 fn static_mode_view_mode_and_zero_capabilities_permit_precompiles() {
     let mut memory = make_memory();

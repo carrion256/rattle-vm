@@ -1212,7 +1212,8 @@ impl<B: NearHostBackend> SyscallHandler for NearHost<B> {
                 let mut s = [0u8; 32];
                 s.copy_from_slice(&input[96..128]);
                 charge_syscall(gas, schedule, id, in_len, v1::ECRECOVER_OUTPUT_BYTES_V1)?;
-                mark_guest_read_pages(memory, in_ptr as u32, in_len as usize)?;
+                // read_guest_bytes checked permissions before charging.
+                memory.mark_range_warm(in_ptr as u32, input.len())?;
                 let recovered = self
                     .backend
                     .ecrecover(&digest, v, &r, &s)
