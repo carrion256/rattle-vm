@@ -5,8 +5,8 @@
 [src/main.rt](src/main.rt) stores each amount in four little-endian u64
 limbs. Multiply/divide keeps both halves of the 512-bit product, rejects
 quotient overflow and rounds up only on a nonzero remainder. The guest
-stages both books, active position balances, fee shares and timestamp
-together. Only a successful operation commits the staged state.
+stages both books, active share balances, collateral, fee shares and
+timestamp together. Only a successful operation commits the staged state.
 
 `main` returns 0 on success or the first failing check number:
 
@@ -18,6 +18,13 @@ together. Only a successful operation commits the staged state.
   at a nonintegral exchange rate, checking totals and position balances.
 - **11:** supply 2^200 assets and withdraw by shares, exercising a
   420-bit intermediate product.
+- **12:** accept equality at 80% LLTV, reject liquidation there, and
+  reject another borrow share or collateral withdrawal. Check rollback
+  after accrual, reject a zero price and liquidate after interest accrues.
+- **13:** at half price, seize 39 collateral for 19 assets. Seize the
+  remaining 61 for 30 assets and charge suppliers 31 assets of bad debt.
+- **14:** at the 1.15 incentive cap, burn 20,000,000 borrow shares.
+  Round down to 20 assets for seizure (23 collateral), but collect 21.
 
 The original packed example (`2d0667c`, 9,273 bytes of MIR) also modeled
 collateral and liquidation with 16-bit lanes. Recover that version with
@@ -35,7 +42,7 @@ export RATTLE_BIN="$(command -v rattle)"
 cargo run -q --locked -p vm-conformance --example differential_sweep -- examples/morpho_blue 0 2
 ```
 
-The compiler produced 27,051 bytes of packed MIR. The same sweep as
+The compiler produced 42,515 bytes of packed MIR. The same sweep as
 [erc4626_like_vault](../erc4626_like_vault/README.md) gave:
 
 ```text
@@ -70,13 +77,35 @@ to both asset totals. Round the fee down, then mint fee shares rounded down
 against post-interest supply assets minus the fee. The market tracks those
 shares separately for the fee recipient; the fee cannot exceed 25%.
 
-Rounding reference: [Morpho Blue v1.0.0](https://github.com/morpho-org/morpho-blue/tree/55d2d99304fb3fb930c688462ae2ccabb1d533ad/src),
-`Morpho.sol`, `libraries/MathLib.sol` and `libraries/SharesMathLib.sol`.
-The caller supplies authenticated state and the pre-action rate and must
-enforce collateral health. This slice does not implement an IRM, transfers,
-liquidation or a storage-backed deployment.
+## Health and liquidation
 
-All eight focused reference tests passed (zero failed or ignored):
+After accrual, round the position's debt up from borrow shares. Compute
+the debt limit in two steps: floor(collateral × price / 10^36), then
+floor(value × LLTV / WAD). Borrowing and collateral withdrawal require
+debt at or below the limit both before and after the action. Liquidation
+requires debt strictly above the limit before settlement. Reject zero
+prices, LLTV ≥ WAD and failed arithmetic in either health check.
+Repayment and adding collateral do not require a healthy position.
+
+Compute the WAD incentive as the smaller of 1.15 WAD and
+floor(WAD² / (WAD − floor(3 × (WAD − LLTV) / 10))).
+
+- Given collateral to seize, round up its loan value, divide by the
+  incentive rounding up, then convert to borrow shares rounding up.
+- Given shares to repay, round down at each step: convert to assets,
+  apply the incentive, then divide by the oracle price.
+- Always collect the asset cost of the repaid shares rounded up. On
+  collateral exhaustion, burn the position's remaining shares and
+  subtract their rounded-up value (capped at outstanding borrow assets)
+  from both books' assets. Leave supply shares unchanged.
+
+Rounding reference: [Morpho Blue v1.0.0](https://github.com/morpho-org/morpho-blue/tree/55d2d99304fb3fb930c688462ae2ccabb1d533ad/src),
+`Morpho.sol`, `libraries/ConstantsLib.sol`, `libraries/MathLib.sol` and
+`libraries/SharesMathLib.sol`. The caller supplies authenticated state,
+market LLTV, current price and pre-action rate. This slice does not fetch
+oracle prices, run an IRM, transfer tokens or persist state.
+
+All 14 focused reference tests passed (zero failed or ignored):
 
 ```sh
 cargo test --locked -p rattle-morpho-v2 --lib blue::

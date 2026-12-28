@@ -1,11 +1,12 @@
 //! Morpho Blue market accounting. The caller supplies the pre-action IRM rate,
-//! authenticated position and timestamp, and enforces collateral health.
+//! authenticated position, timestamp, market LLTV and current oracle price.
 //! See examples/morpho_blue/README.md for scope and upstream rounding rules.
 
 use crate::types::{VaultError, VaultResult};
 use crate::u256::U256;
 
 const VIRTUAL_SHARES: U256 = U256::from_u64(1_000_000);
+pub const PRICE_SCALE: U256 = U256::from_u128(10u128.pow(36));
 const MAX_FEE: U256 = U256::from_u64(250_000_000_000_000_000);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub struct Totals {
 pub struct Position {
     pub supply_shares: U256,
     pub borrow_shares: U256,
+    pub collateral: U256,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,6 +27,8 @@ pub struct Market {
     pub supply: Totals,
     pub borrow: Totals,
     pub last_update: u64,
+    pub price: U256,
+    pub lltv: U256,
     pub fee_wad: U256,
     /// Supply shares held separately for the fee recipient.
     pub fee_shares: U256,
@@ -42,6 +46,19 @@ pub enum Action {
     Withdraw,
     Borrow,
     Repay,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Liquidate {
+    Seize(U256),
+    RepayShares(U256),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settlement {
+    pub repaid: Totals,
+    pub seized: U256,
+    pub bad_debt: U256,
 }
 
 impl Totals {
@@ -112,6 +129,105 @@ impl Market {
         Ok(interest)
     }
 
+    /// Check the accrued position. Reject missing prices rather than permit free seizure.
+    pub fn healthy(&self, p: &Position) -> VaultResult<bool> {
+        if self.price.is_zero() || self.lltv >= U256::WAD {
+            return Err(VaultError::InvalidInput);
+        }
+        if p.borrow_shares.is_zero() {
+            return Ok(true);
+        }
+        let debt = self
+            .borrow
+            .quote(Amount::Shares(p.borrow_shares), false)?
+            .assets;
+        let value = p.collateral.mul_div_down(self.price, PRICE_SCALE)?;
+        Ok(debt <= value.mul_div_down(self.lltv, U256::WAD)?)
+    }
+
+    pub fn withdraw_collateral(
+        &mut self,
+        p: &mut Position,
+        amount: U256,
+        now: u64,
+        rate: U256,
+    ) -> VaultResult<()> {
+        let mut next = *self;
+        next.accrue_interest(now, rate)?;
+        if amount.is_zero() || !next.healthy(p)? {
+            return Err(VaultError::InvalidInput);
+        }
+        let after = Position {
+            collateral: p.collateral.checked_sub(amount)?,
+            ..*p
+        };
+        if !next.healthy(&after)? {
+            return Err(VaultError::InsufficientBalance);
+        }
+        *self = next;
+        *p = after;
+        Ok(())
+    }
+
+    fn incentive(&self) -> VaultResult<U256> {
+        let discount = U256::WAD
+            .checked_sub(self.lltv)?
+            .mul_div_down(U256::from_u64(3), U256::from_u64(10))?;
+        let factor = U256::WAD.mul_div_down(U256::WAD, U256::WAD.checked_sub(discount)?)?;
+        Ok(factor.min(U256::from_u64(1_150_000_000_000_000_000)))
+    }
+
+    pub fn liquidate(
+        &mut self,
+        p: &mut Position,
+        request: Liquidate,
+        now: u64,
+        rate: U256,
+    ) -> VaultResult<Settlement> {
+        let mut next = *self;
+        next.accrue_interest(now, rate)?;
+        if next.healthy(p)? {
+            return Err(VaultError::InvalidInput);
+        }
+        let factor = next.incentive()?;
+        let (seized, shares) = match request {
+            Liquidate::Seize(n) => {
+                let value = n.mul_div_up(next.price, PRICE_SCALE)?;
+                let assets = value.mul_div_up(U256::WAD, factor)?;
+                (n, next.borrow.quote(Amount::Assets(assets), true)?.shares)
+            }
+            Liquidate::RepayShares(n) => {
+                let assets = next.borrow.quote(Amount::Shares(n), true)?.assets;
+                let value = assets.mul_div_down(factor, U256::WAD)?;
+                (value.mul_div_down(PRICE_SCALE, next.price)?, n)
+            }
+        };
+        if shares.is_zero() || shares > p.borrow_shares || seized > p.collateral {
+            return Err(VaultError::InvalidInput);
+        }
+        let mut after = *p;
+        after.collateral = p.collateral.checked_sub(seized)?;
+        let repaid = next.apply(&mut after, Action::Repay, Amount::Shares(shares), now, rate)?;
+        let mut bad_debt = U256::ZERO;
+        if after.collateral.is_zero() {
+            let residual = next
+                .borrow
+                .quote(Amount::Shares(after.borrow_shares), false)?;
+            bad_debt = residual.assets.min(next.borrow.assets);
+            next.borrow.assets = next.borrow.assets.checked_sub(bad_debt)?;
+            next.borrow.shares = next.borrow.shares.checked_sub(after.borrow_shares)?;
+            next.supply.assets = next.supply.assets.checked_sub(bad_debt)?;
+            after.borrow_shares = U256::ZERO;
+        }
+        *self = next;
+        *p = after;
+        Ok(Settlement {
+            repaid,
+            seized,
+            bad_debt,
+        })
+    }
+
     /// Accrue before pricing. Commit the market and position together on success.
     pub fn apply(
         &mut self,
@@ -127,9 +243,14 @@ impl Market {
         }
         let mut next = *self;
         next.accrue_interest(now, rate)?;
+        let borrowing = matches!(action, Action::Borrow);
+        if borrowing && !next.healthy(position)? {
+            return Err(VaultError::InsufficientBalance);
+        }
+        let mut after = *position;
         let (book, balance) = match action {
-            Action::Supply | Action::Withdraw => (&mut next.supply, &mut position.supply_shares),
-            Action::Borrow | Action::Repay => (&mut next.borrow, &mut position.borrow_shares),
+            Action::Supply | Action::Withdraw => (&mut next.supply, &mut after.supply_shares),
+            Action::Borrow | Action::Repay => (&mut next.borrow, &mut after.borrow_shares),
         };
         let delta = book.quote(amount, matches!(action, Action::Withdraw | Action::Borrow))?;
         let new_balance = match action {
@@ -150,10 +271,11 @@ impl Market {
                 balance.checked_sub(delta.shares)?
             }
         };
-        if next.borrow.assets > next.supply.assets {
+        *balance = new_balance;
+        if next.borrow.assets > next.supply.assets || (borrowing && !next.healthy(&after)?) {
             return Err(VaultError::InsufficientBalance);
         }
-        *balance = new_balance;
+        *position = after;
         *self = next;
         Ok(delta)
     }
