@@ -80,12 +80,17 @@ Shared Word division skips leading zero quotient bytes when appending any
 byte would keep the remainder below the divisor. The replay checks each
 successful mutation against 340,000 VM gas and each view against 60,000.
 
-v1 root entry parameters are `(ptr, len)` U32 scalars, while `Place` loads
-require a Ref slot and cross-type Ref casts are rejected by the subset gate.
-For this demo vault, mutation entrypoints therefore carry the numeric amount in
-the raw input length (bounded by the call-args cap) and view entrypoints write
-their 8-byte result into the rattle input buffer. Full typed argument decoding
-needs a future ABI/profile change.
+The vault keeps the [v1 raw ABI](../../docs/design/abi-and-lifecycle.md#5-entry-point-abi-raw-input-bytes-and-ptr-len-return-descriptor).
+The [guest MIR helpers](../../crates/rattle-near/tests/support/typed_args.rs)
+check the exact payload length before any storage access:
+
+- `deposit` and `withdraw` take assets, and `redeem` takes shares. Send exactly
+  one little-endian `u64` (8 bytes, no prefix). Successful calls return no bytes.
+- All three views take zero bytes and return one little-endian `u64` from
+  the fresh heap base. Omit the old 8-byte placeholder.
+- Missing, short or trailing argument bytes trigger `UserAbort` without
+  writes or logs. Migrate callers together: eight zero bytes now encode
+  zero, not eight.
 
 The standalone `.rt` crate checks integer arithmetic; persistent
 multi-user vault entrypoints and real token custody still require a wider

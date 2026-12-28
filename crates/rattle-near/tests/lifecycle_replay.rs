@@ -10,6 +10,9 @@
 //! - dedicated view mode mutation prohibition (`ReadOnlyMode` 503), call-only
 //!   context rejection (`ContextFault` 600), and zero `prepaid_gas` calls.
 
+#[path = "support/typed_args.rs"]
+mod typed_args;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -92,6 +95,7 @@ impl StateStore for RecordingStore {
 #[derive(Default)]
 struct ReplayHostState {
     storage: Vec<(Vec<u8>, Vec<u8>)>,
+    storage_reads: u32,
     storage_writes: u32,
     storage_removes: u32,
     prepaid_calls: u32,
@@ -138,7 +142,8 @@ impl NearHostBackend for ReplayBackend {
     }
 
     fn storage_read(&mut self, key: &[u8], max_len: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
-        let st = self.state.borrow();
+        let mut st = self.state.borrow_mut();
+        st.storage_reads += 1;
         for (k, v) in &st.storage {
             if k.as_slice() == key {
                 if v.len() as u64 > max_len {
@@ -1077,14 +1082,10 @@ fn vault_mutation_fn(
     // Locals: 0 ptr (u32), 1 len (u32), 2 scratch, 3 keyptr, 4 desc,
     // 5 arg, 6 total_assets, 7 total_supply, 8 user_shares, 9 result,
     // 10 new_assets, 11 new_supply, 12 new_shares, 13 cond.
-    let mut inner = Vec::new();
+    let mut inner = typed_args::one_u64(5, 3, 13);
     inner.extend(vault_read_u64(key_ids[0], 6, 3, 2, 4, 13));
     inner.extend(vault_read_u64(key_ids[1], 7, 3, 2, 4, 13));
     inner.extend(vault_read_u64(key_ids[2], 8, 3, 2, 4, 13));
-    inner.push(Statement::Assign(
-        5,
-        Rvalue::Cast(Ty::Int(IntTy::U32), Ty::Int(IntTy::U64), Operand::Copy(1)),
-    ));
     inner.push(Statement::Call(
         9,
         FunctionRef::Function(callee_id, Vec::new()),
@@ -1195,7 +1196,9 @@ fn vault_mutation_fn(
 }
 
 fn vault_view_fn(id: u64, name: &str, key_id: u64) -> Function {
-    let mut body = vec![
+    let mut body = typed_args::empty(8);
+    // Even for empty input local 0 points to the fresh, zeroed heap base.
+    body.extend([
         vault_static_ptr(2, key_id),
         vault_syscall(
             3,
@@ -1211,7 +1214,7 @@ fn vault_view_fn(id: u64, name: &str, key_id: u64) -> Function {
             4,
             Rvalue::Operand(Operand::Constant(Ty::Int(IntTy::U64), 8)),
         ),
-    ];
+    ]);
     body.extend(pack_descriptor_stmts(0, 4, 5, 6, 7));
     raw_entry_fn(
         id,
@@ -1223,6 +1226,7 @@ fn vault_view_fn(id: u64, name: &str, key_id: u64) -> Function {
             Ty::Int(IntTy::U64),
             Ty::Int(IntTy::U64),
             Ty::Int(IntTy::U64),
+            Ty::Bool,
         ],
         body,
     )
@@ -1377,13 +1381,12 @@ impl VaultReplay {
         }
     }
 
-    fn invoke(&self, selector: u32, len: usize, view: bool) -> Result<CallResultV1, CallFailure> {
+    fn invoke(&self, selector: u32, args: &[u8], view: bool) -> Result<CallResultV1, CallFailure> {
         let backend = ReplayBackend {
             state: Rc::clone(&self.state),
             view_mode_guard: view,
         };
-        // The legacy raw entry takes its numeric amount from the payload length.
-        let req = encode_call_req(self.digest, selector, &vec![0; len]);
+        let req = encode_call_req(self.digest, selector, args);
         self.state.borrow_mut().returned = None;
         self.state.borrow_mut().failure = None;
         handle_call_result(&self.store, backend, &req, view, VIEW_VM_BUDGET_V1)
@@ -1392,7 +1395,7 @@ impl VaultReplay {
     fn check_views(&self, totals: [u64; 3]) {
         let logs = self.state.borrow().logs.len();
         for (selector, expected) in VIEWS.into_iter().zip(totals) {
-            let result = self.invoke(selector, 8, true).expect("vault view");
+            let result = self.invoke(selector, &[], true).expect("vault view");
             assert_eq!(result.returned, expected.to_le_bytes());
             assert_eq!(
                 self.state.borrow().returned.as_ref(),
@@ -1405,10 +1408,12 @@ impl VaultReplay {
         assert_eq!(self.state.borrow().logs.len(), logs);
     }
 
-    fn commit(&self, selector: u32, amount: usize, totals: [u64; 3], quote: u64) {
+    fn commit(&self, selector: u32, amount: u64, totals: [u64; 3], quote: u64) {
         let writes = self.state.borrow().storage_writes;
         let logs = self.state.borrow().logs.len();
-        let result = self.invoke(selector, amount, false).expect("vault call");
+        let result = self
+            .invoke(selector, &amount.to_le_bytes(), false)
+            .expect("vault call");
         assert!(result.returned.is_empty());
         assert!(
             result.gas_used <= 340_000,
@@ -1442,12 +1447,17 @@ impl VaultReplay {
         self.check_views(totals);
     }
 
-    fn check_abort(&self, selector: u32, amount: usize, totals: [u64; 3]) {
+    fn check_abort(&self, selector: u32, amount: u64, totals: [u64; 3]) {
+        self.assert_user_abort(selector, &amount.to_le_bytes(), false);
+        self.check_views(totals);
+    }
+
+    fn assert_user_abort(&self, selector: u32, args: &[u8], view: bool) {
         let storage = self.state.borrow().storage.clone();
         let writes = self.state.borrow().storage_writes;
         let logs = self.state.borrow().logs.clone();
         assert_eq!(
-            self.invoke(selector, amount, false),
+            self.invoke(selector, args, view),
             Err(CallFailure::Vm(ErrorCode::UserAbort))
         );
         let state = self.state.borrow();
@@ -1458,8 +1468,6 @@ impl VaultReplay {
         assert_eq!(state.storage_writes, writes);
         assert_eq!(state.storage_removes, 0);
         assert_eq!(state.logs, logs);
-        drop(state);
-        self.check_views(totals);
     }
 }
 
@@ -1473,6 +1481,34 @@ fn erc4626_vault_replays_storage_ledgers_logs_views_and_rollback() {
     vault.commit(REDEEM, 100, [750; 3], 100);
     vault.check_abort(WITHDRAW, 10_000, [750; 3]);
     vault.check_abort(REDEEM, 751, [750; 3]);
+}
+
+#[test]
+fn erc4626_vault_decodes_all_eight_amount_bytes() {
+    let vault = VaultReplay::install();
+    let amount = 0x0102_0304_0506_0708;
+    vault.commit(DEPOSIT, amount, [amount; 3], amount);
+    vault.commit(WITHDRAW, 2, [amount - 2; 3], 2);
+    vault.commit(REDEEM, 3, [amount - 5; 3], 3);
+}
+
+#[test]
+fn erc4626_vault_rejects_malformed_arguments_before_storage() {
+    let vault = VaultReplay::install();
+    vault.commit(DEPOSIT, 20, [20; 3], 20);
+    let reads = vault.state.borrow().storage_reads;
+    for selector in [DEPOSIT, WITHDRAW, REDEEM] {
+        for len in [0, 1, 7, 9, 16] {
+            vault.assert_user_abort(selector, &[0; 16][..len], false);
+        }
+    }
+    for selector in VIEWS {
+        vault.assert_user_abort(selector, &[1], true);
+        vault.assert_user_abort(selector, &[0; 8], true);
+    }
+    assert_eq!(vault.state.borrow().storage_reads, reads);
+    vault.check_views([20; 3]);
+    vault.commit(WITHDRAW, 1, [19; 3], 1);
 }
 
 #[test]
@@ -1495,13 +1531,13 @@ fn erc4626_vault_rounds_wide_products_and_recovers_after_abort() {
     vault.check_views(initial);
     for selector in [DEPOSIT, WITHDRAW, REDEEM] {
         assert_eq!(
-            vault.invoke(selector, 10, true),
+            vault.invoke(selector, &10u64.to_le_bytes(), true),
             Err(CallFailure::Host(HostCode::BadSelector))
         );
     }
     for selector in VIEWS {
         assert_eq!(
-            vault.invoke(selector, 8, false),
+            vault.invoke(selector, &[], false),
             Err(CallFailure::Host(HostCode::BadSelector))
         );
     }
