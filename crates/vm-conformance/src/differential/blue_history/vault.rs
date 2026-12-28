@@ -113,6 +113,7 @@ fn vault_call(step: Step, user: usize) -> Call {
         amount
     };
     let order = match op {
+        Op::Supply if shares => Order::Mint(n),
         Op::Supply => Order::Deposit(n),
         _ if shares => Order::Redeem(n),
         _ => Order::Withdraw(n),
@@ -164,6 +165,7 @@ fn guest_action(row: &Row) -> (String, U256) {
                 Order::Deposit(n) => (1, n),
                 Order::Withdraw(n) => (2, n),
                 Order::Redeem(n) => (3, n),
+                Order::Mint(n) => (4, n),
             };
             (
                 format!(
@@ -275,6 +277,35 @@ fn view_checks(last: Vault) -> String {
 #[test]
 fn combined_vault_history() {
     check_history(0, &history());
+}
+
+#[test]
+fn mint_boundaries() {
+    use Call::{Blue, User};
+    use Order::Mint;
+    let n = U256::from_u64;
+    let mut wide = [0; 32];
+    wide[1] = 1; // 2^240 fits the vault quote but overflows Blue supply shares.
+    let mut v = initial_vault();
+    let rows = [
+        (1, User(0, Mint(n(10_000))), true),
+        (2, User(1, Mint(U256::from_be_bytes(wide))), false),
+        (1, Blue(Op::Pledge, n(10_000), false), true),
+        (1, Blue(Op::Borrow, n(8000), false), true),
+        (11, User(1, Mint(n(0))), false),
+        (11, User(1, Mint(n(10_001))), true),
+        (11, User(0, Mint(n(1))), true),
+    ]
+    .map(|(now, call, accepted)| {
+        let row = apply(&mut v, call, now, RATE.into());
+        assert_eq!(row.accepted, accepted, "{call:?}");
+        row
+    });
+    // Exact virtual-price division, then a fractional cost rounded up.
+    assert_eq!(rows[5].after.market.supply.assets, n(10_841 + 10_757));
+    assert_eq!(v.market.supply.assets, n(10_841 + 10_757 + 2));
+    assert_eq!(v.balances, [n(10_001), n(10_001)]);
+    check_history(0, &rows);
 }
 
 #[test]

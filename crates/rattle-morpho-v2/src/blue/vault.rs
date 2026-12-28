@@ -9,6 +9,7 @@ pub enum Order {
     Deposit(U256),
     Withdraw(U256),
     Redeem(U256),
+    Mint(U256),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,7 +29,7 @@ impl Vault {
             .assets)
     }
 
-    /// Supply every deposit; source every payout from Blue before committing.
+    /// Supply deposits and mints; source every payout from Blue before committing.
     /// Returns vault assets and vault shares (not Blue shares).
     pub fn execute(
         &mut self,
@@ -45,6 +46,7 @@ impl Vault {
             .checked_add(U256::ONE)?;
         let (action, assets, shares) = match order {
             Order::Deposit(n) => (Action::Supply, n, n.mul_div_down(s, a)?),
+            Order::Mint(n) => (Action::Supply, n.mul_div_up(a, s)?, n),
             Order::Withdraw(n) => (Action::Withdraw, n, n.mul_div_up(s, a)?),
             Order::Redeem(n) => (Action::Withdraw, n.mul_div_down(a, s)?, n),
         };
@@ -75,78 +77,4 @@ impl Vault {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Order::*, *};
-    use crate::blue::PRICE_SCALE;
-
-    fn n(x: u64) -> U256 {
-        x.into()
-    }
-
-    #[test]
-    fn claim_excludes_fee_shares_and_prices_both_users_after_accrual() {
-        let mut v = Vault::default();
-        v.market.price = PRICE_SCALE;
-        v.market.lltv = n(800_000_000_000_000_000);
-        v.market.fee_wad = n(100_000_000_000_000_000);
-        v.position.collateral = n(10_000);
-        let rate = n(10_000_000_000_000_000);
-        v.execute(0, Deposit(n(10_000)), 1, rate).unwrap();
-        v.market
-            .apply(
-                &mut v.position,
-                Action::Borrow,
-                Amount::Assets(n(8000)),
-                1,
-                rate,
-            )
-            .unwrap();
-        let before = v;
-        // Alice owns enough shares, but the borrower holds the cash.
-        assert!(v.execute(0, Withdraw(n(3000)), 11, rate).is_err());
-        assert_eq!(v, before);
-        assert_eq!(
-            v.execute(1, Deposit(n(1000)), 11, rate).unwrap().shares,
-            n(929)
-        );
-        assert_eq!(v.market.supply.assets, n(11_841));
-        assert!(v.market.fee_shares > U256::ZERO);
-        assert!(v.invested().unwrap() < v.market.supply.assets);
-        assert_eq!(
-            v.execute(0, Withdraw(n(100)), 11, rate).unwrap().shares,
-            n(93)
-        );
-        assert_eq!(
-            v.execute(1, Redeem(n(100)), 11, rate).unwrap().assets,
-            n(107)
-        );
-        assert_eq!(v.balances, [n(9907), n(829)]);
-        let before = v;
-        for (user, order) in [
-            (1, Redeem(n(830))),
-            (0, Deposit(n(1))),
-            (2, Withdraw(n(10))),
-        ] {
-            assert!(v.execute(user, order, 12, rate).is_err());
-            assert_eq!(v, before);
-        }
-    }
-
-    #[test]
-    fn wide_deposit_and_overflow_rollback() {
-        let mut v = Vault::default();
-        let mut bytes = [0; 32];
-        bytes[6] = 1;
-        let wide = U256::from_be_bytes(bytes);
-        v.execute(1, Deposit(wide), 0, U256::ZERO).unwrap();
-        assert_eq!(v.invested(), Ok(wide));
-        let before = v;
-        assert!(v.execute(0, Deposit(U256::MAX), 1, U256::ZERO).is_err());
-        assert_eq!(v, before);
-        assert_eq!(
-            v.execute(1, Redeem(wide), 0, U256::ZERO).unwrap().assets,
-            wide
-        );
-        assert_eq!(v, Vault::default());
-    }
-}
+mod tests;

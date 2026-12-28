@@ -85,12 +85,19 @@ cargo test --locked -p vm-conformance --lib --features blue-sweep blue_history::
 ```
 
 The [Rust vault](../../crates/rattle-morpho-v2/src/blue/vault.rs) and
-[guest](src/vault.rt) invest each deposit immediately and pull each payout
-from Blue. No idle cash remains between calls. After accrual, price the
-vault's Blue supply shares down against the whole supply book, excluding
-the fee recipient's shares from the vault's claim. Use that claim plus one
+[guest](src/vault.rt) immediately invest proceeds from deposits and mints
+and pull each payout from Blue. No idle cash remains between calls.
+After accrual, round the value of the vault's Blue supply shares down.
+Exclude the fee recipient's shares from the vault's claim. Use that claim plus one
 asset and the two user balances plus one virtual share. Round deposits and
-redemptions down, withdrawals up. Reject zero outputs.
+redemptions down, withdrawals and mints up. Reject zero outputs.
+
+Operation 4 mints exactly the requested shares. Charge
+`ceil(shares × (invested + 1) / (Alice shares + Bob shares + 1))` assets.
+Commit the user's shares only if Blue accepts the assets and credits nonzero
+supply shares. The mint history checks an exact 10,001-share quote for
+10,757 assets after fees, then a one-share quote for two assets. Zero
+requests and Blue supply overflow must leave the entire ledger unchanged.
 
 The [15-call test](../../crates/vm-conformance/src/differential/blue_history/vault.rs)
 combines the guest with the unchanged Blue kernel in a temporary source file.
@@ -101,10 +108,11 @@ Five rejections cover excess debt, collateral removal at LLTV, insufficient
 liquidity, excess redemption and a dust deposit. Each must preserve both
 balances, market totals, borrower state, fee shares and timestamp.
 
-The seeded test reuses Blue histories 0–7. It routes supplier actions
-through vault orders, varies user slots and amounts, and inserts a second
-deposit, an excessive redemption, a withdrawal and a redemption. Each
-22-call history also exercises accrual, price changes and liquidation.
+The seeded test reuses Blue histories 0–7. It maps asset and share supply
+requests to deposits and mints respectively, varies user slots and amounts,
+and inserts a second deposit, an excessive redemption, a withdrawal and
+a redemption. Each 22-call history also exercises accrual, price changes
+and liquidation.
 Across 176 calls, Rust accepted 144 and rejected 32.
 
 OpenRattle and the VM check each history against Rust in memory.
@@ -186,7 +194,7 @@ Rounding reference: [Morpho Blue v1.0.0](https://github.com/morpho-org/morpho-bl
 market LLTV, current price and pre-action rate. This slice does not fetch
 oracle prices, run an IRM, transfer tokens or persist state.
 
-All 14 focused reference tests passed (zero failed or ignored):
+Run the focused market and vault reference tests:
 
 ```sh
 cargo test --locked -p rattle-morpho-v2 --lib blue::

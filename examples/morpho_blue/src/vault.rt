@@ -36,9 +36,9 @@ fn main_total_assets(v: &Vault, len: u64, out: &mut Word) -> bool {
     len == 32 && main_quote(out, &v.market.supply, &v.market.supply.balance, true, false)
 }
 
-// 1 deposit assets, 2 withdraw assets, 3 redeem shares. Stage both ledgers.
+// 1 deposit assets, 2 withdraw assets, 3 redeem shares, 4 mint shares.
 fn main_order(v: &mut Vault, user: u64, op: u64, amount: &Word, now: u64, rate: &Word) -> bool {
-    if user > 1 || op < 1 || op > 3 || main_small(amount, 0) { return false; }
+    if user > 1 || op < 1 || op > 4 || main_small(amount, 0) { return false; }
     let mut m = main_empty();
     main_snapshot(&mut m, &v.market);
     let one = main_n(1);
@@ -51,20 +51,21 @@ fn main_order(v: &mut Vault, user: u64, op: u64, amount: &Word, now: u64, rate: 
         && main_add(&mut s, &one) == 0;
     let mut assets = main_copy(amount);
     let mut shares = main_copy(amount);
-    if op == 3 {
-        ok = ok && main_mul_div(&mut assets, amount, &a, &s, false);
+    if op == 3 || op == 4 {
+        ok = ok && main_mul_div(&mut assets, amount, &a, &s, op == 4);
     } else {
         ok = ok && main_mul_div(&mut shares, amount, &s, &a, op == 2);
     }
     let mut balance = main_copy(&v.alice);
     if user == 1 { main_set(&mut balance, &v.bob); }
-    if op == 1 {
+    let supply = op == 1 || op == 4;
+    if supply {
         ok = ok && main_add(&mut balance, &shares) == 0;
     } else {
         ok = ok && main_sub(&mut balance, &shares);
     }
     ok = ok && !main_small(&assets, 0) && !main_small(&shares, 0)
-        && main_update(&mut m.supply, &assets, false, op == 1, false)
+        && main_update(&mut m.supply, &assets, false, supply, false)
         && !main_eq(&m.supply.balance, &v.market.supply.balance)
         && !main_lt(&m.supply.assets, &m.borrow.assets);
     if ok {

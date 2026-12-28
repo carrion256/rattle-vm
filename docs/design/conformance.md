@@ -220,7 +220,8 @@ Implemented Rattle-free in `vm-conformance` where noted; the remaining Phase-1 o
   in-memory state against Rust after each step, not host storage snapshots.
   See [reproduction instructions](../../examples/morpho_blue/README.md#reproduce-the-guest-checks).
 - **Blue vault** (`src/differential/blue_history/vault.rs`, `blue-sweep`):
-  compare fixed and seeded two-user vault histories against Rust under
+  compare fixed and seeded two-user vault histories, including exact-share
+  mints and failed supply rollback, against Rust under
   the same sweep limit. Replay each call in a fresh VM, carrying only
   storage across test-host invocations. Compare all ledger bytes with Rust
   after each call. Require a read and no write on rejection, plus byte
