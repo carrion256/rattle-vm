@@ -1,62 +1,59 @@
-use crate::authority::valid_address;
-use crate::caps::fits_u64;
-use crate::governance::bool_word;
-use crate::token_entry::nonzero_address;
+use crate::guards::{bool_word, fits_u64, nonzero_address, valid_address};
 use crate::word::*;
 
 // One snapshot of the asset and adapter ports. A nonzero first-assets latch
 // suppresses further accrual in the transaction.
-fn fee_rate(rate: &mut Word, value: &Word, recipient: &Word, limit: u64) -> bool {
+fn rate(rate: &mut Word, value: &Word, recipient: &Word, limit: u64) -> bool {
     if !fits_u64(value) || value.a > limit || (value.a != 0 && !nonzero_address(recipient)) { return false; }
-    main_set(rate, value);
+    assign(rate, value);
     true
 }
 
-fn fee_recipient(recipient: &mut Word, value: &Word, rate: &Word) -> bool {
-    if !valid_address(value) || (main_small(value, 0) && !main_small(rate, 0)) { return false; }
-    main_set(recipient, value);
+fn recipient(recipient: &mut Word, value: &Word, rate: &Word) -> bool {
+    if !valid_address(value) || (equals_u64(value, 0) && !equals_u64(rate, 0)) { return false; }
+    assign(recipient, value);
     true
 }
 
-fn fee_price(t: &FeesCall, assets: &mut Word, perf: &mut Word, mgmt: &mut Word) -> bool {
-    main_set(assets, &t.assets);
-    if !main_small(&t.first, 0) { return true; }
+fn price(t: &FeesCall, assets: &mut Word, perf: &mut Word, mgmt: &mut Word) -> bool {
+    assign(assets, &t.assets);
+    if !equals_u64(&t.first, 0) { return true; }
     if !fits_u64(&t.now) || !fits_u64(&t.last) || t.now.a < t.last.a { return false; }
-    let dt = main_n(t.now.a - t.last.a);
-    let one = main_n(1);
-    let wad = main_n(1_000_000_000_000_000_000);
-    let mut product = main_n(0);
-    let mut gain = main_n(0);
-    let mut p = main_n(0);
-    let mut m = main_n(0);
-    let mut supply = main_copy(&t.supply);
-    let mut ok = main_mul_div(&mut product, &t.assets, &dt, &one, false)
-        && main_mul_div(&mut gain, &product, &t.max_rate, &wad, false)
-        && main_add(assets, &gain) == 0;
-    if main_lt(&t.real, assets) { main_set(assets, &t.real); }
-    if main_lt(&t.assets, assets) && main_small(&t.perf_allowed, 1) {
-        main_set(&mut gain, assets);
-        ok = ok && main_sub(&mut gain, &t.assets)
-            && main_mul_div(&mut p, &gain, &t.performance, &wad, false);
+    let dt = from_u64(t.now.a - t.last.a);
+    let one = from_u64(1);
+    let wad = from_u64(1_000_000_000_000_000_000);
+    let mut product = from_u64(0);
+    let mut gain = from_u64(0);
+    let mut p = from_u64(0);
+    let mut m = from_u64(0);
+    let mut supply = clone_word(&t.supply);
+    let mut ok = mul_div(&mut product, &t.assets, &dt, &one, false)
+        && mul_div(&mut gain, &product, &t.max_rate, &wad, false)
+        && add_assign(assets, &gain) == 0;
+    if less_than(&t.real, assets) { assign(assets, &t.real); }
+    if less_than(&t.assets, assets) && equals_u64(&t.perf_allowed, 1) {
+        assign(&mut gain, assets);
+        ok = ok && sub_assign(&mut gain, &t.assets)
+            && mul_div(&mut p, &gain, &t.performance, &wad, false);
     }
-    if main_small(&t.mgmt_allowed, 1) && !main_small(&t.management, 0) {
-        ok = ok && main_mul_div(&mut product, assets, &dt, &one, false)
-            && main_mul_div(&mut m, &product, &t.management, &wad, false);
+    if equals_u64(&t.mgmt_allowed, 1) && !equals_u64(&t.management, 0) {
+        ok = ok && mul_div(&mut product, assets, &dt, &one, false)
+            && mul_div(&mut m, &product, &t.management, &wad, false);
     }
-    let mut net = main_copy(assets);
-    ok = ok && main_sub(&mut net, &p) && main_sub(&mut net, &m)
-        && main_add(&mut net, &one) == 0 && main_add(&mut supply, &t.virtuals) == 0
-        && main_mul_div(perf, &p, &supply, &net, false)
-        && main_mul_div(mgmt, &m, &supply, &net, false);
-    main_drop(net);
-    main_drop(supply);
-    main_drop(dt);
-    main_drop(one);
-    main_drop(wad);
-    main_drop(product);
-    main_drop(gain);
-    main_drop(p);
-    main_drop(m);
+    let mut net = clone_word(assets);
+    ok = ok && sub_assign(&mut net, &p) && sub_assign(&mut net, &m)
+        && add_assign(&mut net, &one) == 0 && add_assign(&mut supply, &t.virtuals) == 0
+        && mul_div(perf, &p, &supply, &net, false)
+        && mul_div(mgmt, &m, &supply, &net, false);
+    destroy_word(net);
+    destroy_word(supply);
+    destroy_word(dt);
+    destroy_word(one);
+    destroy_word(wad);
+    destroy_word(product);
+    destroy_word(gain);
+    destroy_word(p);
+    destroy_word(m);
     ok
 }
 
@@ -85,58 +82,58 @@ pub struct FeesCall {
 
 pub struct FeesResult { packet: FeesCall, accepted: u64 }
 
-fn fees_apply(t: &mut FeesCall, op: u64) -> bool {
+fn apply(t: &mut FeesCall, op: u64) -> bool {
     if op == 1 {
         if !fits_u64(&t.value) || t.value.a > 2_000_000_000_000_000_000 / 31_536_000 { return false; }
-        main_set(&mut t.max_rate, &t.value);
+        assign(&mut t.max_rate, &t.value);
         return true;
     }
-    if op == 2 { return fee_rate(&mut t.performance, &t.value, &t.perf_recipient, 500_000_000_000_000_000); }
-    if op == 3 { return fee_rate(&mut t.management, &t.value, &t.mgmt_recipient, 50_000_000_000_000_000 / 31_536_000); }
-    if op == 4 { return fee_recipient(&mut t.perf_recipient, &t.value, &t.performance); }
-    if op == 5 { return fee_recipient(&mut t.mgmt_recipient, &t.value, &t.management); }
+    if op == 2 { return rate(&mut t.performance, &t.value, &t.perf_recipient, 500_000_000_000_000_000); }
+    if op == 3 { return rate(&mut t.management, &t.value, &t.mgmt_recipient, 50_000_000_000_000_000 / 31_536_000); }
+    if op == 4 { return recipient(&mut t.perf_recipient, &t.value, &t.performance); }
+    if op == 5 { return recipient(&mut t.mgmt_recipient, &t.value, &t.management); }
     if (op != 6 && op != 7) || !fits_u64(&t.now) || !bool_word(&t.perf_allowed)
         || !bool_word(&t.mgmt_allowed) { return false; }
-    let mut assets = main_n(0);
-    let mut perf = main_n(0);
-    let mut mgmt = main_n(0);
-    let mut ok = fee_price(t, &mut assets, &mut perf, &mut mgmt);
+    let mut assets = from_u64(0);
+    let mut perf = from_u64(0);
+    let mut mgmt = from_u64(0);
+    let mut ok = price(t, &mut assets, &mut perf, &mut mgmt);
     if ok && op == 7 {
-        let mut supply = main_copy(&t.supply);
-        let mut p = main_copy(&t.perf_balance);
-        let mut m = main_copy(&t.mgmt_balance);
-        ok = (assets.c | assets.d) == 0 && main_add(&mut supply, &perf) == 0
-            && main_add(&mut supply, &mgmt) == 0 && main_add(&mut p, &perf) == 0;
-        if main_eq(&t.perf_recipient, &t.mgmt_recipient) {
-            ok = ok && main_add(&mut p, &mgmt) == 0;
-            main_set(&mut m, &p);
-        } else { ok = ok && main_add(&mut m, &mgmt) == 0; }
+        let mut supply = clone_word(&t.supply);
+        let mut p = clone_word(&t.perf_balance);
+        let mut m = clone_word(&t.mgmt_balance);
+        ok = (assets.c | assets.d) == 0 && add_assign(&mut supply, &perf) == 0
+            && add_assign(&mut supply, &mgmt) == 0 && add_assign(&mut p, &perf) == 0;
+        if equals(&t.perf_recipient, &t.mgmt_recipient) {
+            ok = ok && add_assign(&mut p, &mgmt) == 0;
+            assign(&mut m, &p);
+        } else { ok = ok && add_assign(&mut m, &mgmt) == 0; }
         if ok {
-            main_set(&mut t.assets, &assets);
-            main_set(&mut t.supply, &supply);
-            main_set(&mut t.perf_balance, &p);
-            main_set(&mut t.mgmt_balance, &m);
-            main_set(&mut t.last, &t.now);
-            if main_small(&t.first, 0) { main_set(&mut t.first, &assets); }
+            assign(&mut t.assets, &assets);
+            assign(&mut t.supply, &supply);
+            assign(&mut t.perf_balance, &p);
+            assign(&mut t.mgmt_balance, &m);
+            assign(&mut t.last, &t.now);
+            if equals_u64(&t.first, 0) { assign(&mut t.first, &assets); }
         }
-        main_drop(supply);
-        main_drop(p);
-        main_drop(m);
+        destroy_word(supply);
+        destroy_word(p);
+        destroy_word(m);
     }
     if ok {
-        main_set(&mut t.quoted_assets, &assets);
-        main_set(&mut t.quoted_perf, &perf);
-        main_set(&mut t.quoted_mgmt, &mgmt);
+        assign(&mut t.quoted_assets, &assets);
+        assign(&mut t.quoted_perf, &perf);
+        assign(&mut t.quoted_mgmt, &mgmt);
     }
-    main_drop(assets);
-    main_drop(perf);
-    main_drop(mgmt);
+    destroy_word(assets);
+    destroy_word(perf);
+    destroy_word(mgmt);
     ok
 }
 
 pub fn fees(packet: FeesCall, op: u64) -> FeesResult {
     let mut t = packet;
     let mut status: u64 = 0;
-    if fees_apply(&mut t, op) { status = 1; }
+    if apply(&mut t, op) { status = 1; }
     FeesResult { packet: t, accepted: status }
 }

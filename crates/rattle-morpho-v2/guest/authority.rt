@@ -1,40 +1,78 @@
-use crate::word::{Word, main_eq, main_set, main_small};
+use crate::guards::{bool_word, valid_address};
+use crate::word::{Word, clone_word, destroy_word, equals, assign, equals_u64};
 
-// Each address uses a Word with its top 96 bits clear.
 pub(crate) struct Authority { pub(crate) owner: Word, pub(crate) curator: Word, pub(crate) initialized: bool }
 
-pub(crate) fn valid_address(x: &Word) -> bool {
-    x.d == 0 && x.c <= 0xffff_ffff
-}
-
-pub(crate) fn authority_init(a: &mut Authority, owner: &Word, curator: &Word) -> bool {
-    if a.initialized || !main_small(&a.owner, 0) || !main_small(&a.curator, 0)
+pub(crate) fn init(a: &mut Authority, owner: &Word, curator: &Word) -> bool {
+    if a.initialized || !equals_u64(&a.owner, 0) || !equals_u64(&a.curator, 0)
         || !valid_address(owner) || !valid_address(curator)
-        || main_small(owner, 0) || main_small(curator, 0) { return false; }
-    main_set(&mut a.owner, owner);
-    main_set(&mut a.curator, curator);
+        || equals_u64(owner, 0) || equals_u64(curator, 0) { return false; }
+    assign(&mut a.owner, owner);
+    assign(&mut a.curator, curator);
     a.initialized = true;
     true
 }
 
 // 0 owner, 1 owner or curator, 2 also allocator, 3 also sentinel.
-pub(crate) fn authority_require(a: &Authority, caller: &Word, role: u64, allocator: bool, sentinel: bool) -> bool {
-    if role > 3 || !valid_address(caller) || main_small(caller, 0) { return false; }
-    main_eq(caller, &a.owner) || (role != 0 && main_eq(caller, &a.curator))
+pub(crate) fn require(a: &Authority, caller: &Word, role: u64, allocator: bool, sentinel: bool) -> bool {
+    if role > 3 || !valid_address(caller) || equals_u64(caller, 0) { return false; }
+    equals(caller, &a.owner) || (role != 0 && equals(caller, &a.curator))
         || (role == 2 && allocator) || (role == 3 && sentinel)
 }
 
-pub(crate) fn authority_set(a: &mut Authority, caller: &Word, next: &Word, owner: bool) -> bool {
-    if !authority_require(a, caller, 0, false, false) || !valid_address(next) { return false; }
-    if owner { main_set(&mut a.owner, next); } else { main_set(&mut a.curator, next); }
+pub(crate) fn set(a: &mut Authority, caller: &Word, next: &Word, owner: bool) -> bool {
+    if !require(a, caller, 0, false, false) || !valid_address(next) { return false; }
+    if owner { assign(&mut a.owner, next); } else { assign(&mut a.curator, next); }
     true
 }
 
-pub(crate) fn authority_role(a: &Authority, caller: &Word, allocator: bool, flag: &mut bool, value: bool) -> bool {
-    if main_small(caller, 0) { return false; }
+pub(crate) fn role(a: &Authority, caller: &Word, allocator: bool, flag: &mut bool, value: bool) -> bool {
+    if equals_u64(caller, 0) { return false; }
     if allocator {
-        if !main_eq(caller, &a.curator) { return false; }
-    } else if !main_eq(caller, &a.owner) { return false; }
+        if !equals(caller, &a.curator) { return false; }
+    } else if !equals(caller, &a.owner) { return false; }
     *flag = value;
     true
+}
+
+pub struct AuthorityCall {
+    owner: Word, curator: Word, initialized: Word, caller: Word, value: Word,
+    other: Word, allocator: Word, sentinel: Word,
+}
+
+pub struct AuthorityResult { packet: AuthorityCall, accepted: u64 }
+
+fn apply(t: &mut AuthorityCall, op: u64) -> bool {
+    if !bool_word(&t.initialized) || !bool_word(&t.allocator) || !bool_word(&t.sentinel) { return false; }
+    let mut a = Authority { owner: clone_word(&t.owner), curator: clone_word(&t.curator),
+                            initialized: t.initialized.a == 1 };
+    let mut ok = false;
+    if op == 1 { ok = init(&mut a, &t.value, &t.other); }
+    if op == 2 || op == 3 { ok = set(&mut a, &t.caller, &t.value, op == 2); }
+    if op == 4 || op == 5 {
+        let mut flag = false;
+        ok = bool_word(&t.value) && role(&a, &t.caller, op == 4, &mut flag, t.value.a == 1);
+        if ok {
+            if op == 4 { t.allocator.a = t.value.a; } else { t.sentinel.a = t.value.a; }
+        }
+    }
+    if op >= 6 && op <= 9 {
+        ok = require(&a, &t.caller, op - 6, t.allocator.a == 1, t.sentinel.a == 1);
+    }
+    if ok {
+        assign(&mut t.owner, &a.owner);
+        assign(&mut t.curator, &a.curator);
+        if a.initialized { t.initialized.a = 1; }
+    }
+    let Authority { owner, curator, initialized: _ } = a;
+    destroy_word(owner);
+    destroy_word(curator);
+    ok
+}
+
+pub fn authority(packet: AuthorityCall, op: u64) -> AuthorityResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if apply(&mut t, op) { status = 1; }
+    AuthorityResult { packet: t, accepted: status }
 }

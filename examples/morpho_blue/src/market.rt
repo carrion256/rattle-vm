@@ -8,279 +8,279 @@ pub(crate) struct Market {
     pub(crate) fee_wad: Word, pub(crate) fee_shares: Word, pub(crate) last_update: u64,
 }
 
-pub(crate) fn main_book(assets: u64, shares: u64) -> Book {
-    Book { assets: main_n(assets), shares: main_n(shares), balance: main_n(shares) }
+pub(crate) fn book(assets: u64, shares: u64) -> Book {
+    Book { assets: from_u64(assets), shares: from_u64(shares), balance: from_u64(shares) }
 }
 
-pub(crate) fn main_empty() -> Market {
+pub(crate) fn empty() -> Market {
     Market {
-        supply: main_book(0, 0), borrow: main_book(0, 0),
-        collateral: main_n(0), price: main_scale(), lltv: 800_000_000_000_000_000,
-        fee_wad: main_n(0), fee_shares: main_n(0), last_update: 0,
+        supply: book(0, 0), borrow: book(0, 0),
+        collateral: from_u64(0), price: scale(), lltv: 800_000_000_000_000_000,
+        fee_wad: from_u64(0), fee_shares: from_u64(0), last_update: 0,
     }
 }
 
-fn main_copy_book(dst: &mut Book, src: &Book) {
-    main_set(&mut dst.assets, &src.assets);
-    main_set(&mut dst.shares, &src.shares);
-    main_set(&mut dst.balance, &src.balance);
+fn copy_book(dst: &mut Book, src: &Book) {
+    assign(&mut dst.assets, &src.assets);
+    assign(&mut dst.shares, &src.shares);
+    assign(&mut dst.balance, &src.balance);
 }
 
-pub(crate) fn main_snapshot(dst: &mut Market, src: &Market) {
-    main_copy_book(&mut dst.supply, &src.supply);
-    main_copy_book(&mut dst.borrow, &src.borrow);
-    main_set(&mut dst.fee_wad, &src.fee_wad);
-    main_set(&mut dst.fee_shares, &src.fee_shares);
-    main_set(&mut dst.collateral, &src.collateral);
-    main_set(&mut dst.price, &src.price);
+pub(crate) fn snapshot(dst: &mut Market, src: &Market) {
+    copy_book(&mut dst.supply, &src.supply);
+    copy_book(&mut dst.borrow, &src.borrow);
+    assign(&mut dst.fee_wad, &src.fee_wad);
+    assign(&mut dst.fee_shares, &src.fee_shares);
+    assign(&mut dst.collateral, &src.collateral);
+    assign(&mut dst.price, &src.price);
     dst.lltv = src.lltv;
     dst.last_update = src.last_update;
 }
 
-fn main_drop_book(book: Book) {
+fn drop_book(book: Book) {
     let Book { assets, shares, balance } = book;
-    main_drop(assets);
-    main_drop(shares);
-    main_drop(balance);
+    destroy_word(assets);
+    destroy_word(shares);
+    destroy_word(balance);
 }
 
-pub(crate) fn main_drop_market(m: Market) {
+pub(crate) fn drop_market(m: Market) {
     let Market { supply, borrow, collateral, price, lltv: _, fee_wad, fee_shares, last_update: _ } = m;
-    main_drop(collateral);
-    main_drop(price);
-    main_drop_book(supply);
-    main_drop_book(borrow);
-    main_drop(fee_wad);
-    main_drop(fee_shares);
+    destroy_word(collateral);
+    destroy_word(price);
+    drop_book(supply);
+    drop_book(borrow);
+    destroy_word(fee_wad);
+    destroy_word(fee_shares);
 }
 
-fn main_interest(interest: &mut Word, debt: &Word, rate: &Word, elapsed: u64) -> bool {
-    let one = main_n(1);
-    let time = main_n(elapsed);
-    let wad = main_n(1_000_000_000_000_000_000);
-    let twice = main_n(2_000_000_000_000_000_000);
-    let triple = main_n(3_000_000_000_000_000_000);
-    let mut x = main_n(0);
-    let mut y = main_n(0);
-    let mut z = main_n(0);
+fn compute_interest(interest: &mut Word, debt: &Word, rate: &Word, elapsed: u64) -> bool {
+    let one = from_u64(1);
+    let time = from_u64(elapsed);
+    let wad = from_u64(1_000_000_000_000_000_000);
+    let twice = from_u64(2_000_000_000_000_000_000);
+    let triple = from_u64(3_000_000_000_000_000_000);
+    let mut x = from_u64(0);
+    let mut y = from_u64(0);
+    let mut z = from_u64(0);
     // Blue floors the second Taylor term before using it in the third.
-    let ok = main_mul_div(&mut x, rate, &time, &one, false)
-        && main_mul_div(&mut y, &x, &x, &twice, false)
-        && main_mul_div(&mut z, &y, &x, &triple, false)
-        && main_add(&mut x, &y) == 0 && main_add(&mut x, &z) == 0
-        && main_mul_div(interest, debt, &x, &wad, false);
-    main_drop(one);
-    main_drop(time);
-    main_drop(wad);
-    main_drop(twice);
-    main_drop(triple);
-    main_drop(x);
-    main_drop(y);
-    main_drop(z);
+    let ok = mul_div(&mut x, rate, &time, &one, false)
+        && mul_div(&mut y, &x, &x, &twice, false)
+        && mul_div(&mut z, &y, &x, &triple, false)
+        && add_assign(&mut x, &y) == 0 && add_assign(&mut x, &z) == 0
+        && mul_div(interest, debt, &x, &wad, false);
+    destroy_word(one);
+    destroy_word(time);
+    destroy_word(wad);
+    destroy_word(twice);
+    destroy_word(triple);
+    destroy_word(x);
+    destroy_word(y);
+    destroy_word(z);
     ok
 }
 
-fn main_fee(m: &mut Market, interest: &Word) -> bool {
-    let wad = main_n(1_000_000_000_000_000_000);
-    let mut fee = main_n(0);
-    let mut ok = main_mul_div(&mut fee, interest, &m.fee_wad, &wad, false);
-    if ok && !main_small(&fee, 0) {
-        let mut net = main_copy(&m.supply.assets);
-        let mut shares = main_copy(&m.supply.shares);
-        let one = main_n(1);
-        let virtuals = main_n(1_000_000);
-        let mut minted = main_n(0);
-        ok = main_sub(&mut net, &fee) && main_add(&mut net, &one) == 0
-            && main_add(&mut shares, &virtuals) == 0
-            && main_mul_div(&mut minted, &fee, &shares, &net, false)
-            && main_add(&mut m.fee_shares, &minted) == 0
-            && main_add(&mut m.supply.shares, &minted) == 0;
-        main_drop(net);
-        main_drop(shares);
-        main_drop(one);
-        main_drop(virtuals);
-        main_drop(minted);
+fn fee(m: &mut Market, interest: &Word) -> bool {
+    let wad = from_u64(1_000_000_000_000_000_000);
+    let mut fee = from_u64(0);
+    let mut ok = mul_div(&mut fee, interest, &m.fee_wad, &wad, false);
+    if ok && !equals_u64(&fee, 0) {
+        let mut net = clone_word(&m.supply.assets);
+        let mut shares = clone_word(&m.supply.shares);
+        let one = from_u64(1);
+        let virtuals = from_u64(1_000_000);
+        let mut minted = from_u64(0);
+        ok = sub_assign(&mut net, &fee) && add_assign(&mut net, &one) == 0
+            && add_assign(&mut shares, &virtuals) == 0
+            && mul_div(&mut minted, &fee, &shares, &net, false)
+            && add_assign(&mut m.fee_shares, &minted) == 0
+            && add_assign(&mut m.supply.shares, &minted) == 0;
+        destroy_word(net);
+        destroy_word(shares);
+        destroy_word(one);
+        destroy_word(virtuals);
+        destroy_word(minted);
     }
-    main_drop(fee);
-    main_drop(wad);
+    destroy_word(fee);
+    destroy_word(wad);
     ok
 }
 
-pub(crate) fn main_accrue_stage(m: &mut Market, now: u64, rate: &Word) -> bool {
+pub(crate) fn accrue_stage(m: &mut Market, now: u64, rate: &Word) -> bool {
     if now < m.last_update || (m.fee_wad.b | m.fee_wad.c | m.fee_wad.d) != 0
         || m.fee_wad.a > 250_000_000_000_000_000 { return false; }
     if now == m.last_update { return true; }
-    let mut interest = main_n(0);
-    let ok = main_interest(&mut interest, &m.borrow.assets, rate, now - m.last_update)
-        && main_add(&mut m.borrow.assets, &interest) == 0
-        && main_add(&mut m.supply.assets, &interest) == 0
-        && main_fee(m, &interest);
-    main_drop(interest);
+    let mut interest = from_u64(0);
+    let ok = compute_interest(&mut interest, &m.borrow.assets, rate, now - m.last_update)
+        && add_assign(&mut m.borrow.assets, &interest) == 0
+        && add_assign(&mut m.supply.assets, &interest) == 0
+        && fee(m, &interest);
+    destroy_word(interest);
     m.last_update = now;
     ok
 }
 
 // Blue quotes 10^36 loan units per collateral unit at parity.
-pub(crate) fn main_scale() -> Word {
+pub(crate) fn scale() -> Word {
     Word { a: 12919594847110692864, b: 54210108624275221, c: 0, d: 0 }
 }
 
-pub(crate) fn main_quote(out: &mut Word, book: &Book, amount: &Word, by_shares: bool, up: bool) -> bool {
-    let mut a = main_copy(&book.assets);
-    let mut s = main_copy(&book.shares);
-    let one = main_n(1);
-    let virtuals = main_n(1_000_000);
-    let mut ok = main_add(&mut a, &one) == 0 && main_add(&mut s, &virtuals) == 0;
+pub(crate) fn quote(out: &mut Word, book: &Book, amount: &Word, by_shares: bool, up: bool) -> bool {
+    let mut a = clone_word(&book.assets);
+    let mut s = clone_word(&book.shares);
+    let one = from_u64(1);
+    let virtuals = from_u64(1_000_000);
+    let mut ok = add_assign(&mut a, &one) == 0 && add_assign(&mut s, &virtuals) == 0;
     if by_shares {
-        ok = ok && main_mul_div(out, amount, &a, &s, up);
+        ok = ok && mul_div(out, amount, &a, &s, up);
     } else {
-        ok = ok && main_mul_div(out, amount, &s, &a, up);
+        ok = ok && mul_div(out, amount, &s, &a, up);
     }
-    main_drop(a);
-    main_drop(s);
-    main_drop(one);
-    main_drop(virtuals);
+    destroy_word(a);
+    destroy_word(s);
+    destroy_word(one);
+    destroy_word(virtuals);
     ok
 }
 
-pub(crate) fn main_update(book: &mut Book, amount: &Word, by_shares: bool, grow: bool, debt: bool) -> bool {
-    let mut assets = main_copy(amount);
-    let mut shares = main_copy(amount);
+pub(crate) fn update(book: &mut Book, amount: &Word, by_shares: bool, grow: bool, debt: bool) -> bool {
+    let mut assets = clone_word(amount);
+    let mut shares = clone_word(amount);
     // Withdraw and borrow round shares up; the inverse rounds assets down.
     let shares_up = grow == debt;
     let mut ok = if by_shares {
-        main_quote(&mut assets, book, amount, true, !shares_up)
+        quote(&mut assets, book, amount, true, !shares_up)
     } else {
-        main_quote(&mut shares, book, amount, false, shares_up)
+        quote(&mut shares, book, amount, false, shares_up)
     };
     if grow {
-        ok = ok && main_add(&mut book.assets, &assets) == 0
-            && main_add(&mut book.shares, &shares) == 0
-            && main_add(&mut book.balance, &shares) == 0;
+        ok = ok && add_assign(&mut book.assets, &assets) == 0
+            && add_assign(&mut book.shares, &shares) == 0
+            && add_assign(&mut book.balance, &shares) == 0;
     } else {
-        if debt && main_lt(&book.assets, &assets) {
-            main_set(&mut assets, &book.assets);
+        if debt && less_than(&book.assets, &assets) {
+            assign(&mut assets, &book.assets);
         }
-        ok = ok && main_sub(&mut book.assets, &assets)
-            && main_sub(&mut book.shares, &shares)
-            && main_sub(&mut book.balance, &shares);
+        ok = ok && sub_assign(&mut book.assets, &assets)
+            && sub_assign(&mut book.shares, &shares)
+            && sub_assign(&mut book.balance, &shares);
     }
-    main_drop(assets);
-    main_drop(shares);
+    destroy_word(assets);
+    destroy_word(shares);
     ok
 }
 
 // Reject arithmetic errors in both directions: a failed quote never permits seizure.
-pub(crate) fn main_eligible(m: &Market, liquidating: bool) -> bool {
-    if m.lltv >= 1_000_000_000_000_000_000 || main_small(&m.price, 0) { return false; }
-    if main_small(&m.borrow.balance, 0) { return !liquidating; }
-    let scale = main_scale();
-    let wad = main_n(1_000_000_000_000_000_000);
-    let lltv = main_n(m.lltv);
-    let mut debt = main_n(0);
-    let mut value = main_n(0);
-    let mut limit = main_n(0);
-    let ok = main_quote(&mut debt, &m.borrow, &m.borrow.balance, true, true)
-        && main_mul_div(&mut value, &m.collateral, &m.price, &scale, false)
-        && main_mul_div(&mut limit, &value, &lltv, &wad, false)
-        && main_lt(&limit, &debt) == liquidating;
-    main_drop(scale);
-    main_drop(wad);
-    main_drop(lltv);
-    main_drop(debt);
-    main_drop(value);
-    main_drop(limit);
+pub(crate) fn eligible(m: &Market, liquidating: bool) -> bool {
+    if m.lltv >= 1_000_000_000_000_000_000 || equals_u64(&m.price, 0) { return false; }
+    if equals_u64(&m.borrow.balance, 0) { return !liquidating; }
+    let scale = scale();
+    let wad = from_u64(1_000_000_000_000_000_000);
+    let lltv = from_u64(m.lltv);
+    let mut debt = from_u64(0);
+    let mut value = from_u64(0);
+    let mut limit = from_u64(0);
+    let ok = quote(&mut debt, &m.borrow, &m.borrow.balance, true, true)
+        && mul_div(&mut value, &m.collateral, &m.price, &scale, false)
+        && mul_div(&mut limit, &value, &lltv, &wad, false)
+        && less_than(&limit, &debt) == liquidating;
+    destroy_word(scale);
+    destroy_word(wad);
+    destroy_word(lltv);
+    destroy_word(debt);
+    destroy_word(value);
+    destroy_word(limit);
     ok
 }
 
 // After the last collateral leaves, socialize only this borrower's residual debt.
-fn main_write_off(m: &mut Market) -> bool {
-    let mut loss = main_n(0);
-    let mut ok = main_quote(&mut loss, &m.borrow, &m.borrow.balance, true, true);
-    if main_lt(&m.borrow.assets, &loss) { main_set(&mut loss, &m.borrow.assets); }
-    let zero = main_n(0);
-    ok = ok && main_sub(&mut m.supply.assets, &loss)
-        && main_sub(&mut m.borrow.assets, &loss)
-        && main_sub(&mut m.borrow.shares, &m.borrow.balance);
-    main_set(&mut m.borrow.balance, &zero);
-    main_drop(zero);
-    main_drop(loss);
+fn write_off(m: &mut Market) -> bool {
+    let mut loss = from_u64(0);
+    let mut ok = quote(&mut loss, &m.borrow, &m.borrow.balance, true, true);
+    if less_than(&m.borrow.assets, &loss) { assign(&mut loss, &m.borrow.assets); }
+    let zero = from_u64(0);
+    ok = ok && sub_assign(&mut m.supply.assets, &loss)
+        && sub_assign(&mut m.borrow.assets, &loss)
+        && sub_assign(&mut m.borrow.shares, &m.borrow.balance);
+    assign(&mut m.borrow.balance, &zero);
+    destroy_word(zero);
+    destroy_word(loss);
     ok
 }
 
-fn main_liquidate(m: &mut Market, amount: &Word, by_shares: bool) -> bool {
-    if !main_eligible(m, true) { return false; }
-    let wad = main_n(1_000_000_000_000_000_000);
-    let scale = main_scale();
-    let cap = main_n(1_150_000_000_000_000_000);
+fn liquidate(m: &mut Market, amount: &Word, by_shares: bool) -> bool {
+    if !eligible(m, true) { return false; }
+    let wad = from_u64(1_000_000_000_000_000_000);
+    let scale = scale();
+    let cap = from_u64(1_150_000_000_000_000_000);
     // floor(0.3 WAD * (WAD - LLTV) / WAD) fits a single limb.
-    let divisor = main_n(wad.a - (wad.a - m.lltv) * 3 / 10);
-    let mut factor = main_n(0);
-    let mut ok = main_mul_div(&mut factor, &wad, &wad, &divisor, false);
-    if main_lt(&cap, &factor) { main_set(&mut factor, &cap); }
-    let mut seized = main_copy(amount);
-    let mut shares = main_copy(amount);
-    let mut value = main_n(0);
-    let mut assets = main_n(0);
+    let divisor = from_u64(wad.a - (wad.a - m.lltv) * 3 / 10);
+    let mut factor = from_u64(0);
+    let mut ok = mul_div(&mut factor, &wad, &wad, &divisor, false);
+    if less_than(&cap, &factor) { assign(&mut factor, &cap); }
+    let mut seized = clone_word(amount);
+    let mut shares = clone_word(amount);
+    let mut value = from_u64(0);
+    let mut assets = from_u64(0);
     if by_shares {
-        ok = ok && main_quote(&mut assets, &m.borrow, amount, true, false)
-            && main_mul_div(&mut value, &assets, &factor, &wad, false)
-            && main_mul_div(&mut seized, &value, &scale, &m.price, false);
+        ok = ok && quote(&mut assets, &m.borrow, amount, true, false)
+            && mul_div(&mut value, &assets, &factor, &wad, false)
+            && mul_div(&mut seized, &value, &scale, &m.price, false);
     } else {
-        ok = ok && main_mul_div(&mut value, amount, &m.price, &scale, true)
-            && main_mul_div(&mut assets, &value, &wad, &factor, true)
-            && main_quote(&mut shares, &m.borrow, &assets, false, true);
+        ok = ok && mul_div(&mut value, amount, &m.price, &scale, true)
+            && mul_div(&mut assets, &value, &wad, &factor, true)
+            && quote(&mut shares, &m.borrow, &assets, false, true);
     }
     // Repayment always rounds up, even when seizure used the floor quote.
-    ok = ok && main_update(&mut m.borrow, &shares, true, false, true)
-        && main_sub(&mut m.collateral, &seized);
-    if ok && main_small(&m.collateral, 0) { ok = main_write_off(m); }
-    main_drop(wad);
-    main_drop(scale);
-    main_drop(cap);
-    main_drop(divisor);
-    main_drop(factor);
-    main_drop(seized);
-    main_drop(shares);
-    main_drop(value);
-    main_drop(assets);
+    ok = ok && update(&mut m.borrow, &shares, true, false, true)
+        && sub_assign(&mut m.collateral, &seized);
+    if ok && equals_u64(&m.collateral, 0) { ok = write_off(m); }
+    destroy_word(wad);
+    destroy_word(scale);
+    destroy_word(cap);
+    destroy_word(divisor);
+    destroy_word(factor);
+    destroy_word(seized);
+    destroy_word(shares);
+    destroy_word(value);
+    destroy_word(assets);
     ok
 }
 
 // 0 accrue, 1 supply, 2 withdraw, 3 borrow, 4 repay, 5 pledge, 6 unpledge,
 // 7 liquidate by seized collateral or by repaid borrow shares.
-pub(crate) fn main_apply(m: &mut Market, op: u64, amount: &Word, by_shares: bool, now: u64, rate: &Word) -> bool {
-    if op > 7 || ((op == 5 || op == 6) && by_shares) || (op != 0 && main_small(amount, 0)) { return false; }
-    let mut next = main_empty();
-    main_snapshot(&mut next, m);
-    let mut ok = main_accrue_stage(&mut next, now, rate);
+pub(crate) fn transition(m: &mut Market, op: u64, amount: &Word, by_shares: bool, now: u64, rate: &Word) -> bool {
+    if op > 7 || ((op == 5 || op == 6) && by_shares) || (op != 0 && equals_u64(amount, 0)) { return false; }
+    let mut next = empty();
+    snapshot(&mut next, m);
+    let mut ok = accrue_stage(&mut next, now, rate);
     let risky = op == 3 || op == 6;
-    if risky { ok = ok && main_eligible(&next, false); }
+    if risky { ok = ok && eligible(&next, false); }
     if op == 1 || op == 2 {
-        ok = ok && main_update(&mut next.supply, amount, by_shares, op == 1, false);
+        ok = ok && update(&mut next.supply, amount, by_shares, op == 1, false);
     }
     if op == 3 || op == 4 {
-        ok = ok && main_update(&mut next.borrow, amount, by_shares, op == 3, true);
+        ok = ok && update(&mut next.borrow, amount, by_shares, op == 3, true);
     }
-    if op == 5 { ok = ok && main_add(&mut next.collateral, amount) == 0; }
-    if op == 6 { ok = ok && main_sub(&mut next.collateral, amount); }
-    if op == 7 { ok = ok && main_liquidate(&mut next, amount, by_shares); }
-    if risky { ok = ok && main_eligible(&next, false); }
-    if op != 0 && main_lt(&next.supply.assets, &next.borrow.assets) { ok = false; }
-    if ok { main_snapshot(m, &next); }
-    main_drop_market(next);
+    if op == 5 { ok = ok && add_assign(&mut next.collateral, amount) == 0; }
+    if op == 6 { ok = ok && sub_assign(&mut next.collateral, amount); }
+    if op == 7 { ok = ok && liquidate(&mut next, amount, by_shares); }
+    if risky { ok = ok && eligible(&next, false); }
+    if op != 0 && less_than(&next.supply.assets, &next.borrow.assets) { ok = false; }
+    if ok { snapshot(m, &next); }
+    drop_market(next);
     ok
 }
 
 
-fn main_same_book(x: &Book, y: &Book) -> bool {
-    main_eq(&x.assets, &y.assets) && main_eq(&x.shares, &y.shares)
-        && main_eq(&x.balance, &y.balance)
+fn same_book(x: &Book, y: &Book) -> bool {
+    equals(&x.assets, &y.assets) && equals(&x.shares, &y.shares)
+        && equals(&x.balance, &y.balance)
 }
 
-pub(crate) fn main_same(x: &Market, y: &Market) -> bool {
-    main_same_book(&x.supply, &y.supply) && main_same_book(&x.borrow, &y.borrow)
-        && main_eq(&x.fee_wad, &y.fee_wad) && main_eq(&x.fee_shares, &y.fee_shares)
-        && main_eq(&x.collateral, &y.collateral) && main_eq(&x.price, &y.price)
+pub(crate) fn same(x: &Market, y: &Market) -> bool {
+    same_book(&x.supply, &y.supply) && same_book(&x.borrow, &y.borrow)
+        && equals(&x.fee_wad, &y.fee_wad) && equals(&x.fee_shares, &y.fee_shares)
+        && equals(&x.collateral, &y.collateral) && equals(&x.price, &y.price)
         && x.lltv == y.lltv && x.last_update == y.last_update
 }

@@ -6,82 +6,82 @@ use crate::word::*;
 pub(crate) struct Vault { pub(crate) market: Market, pub(crate) alice: Word, pub(crate) bob: Word }
 
 // The storage entry calls this only for a missing key on fresh zeroed storage.
-pub(crate) fn main_init(v: &mut Vault) -> bool {
-    let market = main_empty();
-    main_snapshot(&mut v.market, &market);
-    main_drop_market(market);
+pub(crate) fn init(v: &mut Vault) -> bool {
+    let market = empty();
+    snapshot(&mut v.market, &market);
+    drop_market(market);
     v.market.fee_wad.a = 100_000_000_000_000_000;
     true
 }
 
-pub(crate) fn main_vault() -> Vault {
-    let mut market = main_empty();
+pub(crate) fn vault() -> Vault {
+    let mut market = empty();
     market.fee_wad.a = 100_000_000_000_000_000;
-    Vault { market: market, alice: main_n(0), bob: main_n(0) }
+    Vault { market: market, alice: from_u64(0), bob: from_u64(0) }
 }
 
-pub(crate) fn main_drop_vault(v: Vault) {
+pub(crate) fn drop_vault(v: Vault) {
     let Vault { market, alice, bob } = v;
-    main_drop_market(market);
-    main_drop(alice);
-    main_drop(bob);
+    drop_market(market);
+    destroy_word(alice);
+    destroy_word(bob);
 }
 
 // Reserve 32 input bytes for the result. Extra length selects the user slot.
-pub(crate) fn main_user_shares(v: &Vault, len: u64, out: &mut Word) -> bool {
-    if len == 32 { main_set(out, &v.alice); return true; }
-    if len == 33 { main_set(out, &v.bob); return true; }
+pub(crate) fn user_shares(v: &Vault, len: u64, out: &mut Word) -> bool {
+    if len == 32 { assign(out, &v.alice); return true; }
+    if len == 33 { assign(out, &v.bob); return true; }
     false
 }
 
 // At the persisted timestamp, only the vault's supply shares back user assets.
-pub(crate) fn main_total_assets(v: &Vault, len: u64, out: &mut Word) -> bool {
-    len == 32 && main_quote(out, &v.market.supply, &v.market.supply.balance, true, false)
+pub(crate) fn total_assets(v: &Vault, len: u64, out: &mut Word) -> bool {
+    len == 32 && quote(out, &v.market.supply, &v.market.supply.balance, true, false)
 }
 
 // 1 deposit assets, 2 withdraw assets, 3 redeem shares, 4 mint shares.
-pub(crate) fn main_order(v: &mut Vault, user: u64, op: u64, amount: &Word, now: u64, rate: &Word) -> bool {
-    if user > 1 || op < 1 || op > 4 || main_small(amount, 0) { return false; }
-    let mut m = main_empty();
-    main_snapshot(&mut m, &v.market);
-    let one = main_n(1);
-    let mut a = main_n(0);
-    let mut s = main_copy(&v.alice);
+pub(crate) fn order(v: &mut Vault, user: u64, op: u64, amount: &Word, now: u64, rate: &Word) -> bool {
+    if user > 1 || op < 1 || op > 4 || equals_u64(amount, 0) { return false; }
+    let mut m = empty();
+    snapshot(&mut m, &v.market);
+    let one = from_u64(1);
+    let mut a = from_u64(0);
+    let mut s = clone_word(&v.alice);
     // Convert only the supplier's Blue shares, excluding accrued fee shares.
-    let mut ok = main_accrue_stage(&mut m, now, rate)
-        && main_quote(&mut a, &m.supply, &m.supply.balance, true, false)
-        && main_add(&mut a, &one) == 0 && main_add(&mut s, &v.bob) == 0
-        && main_add(&mut s, &one) == 0;
-    let mut assets = main_copy(amount);
-    let mut shares = main_copy(amount);
+    let mut ok = accrue_stage(&mut m, now, rate)
+        && quote(&mut a, &m.supply, &m.supply.balance, true, false)
+        && add_assign(&mut a, &one) == 0 && add_assign(&mut s, &v.bob) == 0
+        && add_assign(&mut s, &one) == 0;
+    let mut assets = clone_word(amount);
+    let mut shares = clone_word(amount);
     if op == 3 || op == 4 {
-        ok = ok && main_mul_div(&mut assets, amount, &a, &s, op == 4);
+        ok = ok && mul_div(&mut assets, amount, &a, &s, op == 4);
     } else {
-        ok = ok && main_mul_div(&mut shares, amount, &s, &a, op == 2);
+        ok = ok && mul_div(&mut shares, amount, &s, &a, op == 2);
     }
-    let mut balance = main_copy(&v.alice);
-    if user == 1 { main_set(&mut balance, &v.bob); }
+    let mut balance = clone_word(&v.alice);
+    if user == 1 { assign(&mut balance, &v.bob); }
     let supply = op == 1 || op == 4;
     if supply {
-        ok = ok && main_add(&mut balance, &shares) == 0;
+        ok = ok && add_assign(&mut balance, &shares) == 0;
     } else {
-        ok = ok && main_sub(&mut balance, &shares);
+        ok = ok && sub_assign(&mut balance, &shares);
     }
-    ok = ok && !main_small(&assets, 0) && !main_small(&shares, 0)
-        && main_update(&mut m.supply, &assets, false, supply, false)
-        && !main_eq(&m.supply.balance, &v.market.supply.balance)
-        && !main_lt(&m.supply.assets, &m.borrow.assets);
+    ok = ok && !equals_u64(&assets, 0) && !equals_u64(&shares, 0)
+        && update(&mut m.supply, &assets, false, supply, false)
+        && !equals(&m.supply.balance, &v.market.supply.balance)
+        && !less_than(&m.supply.assets, &m.borrow.assets);
     if ok {
-        main_snapshot(&mut v.market, &m);
-        if user == 0 { main_set(&mut v.alice, &balance); }
-        else { main_set(&mut v.bob, &balance); }
+        snapshot(&mut v.market, &m);
+        if user == 0 { assign(&mut v.alice, &balance); }
+        else { assign(&mut v.bob, &balance); }
     }
-    main_drop_market(m);
-    main_drop(balance);
-    main_drop(assets);
-    main_drop(shares);
-    main_drop(a);
-    main_drop(s);
-    main_drop(one);
+    drop_market(m);
+    destroy_word(balance);
+    destroy_word(assets);
+    destroy_word(shares);
+    destroy_word(a);
+    destroy_word(s);
+    destroy_word(one);
     ok
 }

@@ -5,10 +5,10 @@ token custody or Vault V2 conformance.
 
 - `mod word;` resolves [src/word.rt](src/word.rt), a relative symlink to
   [Blue's shared Word arithmetic](../morpho_blue/src/word.rt). Preserve
-  symlinks when checking out the repository. `main_bounded_mul_div`
-  calls `word::main_mul_div_u64`, the single-limb path of `word::main_mul_div`.
+  symlinks when checking out the repository. `bounded_mul_div`
+  calls `word::mul_div_u64`, the single-limb path of `word::mul_div`.
   The bounded caller traps instead of falling back to wider arithmetic.
-- `main_deposit_shares` / `main_withdraw_shares` / `main_redeem_assets`:
+- `deposit_shares` / `withdraw_shares` / `redeem_assets`:
   virtual-offset share accounting; deposits and redemptions round down,
   withdrawals up.
 - Bounded u64/u128 policy: divisor must be non-zero and below `2^63`; quotient
@@ -17,8 +17,8 @@ token custody or Vault V2 conformance.
 - WAD (`1e18`) scaling and fee paths use the same bounded adapter.
   RAY (`1e27`) values exceed u64 and use explicit two-limb (lo/hi) conversion
   helpers with checked 128-bit division and floor/ceil rounding.
-- Helpers use the `main_` prefix so canonical function-name ordering keeps
-  `main` at function index 0 (the zero-argument VM entry API).
+- Native tests select arithmetic helpers by qualified name instead of relying
+  on a positional function index.
 
 ## Real pipeline
 
@@ -37,7 +37,7 @@ seed 1: divergences=0 oracle=Completed vm_returned=Some(0)
 ```
 
 The source avoids literal shift counts that Rattle's optimizer turns into
-`Shr U64, Constant(I32, 32)`; `main_shr64`/`main_shl64` keep both shift
+`Shr U64, Constant(I32, 32)`; `shr64`/`shl64` keep both shift
 operands U64 for the v1 integer stack rules. The sweep lowered the program,
 passed `vm-validate`, and matched oracle and VM return value `0` for every
 check vector (including 128-bit-product and protocol-favored rounding cases).
@@ -84,7 +84,7 @@ successful mint against 360,000 VM gas, other successful mutations against
 `mint(shares)` (call selector `0x4626_0007`) credits exactly the requested
 shares to supply and the user. It adds
 `ceil(shares * (total_assets + 1) / (total_supply + 1))` to total assets,
-using `main_withdraw_shares` with reversed totals. The replay stages that
+using `withdraw_shares` with reversed totals. The replay stages that
 asset quote and one log before checking balance headroom. Zero shares cost
 zero; positive dust costs at least one asset.
 

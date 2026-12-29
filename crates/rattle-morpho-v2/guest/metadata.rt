@@ -1,4 +1,4 @@
-use crate::caps::fits_u64;
+use crate::guards::fits_u64;
 use crate::word::Word;
 
 // Strings arrive as UTF-8 bytes padded to MAX_ACTION_BYTES. Length counts
@@ -11,7 +11,7 @@ pub struct MetadataCall {
 
 pub struct MetadataResult { packet: MetadataCall, accepted: u64 }
 
-fn metadata_length(n: &Word) -> bool {
+fn length(n: &Word) -> bool {
     fits_u64(n) && n.a > 0 && n.a <= 2048
 }
 
@@ -19,9 +19,9 @@ fn metadata_length(n: &Word) -> bool {
 pub fn metadata(packet: MetadataCall, op: u64) -> MetadataResult {
     let mut t = packet;
     let mut status: u64 = 0;
-    if op == 1 && metadata_length(&t.name_len) && metadata_length(&t.symbol_len)
+    if op == 1 && length(&t.name_len) && length(&t.symbol_len)
         && fits_u64(&t.decimals) && t.decimals.a <= 255 { status = 1; }
-    if (op == 2 || op == 3) && metadata_length(&t.replacement_len) {
+    if (op == 2 || op == 3) && length(&t.replacement_len) {
         if op == 2 {
             let previous = t.name;
             t.name = t.replacement;

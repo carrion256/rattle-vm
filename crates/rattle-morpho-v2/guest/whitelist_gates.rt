@@ -1,14 +1,70 @@
-use crate::authority::valid_address;
-use crate::share_token::token_next_nonce;
-use crate::word::{Word, main_eq, main_lt, main_small};
+use crate::counter::advance;
+use crate::guards::{bool_word, nonzero_address, valid_address};
+use crate::word::{Word, equals, less_than, assign, equals_u64};
 
-// Select the role and membership slots by gate kind, signer and account.
-pub(crate) fn whitelist_signed(listed: &mut bool, nonce: &mut Word, signed_nonce: &Word,
+pub(crate) fn signed(listed: &mut bool, nonce: &mut Word, signed_nonce: &Word,
                     value: bool, whitelister: &Word, authorized: bool,
                     recovered: &Word, now: &Word, deadline: &Word) -> bool {
-    if !authorized || main_small(whitelister, 0) || !valid_address(whitelister)
-        || !main_eq(whitelister, recovered) || main_lt(deadline, now)
-        || !main_eq(nonce, signed_nonce) || !token_next_nonce(nonce) { return false; }
+    if !authorized || equals_u64(whitelister, 0) || !valid_address(whitelister)
+        || !equals(whitelister, recovered) || less_than(deadline, now)
+        || !equals(nonce, signed_nonce) || !advance(nonce) { return false; }
     *listed = value;
     true
+}
+
+pub(crate) fn send_assets(intermediary: bool, listed: bool, resolved: bool, initiator_listed: bool) -> bool {
+    if intermediary { return resolved && initiator_listed; }
+    listed
+}
+
+pub(crate) fn change_setter(setter: &mut Word, caller: &Word, next: &Word) -> bool {
+    if equals_u64(caller, 0) || !equals(caller, setter) || !valid_address(next) { return false; }
+    assign(setter, next);
+    true
+}
+
+pub(crate) fn update(listed: &mut bool, whitelister: &Word, authorized: bool, value: bool) -> bool {
+    if !authorized || equals_u64(whitelister, 0) { return false; }
+    *listed = value;
+    true
+}
+
+pub struct WhitelistCall {
+    setter: Word, caller: Word, value: Word, authorized: Word, listed: Word,
+    intermediary: Word, resolved: Word, initiator_listed: Word, nonce: Word,
+    signed_nonce: Word, recovered: Word, now: Word, deadline: Word,
+}
+
+pub struct WhitelistResult { packet: WhitelistCall, accepted: u64 }
+
+fn apply(t: &mut WhitelistCall, op: u64) -> bool {
+    if !bool_word(&t.authorized) || !bool_word(&t.listed) || !bool_word(&t.intermediary)
+        || !bool_word(&t.resolved) || !bool_word(&t.initiator_listed) { return false; }
+    if op == 1 { return change_setter(&mut t.setter, &t.caller, &t.value); }
+    if op == 2 || op == 3 {
+        if !nonzero_address(&t.caller) || !equals(&t.caller, &t.setter) || !bool_word(&t.value) { return false; }
+        if op == 2 { t.authorized.a = t.value.a; } else { t.intermediary.a = t.value.a; }
+        return true;
+    }
+    let mut listed = t.listed.a == 1;
+    if op == 6 { return listed; }
+    if op == 7 {
+        return send_assets(t.intermediary.a == 1, listed, t.resolved.a == 1, t.initiator_listed.a == 1);
+    }
+    if !bool_word(&t.value) || !valid_address(&t.caller) { return false; }
+    let mut ok = false;
+    if op == 4 { ok = update(&mut listed, &t.caller, t.authorized.a == 1, t.value.a == 1); }
+    if op == 5 {
+        ok = signed(&mut listed, &mut t.nonce, &t.signed_nonce, t.value.a == 1,
+            &t.caller, t.authorized.a == 1, &t.recovered, &t.now, &t.deadline);
+    }
+    if ok { t.listed.a = t.value.a; }
+    ok
+}
+
+pub fn whitelist(packet: WhitelistCall, op: u64) -> WhitelistResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if apply(&mut t, op) { status = 1; }
+    WhitelistResult { packet: t, accepted: status }
 }

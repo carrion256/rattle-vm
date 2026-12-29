@@ -1,8 +1,5 @@
-use crate::authority::valid_address;
-use crate::governance::bool_word;
-use crate::share_token::token_unlimited;
-use crate::token_entry::nonzero_address;
-use crate::word::{Word, main_drop, main_lt, main_n, main_set};
+use crate::guards::{bool_word, nonzero_address, unlimited, valid_address};
+use crate::word::{Word, destroy_word, less_than, from_u64, assign};
 
 // Prepare requests for the trusted Keccak and recovery ports, never calldata.
 // Serialize the domain and message as big-endian ABI words. Hash the final
@@ -19,8 +16,8 @@ pub struct SignatureResult { packet: SignatureCall, accepted: u64 }
 
 fn signature_words(t: &mut SignatureCall, op: u64) -> bool {
     if (op != 1 && op != 2) || !valid_address(&t.contract) || !nonzero_address(&t.signer)
-        || !valid_address(&t.subject) || main_lt(&t.deadline, &t.now)
-        || (op == 2 && !bool_word(&t.value)) || token_unlimited(&t.nonce) { return false; }
+        || !valid_address(&t.subject) || less_than(&t.deadline, &t.now)
+        || (op == 2 && !bool_word(&t.value)) || unlimited(&t.nonce) { return false; }
     let domain = Word { a: 0x03afb92a79469218, b: 0xd9ea9fa8c573f3d8,
                         c: 0x8b16893a336b85a3, d: 0x47e79534a245952e };
     let kind = if op == 1 {
@@ -30,20 +27,20 @@ fn signature_words(t: &mut SignatureCall, op: u64) -> bool {
         Word { a: 0x8fe8e7c9473a7b81, b: 0xde6ed5e197443110,
                c: 0xb1d5697a5c6e973b, d: 0x885e4103ed9e01f4 }
     };
-    let prefix = main_n(0x1901);
-    main_set(&mut t.domain_type, &domain);
-    main_set(&mut t.domain_chain, &t.chain);
-    main_set(&mut t.domain_contract, &t.contract);
-    main_set(&mut t.kind, &kind);
-    main_set(&mut t.author, &t.signer);
-    main_set(&mut t.target, &t.subject);
-    main_set(&mut t.signed_value, &t.value);
-    main_set(&mut t.signed_nonce, &t.nonce);
-    main_set(&mut t.signed_deadline, &t.deadline);
-    main_set(&mut t.prefix, &prefix);
-    main_drop(domain);
-    main_drop(kind);
-    main_drop(prefix);
+    let prefix = from_u64(0x1901);
+    assign(&mut t.domain_type, &domain);
+    assign(&mut t.domain_chain, &t.chain);
+    assign(&mut t.domain_contract, &t.contract);
+    assign(&mut t.kind, &kind);
+    assign(&mut t.author, &t.signer);
+    assign(&mut t.target, &t.subject);
+    assign(&mut t.signed_value, &t.value);
+    assign(&mut t.signed_nonce, &t.nonce);
+    assign(&mut t.signed_deadline, &t.deadline);
+    assign(&mut t.prefix, &prefix);
+    destroy_word(domain);
+    destroy_word(kind);
+    destroy_word(prefix);
     true
 }
 

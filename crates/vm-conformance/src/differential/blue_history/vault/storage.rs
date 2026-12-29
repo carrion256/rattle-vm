@@ -148,21 +148,9 @@ fn fixture(cfg: &SweepConfig, work: &WorkDir) -> (Vec<u8>, [u32; 3]) {
     let key = id + 1;
     // Lowering orders entry indices by function name.
     let roots = [
-        entry(
-            id,
-            key,
-            "entry",
-            find("::main_dispatch"),
-            Some(find("::main_init")),
-        ),
-        entry(
-            id + 2,
-            key,
-            "total_assets",
-            find("::main_total_assets"),
-            None,
-        ),
-        entry(id + 3, key, "user_shares", find("::main_user_shares"), None),
+        entry(id, key, "entry", find("::dispatch"), Some(find("::init"))),
+        entry(id + 2, key, "total_assets", find("::total_assets"), None),
+        entry(id + 3, key, "user_shares", find("::user_shares"), None),
     ];
     program.roots = roots.iter().map(|f| f.id).collect();
     program.functions.extend(roots);

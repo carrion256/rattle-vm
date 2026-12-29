@@ -1292,9 +1292,9 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
             .map(|f| f.id)
             .expect("arithmetic helper present")
     };
-    let deposit_id = find("::main_deposit_shares");
-    let withdraw_id = find("::main_withdraw_shares");
-    let redeem_id = find("::main_redeem_assets");
+    let deposit_id = find("::deposit_shares");
+    let withdraw_id = find("::withdraw_shares");
+    let redeem_id = find("::redeem_assets");
     let max_id = program
         .functions
         .iter()
@@ -1329,35 +1329,42 @@ fn build_erc4626_vault_program() -> (Vec<u8>, ContractDeployManifestV1) {
         withdraw_id,
         redeem_id,
     ));
-    let deposit = vault_mutation_fn(entry_base, "erc4626_like_vault::a_deposit", DEPOSIT, mutate);
+    // Canonical lowering sorts by name. Synthetic roots intentionally use valid
+    // underscore-prefixed names so helper renames cannot reorder these exports.
+    let deposit = vault_mutation_fn(
+        entry_base,
+        "erc4626_like_vault::_a_deposit",
+        DEPOSIT,
+        mutate,
+    );
     let withdraw = vault_mutation_fn(
         entry_base + 1,
-        "erc4626_like_vault::b_withdraw",
+        "erc4626_like_vault::_b_withdraw",
         WITHDRAW,
         mutate,
     );
     let redeem = vault_mutation_fn(
         entry_base + 2,
-        "erc4626_like_vault::c_redeem",
+        "erc4626_like_vault::_c_redeem",
         REDEEM,
         mutate,
     );
     let view_assets = vault_view_fn(
         entry_base + 3,
-        "erc4626_like_vault::d_view_assets",
+        "erc4626_like_vault::_d_view_assets",
         key_ids[0],
     );
     let view_supply = vault_view_fn(
         entry_base + 4,
-        "erc4626_like_vault::e_view_supply",
+        "erc4626_like_vault::_e_view_supply",
         key_ids[1],
     );
     let view_shares = vault_view_fn(
         entry_base + 5,
-        "erc4626_like_vault::f_view_shares",
+        "erc4626_like_vault::_f_view_shares",
         key_ids[2],
     );
-    let mint = vault_mutation_fn(entry_base + 6, "erc4626_like_vault::g_mint", MINT, mutate);
+    let mint = vault_mutation_fn(entry_base + 6, "erc4626_like_vault::_g_mint", MINT, mutate);
     let roots = vec![
         entry_base,
         entry_base + 1,

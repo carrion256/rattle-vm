@@ -1,7 +1,7 @@
 use crate::erc4626::{Erc4626Call, Erc4626Result, erc4626};
 use crate::{TokenResult, share_token};
 use crate::token_entry::TokenCall;
-use crate::word::main_set;
+use crate::word::assign;
 
 // Dispatch the first four calldata bytes (big-endian) over typed, decoded inputs.
 // Keep transfer and vault state separate: they select different balance slots.
@@ -23,10 +23,10 @@ pub fn token_router(packet: TokenCall, selector: u64) -> TokenResult {
     if selector == 0x70a08231 || selector == 0x18160ddd || selector == 0xdd62ed3e
         || selector == 0x7ecebe00 {
         let mut t = packet;
-        if selector == 0x70a08231 { main_set(&mut t.amount, &t.balance); }
-        if selector == 0x18160ddd { main_set(&mut t.amount, &t.supply); }
-        if selector == 0xdd62ed3e { main_set(&mut t.amount, &t.allowance); }
-        if selector == 0x7ecebe00 { main_set(&mut t.amount, &t.nonce); }
+        if selector == 0x70a08231 { assign(&mut t.amount, &t.balance); }
+        if selector == 0x18160ddd { assign(&mut t.amount, &t.supply); }
+        if selector == 0xdd62ed3e { assign(&mut t.amount, &t.allowance); }
+        if selector == 0x7ecebe00 { assign(&mut t.amount, &t.nonce); }
         return TokenResult { packet: t, accepted: 1 };
     }
     let mut op: u64 = 0;

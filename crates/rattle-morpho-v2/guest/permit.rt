@@ -1,15 +1,16 @@
-use crate::authority::valid_address;
-use crate::share_token::{token_approve, token_next_nonce};
-use crate::word::{Word, main_eq, main_lt, main_small};
+use crate::counter::advance;
+use crate::guards::valid_address;
+use crate::share_token::approve;
+use crate::word::{Word, equals, less_than, equals_u64};
 
 // Apply only after the trusted precompile port recovers the signer over
 // this owner's domain, spender, value, nonce and deadline.
-pub(crate) fn permit_apply(allowance: &mut Word, nonce: &mut Word, signed_nonce: &Word,
+pub(crate) fn apply(allowance: &mut Word, nonce: &mut Word, signed_nonce: &Word,
                 value: &Word, owner: &Word, recovered: &Word,
                 now: &Word, deadline: &Word) -> bool {
-    if main_lt(deadline, now) || main_small(owner, 0) || !valid_address(owner) || !main_eq(owner, recovered)
-        || !main_eq(nonce, signed_nonce) { return false; }
-    if !token_next_nonce(nonce) { return false; }
-    token_approve(allowance, value);
+    if less_than(deadline, now) || equals_u64(owner, 0) || !valid_address(owner) || !equals(owner, recovered)
+        || !equals(nonce, signed_nonce) { return false; }
+    if !advance(nonce) { return false; }
+    approve(allowance, value);
     true
 }

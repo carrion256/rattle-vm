@@ -1,25 +1,24 @@
-use crate::authority::valid_address;
-use crate::word::{Word, main_eq, main_set, main_small};
+use crate::guards::{bool_word, valid_address};
+use crate::word::{Word, equals, assign, equals_u64};
 
-// Predicate and intermediary lookups come from the selected external port.
 // 0 receive shares, 1 send shares, 2 receive assets, 3 send assets.
-pub(crate) fn gate_allows(kind: u64, gate: &Word, account: &Word, vault: &Word, predicate: bool) -> bool {
-    kind < 4 && (main_small(gate, 0) || (kind == 2 && main_eq(account, vault)) || predicate)
+pub(crate) fn allows(kind: u64, gate: &Word, account: &Word, vault: &Word, predicate: bool) -> bool {
+    kind < 4 && (equals_u64(gate, 0) || (kind == 2 && equals(account, vault)) || predicate)
 }
 
-pub(crate) fn whitelist_send_assets(intermediary: bool, listed: bool, resolved: bool, initiator_listed: bool) -> bool {
-    if intermediary { return resolved && initiator_listed; }
-    listed
+pub struct GatesCall { gate: Word, account: Word, vault: Word, predicate: Word }
+
+pub struct GatesResult { packet: GatesCall, accepted: u64 }
+
+fn apply(t: &mut GatesCall, op: u64) -> bool {
+    if !valid_address(&t.gate) || !valid_address(&t.account) || !valid_address(&t.vault) { return false; }
+    if op == 4 { assign(&mut t.gate, &t.account); return true; }
+    bool_word(&t.predicate) && allows(op, &t.gate, &t.account, &t.vault, t.predicate.a == 1)
 }
 
-pub(crate) fn whitelist_setter(setter: &mut Word, caller: &Word, next: &Word) -> bool {
-    if main_small(caller, 0) || !main_eq(caller, setter) || !valid_address(next) { return false; }
-    main_set(setter, next);
-    true
-}
-
-pub(crate) fn whitelist_update(listed: &mut bool, whitelister: &Word, authorized: bool, value: bool) -> bool {
-    if !authorized || main_small(whitelister, 0) { return false; }
-    *listed = value;
-    true
+pub fn gates(packet: GatesCall, op: u64) -> GatesResult {
+    let mut t = packet;
+    let mut status: u64 = 0;
+    if apply(&mut t, op) { status = 1; }
+    GatesResult { packet: t, accepted: status }
 }

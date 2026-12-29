@@ -2,201 +2,201 @@ mod market;
 mod word;
 
 use crate::market::*;
-use crate::word::{Word, main_drop, main_eq, main_n, main_set, main_small};
+use crate::word::{Word, destroy_word, equals, from_u64, assign, equals_u64};
 
-fn main_check_accrual() -> bool {
-    let mut m = main_empty();
+fn check_accrual() -> bool {
+    let mut m = empty();
     m.fee_wad.a = 100_000_000_000_000_000;
-    let supply = main_n(10_000_000);
-    let loan = main_n(5_000_000);
-    let rate = main_n(10_000_000_000_000_000);
-    let zero = main_n(0);
-    let ok = main_apply(&mut m, 1, &supply, false, 10, &zero)
-        && main_apply(&mut m, 5, &supply, false, 10, &zero)
-        && main_apply(&mut m, 3, &loan, false, 10, &zero)
-        && main_apply(&mut m, 0, &zero, false, 20, &rate)
-        && main_small(&m.supply.assets, 10_525_833)
-        && main_small(&m.borrow.assets, 5_525_833)
-        && main_small(&m.supply.shares, 10_050_206_956_042)
-        && main_small(&m.fee_shares, 50_206_956_042)
-        && main_small(&m.supply.balance, 10_000_000_000_000)
-        && main_small(&m.borrow.shares, 5_000_000_000_000)
-        && main_eq(&m.borrow.shares, &m.borrow.balance)
+    let supply = from_u64(10_000_000);
+    let loan = from_u64(5_000_000);
+    let rate = from_u64(10_000_000_000_000_000);
+    let zero = from_u64(0);
+    let ok = apply(&mut m, 1, &supply, false, 10, &zero)
+        && apply(&mut m, 5, &supply, false, 10, &zero)
+        && apply(&mut m, 3, &loan, false, 10, &zero)
+        && apply(&mut m, 0, &zero, false, 20, &rate)
+        && equals_u64(&m.supply.assets, 10_525_833)
+        && equals_u64(&m.borrow.assets, 5_525_833)
+        && equals_u64(&m.supply.shares, 10_050_206_956_042)
+        && equals_u64(&m.fee_shares, 50_206_956_042)
+        && equals_u64(&m.supply.balance, 10_000_000_000_000)
+        && equals_u64(&m.borrow.shares, 5_000_000_000_000)
+        && equals(&m.borrow.shares, &m.borrow.balance)
         && m.last_update == 20;
-    main_drop(supply);
-    main_drop(loan);
-    main_drop(rate);
-    main_drop(zero);
-    main_drop_market(m);
+    destroy_word(supply);
+    destroy_word(loan);
+    destroy_word(rate);
+    destroy_word(zero);
+    drop_market(m);
     ok
 }
 
-fn main_check_rollback() -> bool {
+fn check_rollback() -> bool {
     let mut m = Market {
-        supply: main_book(10_000_000, 10_000_000_000_000),
-        borrow: main_book(5_000_000, 5_000_000_000_000),
-        collateral: main_n(20_000_000), price: main_scale(), lltv: 800_000_000_000_000_000,
-        fee_wad: main_n(100_000_000_000_000), fee_shares: main_n(0), last_update: 10,
+        supply: book(10_000_000, 10_000_000_000_000),
+        borrow: book(5_000_000, 5_000_000_000_000),
+        collateral: from_u64(20_000_000), price: scale(), lltv: 800_000_000_000_000_000,
+        fee_wad: from_u64(100_000_000_000_000), fee_shares: from_u64(0), last_update: 10,
     };
-    let mut before = main_empty();
-    main_snapshot(&mut before, &m);
-    let rate = main_n(10_000_000_000_000_000);
-    let excess = main_n(5_000_001);
-    let overpay = main_n(5_000_000_000_001);
-    let ok = !main_apply(&mut m, 3, &excess, false, 20, &rate) && main_same(&m, &before)
-        && !main_apply(&mut m, 4, &overpay, true, 10, &rate) && main_same(&m, &before)
-        && !main_apply(&mut m, 0, &excess, false, 9, &rate) && main_same(&m, &before);
+    let mut before = empty();
+    snapshot(&mut before, &m);
+    let rate = from_u64(10_000_000_000_000_000);
+    let excess = from_u64(5_000_001);
+    let overpay = from_u64(5_000_000_000_001);
+    let ok = !apply(&mut m, 3, &excess, false, 20, &rate) && same(&m, &before)
+        && !apply(&mut m, 4, &overpay, true, 10, &rate) && same(&m, &before)
+        && !apply(&mut m, 0, &excess, false, 9, &rate) && same(&m, &before);
     // Force overflow after staging the debt increase.
     let max: u64 = 0xffff_ffff_ffff_ffff;
     let full = Word { a: max, b: max, c: max, d: max };
-    main_set(&mut m.supply.assets, &full);
-    main_snapshot(&mut before, &m);
-    let unchanged = !main_apply(&mut m, 0, &excess, false, 20, &rate) && main_same(&m, &before);
-    main_drop(full);
-    main_drop(rate);
-    main_drop(excess);
-    main_drop(overpay);
-    main_drop_market(before);
-    main_drop_market(m);
+    assign(&mut m.supply.assets, &full);
+    snapshot(&mut before, &m);
+    let unchanged = !apply(&mut m, 0, &excess, false, 20, &rate) && same(&m, &before);
+    destroy_word(full);
+    destroy_word(rate);
+    destroy_word(excess);
+    destroy_word(overpay);
+    drop_market(before);
+    drop_market(m);
     ok && unchanged
 }
 
 // Each virtualized book starts with 2,000,000 shares per three assets.
-fn main_check_quote(op: u64, by_shares: bool, assets: u64, shares: u64) -> bool {
+fn check_quote(op: u64, by_shares: bool, assets: u64, shares: u64) -> bool {
     let mut m = Market {
-        supply: main_book(20, 13_000_000), borrow: main_book(8, 5_000_000),
-        collateral: main_n(20), price: main_scale(), lltv: 800_000_000_000_000_000,
-        fee_wad: main_n(0), fee_shares: main_n(0), last_update: 0,
+        supply: book(20, 13_000_000), borrow: book(8, 5_000_000),
+        collateral: from_u64(20), price: scale(), lltv: 800_000_000_000_000_000,
+        fee_wad: from_u64(0), fee_shares: from_u64(0), last_update: 0,
     };
-    let amount = main_n(if by_shares { 1_000_000 } else { 1 });
-    let zero = main_n(0);
-    let mut ok = main_apply(&mut m, op, &amount, by_shares, 0, &zero);
+    let amount = from_u64(if by_shares { 1_000_000 } else { 1 });
+    let zero = from_u64(0);
+    let mut ok = apply(&mut m, op, &amount, by_shares, 0, &zero);
     if op <= 2 {
-        ok = ok && main_small(&m.supply.assets, assets) && main_small(&m.supply.shares, shares)
-            && main_small(&m.supply.balance, shares);
+        ok = ok && equals_u64(&m.supply.assets, assets) && equals_u64(&m.supply.shares, shares)
+            && equals_u64(&m.supply.balance, shares);
     } else {
-        ok = ok && main_small(&m.borrow.assets, assets) && main_small(&m.borrow.shares, shares)
-            && main_small(&m.borrow.balance, shares);
+        ok = ok && equals_u64(&m.borrow.assets, assets) && equals_u64(&m.borrow.shares, shares)
+            && equals_u64(&m.borrow.balance, shares);
     }
-    main_drop(zero);
-    main_drop(amount);
-    main_drop_market(m);
+    destroy_word(zero);
+    destroy_word(amount);
+    drop_market(m);
     ok
 }
 
-fn main_check_wide() -> bool {
-    let mut m = main_empty();
+fn check_wide() -> bool {
+    let mut m = empty();
     let assets = Word { a: 0, b: 0, c: 0, d: 256 };
     let shares = Word { a: 0, b: 0, c: 0, d: 256_000_000 };
-    let zero = main_n(0);
-    let ok = main_apply(&mut m, 1, &assets, false, 0, &zero)
-        && main_eq(&m.supply.assets, &assets) && main_eq(&m.supply.shares, &shares)
-        && main_eq(&m.supply.balance, &shares)
+    let zero = from_u64(0);
+    let ok = apply(&mut m, 1, &assets, false, 0, &zero)
+        && equals(&m.supply.assets, &assets) && equals(&m.supply.shares, &shares)
+        && equals(&m.supply.balance, &shares)
         // The inverse conversion needs the high half of a 420-bit product.
-        && main_apply(&mut m, 2, &shares, true, 0, &zero)
-        && main_small(&m.supply.assets, 0) && main_small(&m.supply.shares, 0)
-        && main_small(&m.supply.balance, 0);
-    main_drop(assets);
-    main_drop(shares);
-    main_drop(zero);
-    main_drop_market(m);
+        && apply(&mut m, 2, &shares, true, 0, &zero)
+        && equals_u64(&m.supply.assets, 0) && equals_u64(&m.supply.shares, 0)
+        && equals_u64(&m.supply.balance, 0);
+    destroy_word(assets);
+    destroy_word(shares);
+    destroy_word(zero);
+    drop_market(m);
     ok
 }
 
 // At parity, 100 collateral backs exactly 80 debt at 80% LLTV.
-fn main_limit_market() -> Market {
+fn limit_market() -> Market {
     Market {
-        supply: main_book(200, 200_000_000), borrow: main_book(80, 80_000_000),
-        collateral: main_n(100), price: main_scale(), lltv: 800_000_000_000_000_000,
-        fee_wad: main_n(0), fee_shares: main_n(0), last_update: 0,
+        supply: book(200, 200_000_000), borrow: book(80, 80_000_000),
+        collateral: from_u64(100), price: scale(), lltv: 800_000_000_000_000_000,
+        fee_wad: from_u64(0), fee_shares: from_u64(0), last_update: 0,
     }
 }
 
-fn main_check_health() -> bool {
-    let mut m = main_limit_market();
-    let before = main_limit_market();
-    let one = main_n(1);
-    let zero = main_n(0);
-    let rate = main_n(100_000_000_000_000_000);
-    let mut ok = main_eligible(&m, false)
-        && !main_apply(&mut m, 7, &one, false, 0, &zero)
-        && !main_apply(&mut m, 3, &one, true, 0, &zero)
-        && !main_apply(&mut m, 6, &one, false, 0, &zero)
-        && !main_apply(&mut m, 6, &one, false, 1, &rate)
-        && main_same(&m, &before);
-    main_set(&mut m.price, &zero);
-    ok = ok && !main_apply(&mut m, 7, &one, false, 0, &zero);
-    main_set(&mut m.price, &before.price);
-    ok = ok && main_same(&m, &before)
-        && main_apply(&mut m, 7, &one, false, 1, &rate)
-        && m.last_update == 1 && main_small(&m.collateral, 99);
-    main_drop(one);
-    main_drop(zero);
-    main_drop(rate);
-    main_drop_market(before);
-    main_drop_market(m);
+fn check_health() -> bool {
+    let mut m = limit_market();
+    let before = limit_market();
+    let one = from_u64(1);
+    let zero = from_u64(0);
+    let rate = from_u64(100_000_000_000_000_000);
+    let mut ok = eligible(&m, false)
+        && !apply(&mut m, 7, &one, false, 0, &zero)
+        && !apply(&mut m, 3, &one, true, 0, &zero)
+        && !apply(&mut m, 6, &one, false, 0, &zero)
+        && !apply(&mut m, 6, &one, false, 1, &rate)
+        && same(&m, &before);
+    assign(&mut m.price, &zero);
+    ok = ok && !apply(&mut m, 7, &one, false, 0, &zero);
+    assign(&mut m.price, &before.price);
+    ok = ok && same(&m, &before)
+        && apply(&mut m, 7, &one, false, 1, &rate)
+        && m.last_update == 1 && equals_u64(&m.collateral, 99);
+    destroy_word(one);
+    destroy_word(zero);
+    destroy_word(rate);
+    drop_market(before);
+    drop_market(m);
     ok
 }
 
-fn main_check_seizure() -> bool {
-    let mut m = main_limit_market();
+fn check_seizure() -> bool {
+    let mut m = limit_market();
     // Half-price oracle: ceil(39 / 2) = 20, ceil(20 / incentive) = 19.
     m.price.a = 15683169460410122240;
     m.price.b = 27105054312137610;
-    let mut before = main_empty();
-    main_snapshot(&mut before, &m);
-    let zero = main_n(0);
-    let excess = main_n(101);
-    let partial = main_n(39);
-    let rest = main_n(61);
-    let ok = !main_apply(&mut m, 7, &excess, false, 0, &zero)
-        && main_same(&m, &before)
-        && main_apply(&mut m, 7, &partial, false, 0, &zero)
-        && main_small(&m.collateral, 61) && main_small(&m.borrow.assets, 61)
-        && main_small(&m.borrow.balance, 61_000_000)
-        && main_apply(&mut m, 7, &rest, false, 0, &zero)
-        && main_small(&m.collateral, 0) && main_small(&m.borrow.balance, 0)
-        && main_small(&m.borrow.assets, 0) && main_small(&m.borrow.shares, 0)
-        && main_small(&m.supply.assets, 169) && main_small(&m.supply.shares, 200_000_000);
-    main_drop(zero);
-    main_drop(excess);
-    main_drop(partial);
-    main_drop(rest);
-    main_drop_market(before);
-    main_drop_market(m);
+    let mut before = empty();
+    snapshot(&mut before, &m);
+    let zero = from_u64(0);
+    let excess = from_u64(101);
+    let partial = from_u64(39);
+    let rest = from_u64(61);
+    let ok = !apply(&mut m, 7, &excess, false, 0, &zero)
+        && same(&m, &before)
+        && apply(&mut m, 7, &partial, false, 0, &zero)
+        && equals_u64(&m.collateral, 61) && equals_u64(&m.borrow.assets, 61)
+        && equals_u64(&m.borrow.balance, 61_000_000)
+        && apply(&mut m, 7, &rest, false, 0, &zero)
+        && equals_u64(&m.collateral, 0) && equals_u64(&m.borrow.balance, 0)
+        && equals_u64(&m.borrow.assets, 0) && equals_u64(&m.borrow.shares, 0)
+        && equals_u64(&m.supply.assets, 169) && equals_u64(&m.supply.shares, 200_000_000);
+    destroy_word(zero);
+    destroy_word(excess);
+    destroy_word(partial);
+    destroy_word(rest);
+    drop_market(before);
+    drop_market(m);
     ok
 }
 
-fn main_check_repaid_shares() -> bool {
-    let mut m = main_limit_market();
+fn check_repaid_shares() -> bool {
+    let mut m = limit_market();
     m.lltv = 500_000_000_000_000_000;
     m.borrow.assets.a = 81;
-    let zero = main_n(0);
-    let shares = main_n(20_000_000);
+    let zero = from_u64(0);
+    let shares = from_u64(20_000_000);
     // Capped bonus on 20 floor assets seizes 23; repayment rounds up to 21.
-    let ok = main_apply(&mut m, 7, &shares, true, 0, &zero)
-        && main_small(&m.collateral, 77) && main_small(&m.borrow.assets, 60)
-        && main_small(&m.borrow.balance, 60_000_000) && main_small(&m.borrow.shares, 60_000_000);
-    main_drop(zero);
-    main_drop(shares);
-    main_drop_market(m);
+    let ok = apply(&mut m, 7, &shares, true, 0, &zero)
+        && equals_u64(&m.collateral, 77) && equals_u64(&m.borrow.assets, 60)
+        && equals_u64(&m.borrow.balance, 60_000_000) && equals_u64(&m.borrow.shares, 60_000_000);
+    destroy_word(zero);
+    destroy_word(shares);
+    drop_market(m);
     ok
 }
 
 fn main() -> u8 {
-    if !main_check_accrual() { return 1; }
-    if !main_check_rollback() { return 2; }
-    if !main_check_quote(1, false, 21, 13_666_666) { return 3; }
-    if !main_check_quote(2, false, 19, 12_333_333) { return 4; }
-    if !main_check_quote(3, false, 9, 5_666_667) { return 5; }
-    if !main_check_quote(4, false, 7, 4_333_334) { return 6; }
-    if !main_check_quote(1, true, 22, 14_000_000) { return 7; }
-    if !main_check_quote(2, true, 19, 12_000_000) { return 8; }
-    if !main_check_quote(3, true, 9, 6_000_000) { return 9; }
-    if !main_check_quote(4, true, 6, 4_000_000) { return 10; }
-    if !main_check_wide() { return 11; }
-    if !main_check_health() { return 12; }
-    if !main_check_seizure() { return 13; }
-    if !main_check_repaid_shares() { return 14; }
+    if !check_accrual() { return 1; }
+    if !check_rollback() { return 2; }
+    if !check_quote(1, false, 21, 13_666_666) { return 3; }
+    if !check_quote(2, false, 19, 12_333_333) { return 4; }
+    if !check_quote(3, false, 9, 5_666_667) { return 5; }
+    if !check_quote(4, false, 7, 4_333_334) { return 6; }
+    if !check_quote(1, true, 22, 14_000_000) { return 7; }
+    if !check_quote(2, true, 19, 12_000_000) { return 8; }
+    if !check_quote(3, true, 9, 6_000_000) { return 9; }
+    if !check_quote(4, true, 6, 4_000_000) { return 10; }
+    if !check_wide() { return 11; }
+    if !check_health() { return 12; }
+    if !check_seizure() { return 13; }
+    if !check_repaid_shares() { return 14; }
     0
 }

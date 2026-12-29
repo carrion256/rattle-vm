@@ -1,55 +1,44 @@
+use crate::guards::unlimited;
 use crate::word::*;
 
 // A caller supplies the account, allowance and supply slots selected by key.
 // Split the self-transfer path so the two mutable balances never alias.
-pub(crate) fn token_issue(balance: &mut Word, supply: &mut Word, amount: &Word, mint: bool) -> bool {
-    let mut b = main_copy(balance);
-    let mut s = main_copy(supply);
+pub(crate) fn issue(balance: &mut Word, supply: &mut Word, amount: &Word, mint: bool) -> bool {
+    let mut b = clone_word(balance);
+    let mut s = clone_word(supply);
     let ok = if mint {
-        main_add(&mut b, amount) == 0 && main_add(&mut s, amount) == 0
+        add_assign(&mut b, amount) == 0 && add_assign(&mut s, amount) == 0
     } else {
-        main_sub(&mut b, amount) && main_sub(&mut s, amount)
+        sub_assign(&mut b, amount) && sub_assign(&mut s, amount)
     };
     if ok {
-        main_set(balance, &b);
-        main_set(supply, &s);
+        assign(balance, &b);
+        assign(supply, &s);
     }
-    main_drop(b);
-    main_drop(s);
+    destroy_word(b);
+    destroy_word(s);
     ok
 }
 
-pub(crate) fn token_unlimited(x: &Word) -> bool {
-    (x.a & x.b & x.c & x.d) == 0xffff_ffff_ffff_ffff
-}
-
-pub(crate) fn token_transfer_from(src: &mut Word, dst: &mut Word, allowance: &mut Word,
+pub(crate) fn transfer_from(src: &mut Word, dst: &mut Word, allowance: &mut Word,
                        amount: &Word, delegated: bool, same: bool) -> bool {
-    let spend = delegated && !token_unlimited(allowance);
-    if spend && main_lt(allowance, amount) { return false; }
-    if main_lt(src, amount) { return false; }
+    let spend = delegated && !unlimited(allowance);
+    if spend && less_than(allowance, amount) { return false; }
+    if less_than(src, amount) { return false; }
     if !same {
-        let mut next = main_copy(dst);
-        let ok = main_add(&mut next, amount) == 0;
+        let mut next = clone_word(dst);
+        let ok = add_assign(&mut next, amount) == 0;
         if ok {
-            main_sub(src, amount);
-            main_set(dst, &next);
+            sub_assign(src, amount);
+            assign(dst, &next);
         }
-        main_drop(next);
+        destroy_word(next);
         if !ok { return false; }
     }
-    if spend { main_sub(allowance, amount); }
+    if spend { sub_assign(allowance, amount); }
     true
 }
 
-pub(crate) fn token_approve(allowance: &mut Word, amount: &Word) {
-    main_set(allowance, amount);
-}
-
-pub(crate) fn token_next_nonce(nonce: &mut Word) -> bool {
-    if token_unlimited(nonce) { return false; }
-    let one = main_n(1);
-    main_add(nonce, &one);
-    main_drop(one);
-    true
+pub(crate) fn approve(allowance: &mut Word, amount: &Word) {
+    assign(allowance, amount);
 }

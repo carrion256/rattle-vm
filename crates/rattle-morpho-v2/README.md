@@ -22,13 +22,23 @@ OpenRattle resolves sibling modules from the guest `main.rt` via `mod` and
 each named compiler function as the sole root for lowering.
 It neither constructs MIR bodies nor executes the dummy CLI `main`.
 Each root produces a separate `.rvm`; the test prints its entry index.
+The isolated `guards.rt` and `counter.rt` modules provide shared validation and
+monotonic counter transitions without importing any application kernel. Each
+governance operation lives with its own entrypoint and state machine; the former
+`governance.rt` composite is gone.
+
+The Rust reference exposes the same reusable-core direction through
+`src/kernels/{accrual,decimal,exchange,eip712}.rs`. These calculation kernels
+accept responsibility-scoped inputs and avoid Morpho storage and orchestration
+imports. Morpho modules supply storage, host ports, and domain policy around
+those cores.
 
 | Entry | Rattle source under guest/ | Scope |
 |---|---|---|
-| share_token | main.rt, token_entry.rt, share_token.rt, permit.rt | issue, burn, transfers, allowances, nonces, permit |
+| share_token | main.rt, token_entry.rt, share_token.rt, permit.rt, counter.rt | issue, burn, transfers, allowances, nonces, permit |
 | metadata | metadata.rt | bounded name and symbol updates |
-| authority, timelock | governance.rt, authority.rt, timelock.rt | roles and queued actions |
-| gates, whitelist | governance.rt, gates.rt, whitelist_gates.rt | predicates, intermediaries, signed updates |
+| authority, timelock | authority.rt, timelock.rt | roles and queued actions |
+| gates, whitelist | gates.rt, whitelist_gates.rt | predicates, intermediaries, signed updates |
 | eip712 | eip712.rt | permit and whitelist domain and message words |
 | adapter, caps, allocation | adapter.rt, caps.rt, allocation.rt | membership, limits, individual allocation deltas and penalties |
 | fees | fees.rt | rates, recipients, quotes and accrual |

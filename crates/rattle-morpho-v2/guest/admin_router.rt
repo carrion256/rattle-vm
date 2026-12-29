@@ -1,9 +1,7 @@
 use crate::adapter::penalty_ok;
-use crate::authority::valid_address;
-use crate::caps::{cap_change, fits_u64, within_wad};
-use crate::governance::bool_word;
-use crate::token_entry::nonzero_address;
-use crate::word::{Word, main_drop, main_eq, main_lt, main_n, main_set};
+use crate::caps::{change, within_wad};
+use crate::guards::{bool_word, fits_u64, nonzero_address, valid_address};
+use crate::word::{Word, destroy_word, equals, less_than, from_u64, assign};
 
 // The caller selects the queue slot by exact calldata, not just selector.
 // Dispatch against authenticated role slots. Consume the ticket only on success.
@@ -32,37 +30,37 @@ pub struct AdminRouterCall {
 
 pub struct AdminRouterResult { packet: AdminRouterCall, accepted: u64 }
 
-fn admin_router_apply(t: &mut AdminRouterCall, op: u64) -> bool {
+fn apply(t: &mut AdminRouterCall, op: u64) -> bool {
     if !bool_word(&t.sentinel) || !bool_word(&t.allocator) || !bool_word(&t.pending)
         || !bool_word(&t.abdicated) { return false; }
     let caller = nonzero_address(&t.caller);
     if op == 0x13af4035 || op == 0xe90956cf || op == 0x920ed706 {
-        if !caller || !main_eq(&t.caller, &t.owner) { return false; }
+        if !caller || !equals(&t.caller, &t.owner) { return false; }
         if op == 0x920ed706 {
             if !bool_word(&t.value) { return false; }
-            main_set(&mut t.subject_flag, &t.value);
+            assign(&mut t.subject_flag, &t.value);
         } else {
             if !valid_address(&t.value) { return false; }
-            if op == 0x13af4035 { main_set(&mut t.owner, &t.value); }
-            else { main_set(&mut t.curator, &t.value); }
+            if op == 0x13af4035 { assign(&mut t.owner, &t.value); }
+            else { assign(&mut t.curator, &t.value); }
         }
         return true;
     }
     if op == 0x8c54519b || op == 0x57975270 {
-        if !caller || (!main_eq(&t.caller, &t.curator) && t.sentinel.a == 0) { return false; }
-        return router_cap(t, op == 0x8c54519b, false);
+        if !caller || (!equals(&t.caller, &t.curator) && t.sentinel.a == 0) { return false; }
+        return cap(t, op == 0x8c54519b, false);
     }
     if op == 0xaa4abe7f {
         if !caller || t.allocator.a == 0 || !fits_u64(&t.value)
             || t.value.a > 2_000_000_000_000_000_000 / 31_536_000 { return false; }
-        main_set(&mut t.max_rate, &t.value);
+        assign(&mut t.max_rate, &t.value);
         return true;
     }
-    if t.pending.a == 0 || main_lt(&t.now, &t.executable_at) || t.abdicated.a != 0 { return false; }
-    if !router_queued(t, op) { return false; }
-    let zero = main_n(0);
-    main_set(&mut t.executable_at, &zero);
-    main_drop(zero);
+    if t.pending.a == 0 || less_than(&t.now, &t.executable_at) || t.abdicated.a != 0 { return false; }
+    if !queued(t, op) { return false; }
+    let zero = from_u64(0);
+    assign(&mut t.executable_at, &zero);
+    destroy_word(zero);
     t.pending.a = 0;
     true
 }
@@ -70,35 +68,35 @@ fn admin_router_apply(t: &mut AdminRouterCall, op: u64) -> bool {
 pub fn admin_router(packet: AdminRouterCall, op: u64) -> AdminRouterResult {
     let mut t = packet;
     let mut status: u64 = 0;
-    if admin_router_apply(&mut t, op) { status = 1; }
+    if apply(&mut t, op) { status = 1; }
     AdminRouterResult { packet: t, accepted: status }
 }
 
 
-fn router_cap(t: &mut AdminRouterCall, absolute: bool, increase: bool) -> bool {
+fn cap(t: &mut AdminRouterCall, absolute: bool, increase: bool) -> bool {
     if absolute {
-        return (t.value.c | t.value.d) == 0 && cap_change(&mut t.absolute, &t.value, increase);
+        return (t.value.c | t.value.d) == 0 && change(&mut t.absolute, &t.value, increase);
     }
-    within_wad(&t.value) && cap_change(&mut t.relative, &t.value, increase)
+    within_wad(&t.value) && change(&mut t.relative, &t.value, increase)
 }
 
-fn router_queued(t: &mut AdminRouterCall, selector: u64) -> bool {
+fn queued(t: &mut AdminRouterCall, selector: u64) -> bool {
     if selector == 0xf6f98fd5 || selector == 0x2438525b {
-        return router_cap(t, selector == 0xf6f98fd5, true);
+        return cap(t, selector == 0xf6f98fd5, true);
     }
     if selector == 0xb192a84a && bool_word(&t.value) {
-        main_set(&mut t.subject_flag, &t.value);
+        assign(&mut t.subject_flag, &t.value);
         return true;
     }
     if selector == 0x3e9d2ac7 && penalty_ok(&t.value) {
-        main_set(&mut t.penalty, &t.value);
+        assign(&mut t.penalty, &t.value);
         return true;
     }
     if !valid_address(&t.value) { return false; }
-    if selector == 0x5b34b823 { main_set(&mut t.registry, &t.value); return true; }
-    if selector == 0x2cb19f98 { main_set(&mut t.receive_shares, &t.value); return true; }
-    if selector == 0xc21ad028 { main_set(&mut t.send_shares, &t.value); return true; }
-    if selector == 0x04dbf0ce { main_set(&mut t.receive_assets, &t.value); return true; }
-    if selector == 0x871c979c { main_set(&mut t.send_assets, &t.value); return true; }
+    if selector == 0x5b34b823 { assign(&mut t.registry, &t.value); return true; }
+    if selector == 0x2cb19f98 { assign(&mut t.receive_shares, &t.value); return true; }
+    if selector == 0xc21ad028 { assign(&mut t.send_shares, &t.value); return true; }
+    if selector == 0x04dbf0ce { assign(&mut t.receive_assets, &t.value); return true; }
+    if selector == 0x871c979c { assign(&mut t.send_assets, &t.value); return true; }
     false
 }

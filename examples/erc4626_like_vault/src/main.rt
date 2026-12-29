@@ -1,91 +1,91 @@
 mod word;
-use word::{main_div_billion, main_drop, main_mul_div_u64, main_n};
+use word::{divide_by_billion, destroy_word, mul_div_u64, from_u64};
 
-fn main_shr64(a: u64, n: u64) -> u64 {
+fn shr64(a: u64, n: u64) -> u64 {
     a >> n
 }
 
-fn main_shl64(a: u64, n: u64) -> u64 {
+fn shl64(a: u64, n: u64) -> u64 {
     a << n
 }
 
-fn main_reject(d: u64) -> u64 {
+fn reject(d: u64) -> u64 {
     let zero: u64 = d - d;
     1 / zero
 }
 
 // Preserve the legacy divisor range and trap if rounding exceeds u64.
-fn main_bounded_mul_div(a: u64, b: u64, d: u64, up: bool) -> u64 {
-    if d == 0 || d >= 0x8000_0000_0000_0000 { return main_reject(d); }
-    let mut out = main_n(0);
-    let ok = main_mul_div_u64(&mut out, a, b, d, up);
+fn bounded_mul_div(a: u64, b: u64, d: u64, up: bool) -> u64 {
+    if d == 0 || d >= 0x8000_0000_0000_0000 { return reject(d); }
+    let mut out = from_u64(0);
+    let ok = mul_div_u64(&mut out, a, b, d, up);
     let result = out.a;
-    main_drop(out);
-    if !ok { return main_reject(d); }
+    destroy_word(out);
+    if !ok { return reject(d); }
     result
 }
 
 // WAD (1e18) scaled operations with protocol-favored rounding.
-const main_WAD: u64 = 1_000_000_000_000_000_000;
-const main_RAY_FACTOR: u64 = 1_000_000_000;
+const WAD: u64 = 1_000_000_000_000_000_000;
+const RAY_FACTOR: u64 = 1_000_000_000;
 
-fn main_wad_mul_floor(a: u64, b: u64) -> u64 {
-    main_bounded_mul_div(a, b, main_WAD, false)
+fn wad_mul_floor(a: u64, b: u64) -> u64 {
+    bounded_mul_div(a, b, WAD, false)
 }
 
-fn main_wad_mul_ceil(a: u64, b: u64) -> u64 {
-    main_bounded_mul_div(a, b, main_WAD, true)
+fn wad_mul_ceil(a: u64, b: u64) -> u64 {
+    bounded_mul_div(a, b, WAD, true)
 }
 
 // Fee paths: charge the protocol fee rounded up; net assets rounded down.
-fn main_fee_assets_ceil(assets: u64, fee_wad: u64) -> u64 {
-    main_bounded_mul_div(assets, fee_wad, main_WAD, true)
+fn fee_assets_ceil(assets: u64, fee_wad: u64) -> u64 {
+    bounded_mul_div(assets, fee_wad, WAD, true)
 }
 
-fn main_fee_assets_floor(assets: u64, fee_wad: u64) -> u64 {
-    main_bounded_mul_div(assets, fee_wad, main_WAD, false)
+fn fee_assets_floor(assets: u64, fee_wad: u64) -> u64 {
+    bounded_mul_div(assets, fee_wad, WAD, false)
 }
 
-fn main_net_assets_after_fee(assets: u64, fee_wad: u64) -> u64 {
-    assets - main_fee_assets_ceil(assets, fee_wad)
+fn net_assets_after_fee(assets: u64, fee_wad: u64) -> u64 {
+    assets - fee_assets_ceil(assets, fee_wad)
 }
 
 // Lifts a WAD value to a two-limb RAY value: RAY = WAD * 1e9.
 // The 128-bit result is returned as separate high and low u64 limbs.
-fn main_wad_to_ray_hi(wad: u64) -> u64 {
+fn wad_to_ray_hi(wad: u64) -> u64 {
     let a0: u64 = wad & 0xFFFF_FFFF;
-    let a1: u64 = main_shr64(wad, 32);
-    let b0: u64 = main_RAY_FACTOR & 0xFFFF_FFFF;
-    let b1: u64 = main_shr64(main_RAY_FACTOR, 32);
+    let a1: u64 = shr64(wad, 32);
+    let b0: u64 = RAY_FACTOR & 0xFFFF_FFFF;
+    let b1: u64 = shr64(RAY_FACTOR, 32);
     let p00: u64 = a0 * b0;
     let p01: u64 = a0 * b1;
     let p10: u64 = a1 * b0;
     let p11: u64 = a1 * b1;
-    let mid: u64 = main_shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
-    p11 + main_shr64(p01, 32) + main_shr64(p10, 32) + main_shr64(mid, 32)
+    let mid: u64 = shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
+    p11 + shr64(p01, 32) + shr64(p10, 32) + shr64(mid, 32)
 }
 
-fn main_wad_to_ray_lo(wad: u64) -> u64 {
+fn wad_to_ray_lo(wad: u64) -> u64 {
     let a0: u64 = wad & 0xFFFF_FFFF;
-    let a1: u64 = main_shr64(wad, 32);
-    let b0: u64 = main_RAY_FACTOR & 0xFFFF_FFFF;
-    let b1: u64 = main_shr64(main_RAY_FACTOR, 32);
+    let a1: u64 = shr64(wad, 32);
+    let b0: u64 = RAY_FACTOR & 0xFFFF_FFFF;
+    let b1: u64 = shr64(RAY_FACTOR, 32);
     let p00: u64 = a0 * b0;
     let p01: u64 = a0 * b1;
     let p10: u64 = a1 * b0;
-    let mid: u64 = main_shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
-    (p00 & 0xFFFF_FFFF) | main_shl64(mid, 32)
+    let mid: u64 = shr64(p00, 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
+    (p00 & 0xFFFF_FFFF) | shl64(mid, 32)
 }
 
-fn main_ray_to_wad(ray_lo: u64, ray_hi: u64, up: bool) -> u64 {
-    if ray_hi >= main_RAY_FACTOR { return main_reject(main_RAY_FACTOR); }
-    let mut ray = main_n(ray_lo);
+fn ray_to_wad(ray_lo: u64, ray_hi: u64, up: bool) -> u64 {
+    if ray_hi >= RAY_FACTOR { return reject(RAY_FACTOR); }
+    let mut ray = from_u64(ray_lo);
     ray.b = ray_hi;
-    let remainder = main_div_billion(&mut ray);
+    let remainder = divide_by_billion(&mut ray);
     let q = ray.a;
-    main_drop(ray);
+    destroy_word(ray);
     if up && remainder != 0 {
-        if q == 0xFFFF_FFFF_FFFF_FFFF { return main_reject(main_RAY_FACTOR); }
+        if q == 0xFFFF_FFFF_FFFF_FFFF { return reject(RAY_FACTOR); }
         return q + 1;
     }
     q
@@ -93,64 +93,64 @@ fn main_ray_to_wad(ray_lo: u64, ray_hi: u64, up: bool) -> u64 {
 
 // ERC-4626-style share accounting with virtual offsets against first-depositor
 // inflation. Deposits and redemptions round down; withdrawals round up.
-fn main_deposit_shares(assets: u64, total_assets: u64, total_supply: u64) -> u64 {
-    main_bounded_mul_div(assets, total_supply + 1, total_assets + 1, false)
+fn deposit_shares(assets: u64, total_assets: u64, total_supply: u64) -> u64 {
+    bounded_mul_div(assets, total_supply + 1, total_assets + 1, false)
 }
 
-fn main_withdraw_shares(assets: u64, total_assets: u64, total_supply: u64) -> u64 {
-    main_bounded_mul_div(assets, total_supply + 1, total_assets + 1, true)
+fn withdraw_shares(assets: u64, total_assets: u64, total_supply: u64) -> u64 {
+    bounded_mul_div(assets, total_supply + 1, total_assets + 1, true)
 }
 
-fn main_redeem_assets(shares: u64, total_assets: u64, total_supply: u64) -> u64 {
-    main_bounded_mul_div(shares, total_assets + 1, total_supply + 1, false)
+fn redeem_assets(shares: u64, total_assets: u64, total_supply: u64) -> u64 {
+    bounded_mul_div(shares, total_assets + 1, total_supply + 1, false)
 }
 
 fn main() -> u8 {
     // mul_div floor / ceil boundaries and 128-bit products.
-    if main_bounded_mul_div(6, 7, 3, false) != 14 { return 1; }
-    if main_bounded_mul_div(0, 99, 7, false) != 0 { return 2; }
-    if main_bounded_mul_div(1000000007, 1000000009, 1000, false) != 1000000016000000 { return 3; }
-    if main_bounded_mul_div(0xFFFF_FFFF_FFFF_FFFF, 1, 2, false) != 0x7FFF_FFFF_FFFF_FFFF { return 4; }
-    if main_bounded_mul_div(0x8000_0000_0000_0000, 2, 0x7FFF_FFFF_FFFF_FFFF, false) != 2 { return 5; }
-    if main_bounded_mul_div(1, 1, 2, true) != 1 { return 6; }
-    if main_bounded_mul_div(3, 1, 2, true) != 2 { return 7; }
-    if main_bounded_mul_div(6, 7, 3, true) != 14 { return 8; }
-    if main_bounded_mul_div(1, 1, 1, false) != 1 { return 9; }
-    if main_bounded_mul_div(0, 1, 1, true) != 0 { return 10; }
-    if main_bounded_mul_div(1, 1, 1, true) != 1 { return 11; }
+    if bounded_mul_div(6, 7, 3, false) != 14 { return 1; }
+    if bounded_mul_div(0, 99, 7, false) != 0 { return 2; }
+    if bounded_mul_div(1000000007, 1000000009, 1000, false) != 1000000016000000 { return 3; }
+    if bounded_mul_div(0xFFFF_FFFF_FFFF_FFFF, 1, 2, false) != 0x7FFF_FFFF_FFFF_FFFF { return 4; }
+    if bounded_mul_div(0x8000_0000_0000_0000, 2, 0x7FFF_FFFF_FFFF_FFFF, false) != 2 { return 5; }
+    if bounded_mul_div(1, 1, 2, true) != 1 { return 6; }
+    if bounded_mul_div(3, 1, 2, true) != 2 { return 7; }
+    if bounded_mul_div(6, 7, 3, true) != 14 { return 8; }
+    if bounded_mul_div(1, 1, 1, false) != 1 { return 9; }
+    if bounded_mul_div(0, 1, 1, true) != 0 { return 10; }
+    if bounded_mul_div(1, 1, 1, true) != 1 { return 11; }
 
     // Systematic rounding paths: deposit floor, withdraw ceil, redeem floor.
-    if main_deposit_shares(0, 0, 0) != 0 { return 12; }
-    if main_deposit_shares(1, 0, 0) != 1 { return 13; }
-    if main_deposit_shares(1, 3, 2) != 0 { return 14; }
-    if main_deposit_shares(100, 0, 0) != 100 { return 15; }
-    if main_deposit_shares(500, 1000, 1000) != 500 { return 16; }
-    if main_withdraw_shares(1, 3, 4) != 2 { return 17; }
-    if main_withdraw_shares(1, 3, 2) != 1 { return 18; }
-    if main_withdraw_shares(0, 3, 2) != 0 { return 19; }
-    if main_redeem_assets(1, 4, 2) != 1 { return 20; }
-    if main_redeem_assets(1, 3, 2) != 1 { return 21; }
-    if main_redeem_assets(0, 4, 2) != 0 { return 22; }
+    if deposit_shares(0, 0, 0) != 0 { return 12; }
+    if deposit_shares(1, 0, 0) != 1 { return 13; }
+    if deposit_shares(1, 3, 2) != 0 { return 14; }
+    if deposit_shares(100, 0, 0) != 100 { return 15; }
+    if deposit_shares(500, 1000, 1000) != 500 { return 16; }
+    if withdraw_shares(1, 3, 4) != 2 { return 17; }
+    if withdraw_shares(1, 3, 2) != 1 { return 18; }
+    if withdraw_shares(0, 3, 2) != 0 { return 19; }
+    if redeem_assets(1, 4, 2) != 1 { return 20; }
+    if redeem_assets(1, 3, 2) != 1 { return 21; }
+    if redeem_assets(0, 4, 2) != 0 { return 22; }
 
     // WAD scaling and fee paths.
-    if main_wad_mul_floor(main_WAD, main_WAD) != main_WAD { return 23; }
-    if main_wad_mul_ceil(1, 1) != 1 { return 24; }
-    if main_wad_mul_floor(1, 1) != 0 { return 25; }
-    if main_wad_mul_ceil(1, 1) != 1 { return 26; }
-    if main_fee_assets_floor(1001, 1_000_000_000_000_000) != 1 { return 27; }
-    if main_fee_assets_ceil(1001, 1_000_000_000_000_000) != 2 { return 28; }
-    if main_net_assets_after_fee(1001, 1_000_000_000_000_000) != 999 { return 29; }
-    if main_fee_assets_ceil(0, main_WAD) != 0 { return 30; }
-    if main_fee_assets_ceil(1, main_WAD) != 1 { return 31; }
+    if wad_mul_floor(WAD, WAD) != WAD { return 23; }
+    if wad_mul_ceil(1, 1) != 1 { return 24; }
+    if wad_mul_floor(1, 1) != 0 { return 25; }
+    if wad_mul_ceil(1, 1) != 1 { return 26; }
+    if fee_assets_floor(1001, 1_000_000_000_000_000) != 1 { return 27; }
+    if fee_assets_ceil(1001, 1_000_000_000_000_000) != 2 { return 28; }
+    if net_assets_after_fee(1001, 1_000_000_000_000_000) != 999 { return 29; }
+    if fee_assets_ceil(0, WAD) != 0 { return 30; }
+    if fee_assets_ceil(1, WAD) != 1 { return 31; }
 
     // RAY conversion preserves WAD values and rounds explicitly.
-    if main_ray_to_wad(0, 0, false) != 0 { return 32; }
-    if main_ray_to_wad(1, 0, true) != 1 { return 33; }
-    if main_ray_to_wad(999_999_999, 0, false) != 0 { return 34; }
-    let lifted_lo: u64 = main_wad_to_ray_lo(2_000_000_000_000_000_000);
-    let lifted_hi: u64 = main_wad_to_ray_hi(2_000_000_000_000_000_000);
-    if main_ray_to_wad(lifted_lo, lifted_hi, false) != 2_000_000_000_000_000_000 { return 35; }
-    if main_ray_to_wad(lifted_lo, lifted_hi, true) != 2_000_000_000_000_000_000 { return 36; }
+    if ray_to_wad(0, 0, false) != 0 { return 32; }
+    if ray_to_wad(1, 0, true) != 1 { return 33; }
+    if ray_to_wad(999_999_999, 0, false) != 0 { return 34; }
+    let lifted_lo: u64 = wad_to_ray_lo(2_000_000_000_000_000_000);
+    let lifted_hi: u64 = wad_to_ray_hi(2_000_000_000_000_000_000);
+    if ray_to_wad(lifted_lo, lifted_hi, false) != 2_000_000_000_000_000_000 { return 35; }
+    if ray_to_wad(lifted_lo, lifted_hi, true) != 2_000_000_000_000_000_000 { return 36; }
     if lifted_hi != 108_420_217 { return 37; }
     if lifted_lo != 4_584_946_418_820_579_328 { return 38; }
     0

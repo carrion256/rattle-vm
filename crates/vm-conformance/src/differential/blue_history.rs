@@ -231,7 +231,7 @@ mod replay {
             u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())
         });
         if b | c | d == 0 {
-            format!("main_n({a})")
+            format!("from_u64({a})")
         } else {
             format!("Word {{ a: {a}, b: {b}, c: {c}, d: {d} }}")
         }
@@ -273,23 +273,23 @@ mod replay {
             } = row.step;
             let id = i + 1;
             let action = match op {
-                Op::Price => "main_set(&mut m.price, &amount); let ok = true;".to_owned(),
+                Op::Price => "assign(&mut m.price, &amount); let ok = true;".to_owned(),
                 _ => format!(
-                    "let ok = main_apply(m, {}, &amount, {shares}, {now}, &rate);",
+                    "let ok = transition(m, {}, &amount, {shares}, {now}, &rate);",
                     op as u8
                 ),
             };
             writeln!(
                 src,
-                "fn main_step_{id}(m: &mut Market) -> bool {{
+                "fn step_{id}(m: &mut Market) -> bool {{
                 let amount = {};
                 let rate = {};
                 {action}
                 let expected = {};
-                let same = main_same(m, &expected);
-                main_drop_market(expected);
-                main_drop(amount);
-                main_drop(rate);
+                let same = same(m, &expected);
+                drop_market(expected);
+                destroy_word(amount);
+                destroy_word(rate);
                 ok == {} && same
             }}",
                 word(amount),
@@ -300,17 +300,17 @@ mod replay {
             .unwrap();
             writeln!(
                 calls,
-                "if !main_step_{id}(&mut m) {{ main_drop_market(m); return {id}; }}"
+                "if !step_{id}(&mut m) {{ drop_market(m); return {id}; }}"
             )
             .unwrap();
         }
         writeln!(
             src,
             "fn main() -> u8 {{
-            let mut m = main_empty();
+            let mut m = empty();
             m.fee_wad.a = {FEE};
             {calls}
-            main_drop_market(m);
+            drop_market(m);
             0
         }}"
         )

@@ -150,12 +150,12 @@ fn seeded_history(seed: u64) -> Vec<Row> {
 fn guest_action(row: &Row) -> (String, U256) {
     match row.call {
         Call::Blue(Op::Price, price, _) => (
-            "main_set(&mut v.market.price, &amount); let ok = true;".into(),
+            "assign(&mut v.market.price, &amount); let ok = true;".into(),
             price,
         ),
         Call::Blue(op, n, shares) => (
             format!(
-                "let ok = main_apply(&mut v.market, {}, &amount, {shares}, {}, &rate);",
+                "let ok = transition(&mut v.market, {}, &amount, {shares}, {}, &rate);",
                 op as u8, row.now
             ),
             n,
@@ -169,7 +169,7 @@ fn guest_action(row: &Row) -> (String, U256) {
             };
             (
                 format!(
-                    "let ok = main_order(v, {user}, {op}, &amount, {}, &rate);",
+                    "let ok = order(v, {user}, {op}, &amount, {}, &rate);",
                     row.now
                 ),
                 n,
@@ -183,7 +183,7 @@ fn source(rows: &[Row]) -> String {
     let mut src = String::from(
         "mod market; mod vault; mod word; use market::*; use vault::*; use word::*;\n",
     );
-    src.push_str("\nfn main_dispatch(v: &mut Vault, id: u64) -> bool {\n");
+    src.push_str("\nfn dispatch(v: &mut Vault, id: u64) -> bool {\n");
     let mut checks = String::new();
     let mut calls = String::new();
     for (i, row) in rows.iter().enumerate() {
@@ -195,8 +195,8 @@ fn source(rows: &[Row]) -> String {
             let amount = {};
             let rate = {};
             {action}
-            main_drop(rate);
-            main_drop(amount);
+            destroy_word(rate);
+            destroy_word(amount);
             return ok;
         }}",
             word(amount),
@@ -207,15 +207,15 @@ fn source(rows: &[Row]) -> String {
         // Separate functions bound packed MIR nesting regardless of history length.
         writeln!(
             checks,
-            "fn main_check_call_{id}(v: &mut Vault) -> bool {{
-            let ok = main_dispatch(v, {id});
+            "fn check_call_{id}(v: &mut Vault) -> bool {{
+            let ok = dispatch(v, {id});
             let m = {};
             let a = {};
             let b = {};
-            let same = main_same(&v.market, &m) && main_eq(&v.alice, &a) && main_eq(&v.bob, &b);
-            main_drop_market(m);
-            main_drop(a);
-            main_drop(b);
+            let same = same(&v.market, &m) && equals(&v.alice, &a) && equals(&v.bob, &b);
+            drop_market(m);
+            destroy_word(a);
+            destroy_word(b);
             ok == {} && same
         }}",
             checkpoint(v.market, v.position),
@@ -226,7 +226,7 @@ fn source(rows: &[Row]) -> String {
         .unwrap();
         writeln!(
             calls,
-            "if !main_check_call_{id}(&mut v) {{ main_drop_vault(v); return {id}; }}"
+            "if !check_call_{id}(&mut v) {{ drop_vault(v); return {id}; }}"
         )
         .unwrap();
     }
@@ -238,10 +238,10 @@ fn source(rows: &[Row]) -> String {
     {checks}
 {views}
     fn main() -> u8 {{
-        let mut v = main_vault();
+        let mut v = vault();
         {calls}
-        let ok = main_check_views(&v);
-        main_drop_vault(v);
+        let ok = check_views(&v);
+        drop_vault(v);
         if !ok {{ return 255; }}
         0
     }}"
@@ -252,18 +252,18 @@ fn source(rows: &[Row]) -> String {
 
 fn view_checks(last: Vault) -> String {
     format!(
-        "    fn main_check_views(v: &Vault) -> bool {{
-        let mut out = main_n(0);
+        "    fn check_views(v: &Vault) -> bool {{
+        let mut out = from_u64(0);
         let alice = {};
         let bob = {};
         let assets = {};
-        let ok = main_user_shares(v, 32, &mut out) && main_eq(&out, &alice)
-            && main_user_shares(v, 33, &mut out) && main_eq(&out, &bob)
-            && main_total_assets(v, 32, &mut out) && main_eq(&out, &assets);
-        main_drop(out);
-        main_drop(alice);
-        main_drop(bob);
-        main_drop(assets);
+        let ok = user_shares(v, 32, &mut out) && equals(&out, &alice)
+            && user_shares(v, 33, &mut out) && equals(&out, &bob)
+            && total_assets(v, 32, &mut out) && equals(&out, &assets);
+        destroy_word(out);
+        destroy_word(alice);
+        destroy_word(bob);
+        destroy_word(assets);
         ok
     }}",
         word(last.balances[0]),

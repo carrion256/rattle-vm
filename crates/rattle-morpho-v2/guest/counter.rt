@@ -1,0 +1,11 @@
+use crate::guards::unlimited;
+use crate::word::{Word, add_assign, destroy_word, from_u64};
+
+// Reusable saturating-excluded counter transition.
+pub(crate) fn advance(nonce: &mut Word) -> bool {
+    if unlimited(nonce) { return false; }
+    let one = from_u64(1);
+    add_assign(nonce, &one);
+    destroy_word(one);
+    true
+}

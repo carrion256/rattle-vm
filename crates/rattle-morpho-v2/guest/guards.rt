@@ -1,0 +1,20 @@
+use crate::word::{Word, equals, equals_u64};
+
+// Reusable scalar guards. These helpers depend only on word representation.
+pub(crate) fn fits_u64(n: &Word) -> bool { (n.b | n.c | n.d) == 0 }
+
+pub(crate) fn valid_address(x: &Word) -> bool {
+    x.d == 0 && x.c <= 0xffff_ffff
+}
+
+pub(crate) fn nonzero_address(x: &Word) -> bool {
+    valid_address(x) && !equals_u64(x, 0)
+}
+
+pub(crate) fn bool_word(x: &Word) -> bool {
+    equals_u64(x, 0) || equals_u64(x, 1)
+}
+
+pub(crate) fn unlimited(x: &Word) -> bool {
+    (x.a & x.b & x.c & x.d) == 0xffff_ffff_ffff_ffff
+}

@@ -1,6 +1,5 @@
-use crate::caps::fits_u64;
-use crate::share_token::{token_issue, token_unlimited};
-use crate::token_entry::nonzero_address;
+use crate::guards::{fits_u64, nonzero_address, unlimited};
+use crate::share_token::issue;
 use crate::word::*;
 
 // Input contains the accrued snapshot and the two resolved gate decisions.
@@ -33,55 +32,55 @@ pub struct Erc4626Call {
 
 pub struct Erc4626Result { pub(crate) packet: Erc4626Call, pub(crate) accepted: u64 }
 
-fn erc4626_apply(t: &mut Erc4626Call, op: u64) -> bool {
+fn apply(t: &mut Erc4626Call, op: u64) -> bool {
     if op < 1 || op > 8 || !fits_u64(&t.decimals) || t.decimals.a > 255 { return false; }
     let kind = (op - 1) % 4;
     let enter = kind < 2;
-    let mut a = main_copy(&t.assets);
-    let mut s = main_copy(&t.supply);
-    let offset = main_n(virtual_offset(t.decimals.a));
-    let one = main_n(1);
-    let mut assets = main_copy(&t.amount);
-    let mut shares = main_copy(&t.amount);
-    let mut ok = main_add(&mut a, &one) == 0 && main_add(&mut s, &offset) == 0;
+    let mut a = clone_word(&t.assets);
+    let mut s = clone_word(&t.supply);
+    let offset = from_u64(virtual_offset(t.decimals.a));
+    let one = from_u64(1);
+    let mut assets = clone_word(&t.amount);
+    let mut shares = clone_word(&t.amount);
+    let mut ok = add_assign(&mut a, &one) == 0 && add_assign(&mut s, &offset) == 0;
     if kind == 1 || kind == 3 {
-        ok = ok && main_mul_div(&mut assets, &t.amount, &a, &s, kind == 1);
+        ok = ok && mul_div(&mut assets, &t.amount, &a, &s, kind == 1);
     } else {
-        ok = ok && main_mul_div(&mut shares, &t.amount, &s, &a, kind == 2);
+        ok = ok && mul_div(&mut shares, &t.amount, &s, &a, kind == 2);
     }
     if op <= 4 {
-        main_set(&mut a, &t.assets);
+        assign(&mut a, &t.assets);
         ok = ok && nonzero_address(&t.caller) && nonzero_address(&t.owner)
-            && main_small(&t.receive_ok, 1) && main_small(&t.send_ok, 1);
-        let spend = !enter && !main_eq(&t.caller, &t.owner) && !token_unlimited(&t.allowance);
+            && equals_u64(&t.receive_ok, 1) && equals_u64(&t.send_ok, 1);
+        let spend = !enter && !equals(&t.caller, &t.owner) && !unlimited(&t.allowance);
         if enter {
-            ok = ok && main_add(&mut a, &assets) == 0 && (a.c | a.d) == 0;
+            ok = ok && add_assign(&mut a, &assets) == 0 && (a.c | a.d) == 0;
         } else {
-            ok = ok && nonzero_address(&t.receiver) && main_sub(&mut a, &assets)
-                && (!spend || !main_lt(&t.allowance, &shares));
+            ok = ok && nonzero_address(&t.receiver) && sub_assign(&mut a, &assets)
+                && (!spend || !less_than(&t.allowance, &shares));
         }
-        ok = ok && token_issue(&mut t.balance, &mut t.supply, &shares, enter);
+        ok = ok && issue(&mut t.balance, &mut t.supply, &shares, enter);
         if ok {
-            if spend { main_sub(&mut t.allowance, &shares); }
-            main_set(&mut t.assets, &a);
+            if spend { sub_assign(&mut t.allowance, &shares); }
+            assign(&mut t.assets, &a);
         }
     }
     if ok {
-        main_set(&mut t.quoted_assets, &assets);
-        main_set(&mut t.quoted_shares, &shares);
+        assign(&mut t.quoted_assets, &assets);
+        assign(&mut t.quoted_shares, &shares);
     }
-    main_drop(assets);
-    main_drop(shares);
-    main_drop(a);
-    main_drop(s);
-    main_drop(one);
-    main_drop(offset);
+    destroy_word(assets);
+    destroy_word(shares);
+    destroy_word(a);
+    destroy_word(s);
+    destroy_word(one);
+    destroy_word(offset);
     ok
 }
 
 pub fn erc4626(packet: Erc4626Call, op: u64) -> Erc4626Result {
     let mut t = packet;
     let mut status: u64 = 0;
-    if erc4626_apply(&mut t, op) { status = 1; }
+    if apply(&mut t, op) { status = 1; }
     Erc4626Result { packet: t, accepted: status }
 }

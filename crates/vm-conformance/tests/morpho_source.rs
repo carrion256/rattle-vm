@@ -96,11 +96,7 @@ fn compile(dir: &Path, names: &[&'static str]) -> Images {
         .unwrap();
     assert!(status.success());
     let mut program = decode_bodies_bytes(&fs::read(bodies).unwrap()).unwrap();
-    for name in [
-        "word::main_mul_div",
-        "market::main_apply",
-        "vault::main_order",
-    ] {
+    for name in ["word::mul_div", "market::transition", "vault::order"] {
         let qualified = format!("morpho::{name}");
         assert!(
             program.functions.iter().any(|f| f.name == qualified),
