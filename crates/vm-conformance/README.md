@@ -22,7 +22,7 @@ Design and full strategy: `docs/design/conformance.md`.
 
 `run_vector(&vector)`:
 
-1. `vm_interp::Interpreter::new(&vector.bytecode, vector.initial_memory_size, vector.gas_limit)`, or `new_with_entry(..., vector.entry_fn, raw_input)` when `raw_input` is `Some`;
+1. `vm_interp::Interpreter::new(&vector.bytecode, vector.initial_memory_size, vector.gas_limit)`, followed by `VmState::new` when a nonzero zero-argument entry is selected, or `new_with_entry(..., vector.entry_fn, raw_input)` when `raw_input` is `Some`;
 2. `interpreter.run(&mut TestSyscallHost::new(vector.syscall_strategy), vector.max_steps)`;
 3. classify `Result<ExitReason, VmError>` into `ExpectedExit::{Ok, Trap(ErrorCode)}`
    (single reconciliation point: `classify_run` in `src/lib.rs`);

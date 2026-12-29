@@ -3,7 +3,6 @@
 
 use rattle_mir_lower::{decode_file_bytes, lower};
 use vm_conformance::corpus::DEFAULT_MEMORY_SIZE;
-use vm_conformance::{run_vector, ConformanceVector, ExpectedExit, SyscallStrategy};
 
 const WAD: u128 = 1_000_000_000_000_000_000;
 const RAY_FACTOR: u128 = 1_000_000_000;
@@ -237,7 +236,7 @@ fn compile_vault() -> rattle_mir_lower::MirProgram {
     assert!(program
         .functions
         .iter()
-        .any(|f| f.name.ends_with("::word::main_mul_div_u64")));
+        .any(|f| f.name.ends_with("::word::mul_div_u64")));
     program
 }
 
@@ -252,7 +251,7 @@ fn native_word_rounding_and_traps() {
     let entry = program
         .functions
         .iter()
-        .find(|f| f.name.ends_with("::main_bounded_mul_div"))
+        .find(|f| f.name.ends_with("::bounded_mul_div"))
         .unwrap();
     program.roots = vec![entry.id];
     let image = lower(&program).unwrap();
@@ -306,26 +305,25 @@ fn guest_math_fixture_runs_within_gas_ceiling() {
         .id;
     program.roots = vec![main_id];
     let lowered = lower(&program).expect("lower guest math");
-    assert_eq!(lowered.entry_points, vec![0]);
     let bytecode = lowered.encode();
+    // Canonical lowering orders functions by name; resolve the entry dynamically.
+    let entry_fn = lowered.entry_points[0];
     let gas_limit = 5_000_000u64;
-    let vector = ConformanceVector {
-        name: "erc4626-math",
-        bytecode,
-        initial_memory_size: DEFAULT_MEMORY_SIZE,
-        gas_limit,
-        max_steps: 1_000_000,
-        syscall_strategy: SyscallStrategy::RejectAll,
-        expected_exit: ExpectedExit::Ok,
-        expected_gas_remaining: None,
-        expected_return: Some(0),
-        expected_logs: Vec::new(),
-        expected_host_events: Vec::new(),
-        entry_fn: 0,
-        raw_input: None,
-    };
-    let result = run_vector(&vector).expect("guest math vectors succeed");
-    let consumed = gas_limit - result.gas_remaining;
+    // `run_vector` defaults to entry 0 for non-raw functions. Select the lowered
+    // root explicitly so this test does not depend on canonical name ordering.
+    let mut interpreter = vm_interp::Interpreter::new(&bytecode, DEFAULT_MEMORY_SIZE, gas_limit)
+        .expect("construct guest interpreter");
+    interpreter.state = vm_exec_core::VmState::new(
+        interpreter.state.program,
+        entry_fn,
+        interpreter.state.layout,
+    )
+    .expect("enter lowered root");
+    assert_eq!(
+        interpreter.run(&mut vm_syscalls::NullSyscallHandler, 1_000_000),
+        Ok(vm_exec_core::ExitReason::Return(0))
+    );
+    let consumed = gas_limit - interpreter.gas_remaining();
     eprintln!("guest math consumed {consumed} gas");
     assert!(consumed > 0);
     assert!(

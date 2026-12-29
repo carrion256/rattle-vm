@@ -26,7 +26,7 @@
 
 use vm_exec_core::ExitReason;
 use vm_gas::{GasMeter, GasSchedule};
-use vm_interp::RunError;
+use vm_interp::{Interpreter, RunError};
 use vm_memory::LinearMemory;
 use vm_spec::ErrorCode;
 use vm_syscalls::SyscallHandler;
@@ -95,7 +95,8 @@ pub struct ConformanceVector {
     pub expected_logs: Vec<Vec<u8>>,
     /// Expected ordered syscall calls (empty when no assertion).
     pub expected_host_events: Vec<SyscallCall>,
-    /// `FUNCTIONS` index entered (default 0); non-zero entries require
+    /// `FUNCTIONS` index entered (default 0). Non-zero zero-argument functions
+    /// initialize through `VmState::new`; argument-taking entries require
     /// `raw_input` and the v1 raw-bytes entry signature `(ptr, len)`.
     pub entry_fn: u32,
     /// Raw entry input bytes: when `Some`, `run_vector` uses
@@ -199,32 +200,50 @@ fn classify_run(result: Result<ExitReason, RunError>) -> ExpectedExit {
 /// the interpreter until the entry function returns or traps. This is how the
 /// conformance harness calls `vm-interp`; the same call path is used by the
 /// differential harness for lowered programs.
-pub fn run_vector(vector: &ConformanceVector) -> Result<RunResult, String> {
-    vm_interp::validate_bytecode(&vector.bytecode)
-        .map_err(|err| format!("vector {} failed validation: {err:?}", vector.name))?;
+pub(crate) fn new_vector_interpreter(vector: &ConformanceVector) -> Result<Interpreter, String> {
     let mut interpreter = match &vector.raw_input {
-        Some(input) => vm_interp::Interpreter::new_with_entry(
+        Some(input) => Interpreter::new_with_entry(
             &vector.bytecode,
             vector.initial_memory_size,
             vector.gas_limit,
             vector.entry_fn,
             input,
         ),
-        None => {
-            if vector.entry_fn != 0 {
-                return Err(format!(
-                    "vector {}: non-zero entry_fn requires raw_input",
-                    vector.name
-                ));
-            }
-            vm_interp::Interpreter::new(
-                &vector.bytecode,
-                vector.initial_memory_size,
-                vector.gas_limit,
-            )
-        }
+        None => Interpreter::new(
+            &vector.bytecode,
+            vector.initial_memory_size,
+            vector.gas_limit,
+        ),
     }
-    .map_err(|err| format!("interpreter init failed: {err:?}"))?;
+    .map_err(|err| format!("vector {}: interpreter init failed: {err:?}", vector.name))?;
+
+    if vector.raw_input.is_none() && vector.entry_fn != 0 {
+        let param_count = interpreter
+            .state
+            .program
+            .function(vector.entry_fn)
+            .map(|function| function.param_count)
+            .ok_or_else(|| format!("vector {}: entry_fn out of range", vector.name))?;
+        if param_count != 0 {
+            return Err(format!(
+                "vector {}: non-zero entry_fn with arguments requires raw_input",
+                vector.name
+            ));
+        }
+        interpreter.state = vm_exec_core::VmState::new(
+            interpreter.state.program,
+            vector.entry_fn,
+            interpreter.state.layout,
+        )
+        .map_err(|err| format!("vector {}: entry init failed: {err:?}", vector.name))?;
+    }
+    Ok(interpreter)
+}
+
+pub fn run_vector(vector: &ConformanceVector) -> Result<RunResult, String> {
+    vm_interp::validate_bytecode(&vector.bytecode)
+        .map_err(|err| format!("vector {} failed validation: {err:?}", vector.name))?;
+    let mut interpreter = new_vector_interpreter(vector)?;
 
     let mut host = TestSyscallHost::new(vector.syscall_strategy);
     let outcome = interpreter.run(&mut host, vector.max_steps);
@@ -472,6 +491,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reordered_entries_execute_and_keep_explicit_abis() {
+        let mut code = corpus::CodeBuilder::new();
+        code.push_const(0);
+        code.ret();
+        code.push_const(1);
+        code.ret();
+        let code = code.finish();
+        let specs = (0..2)
+            .map(|_| corpus::FnSpec::with_locals(8, 0, 0, 1, 0, 0, &[]))
+            .collect::<Vec<_>>();
+        let make_bytecode = |specs: &[corpus::FnSpec]| {
+            corpus::build_rvm(
+                &[corpus::int_type(8, false)],
+                &[(0, 41), (0, 42)],
+                specs,
+                code.clone(),
+            )
+        };
+        let vector = ConformanceVector {
+            name: "reordered-zero-arg-entry",
+            bytecode: make_bytecode(&specs),
+            initial_memory_size: corpus::DEFAULT_MEMORY_SIZE,
+            gas_limit: corpus::DEFAULT_GAS_LIMIT,
+            max_steps: 20,
+            syscall_strategy: SyscallStrategy::RejectAll,
+            expected_exit: ExpectedExit::Ok,
+            expected_gas_remaining: None,
+            expected_return: Some(42),
+            expected_logs: Vec::new(),
+            expected_host_events: Vec::new(),
+            entry_fn: 1,
+            raw_input: None,
+        };
+        assert_eq!(run_vector(&vector).unwrap().returned, Some(42));
+
+        let mut parameterized = specs;
+        parameterized[1].param_count = 1;
+        parameterized[1].local_count = 1;
+        parameterized[1].local_bytes = 8;
+        parameterized[1].locals = vec![(0, 8, 0)];
+        let error = run_vector(&ConformanceVector {
+            bytecode: make_bytecode(&parameterized),
+            name: "nonzero-entry-requires-raw-input",
+            ..vector
+        })
+        .unwrap_err();
+        assert!(error.contains("requires raw_input"), "{error}");
     }
 
     #[test]

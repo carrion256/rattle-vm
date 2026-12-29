@@ -799,7 +799,8 @@ pub fn run_seed_sweep(config: &SweepConfig) -> Result<SweepReport, DifferentialE
     }
     let workdir = WorkDir::new()?;
     let prepared = prepare_source(&config.source_crate, &config.rattle_bin, &workdir)?;
-    if prepared.entry_fn != 0 && prepared.entry_param_count != 2 {
+    if prepared.entry_fn != 0 && prepared.entry_param_count != 0 && prepared.entry_param_count != 2
+    {
         return Err(DifferentialError::LoweringFailed(format!(
             "entry function {} does not have the raw-bytes (ptr, len) signature",
             prepared.entry_fn
@@ -807,11 +808,7 @@ pub fn run_seed_sweep(config: &SweepConfig) -> Result<SweepReport, DifferentialE
     }
     let bytecode = prepared.lowered.encode();
     let crate_name = source_crate_name(&config.source_crate);
-    let raw_input = if prepared.entry_fn == 0 {
-        None
-    } else {
-        Some(Vec::new())
-    };
+    let raw_input = (prepared.entry_param_count > 0).then(Vec::new);
     let mut seeds = Vec::new();
     for offset in 0..config.seed_count {
         let seed = config

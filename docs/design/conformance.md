@@ -23,8 +23,10 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
   gas_limit: Gas, max_steps: u64, syscall_strategy, expected_exit,
   expected_gas_remaining: Option<Gas>, expected_return: Option<Word>,
   expected_logs: Vec<Vec<u8>>, expected_host_events: Vec<SyscallCall>,
-  entry_fn: u32, raw_input: Option<Vec<u8>> }`. `entry_fn != 0` requires
-  `raw_input: Some(..)` (the v1 raw-bytes `(ptr, len)` entry signature).
+  entry_fn: u32, raw_input: Option<Vec<u8>> }`. A nonzero argument-taking
+  `entry_fn` requires `raw_input: Some(..)` (the v1 raw-bytes `(ptr, len)`
+  entry signature). A zero-argument function at any entry index initializes
+  directly through `VmState::new`.
 - `ExpectedExit { Ok, Trap(ErrorCode), StepLimit }`.
 - `SyscallStrategy { RejectAll, DeterministicTestHost }`; the reference host
   `TestSyscallHost` is a thin wrapper over the shared
@@ -52,8 +54,9 @@ outcome. Implemented in `crates/vm-conformance/src/corpus.rs`
 **How a vector runs** (`vm-conformance/src/lib.rs::run_vector`):
 
 1. `vm_interp::Interpreter::new(&vector.bytecode, vector.initial_memory_size,
-   vector.gas_limit)` when `raw_input` is `None` (so `entry_fn == 0`), else
-   `vm_interp::Interpreter::new_with_entry(&vector.bytecode,
+   vector.gas_limit)` when `raw_input` is `None`. A nonzero zero-argument entry
+   replaces the initial state through `VmState::new`; an argument-taking entry
+   uses `vm_interp::Interpreter::new_with_entry(&vector.bytecode,
    vector.initial_memory_size, vector.gas_limit, vector.entry_fn,
    raw_input)`;
 2. `interpreter.run(&mut TestSyscallHost::new(vector.syscall_strategy),
@@ -197,10 +200,11 @@ Observed result: `seed 0: divergences=0 oracle=Completed vm_returned=Some(42)`,
 empty program output/host trace. Storage/context post-state comparison remains
 unproven because the pinned CLI exposes no post-state snapshot.
 
-**Caveat:** the `vm-interp` entry path uses function 0 when it is the lowered
-entry; a non-zero entry currently requires the raw-bytes `(ptr, len)` signature
-(`new_with_entry`), otherwise the runner returns `LoweringFailed` rather than
-executing the wrong function.
+The `vm-interp` entry path uses the lowered entry index regardless of
+function-name ordering. Zero-argument functions initialize at that index;
+argument-taking nonzero entries must use the raw-bytes `(ptr, len)` signature
+(`new_with_entry`). The runner rejects unsupported signatures rather than
+executing a different function.
 
 **Caveats to write in test READMEs** (roadmap Phase 1): the oracle is proved
 safe, not proved faithful; x86-64 target only; no foreign code; limited system

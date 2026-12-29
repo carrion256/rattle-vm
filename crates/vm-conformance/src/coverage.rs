@@ -15,7 +15,9 @@
 use crate::corpus::{
     build_rvm, int_type, CodeBuilder, FnSpec, DEFAULT_GAS_LIMIT, DEFAULT_MEMORY_SIZE,
 };
-use crate::{ConformanceVector, ExpectedExit, SyscallStrategy, TestSyscallHost};
+use crate::{
+    new_vector_interpreter, ConformanceVector, ExpectedExit, SyscallStrategy, TestSyscallHost,
+};
 use vm_exec_core::op::Operand;
 use vm_exec_core::ExitReason;
 use vm_gas::{words32, GasMeter, GasSchedule};
@@ -180,29 +182,7 @@ fn trace_vector(
     vm_interp::validate_bytecode(&vector.bytecode)
         .map_err(|err| format!("vector {} failed validation: {err:?}", vector.name))?;
 
-    let mut interp = match &vector.raw_input {
-        Some(input) => Interpreter::new_with_entry(
-            &vector.bytecode,
-            vector.initial_memory_size,
-            vector.gas_limit,
-            vector.entry_fn,
-            input,
-        ),
-        None => {
-            if vector.entry_fn != 0 {
-                return Err(format!(
-                    "vector {}: non-zero entry_fn requires raw_input",
-                    vector.name
-                ));
-            }
-            Interpreter::new(
-                &vector.bytecode,
-                vector.initial_memory_size,
-                vector.gas_limit,
-            )
-        }
-    }
-    .map_err(|err| format!("vector {}: interpreter init failed: {err:?}", vector.name))?;
+    let mut interp = new_vector_interpreter(vector)?;
 
     let mut host = TestSyscallHost::new(vector.syscall_strategy);
     let mut steps: u64 = 0;
