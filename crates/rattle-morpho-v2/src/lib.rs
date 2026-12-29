@@ -7,32 +7,36 @@
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::panic, clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 
 extern crate alloc;
 
-pub mod types;
-pub mod u256;
-pub mod blue;
-pub mod storage_codec;
-pub mod crypto;
 pub mod abi;
-pub mod ports;
-pub mod authority;
-pub mod timelock;
-pub mod gates;
-pub mod whitelist_gates;
 pub mod adapter;
-pub mod share_token;
-pub mod caps;
-pub mod fees;
 pub mod allocation;
-pub mod permit;
+pub mod authority;
+pub mod blue;
+pub mod caps;
+pub mod crypto;
 pub mod erc4626;
-pub mod router;
+pub mod fees;
+pub mod gates;
+pub mod kernels;
 pub mod mock_adapter;
 pub mod namespaced_storage;
+pub mod permit;
+pub mod ports;
+pub mod router;
+pub mod share_token;
+pub mod storage_codec;
+pub mod timelock;
 pub mod transactional_ports;
+pub mod types;
+pub mod u256;
+pub mod whitelist_gates;
 
 #[cfg(test)]
 extern crate std;

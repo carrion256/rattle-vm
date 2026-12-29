@@ -148,7 +148,7 @@ impl RouterContextV1 {
         U256::from_u64(self.now)
     }
 
-    const fn vault_ctx(&self) -> VaultContextV1 {
+    const fn ctx(&self) -> VaultContextV1 {
         VaultContextV1::new(self.vault, self.now)
     }
 }
@@ -813,7 +813,7 @@ fn try_dispatch_erc4626<
                 adapters,
                 registry,
                 gates,
-                &context.vault_ctx(),
+                &context.ctx(),
                 &DepositRequestV1 {
                     caller: context.caller,
                     on_behalf,
@@ -840,7 +840,7 @@ fn try_dispatch_erc4626<
                 adapters,
                 registry,
                 gates,
-                &context.vault_ctx(),
+                &context.ctx(),
                 &MintRequestV1 {
                     caller: context.caller,
                     on_behalf,
@@ -868,7 +868,7 @@ fn try_dispatch_erc4626<
                 adapters,
                 registry,
                 gates,
-                &context.vault_ctx(),
+                &context.ctx(),
                 &WithdrawRequestV1 {
                     caller: context.caller,
                     receiver,
@@ -901,7 +901,7 @@ fn try_dispatch_erc4626<
                 adapters,
                 registry,
                 gates,
-                &context.vault_ctx(),
+                &context.ctx(),
                 &RedeemRequestV1 {
                     caller: context.caller,
                     receiver,
@@ -2018,7 +2018,7 @@ fn try_dispatch_admin_and_allocation<
                 adapters,
                 registry,
                 gates,
-                &context.vault_ctx(),
+                &context.ctx(),
                 &ForceDeallocateRequestV1 {
                     caller: context.caller,
                     adapter: adapter_addr,

@@ -57,6 +57,7 @@ use alloc::vec::Vec;
 use crate::abi::{encode_arguments, AbiArg};
 use crate::crypto::{keccak256, PrecompilePort, SoftwarePrecompile};
 use crate::gates::GatePredicatePort;
+use crate::kernels::eip712;
 use crate::storage_codec::{
     get_address, get_bool, get_bytes32, map_key, pair_map_key, put_address, put_bool, put_bytes32,
     scalar_key, VaultStorage,
@@ -128,12 +129,12 @@ fn domain_separator_with_port<P: PrecompilePort + ?Sized>(
     contract_address: Address,
 ) -> VaultResult<Bytes32> {
     let typehash = precompile.keccak256(DOMAIN_TYPEHASH_PREIMAGE.as_bytes());
-    let encoded = encode_arguments(&[
-        AbiArg::Bytes32(typehash),
-        AbiArg::Uint(chain_id),
-        AbiArg::Address(contract_address),
-    ])?;
-    Ok(precompile.keccak256(&encoded))
+    Ok(eip712::domain_separator(
+        precompile,
+        &typehash,
+        chain_id,
+        contract_address,
+    ))
 }
 
 /// Computes `hashStruct = keccak256(abi.encode(SET_IS_WHITELISTED_TYPEHASH, whitelister, account, newIsWhitelisted, nonce, deadline))`.
@@ -186,12 +187,7 @@ fn eip712_digest_with_port<P: PrecompilePort + ?Sized>(
     domain_sep: Bytes32,
     hash_struct: Bytes32,
 ) -> Bytes32 {
-    let mut payload = [0u8; 66];
-    payload[0] = 0x19;
-    payload[1] = 0x01;
-    payload[2..34].copy_from_slice(&domain_sep);
-    payload[34..66].copy_from_slice(&hash_struct);
-    precompile.keccak256(&payload)
+    eip712::digest(precompile, &domain_sep, &hash_struct)
 }
 
 /// Host port for `IIntermediary(account).initiator()` used by

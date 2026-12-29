@@ -79,7 +79,11 @@ pub const MAX_ADAPTERS: usize = 64;
 
 /// Convenience guard.
 pub fn ensure(condition: bool, error: VaultError) -> VaultResult<()> {
-    if condition { Ok(()) } else { Err(error) }
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 /// An owned byte buffer alias (kept explicit for kernel port clarity).

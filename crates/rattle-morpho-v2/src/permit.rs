@@ -47,11 +47,11 @@
 
 use crate::abi::{encode_arguments, AbiArg};
 use crate::crypto::{PrecompilePort, SoftwarePrecompile};
+use crate::kernels::eip712;
 use crate::types::{ensure, Address, Bytes32, VaultError, VaultResult};
 use crate::u256::U256;
 
 const ZERO_ADDRESS: Address = [0u8; 20];
-const EIP712_PREFIX: [u8; 2] = [0x19, 0x01];
 
 /// Morpho Vault V2 EIP-712 domain typehash (`ConstantsLib.sol`).
 ///
@@ -92,22 +92,7 @@ pub fn domain_separator_with_port<P: PrecompilePort + ?Sized>(
     chain_id: U256,
     verifying_contract: Address,
 ) -> Bytes32 {
-    match encode_arguments(&[
-        AbiArg::Bytes32(DOMAIN_TYPEHASH),
-        AbiArg::Uint(chain_id),
-        AbiArg::Address(verifying_contract),
-    ]) {
-        Ok(encoded) => precompile.keccak256(&encoded),
-        Err(_) => {
-            // Unreachable: 3 static ABI words = 96 bytes <= MAX_ABI_BYTES (16384).
-            // Panic-free fallback with identical canonical 96-byte ABI layout.
-            let mut buf = [0u8; 96];
-            buf[0..32].copy_from_slice(&DOMAIN_TYPEHASH);
-            buf[32..64].copy_from_slice(&chain_id.to_be_bytes());
-            buf[76..96].copy_from_slice(&verifying_contract);
-            precompile.keccak256(&buf)
-        }
-    }
+    eip712::domain_separator(precompile, &DOMAIN_TYPEHASH, chain_id, verifying_contract)
 }
 
 /// Computes the EIP-2612 permit struct hash using the software Keccak-256
@@ -173,11 +158,7 @@ pub fn permit_digest_with_port<P: PrecompilePort + ?Sized>(
     domain_separator: &Bytes32,
     struct_hash: &Bytes32,
 ) -> Bytes32 {
-    let mut payload = [0u8; 66];
-    payload[0..2].copy_from_slice(&EIP712_PREFIX);
-    payload[2..34].copy_from_slice(domain_separator);
-    payload[34..66].copy_from_slice(struct_hash);
-    precompile.keccak256(&payload)
+    eip712::digest(precompile, domain_separator, struct_hash)
 }
 
 /// Recovers the 20-byte EVM signer address for an EIP-2612 permit using the

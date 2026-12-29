@@ -59,6 +59,7 @@ use alloc::vec::Vec;
 use crate::adapter;
 use crate::caps;
 use crate::gates::{self, GatePredicatePort};
+use crate::kernels::{accrual, decimal, exchange};
 use crate::ports::{AdapterPort, AssetPort};
 use crate::share_token;
 use crate::storage_codec::{
@@ -194,8 +195,7 @@ impl<S: VaultStorage + ?Sized> VaultStorage for StagedStorage<'_, S> {
 /// virtualShares = 10 ** decimalOffset;`). Because `decimalOffset <= 18`, the
 /// result is in `1..=10^18` and never overflows.
 pub const fn virtual_shares_for_decimals(asset_decimals: u8) -> U256 {
-    let decimal_offset = 18u8.saturating_sub(asset_decimals);
-    U256::from_u64(10u64.pow(decimal_offset as u32))
+    decimal::scale_factor(asset_decimals)
 }
 
 /// Returns the last recorded vault total assets (`VaultV2._totalAssets`; `0`
@@ -452,8 +452,6 @@ pub fn accrue_interest_view<
     let elapsed = now
         .checked_sub(stored_last_update)
         .ok_or(VaultError::ArithmeticOverflow)?;
-    let elapsed_u256 = U256::from_u64(elapsed);
-
     let mut real_assets = asset.balance_of(vault)?;
     let count = adapter::adapters_len(s);
     for i in 0..count {
@@ -463,12 +461,10 @@ pub fn accrue_interest_view<
     }
 
     let current_max_rate = U256::from_u64(get_u64(s, &max_rate_key())?);
-    let max_interest = current_total_assets
-        .checked_mul(elapsed_u256)?
-        .mul_div_down(current_max_rate, U256::WAD)?;
-    let max_total_assets = current_total_assets.checked_add(max_interest)?;
-    let new_total_assets = real_assets.min(max_total_assets);
-    let interest = new_total_assets.zero_floor_sub(current_total_assets);
+    let capped =
+        accrual::cap_rate_growth(current_total_assets, real_assets, elapsed, current_max_rate)?;
+    let new_total_assets = capped.new_amount;
+    let interest = capped.accrued_amount;
 
     let perf_fee = read_u256_checked(s, &performance_fee_key())?;
     let perf_recipient = get_address(s, &performance_fee_recipient_key())?;
@@ -476,7 +472,7 @@ pub fn accrue_interest_view<
         && !perf_fee.is_zero()
         && gates::can_receive_shares(s, gate_port, perf_recipient)?
     {
-        interest.mul_div_down(perf_fee, U256::WAD)?
+        accrual::proportional_amount(interest, perf_fee)?
     } else {
         U256::ZERO
     };
@@ -487,9 +483,7 @@ pub fn accrue_interest_view<
         && !mgmt_fee.is_zero()
         && gates::can_receive_shares(s, gate_port, mgmt_recipient)?
     {
-        new_total_assets
-            .checked_mul(elapsed_u256)?
-            .mul_div_down(mgmt_fee, U256::WAD)?
+        accrual::periodic_amount(new_total_assets, elapsed, mgmt_fee)?
     } else {
         U256::ZERO
     };
@@ -499,12 +493,22 @@ pub fn accrue_interest_view<
         .checked_sub(management_fee_assets)?;
 
     let total_supply = share_token::total_supply(s);
-    let virtual_shares = virtual_shares_for_decimals(asset.decimals());
+    let virtual_shares = decimal::scale_factor(asset.decimals());
     let supply_with_virtual = total_supply.checked_add(virtual_shares)?;
     let denom = new_total_assets_without_fees.checked_add(U256::ONE)?;
 
-    let performance_fee_shares = performance_fee_assets.mul_div_down(supply_with_virtual, denom)?;
-    let management_fee_shares = management_fee_assets.mul_div_down(supply_with_virtual, denom)?;
+    let performance_fee_shares = exchange::convert(
+        performance_fee_assets,
+        supply_with_virtual,
+        denom,
+        exchange::Rounding::Down,
+    )?;
+    let management_fee_shares = exchange::convert(
+        management_fee_assets,
+        supply_with_virtual,
+        denom,
+        exchange::Rounding::Down,
+    )?;
 
     Ok(AccrualViewV1 {
         new_total_assets,

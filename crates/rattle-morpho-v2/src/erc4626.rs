@@ -6,7 +6,7 @@
 //! to implement Morpho Vault V2's ERC-4626 core accounting (`src/VaultV2.sol`):
 //!
 //! - Constructor/immutable helpers: [`decimal_offset_for_decimals`],
-//!   [`vault_decimals_for_asset_decimals`], [`virtual_shares_for_decimals`],
+//!   [`decimals_for_asset_decimals`], [`virtual_shares_for_decimals`],
 //!   [`initialize`], [`initialize_immutables`], [`asset`], [`decimals`],
 //!   [`virtual_shares`].
 //! - Accrual and view functions: [`total_assets`], [`accrue_interest_view`],
@@ -78,6 +78,7 @@ use crate::allocation;
 use crate::caps;
 use crate::fees::{self, AccrualViewV1};
 use crate::gates::{self, GatePredicatePort};
+use crate::kernels::{decimal, exchange};
 use crate::ports::{AdapterPort, AdapterRegistryPort, AssetPort};
 use crate::share_token;
 use crate::storage_codec::{
@@ -324,26 +325,22 @@ fn commit_writes<S: VaultStorage + ?Sized>(
 /// Mirrors `uint256 decimalOffset = uint256(18).zeroFloorSub(assetDecimals)` in
 /// `VaultV2.constructor`.
 pub const fn decimal_offset_for_decimals(asset_decimals: u8) -> u8 {
-    18u8.saturating_sub(asset_decimals)
+    decimal::offset(asset_decimals)
 }
 
 /// Computes Morpho Vault V2's vault share decimals `max(18, asset_decimals)`.
 ///
 /// Mirrors `decimals = uint8(assetDecimals + decimalOffset)` in
 /// `VaultV2.constructor`.
-pub const fn vault_decimals_for_asset_decimals(asset_decimals: u8) -> u8 {
-    if asset_decimals < 18 {
-        18
-    } else {
-        asset_decimals
-    }
+pub const fn decimals_for_asset_decimals(asset_decimals: u8) -> u8 {
+    decimal::normalized_precision(asset_decimals)
 }
 
 /// Computes Morpho Vault V2's virtual share offset
 /// `10 ** max(0, 18 - asset_decimals)`, delegating to
 /// [`fees::virtual_shares_for_decimals`].
 pub const fn virtual_shares_for_decimals(asset_decimals: u8) -> U256 {
-    fees::virtual_shares_for_decimals(asset_decimals)
+    decimal::scale_factor(asset_decimals)
 }
 
 /// Returns the stored underlying asset address (`[0u8; 20]` when unset).
@@ -382,7 +379,7 @@ pub fn initialize_immutables<S: VaultStorage + ?Sized, A: AssetPort + ?Sized>(
     ensure(asset_addr != ZERO_ADDRESS, VaultError::ZeroAddress)?;
 
     let asset_decimals = asset_port.decimals();
-    let vault_decimals = vault_decimals_for_asset_decimals(asset_decimals);
+    let vault_decimals = decimals_for_asset_decimals(asset_decimals);
     let virt_shares = virtual_shares_for_decimals(asset_decimals);
 
     let writes = {
@@ -426,7 +423,7 @@ pub fn initialize<S: VaultStorage + ?Sized, A: AssetPort + ?Sized>(
     ensure(asset_addr != ZERO_ADDRESS, VaultError::ZeroAddress)?;
 
     let asset_decimals = asset_port.decimals();
-    let vault_decimals = vault_decimals_for_asset_decimals(asset_decimals);
+    let vault_decimals = decimals_for_asset_decimals(asset_decimals);
     let virt_shares = virtual_shares_for_decimals(asset_decimals);
 
     let writes = {
@@ -569,7 +566,12 @@ pub fn preview_deposit<
 ) -> VaultResult<U256> {
     let (total_assets_plus_one, total_shares) =
         preview_ratio(storage, asset, adapters, gates, vault, now)?;
-    assets.mul_div_down(total_shares, total_assets_plus_one)
+    exchange::convert(
+        assets,
+        total_shares,
+        total_assets_plus_one,
+        exchange::Rounding::Down,
+    )
 }
 
 /// Mirrors `VaultV2.previewMint(shares)`: returns required assets rounded
@@ -590,7 +592,12 @@ pub fn preview_mint<
 ) -> VaultResult<U256> {
     let (total_assets_plus_one, total_shares) =
         preview_ratio(storage, asset, adapters, gates, vault, now)?;
-    shares.mul_div_up(total_assets_plus_one, total_shares)
+    exchange::convert(
+        shares,
+        total_assets_plus_one,
+        total_shares,
+        exchange::Rounding::Up,
+    )
 }
 
 /// Mirrors `VaultV2.previewWithdraw(assets)`: returns burned shares rounded
@@ -611,7 +618,12 @@ pub fn preview_withdraw<
 ) -> VaultResult<U256> {
     let (total_assets_plus_one, total_shares) =
         preview_ratio(storage, asset, adapters, gates, vault, now)?;
-    assets.mul_div_up(total_shares, total_assets_plus_one)
+    exchange::convert(
+        assets,
+        total_shares,
+        total_assets_plus_one,
+        exchange::Rounding::Up,
+    )
 }
 
 /// Mirrors `VaultV2.previewRedeem(shares)`: returns withdrawn assets rounded
@@ -632,7 +644,12 @@ pub fn preview_redeem<
 ) -> VaultResult<U256> {
     let (total_assets_plus_one, total_shares) =
         preview_ratio(storage, asset, adapters, gates, vault, now)?;
-    shares.mul_div_down(total_assets_plus_one, total_shares)
+    exchange::convert(
+        shares,
+        total_assets_plus_one,
+        total_shares,
+        exchange::Rounding::Down,
+    )
 }
 
 /// Mirrors `VaultV2.convertToShares(assets)`: delegates directly to
@@ -1349,27 +1366,27 @@ mod tests {
 
         // Decimals & virtual shares across asset precisions.
         assert_eq!(decimal_offset_for_decimals(0), 18);
-        assert_eq!(vault_decimals_for_asset_decimals(0), 18);
+        assert_eq!(decimals_for_asset_decimals(0), 18);
         assert_eq!(virtual_shares_for_decimals(0), U256::WAD);
 
         assert_eq!(decimal_offset_for_decimals(6), 12);
-        assert_eq!(vault_decimals_for_asset_decimals(6), 18);
+        assert_eq!(decimals_for_asset_decimals(6), 18);
         assert_eq!(virtual_shares_for_decimals(6), u(1_000_000_000_000));
 
         assert_eq!(decimal_offset_for_decimals(8), 10);
-        assert_eq!(vault_decimals_for_asset_decimals(8), 18);
+        assert_eq!(decimals_for_asset_decimals(8), 18);
         assert_eq!(virtual_shares_for_decimals(8), u(10_000_000_000));
 
         assert_eq!(decimal_offset_for_decimals(18), 0);
-        assert_eq!(vault_decimals_for_asset_decimals(18), 18);
+        assert_eq!(decimals_for_asset_decimals(18), 18);
         assert_eq!(virtual_shares_for_decimals(18), U256::ONE);
 
         assert_eq!(decimal_offset_for_decimals(24), 0);
-        assert_eq!(vault_decimals_for_asset_decimals(24), 24);
+        assert_eq!(decimals_for_asset_decimals(24), 24);
         assert_eq!(virtual_shares_for_decimals(24), U256::ONE);
 
         assert_eq!(decimal_offset_for_decimals(u8::MAX), 0);
-        assert_eq!(vault_decimals_for_asset_decimals(u8::MAX), u8::MAX);
+        assert_eq!(decimals_for_asset_decimals(u8::MAX), u8::MAX);
         assert_eq!(virtual_shares_for_decimals(u8::MAX), U256::ONE);
 
         // Max functions always return 0 for every address (Morpho Vault V2 semantics).
