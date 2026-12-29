@@ -2,7 +2,7 @@
 name = "rattle-deploy"
 version = "0.1.0"
 edition = "2021"
-license-file = "../../LICENSE-BSL"
+license-file = "../../LICENSE"
 description = "Off-chain deploy tooling: canonical .rvm digest, manifest generation, artifact verification and attestation dossier rendering."
 
 [dependencies]

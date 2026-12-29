@@ -13,7 +13,7 @@ off-chain prover infrastructure**, not security-by-obscurity.
 | Layer | Crates | License | Rationale |
 |---|---|---|---|
 | **Auditable VM Core** | `vm-types`, `vm-spec`, `vm-memory`, `vm-gas`, `vm-syscalls`, `vm-exec-core`, `vm-interp`, `vm-validate`, `vm-conformance` | `LICENSE` (`MITNC-1.0`) | Users and auditors must be able to inspect, verify, and reproduce the VM specification, gas tables, and interpreter semantics freely. |
-| **Commercial Host, Lowering & Deploy Tooling** | `rattle-near`, `rattle-mir-lower`, `rattle-deploy` | `LICENSE-BSL` (BSL 1.1, 4-year Change Date) | Source-available for security auditing, testing, and evaluation; commercial/hosted production deployments require a commercial license from the Licensor. |
+| **Host, Lowering & Deploy Tooling** | `rattle-near`, `rattle-mir-lower`, `rattle-deploy` | `LICENSE` (`MITNC-1.0`) | Unified under `MITNC-1.0` alongside the VM core. |
 | **Off-Chain Prover & Optimizer Service** | Hosted `openrattle` proving, proof caching, MIR optimization, differential fuzzing, attestation signing | Proprietary / Commercial API | Heavy compute and verification orchestration stays off-chain; the chain only verifies compact manifests and ed25519 signatures. |
 
 ## 2. On-Chain Protocol Fee & Treasury Routing (`InstallPolicyV2`)

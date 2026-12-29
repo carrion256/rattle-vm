@@ -2,7 +2,7 @@
 name = "rattle-near"
 version = "0.1.0"
 edition = "2021"
-license-file = "../../LICENSE-BSL"
+license-file = "../../LICENSE"
 description = "Minimal NEAR cdylib wrapper around vm-interp (Phase 0 smoke contract)."
 
 [lib]
